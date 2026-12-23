@@ -1,0 +1,26 @@
+[package]
+name = "silex-codegen-mlir"
+description = "Release LLVM IR, MLIR, PTX, SPIR-V, and WebAssembly backend with binary verification for Silex."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+silex-ast = { path = "../silex-ast" }
+silex-refine = { path = "../silex-refine" }
+silex-diag = { path = "../silex-diag" }
+silex-typeck = { path = "../silex-typeck" }
+silex-ir = { path = "../silex-ir" }
+silex-codegen-cranelift = { path = "../silex-codegen-cranelift" }
+
+[dev-dependencies]
+silex-parser = { path = "../silex-parser" }

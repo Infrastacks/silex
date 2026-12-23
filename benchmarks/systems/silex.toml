@@ -1,0 +1,6 @@
+[package]
+name = "systems"
+version = "0.3.0"
+
+[policy]
+capabilities = ["Unsafe"]

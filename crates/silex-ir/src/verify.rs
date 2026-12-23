@@ -1,0 +1,1356 @@
+use crate::ir::{
+    I8, I64, Instruction, IrFunction, IrInst, IrProgram, IrTerminator, IrType, Linkage,
+    MemorySpace, TrapReason, Value,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+impl IrInst {
+    pub fn inputs(&self) -> Vec<Value> {
+        match self {
+            Self::GpuLaunch {
+                grid_x,
+                block_x,
+                args,
+                ..
+            } => [&[*grid_x, *block_x][..], args].concat(),
+            Self::WasiClockTimeGet(a, b) | Self::WasiRandomGet(a, b) => vec![*a, *b],
+            Self::DmaAtomicLoad(a, _)
+            | Self::AtomicLoad(a, _)
+            | Self::MmioRead(a)
+            | Self::WasiFdClose(a, _) => vec![*a],
+            Self::DmaAtomicStore(a, b, _)
+            | Self::AtomicStore(a, b, _)
+            | Self::DmaAtomicFetchAdd(a, b, _)
+            | Self::AtomicFetchAdd(a, b, _)
+            | Self::MmioWrite(a, b) => {
+                vec![*a, *b]
+            }
+            Self::DmaAtomicCas(a, b, c, _, _) | Self::AtomicCas(a, b, c, _, _) => vec![*a, *b, *c],
+            Self::MmioFence
+            | Self::GpuThreadIdX
+            | Self::GpuBlockIdX
+            | Self::GpuGridDimX
+            | Self::GpuBlockDimX
+            | Self::MmioWidths(_)
+            | Self::Const(_)
+            | Self::Bytes(_) => vec![],
+            Self::WasiFdRead(a, b, c, d)
+            | Self::WasiPathOpenRo(a, b, c, d, _)
+            | Self::WasiPathOpenCreate(a, b, c, d, _)
+            | Self::WasiFdReadHandle(a, b, c, d, _)
+            | Self::WasiFdWriteHandle(a, b, c, d, _)
+            | Self::WasiFdWrite(a, b, c, d)
+            | Self::CtEqBytes(a, b, c, d) => vec![*a, *b, *c, *d],
+            Self::CtEq(x, y)
+            | Self::Binary(_, x, y)
+            | Self::Compare(_, x, y)
+            | Self::Checked(_, x, y)
+            | Self::Store(x, y, _)
+            | Self::BoundsCheck {
+                index: x, len: y, ..
+            } => vec![*x, *y],
+            Self::CtSelect(c, x, y) | Self::Select(c, x, y) | Self::Move(c, x, y) => {
+                vec![*c, *x, *y]
+            }
+            Self::Cast(_, v)
+            | Self::Swap(v)
+            | Self::Load(v, _)
+            | Self::InitArena(v, _)
+            | Self::EndArena(v)
+            | Self::VolatileZeroize { ptr: v, .. }
+            | Self::DeclassifyBarrier { value: v, .. }
+            | Self::TrapIf { cond: v, .. } => vec![*v],
+            Self::Call(_, args) => args.clone(),
+            Self::GpuCopyTo {
+                src_ptr,
+                src_len,
+                dst_ptr,
+                dst_len,
+                ..
+            }
+            | Self::GpuCopyFrom {
+                src_ptr,
+                src_len,
+                dst_ptr,
+                dst_len,
+                ..
+            }
+            | Self::DmaCopyFrom {
+                src_ptr,
+                src_len,
+                dst_ptr,
+                dst_len,
+            }
+            | Self::DmaCopyTo {
+                src_ptr,
+                src_len,
+                dst_ptr,
+                dst_len,
+            } => vec![*src_ptr, *src_len, *dst_ptr, *dst_len],
+        }
+    }
+}
+fn types(v: &[Value]) -> Vec<IrType> {
+    v.iter().map(|x| x.ty).collect()
+}
+fn same_domain(a: &[Value], b: &[Value]) -> bool {
+    let gpu = |v: &Value| v.space == MemorySpace::Gpu;
+    a.iter().map(gpu).eq(b.iter().map(gpu))
+        && a.iter().zip(b).all(|(src, dst)| {
+            src.space != MemorySpace::Enclave || dst.space == MemorySpace::Enclave
+        })
+}
+// Recognize both the straight-line guard and the split wipe-on-trap form.
+fn launch_guard(
+    prefix: &[Instruction],
+    preds: &[&crate::IrBlock],
+    f: &IrFunction,
+    bid: usize,
+    grid: Value,
+    block: Value,
+) -> bool {
+    let (seq, cond) = match prefix {
+        [
+            seq @ ..,
+            Instruction {
+                kind:
+                    IrInst::TrapIf {
+                        cond,
+                        reason: TrapReason::LaunchDimension,
+                    },
+                ..
+            },
+        ] => (seq, *cond),
+        [] => {
+            let [pred] = preds else { return false };
+            let Some(IrTerminator::Branch(c, _, (ok, _))) = &pred.term else {
+                return false;
+            };
+            if *ok != bid || !trap_edge(f, pred, &[*c]) {
+                return false;
+            }
+            (pred.insts.as_slice(), *c)
+        }
+        _ => return false,
+    };
+    let [.., z1, c1, z2, c2, or] = seq else {
+        return false;
+    };
+    let zero_check = |z: &Instruction, c: &Instruction, v: Value| {
+        matches!(z.kind, IrInst::Const(0))
+            && matches!(c.kind,IrInst::Compare("eq",x,y) if x==v&&z.outputs==[y])
+    };
+    zero_check(z1, c1, grid)
+        && zero_check(z2, c2, block)
+        && or.outputs == [cond]
+        && matches!(or.kind,IrInst::Binary("or",a,b) if c1.outputs==[a]&&c2.outputs==[b])
+}
+impl IrFunction {
+    /// Map each known kernel address to its global (true) or local (false) root.
+    pub fn kernel_addresses(&self) -> BTreeMap<usize, bool> {
+        let mut roots: BTreeMap<_, _> = self
+            .params
+            .iter()
+            .zip(&self.pointers)
+            .filter_map(|(v, p)| p.then_some((v.id, true)))
+            .collect();
+        roots.extend(self.locals.iter().map(|s| (s.ptr.id, false)));
+        let mut children: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for i in self.blocks.iter().flat_map(|b| &b.insts) {
+            if let IrInst::Binary("add", base, _) = i.kind
+                && let [out] = i.outputs.as_slice()
+            {
+                children.entry(base.id).or_default().push(out.id);
+            }
+        }
+        let mut pending: Vec<_> = roots.keys().copied().collect();
+        while let Some(id) = pending.pop() {
+            for child in children.remove(&id).unwrap_or_default() {
+                roots.insert(child, roots[&id]);
+                pending.push(child);
+            }
+        }
+        roots
+    }
+}
+fn descriptor(f: &IrFunction, ptr: Value, len: Value) -> bool {
+    ptr.space == MemorySpace::Gpu
+        && len.space == MemorySpace::Gpu
+        && len.ty == ptr.ty
+        && f.params
+            .windows(2)
+            .zip(f.pointers.windows(2))
+            .any(|(pair, flags)| pair == [ptr, len] && flags == [true, false])
+}
+fn launch_args(caller: &IrFunction, target: &IrFunction, args: &[Value]) -> bool {
+    if args.len() != target.params.len() || target.pointers.len() != args.len() {
+        return false;
+    }
+    let mut n = 0;
+    while n < args.len() {
+        if target.pointers[n] {
+            if n + 1 >= args.len()
+                || target.pointers[n + 1]
+                || target.params[n + 1].ty != target.params[n].ty
+                || !descriptor(caller, args[n], args[n + 1])
+            {
+                return false;
+            }
+            n += 2;
+        } else {
+            if args[n].space != MemorySpace::Host || args[n].ty != target.params[n].ty {
+                return false;
+            }
+            n += 1;
+        }
+    }
+    true
+}
+fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) -> bool {
+    use IrInst as I;
+    use MemorySpace::{Enclave, Gpu, Host};
+    let cpu = |v: Value, c: bool| v.space == Host || (c && v.space == Enclave);
+    if !kernel && i.outputs.iter().any(|v| v.space == Gpu) {
+        return false;
+    }
+    match &i.kind {
+        I::GpuThreadIdX | I::GpuBlockIdX | I::GpuBlockDimX | I::GpuGridDimX => {
+            kernel && matches!(i.outputs.as_slice(),[v] if v.ty==p.word() && v.space==Gpu)
+        }
+        I::WasiClockTimeGet(..)
+        | I::WasiRandomGet(..)
+        | I::WasiFdRead(..)
+        | I::WasiFdWrite(..)
+        | I::WasiPathOpenRo(..)
+        | I::WasiPathOpenCreate(..)
+        | I::WasiFdReadHandle(..)
+        | I::WasiFdWriteHandle(..)
+        | I::WasiFdClose(..)
+        | I::DmaAtomicLoad(..)
+        | I::AtomicLoad(..)
+        | I::DmaAtomicStore(..)
+        | I::AtomicStore(..)
+        | I::DmaAtomicFetchAdd(..)
+        | I::AtomicFetchAdd(..)
+        | I::DmaAtomicCas(..)
+        | I::AtomicCas(..)
+        | I::MmioRead(..)
+        | I::MmioWrite(..)
+        | I::MmioWidths(_)
+        | I::MmioFence => {
+            !kernel
+                && i.kind
+                    .inputs()
+                    .iter()
+                    .chain(&i.outputs)
+                    .all(|v| v.space == Host)
+        }
+        I::Load(a, _) => kernel == (a.space == Gpu),
+        I::Store(v, a, _) => {
+            if kernel {
+                a.space == Gpu
+            } else {
+                a.space != Gpu && v.space != Gpu && (v.space != Enclave || a.space == Enclave)
+            }
+        }
+
+        I::Call(id, args) => {
+            !kernel
+                && p.functions.get(*id).is_some_and(|f| {
+                    f.linkage != Linkage::GpuKernel
+                        && same_domain(args, &f.params)
+                        && i.outputs.first().is_none_or(|v| v.space == f.ret_space)
+                })
+        }
+        I::GpuCopyTo {
+            src_ptr,
+            dst_ptr,
+            confidential,
+            ..
+        } => !kernel && dst_ptr.space == Gpu && cpu(*src_ptr, *confidential),
+        I::GpuCopyFrom {
+            src_ptr,
+            dst_ptr,
+            confidential,
+            ..
+        } => {
+            !kernel
+                && src_ptr.space == Gpu
+                && dst_ptr.space == if *confidential { Enclave } else { Host }
+        }
+        I::GpuLaunch {
+            kernel: id,
+            grid_x,
+            block_x,
+            args,
+            ..
+        } => {
+            !kernel
+                && [grid_x, block_x]
+                    .iter()
+                    .all(|v| v.ty == p.word() && v.space == Host)
+                && p.functions.get(*id).is_some_and(|f| {
+                    f.linkage == Linkage::GpuKernel && launch_args(caller, f, args)
+                })
+        }
+        I::CtEq(..) | I::CtSelect(..) | I::CtEqBytes(..) => {
+            let args = i.kind.inputs();
+            let space = if args.iter().any(|v| v.space == Enclave) {
+                Enclave
+            } else {
+                Host
+            };
+            !kernel
+                && args.iter().all(|v| matches!(v.space, Host | Enclave))
+                && matches!(&i.outputs[..],[v] if v.space==space)
+        }
+        I::Move(dst, src, len) => {
+            !kernel
+                && [dst, src, len].iter().all(|v| v.space != Gpu)
+                && (src.space != Enclave || dst.space == Enclave)
+        }
+        I::DmaCopyTo { src_ptr, .. } => {
+            !kernel && src_ptr.space != Enclave && i.kind.inputs().iter().all(|v| v.space != Gpu)
+        }
+        I::VolatileZeroize { .. }
+        | I::InitArena(..)
+        | I::EndArena(_)
+        | I::DmaCopyFrom { .. }
+        | I::DeclassifyBarrier { .. }
+        | I::Bytes(_) => !kernel && i.kind.inputs().iter().all(|v| v.space != Gpu),
+        // DMA length guards compare one GPU length against a CPU length.
+        I::Compare("ne", a, b) if a.ty == p.word() && (a.space == Gpu) != (b.space == Gpu) => true,
+        I::Binary(..)
+        | I::Compare(..)
+        | I::Checked(..)
+        | I::Cast(..)
+        | I::Swap(..)
+        | I::Select(..)
+        | I::Const(..)
+        | I::BoundsCheck { .. }
+        | I::TrapIf { .. } => kernel || i.kind.inputs().iter().all(|v| v.space != Gpu),
+    }
+}
+fn valid(program: &IrProgram, i: &Instruction) -> bool {
+    use crate::AtomicOrdering::{AcqRel, Acquire, Release};
+    let results = types(&i.outputs);
+    match &i.kind {
+        IrInst::MmioWidths(1..=3) => results == [I64],
+        IrInst::MmioWidths(_)
+        | IrInst::DmaAtomicLoad(_, Release | AcqRel)
+        | IrInst::AtomicLoad(_, Release | AcqRel)
+        | IrInst::DmaAtomicStore(_, _, Acquire | AcqRel)
+        | IrInst::AtomicStore(_, _, Acquire | AcqRel) => false,
+        IrInst::DmaAtomicCas(_, _, _, success, failure)
+        | IrInst::AtomicCas(_, _, _, success, failure)
+            if !success.permits_failure(*failure) =>
+        {
+            false
+        }
+        IrInst::GpuThreadIdX | IrInst::GpuBlockIdX | IrInst::GpuBlockDimX | IrInst::GpuGridDimX => {
+            results == [program.word()]
+        }
+        IrInst::CtEq(..) => types(&i.kind.inputs()) == [I64, I64] && results == [I8],
+        IrInst::CtSelect(..) => types(&i.kind.inputs()) == [I8, I64, I64] && results == [I64],
+        IrInst::CtEqBytes(..) => types(&i.kind.inputs()) == [program.word(); 4] && results == [I8],
+        // SSA integers are signless. Accept either spelling of the bit pattern.
+        IrInst::Const(n) => matches!(results.as_slice(), [ty] if (1..=64).contains(&ty.bits())
+            && (-(1_i128 << (ty.bits()-1))..(1_i128 << ty.bits())).contains(&i128::from(*n))),
+        IrInst::Bytes(id) => *id < program.rodata.len() && results == [program.word()],
+        IrInst::Binary(op, a, b) => {
+            matches!(
+                *op,
+                "add"
+                    | "sub"
+                    | "mul"
+                    | "and"
+                    | "or"
+                    | "xor"
+                    | "shl"
+                    | "lshr"
+                    | "ashr"
+                    | "udiv"
+                    | "urem"
+                    | "sdiv"
+                    | "srem"
+            ) && a.ty == b.ty
+                && results == [a.ty]
+        }
+        IrInst::Select(_, a, b) => a.ty == b.ty && results == [a.ty],
+        IrInst::Checked(op, a, b) => {
+            matches!(*op, "sadd" | "uadd" | "ssub" | "usub" | "smul" | "umul")
+                && a.ty == b.ty
+                && results == [a.ty, I8]
+        }
+        IrInst::Compare(op, a, b) => {
+            matches!(
+                *op,
+                "eq" | "ne" | "ult" | "ule" | "ugt" | "uge" | "slt" | "sle" | "sgt" | "sge"
+            ) && a.ty == b.ty
+                && results == [I8]
+        }
+
+        IrInst::Swap(a) => results == [a.ty],
+        IrInst::Cast(op, a) => {
+            matches!(*op, "trunc" | "sext" | "zext")
+                && results.len() == 1
+                && if *op == "trunc" {
+                    a.ty.0 > results[0].0
+                } else {
+                    a.ty.0 < results[0].0
+                }
+        }
+        IrInst::WasiFdClose(fd, root) => {
+            silex_ast::valid_fs_root(root) && fd.ty == crate::I32 && results == [crate::I32]
+        }
+        IrInst::WasiFdReadHandle(fd, ptr, len, dst, root)
+        | IrInst::WasiPathOpenRo(fd, ptr, len, dst, root)
+        | IrInst::WasiFdWriteHandle(fd, ptr, len, dst, root)
+        | IrInst::WasiPathOpenCreate(fd, ptr, len, dst, root) => {
+            [fd, ptr, len, dst].iter().all(|v| v.ty == crate::I32)
+                && results == [crate::I32]
+                && silex_ast::valid_fs_root(root)
+        }
+        IrInst::WasiFdRead(fd, ptr, len, dst) | IrInst::WasiFdWrite(fd, ptr, len, dst) => {
+            [fd, ptr, len, dst].iter().all(|v| v.ty == crate::I32) && results == [crate::I32]
+        }
+        IrInst::WasiClockTimeGet(a, b) | IrInst::WasiRandomGet(a, b) => {
+            a.ty == crate::I32 && b.ty == crate::I32 && results == [crate::I32]
+        }
+        IrInst::DmaAtomicLoad(a, _) | IrInst::AtomicLoad(a, _) => {
+            a.ty == program.word() && results.len() == 1 && matches!(results[0].bits(), 32 | 64)
+        }
+        IrInst::DmaAtomicStore(a, v, _) | IrInst::AtomicStore(a, v, _) => {
+            a.ty == program.word() && matches!(v.ty.bits(), 32 | 64) && results.is_empty()
+        }
+        IrInst::MmioRead(a) => {
+            a.ty == program.word()
+                && results.len() == 1
+                && matches!(results[0].bits(), 8 | 16 | 32 | 64)
+        }
+        IrInst::MmioWrite(a, v) => {
+            a.ty == program.word() && matches!(v.ty.bits(), 8 | 16 | 32 | 64) && results.is_empty()
+        }
+        IrInst::DmaAtomicFetchAdd(a, v, _) | IrInst::AtomicFetchAdd(a, v, _) => {
+            a.ty == program.word() && matches!(v.ty.bits(), 32 | 64) && results == [v.ty]
+        }
+        IrInst::DmaAtomicCas(a, x, y, _, _) | IrInst::AtomicCas(a, x, y, _, _) => {
+            a.ty == program.word()
+                && matches!(x.ty.bits(), 32 | 64)
+                && x.ty == y.ty
+                && results == [x.ty]
+        }
+        IrInst::Load(a, _) => a.ty == program.word() && results.len() == 1,
+        IrInst::Store(_, a, _)
+        | IrInst::InitArena(a, _)
+        | IrInst::EndArena(a)
+        | IrInst::VolatileZeroize { ptr: a, .. } => a.ty == program.word() && results.is_empty(),
+        IrInst::Call(id, args) => program.functions.get(*id).is_some_and(|function| {
+            types(args) == types(&function.params) && results == function.ret.as_slice()
+        }),
+        IrInst::BoundsCheck { index, len, .. } => index.ty == len.ty && results.is_empty(),
+        IrInst::DeclassifyBarrier { value, ty } => {
+            value.ty == *ty && (results == [*ty] || (*ty == program.word() && results.is_empty()))
+        }
+        IrInst::MmioFence | IrInst::GpuLaunch { .. } | IrInst::TrapIf { .. } => results.is_empty(),
+        IrInst::Move(..)
+        | IrInst::GpuCopyTo { .. }
+        | IrInst::GpuCopyFrom { .. }
+        | IrInst::DmaCopyTo { .. }
+        | IrInst::DmaCopyFrom { .. } => {
+            i.kind.inputs().iter().all(|v| v.ty == program.word()) && results.is_empty()
+        }
+    }
+}
+// A split guard must send the failing condition directly to a trap.
+fn trap_edge(f: &IrFunction, b: &crate::IrBlock, outputs: &[Value]) -> bool {
+    matches!(&b.term,Some(IrTerminator::Branch(cond,(fail,_),_))
+        if outputs==[*cond] && f.blocks.get(*fail).is_some_and(|target| matches!(target.term,Some(IrTerminator::Trap)) && target.insts.iter().all(|i|matches!(i.kind,IrInst::VolatileZeroize{..}))))
+}
+fn check(
+    program: &IrProgram,
+    function: &IrFunction,
+    confidential: bool,
+) -> Result<(), &'static str> {
+    if function.name.starts_with("__silex_ct_") {
+        return Err("reserved constant-time helper symbol");
+    }
+    let kernel = function.linkage == Linkage::GpuKernel;
+    if kernel
+        && function
+            .params
+            .iter()
+            .zip(&function.pointers)
+            .any(|(v, p)| {
+                v.space
+                    != if *p {
+                        MemorySpace::Gpu
+                    } else {
+                        MemorySpace::Host
+                    }
+            })
+        || function.locals.iter().any(|s| {
+            if kernel {
+                s.arena || s.ptr.space != MemorySpace::Gpu
+            } else {
+                s.ptr.space == MemorySpace::Gpu
+            }
+        })
+    {
+        return Err("invalid kernel parameter or slot space");
+    }
+    let addresses = kernel.then(|| function.kernel_addresses());
+    if kernel && (function.ret.is_some() || function.sret.is_some()) {
+        return Err("invalid kernel result");
+    }
+    if matches!(function.linkage, Linkage::ExternC | Linkage::ExportC)
+        && function.params.iter().any(|v| v.space == MemorySpace::Gpu)
+    {
+        return Err("GPU value at C boundary");
+    }
+    if function.params.len() != function.pointers.len()
+        || function.params.len() != function.param_signed.len()
+        || function
+            .params
+            .iter()
+            .zip(&function.pointers)
+            .any(|(v, pointer)| *pointer && v.ty != program.word())
+        || function.sret.is_some()
+            && (function.pointers.first() != Some(&true) || function.ret.is_some())
+        || function.locals.iter().any(|slot| {
+            slot.ptr.ty != program.word() || slot.size == 0 || !slot.align.is_power_of_two()
+        })
+        || function.linkage != Linkage::ExternC && !function.stack_probe
+    {
+        return Err("invalid ABI");
+    }
+
+    if function.linkage != Linkage::ExternC
+        && (function.blocks.is_empty() || !function.blocks[0].params.is_empty())
+    {
+        return Err("missing entry");
+    }
+    let mut defs = BTreeMap::new();
+    let mut initial = BTreeSet::new();
+    for v in function
+        .params
+        .iter()
+        .chain(function.locals.iter().map(|slot| &slot.ptr))
+        .chain(function.blocks.iter().flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.insts.iter().flat_map(|i| &i.outputs))
+        }))
+    {
+        if kernel && matches!(v.space, MemorySpace::Enclave | MemorySpace::DmaShared) {
+            return Err("protected CPU value in kernel");
+        }
+        if !matches!(v.ty.0, 8 | 16 | 32 | 64) || defs.insert(v.id, *v).is_some() {
+            return Err("invalid or duplicate SSA definition");
+        }
+    }
+    for v in function
+        .params
+        .iter()
+        .chain(function.locals.iter().map(|slot| &slot.ptr))
+    {
+        initial.insert(v.id);
+    }
+    if function.linkage == Linkage::ExternC {
+        return if function.blocks.is_empty() {
+            Ok(())
+        } else {
+            Err("extern with body")
+        };
+    }
+    let mut gpu_comparisons = BTreeSet::new();
+    let mut transfer_guards = BTreeSet::new();
+    let mut uses = vec![];
+    let mut predecessors = vec![vec![]; function.blocks.len()];
+    for b in &function.blocks {
+        if let Some(term) = &b.term {
+            for (to, _) in term.edges() {
+                predecessors.get_mut(*to).ok_or("invalid edge")?.push(b);
+            }
+        }
+    }
+    for (bid, b) in function.blocks.iter().enumerate() {
+        let mut operands = vec![];
+        for (index, i) in b.insts.iter().enumerate() {
+            if let IrInst::BoundsCheck {
+                index: subscript,
+                len,
+                elidable: false,
+            } = i.kind
+            {
+                let compare = b.insts.get(index + 1).ok_or("missing bounds compare")?;
+                let guarded = match b.insts.get(index + 2) {
+                    Some(guard) => {
+                        matches!(guard.kind,IrInst::TrapIf{cond,reason:TrapReason::Bounds} if compare.outputs.as_slice()==[cond])
+                    }
+                    None => trap_edge(function, b, &compare.outputs),
+                };
+                if !matches!(compare.kind,IrInst::Compare("uge"|"ugt",a,bound) if a==subscript&&bound==len)
+                    || !guarded
+                {
+                    return Err("invalid bounds guard");
+                }
+            }
+            if let IrInst::GpuLaunch {
+                grid_x, block_x, ..
+            } = i.kind
+                && !launch_guard(
+                    &b.insts[..index],
+                    &predecessors[bid],
+                    function,
+                    bid,
+                    grid_x,
+                    block_x,
+                )
+            {
+                return Err("GPU launch without nonzero dimensions guard");
+            }
+            if !kernel
+                && matches!(i.kind,IrInst::Compare(_,a,b) if a.space==MemorySpace::Gpu||b.space==MemorySpace::Gpu)
+            {
+                gpu_comparisons.insert(i.outputs.first().ok_or("missing comparison result")?.id);
+            }
+            if confidential
+                && matches!(
+                    i.kind,
+                    IrInst::GpuCopyFrom {
+                        confidential: false,
+                        ..
+                    } | IrInst::GpuLaunch {
+                        confidential: false,
+                        ..
+                    }
+                )
+            {
+                return Err("plain download or launch in confidential GPU program");
+            }
+            if let Some(roots) = &addresses
+                && let IrInst::Load(a, _) | IrInst::Store(_, a, _) = i.kind
+                && !roots.contains_key(&a.id)
+            {
+                return Err("unknown kernel address provenance");
+            }
+            if !kernel
+                && !matches!(i.kind, IrInst::DeclassifyBarrier { .. } | IrInst::Call(..))
+                && i.outputs.iter().any(|v| v.space != MemorySpace::Enclave)
+                && i.kind
+                    .inputs()
+                    .iter()
+                    .any(|v| v.space == MemorySpace::Enclave)
+            {
+                return Err("enclave downgrade without declassification");
+            }
+            if !gpu_valid(program, function, kernel, i) {
+                return Err("invalid GPU operation or memory space");
+            }
+            if let IrInst::GpuCopyTo {
+                src_len, dst_len, ..
+            }
+            | IrInst::GpuCopyFrom {
+                src_len, dst_len, ..
+            }
+            | IrInst::DmaCopyFrom {
+                src_len, dst_len, ..
+            }
+            | IrInst::DmaCopyTo {
+                src_len, dst_len, ..
+            } = i.kind
+            {
+                // The transfer consumes a single count. Prove both counts were
+                // compared and the mismatch trapped before reaching it.
+                let guarded = match &b.insts[..index] {
+                    [.., compare, guard] => {
+                        matches!(compare.kind,IrInst::Compare("ne",a,c) if a==src_len&&c==dst_len)
+                            && matches!(guard.kind,IrInst::TrapIf{cond,reason:TrapReason::DmaLength} if compare.outputs.as_slice()==[cond])
+                    }
+                    [] => matches!(predecessors[bid].as_slice(),[pred]
+                        if matches!(&pred.term,Some(IrTerminator::Branch(_,_,(ok,_))) if *ok==bid)
+                        && pred.insts.last().is_some_and(|cmp| matches!(cmp.kind,IrInst::Compare("ne",a,c) if a==src_len&&c==dst_len)
+                            && trap_edge(function,pred,&cmp.outputs))),
+                    _ => false,
+                };
+                if !guarded {
+                    return Err("DMA transfer without matching length guard");
+                }
+                // The only host comparison of GPU values must consume a
+                // descriptor length and feed exactly this transfer guard.
+                if let IrInst::GpuCopyTo {
+                    dst_ptr: ptr,
+                    dst_len: len,
+                    ..
+                }
+                | IrInst::GpuCopyFrom {
+                    src_ptr: ptr,
+                    src_len: len,
+                    ..
+                } = i.kind
+                {
+                    if !descriptor(function, ptr, len) {
+                        return Err("invalid GPU buffer descriptor");
+                    }
+                    let compare = if index == 0 {
+                        predecessors[bid][0].insts.last().ok_or("missing guard")?
+                    } else {
+                        &b.insts[index - 2]
+                    };
+                    transfer_guards.insert(
+                        compare
+                            .outputs
+                            .first()
+                            .ok_or("missing comparison result")?
+                            .id,
+                    );
+                }
+            }
+            if matches!(
+                i.kind,
+                IrInst::WasiClockTimeGet(..)
+                    | IrInst::WasiRandomGet(..)
+                    | IrInst::WasiFdRead(..)
+                    | IrInst::WasiFdWrite(..)
+                    | IrInst::WasiPathOpenRo(..)
+                    | IrInst::WasiPathOpenCreate(..)
+                    | IrInst::WasiFdReadHandle(..)
+                    | IrInst::WasiFdWriteHandle(..)
+                    | IrInst::WasiFdClose(..)
+            ) && program.target_layout.triple != "wasm32-wasip1"
+            {
+                return Err("E0604_UNSUPPORTED_TARGET: WASI instructions require wasm32-wasip1");
+            }
+            if !valid(program, i) {
+                return Err("instruction type mismatch");
+            }
+            operands.push(i.kind.inputs());
+        }
+        let term = b.term.as_ref().ok_or("unterminated block")?;
+        let mut args = vec![];
+        if !kernel
+            && matches!(term,IrTerminator::Return(Some(v))|IrTerminator::Branch(v,..) if v.space==MemorySpace::Gpu)
+        {
+            return Err("GPU operand used by host terminator");
+        }
+        match term {
+            IrTerminator::Return(v) => {
+                if v.map(|a| a.ty) != function.ret {
+                    return Err("return type mismatch");
+                }
+                if v.is_some_and(|a| a.space == MemorySpace::Enclave)
+                    && function.ret_space != MemorySpace::Enclave
+                {
+                    return Err("enclave return without declassification");
+                }
+                args.extend(v);
+            }
+            IrTerminator::Branch(v, ..) => args.push(*v),
+            _ => {}
+        }
+        for (to, a) in term.edges() {
+            if *to == 0
+                || function.blocks.get(*to).is_none_or(|d| {
+                    types(&d.params) != types(a)
+                        || if kernel {
+                            a.iter().chain(&d.params).any(|v| {
+                                matches!(v.space, MemorySpace::Enclave | MemorySpace::DmaShared)
+                            })
+                        } else {
+                            !same_domain(a, &d.params)
+                        }
+                })
+            {
+                return Err("invalid edge");
+            }
+            args.extend(a);
+        }
+        operands.push(args);
+        if operands
+            .iter()
+            .flatten()
+            .any(|v| defs.get(&v.id) != Some(v))
+        {
+            return Err("unknown or inconsistent SSA value");
+        }
+        uses.push(operands);
+    }
+    if !gpu_comparisons.is_empty() || !transfer_guards.is_empty() {
+        if gpu_comparisons != transfer_guards {
+            return Err("GPU comparison outside a transfer guard");
+        }
+        for v in uses.iter().flatten().flatten() {
+            if gpu_comparisons.contains(&v.id) && !transfer_guards.remove(&v.id) {
+                return Err("GPU guard reused outside transfer");
+            }
+        }
+    }
+    // At joins, definitions must reach every predecessor. An outstanding wipe
+    // on even one predecessor remains an obligation.
+    for slot in function
+        .locals
+        .iter()
+        .filter(|s| s.arena && s.ptr.space == MemorySpace::Enclave)
+    {
+        if !function
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.kind,IrInst::InitArena(v,n) if v==slot.ptr&&n==slot.size))
+        {
+            return Err("enclave arena without initialization");
+        }
+    }
+    let mut states = vec![None; function.blocks.len()];
+    let slots: BTreeMap<_, _> = function
+        .locals
+        .iter()
+        .filter(|s| s.ptr.space == MemorySpace::Enclave)
+        .map(|s| (s.ptr.id, s.size))
+        .collect();
+    states[0] = Some((
+        initial,
+        BTreeSet::new(),
+        slots.keys().copied().collect::<BTreeSet<_>>(),
+    ));
+    let mut queue = VecDeque::from([0]);
+    while let Some(id) = queue.pop_front() {
+        let (mut available, mut live, mut dirty) = states[id].clone().unwrap();
+        let b = &function.blocks[id];
+        available.extend(b.params.iter().map(|v| v.id));
+        for (n, operands) in uses[id].iter().enumerate() {
+            if operands.iter().any(|v| !available.contains(&v.id)) {
+                return Err("SSA use without dominating definition");
+            }
+            let Some(i) = b.insts.get(n) else { break };
+            available.extend(i.outputs.iter().map(|v| v.id));
+            // A write through an alias or a call may repopulate a wiped slot.
+            match i.kind {
+                IrInst::Store(..)
+                | IrInst::Move(..)
+                | IrInst::Call(..)
+                | IrInst::GpuCopyFrom { .. }
+                | IrInst::GpuLaunch { .. }
+                | IrInst::DmaCopyFrom { .. }
+                | IrInst::DmaCopyTo { .. }
+                    if dirty.len() != slots.len() =>
+                {
+                    dirty.extend(slots.keys());
+                }
+                IrInst::VolatileZeroize { ptr, len } if slots.get(&ptr.id) == Some(&len) => {
+                    dirty.remove(&ptr.id);
+                }
+                // Per-frame trap-wipe invariant: any trap inside this function
+                // must wipe all live @enclave stack slots before trapping.
+                // (Caller frames on callee trap or stack-probe SIGSEGV are
+                // outside the aborting-trap model; TEE runtimes disable core
+                // dumps at the process/enclave boundary.)
+                IrInst::TrapIf { .. } if !dirty.is_empty() => {
+                    return Err("unwiped enclave slot at conditional trap");
+                }
+                IrInst::InitArena(v, _) => {
+                    dirty.extend(slots.keys());
+                    if v.space == MemorySpace::Enclave && !live.insert(v.id) {
+                        return Err("arena reentered without wipe");
+                    }
+                }
+                IrInst::EndArena(v) => {
+                    let size = function
+                        .locals
+                        .iter()
+                        .find(|slot| slot.ptr == v && slot.arena)
+                        .ok_or("unknown arena")?
+                        .size;
+                    if !live.remove(&v.id)
+                        || n == 0
+                        || !matches!(b.insts[n-1].kind,IrInst::VolatileZeroize{ptr,len} if ptr==v&&len==size)
+                    {
+                        return Err("missing full enclave wipe");
+                    }
+                }
+                IrInst::GpuThreadIdX
+                | IrInst::GpuBlockIdX
+                | IrInst::GpuBlockDimX
+                | IrInst::GpuGridDimX
+                | IrInst::GpuCopyTo { .. }
+                | IrInst::GpuCopyFrom { .. }
+                | IrInst::GpuLaunch { .. }
+                | IrInst::CtEq(..)
+                | IrInst::CtSelect(..)
+                | IrInst::CtEqBytes(..)
+                | IrInst::DmaAtomicLoad(..)
+                | IrInst::DmaAtomicStore(..)
+                | IrInst::AtomicLoad(..)
+                | IrInst::AtomicStore(..)
+                | IrInst::DmaAtomicFetchAdd(..)
+                | IrInst::AtomicFetchAdd(..)
+                | IrInst::DmaAtomicCas(..)
+                | IrInst::AtomicCas(..)
+                | IrInst::WasiClockTimeGet(..)
+                | IrInst::WasiRandomGet(..)
+                | IrInst::WasiFdRead(..)
+                | IrInst::WasiFdWrite(..)
+                | IrInst::WasiPathOpenRo(..)
+                | IrInst::WasiPathOpenCreate(..)
+                | IrInst::WasiFdReadHandle(..)
+                | IrInst::WasiFdWriteHandle(..)
+                | IrInst::WasiFdClose(..)
+                | IrInst::MmioRead(..)
+                | IrInst::MmioWrite(..)
+                | IrInst::MmioFence
+                | IrInst::MmioWidths(..)
+                | IrInst::Const(..)
+                | IrInst::Bytes(..)
+                | IrInst::Binary(..)
+                | IrInst::Compare(..)
+                | IrInst::Checked(..)
+                | IrInst::Cast(..)
+                | IrInst::Swap(..)
+                | IrInst::Select(..)
+                | IrInst::Load(..)
+                | IrInst::Store(..)
+                | IrInst::Move(..)
+                | IrInst::Call(..)
+                | IrInst::VolatileZeroize { .. }
+                | IrInst::DmaCopyFrom { .. }
+                | IrInst::DmaCopyTo { .. }
+                | IrInst::DeclassifyBarrier { .. }
+                | IrInst::BoundsCheck { .. }
+                | IrInst::TrapIf { .. } => {}
+            }
+        }
+        let term = b.term.as_ref().unwrap();
+        if matches!(term, IrTerminator::Return(_) | IrTerminator::Trap) && !dirty.is_empty() {
+            return Err("unwiped enclave slot");
+        }
+        for (to, _) in term.edges() {
+            let state = &mut states[*to];
+            if let Some((a, slot, pending)) = state {
+                let old = (a.len(), slot.len(), pending.len());
+                a.retain(|x| available.contains(x));
+                slot.extend(&live);
+                pending.extend(&dirty);
+                if old == (a.len(), slot.len(), pending.len()) {
+                    continue;
+                }
+            } else {
+                *state = Some((available.clone(), live.clone(), dirty.clone()));
+            }
+            queue.push_back(*to);
+        }
+    }
+    Ok(())
+}
+pub fn verify_ir(program: &IrProgram) -> Result<(), Vec<String>> {
+    if !program.target_layout.valid() || program.source_triple != program.target_layout.triple {
+        return Err(vec!["E0604_UNSUPPORTED_TARGET: invalid IR layout".into()]);
+    }
+    if program.target_layout.is_wasm() && program.functions.iter().any(wasm_forbidden) {
+        return Err(vec![
+            "E0604_UNSUPPORTED_TARGET: WASM requires host-only pure compute IR".into(),
+        ]);
+    }
+    if program.target_layout.is_32bit() {
+        for f in &program.functions {
+            if f.linkage == Linkage::GpuKernel {
+                return Err(vec![
+                    "E0604_UNSUPPORTED_TARGET: GPU kernels require a 64-bit target".into(),
+                ]);
+            }
+            for i in f.blocks.iter().flat_map(|b| &b.insts) {
+                let wide = match i.kind {
+                    IrInst::MmioRead(_) => i.outputs.iter().any(|v| v.ty == I64),
+                    IrInst::MmioWrite(_, v) => v.ty == I64,
+                    IrInst::MmioWidths(mask) => mask & 2 != 0,
+                    IrInst::DmaAtomicLoad(..)
+                    | IrInst::DmaAtomicStore(..)
+                    | IrInst::AtomicLoad(..)
+                    | IrInst::AtomicStore(..)
+                    | IrInst::DmaAtomicFetchAdd(..)
+                    | IrInst::AtomicFetchAdd(..)
+                    | IrInst::DmaAtomicCas(..)
+                    | IrInst::AtomicCas(..) => {
+                        if !program.target_layout.supports_atomic_u64()
+                            && i.outputs
+                                .iter()
+                                .chain(i.kind.inputs().iter())
+                                .any(|v| v.ty == I64)
+                        {
+                            return Err(vec![
+                                "E0604_UNSUPPORTED_TARGET: unsupported 64-bit atomic".into(),
+                            ]);
+                        }
+                        false
+                    }
+                    IrInst::GpuThreadIdX
+                    | IrInst::GpuBlockIdX
+                    | IrInst::GpuBlockDimX
+                    | IrInst::GpuGridDimX
+                    | IrInst::GpuCopyTo { .. }
+                    | IrInst::GpuCopyFrom { .. }
+                    | IrInst::GpuLaunch { .. }
+                    | IrInst::CtEq(..)
+                    | IrInst::CtSelect(..)
+                    | IrInst::CtEqBytes(..)
+                    | IrInst::WasiClockTimeGet(..)
+                    | IrInst::WasiRandomGet(..)
+                    | IrInst::WasiFdRead(..)
+                    | IrInst::WasiFdWrite(..)
+                    | IrInst::WasiPathOpenRo(..)
+                    | IrInst::WasiPathOpenCreate(..)
+                    | IrInst::WasiFdReadHandle(..)
+                    | IrInst::WasiFdWriteHandle(..)
+                    | IrInst::WasiFdClose(..)
+                    | IrInst::MmioFence
+                    | IrInst::Const(..)
+                    | IrInst::Bytes(..)
+                    | IrInst::Binary(..)
+                    | IrInst::Compare(..)
+                    | IrInst::Checked(..)
+                    | IrInst::Cast(..)
+                    | IrInst::Swap(..)
+                    | IrInst::Select(..)
+                    | IrInst::Load(..)
+                    | IrInst::Store(..)
+                    | IrInst::Move(..)
+                    | IrInst::InitArena(..)
+                    | IrInst::EndArena(..)
+                    | IrInst::Call(..)
+                    | IrInst::VolatileZeroize { .. }
+                    | IrInst::DmaCopyFrom { .. }
+                    | IrInst::DmaCopyTo { .. }
+                    | IrInst::DeclassifyBarrier { .. }
+                    | IrInst::BoundsCheck { .. }
+                    | IrInst::TrapIf { .. } => false,
+                };
+                if wide {
+                    return Err(vec![
+                        "E0604_UNSUPPORTED_TARGET: unsupported 64-bit MMIO or DMA".into(),
+                    ]);
+                }
+            }
+        }
+    }
+    let confidential = program
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .any(|i| {
+            matches!(
+                i.kind,
+                IrInst::GpuCopyTo {
+                    confidential: true,
+                    ..
+                } | IrInst::GpuCopyFrom {
+                    confidential: true,
+                    ..
+                } | IrInst::GpuLaunch {
+                    confidential: true,
+                    ..
+                }
+            )
+        });
+    let errors: Vec<_> = program
+        .functions
+        .iter()
+        .filter_map(|function| {
+            check(program, function, confidential)
+                .err()
+                .map(|e| format!("{}: {e}", function.name))
+        })
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn wasm_forbidden(f: &IrFunction) -> bool {
+    use IrInst as Op;
+    let foreign = |v: &Value| v.space != MemorySpace::Host;
+    let forbidden_inst = |i: &Instruction| {
+        (match i.kind {
+            Op::GpuThreadIdX
+            | Op::GpuBlockIdX
+            | Op::GpuBlockDimX
+            | Op::GpuGridDimX
+            | Op::GpuLaunch { .. }
+            | Op::GpuCopyTo { .. }
+            | Op::GpuCopyFrom { .. }
+            | Op::MmioRead(..)
+            | Op::MmioWrite(..)
+            | Op::MmioWidths(..)
+            | Op::MmioFence
+            | Op::DmaCopyFrom { .. }
+            | Op::DmaCopyTo { .. }
+            | Op::DmaAtomicLoad(..)
+            | Op::AtomicLoad(..)
+            | Op::DmaAtomicStore(..)
+            | Op::AtomicStore(..)
+            | Op::DmaAtomicFetchAdd(..)
+            | Op::AtomicFetchAdd(..)
+            | Op::DmaAtomicCas(..)
+            | Op::AtomicCas(..)
+            | Op::DeclassifyBarrier { .. } => true,
+            Op::CtEq(..)
+            | Op::CtSelect(..)
+            | Op::CtEqBytes(..)
+            | Op::WasiClockTimeGet(..)
+            | Op::WasiRandomGet(..)
+            | Op::WasiFdRead(..)
+            | Op::WasiFdWrite(..)
+            | Op::WasiPathOpenRo(..)
+            | Op::WasiPathOpenCreate(..)
+            | Op::WasiFdReadHandle(..)
+            | Op::WasiFdWriteHandle(..)
+            | Op::WasiFdClose(..)
+            | Op::Const(..)
+            | Op::Bytes(..)
+            | Op::Binary(..)
+            | Op::Compare(..)
+            | Op::Checked(..)
+            | Op::Cast(..)
+            | Op::Swap(..)
+            | Op::Select(..)
+            | Op::Load(..)
+            | Op::Store(..)
+            | Op::Move(..)
+            | Op::InitArena(..)
+            | Op::EndArena(..)
+            | Op::Call(..)
+            | Op::VolatileZeroize { .. }
+            | Op::BoundsCheck { .. }
+            | Op::TrapIf { .. } => false,
+        }) || i.outputs.iter().any(foreign)
+            || i.kind.inputs().iter().any(foreign)
+    };
+    let foreign_term = |t: &IrTerminator| {
+        matches!(t, IrTerminator::Return(Some(v)) | IrTerminator::Branch(v,..) if foreign(v))
+            || t.edges().iter().any(|e| e.1.iter().any(foreign))
+    };
+    matches!(f.linkage, Linkage::GpuKernel | Linkage::ExternC)
+        || f.ret_space != MemorySpace::Host
+        || f.params.iter().any(foreign)
+        || f.locals.iter().any(|s| foreign(&s.ptr))
+        || f.blocks.iter().any(|b| {
+            b.params.iter().any(foreign)
+                || b.term.as_ref().is_some_and(foreign_term)
+                || b.insts.iter().any(forbidden_inst)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AtomicOrdering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
+    use crate::I32;
+
+    #[test]
+    fn stream_operand_types() {
+        let target_layout = silex_ast::TargetLayout::from_triple(Some("wasm32-wasip1")).unwrap();
+        let program = IrProgram {
+            target_layout,
+            source_triple: target_layout.triple,
+            rodata: vec![],
+            functions: vec![],
+            module_path: vec![],
+            source_file: None,
+        };
+        let word = Value {
+            id: 0,
+            ty: I32,
+            space: MemorySpace::Host,
+        };
+        for ty in [I32, I64] {
+            let fd = Value { ty, ..word };
+            let i = Instruction {
+                span: silex_diag::Span::dummy(),
+                kind: IrInst::WasiFdClose(fd, "/".into()),
+                outputs: vec![word],
+            };
+            assert_eq!(i.kind.inputs(), [fd]);
+            assert_eq!(valid(&program, &i), ty == I32);
+        }
+        for op in [
+            IrInst::WasiFdRead,
+            IrInst::WasiFdWrite,
+            |a, b, c, d| IrInst::WasiPathOpenRo(a, b, c, d, "/".into()),
+            |a, b, c, d| IrInst::WasiPathOpenCreate(a, b, c, d, "/".into()),
+            |a, b, c, d| IrInst::WasiFdReadHandle(a, b, c, d, "/".into()),
+            |a, b, c, d| IrInst::WasiFdWriteHandle(a, b, c, d, "/".into()),
+        ] {
+            for n in 0..=5 {
+                let mut v = [word; 5];
+                if n < 5 {
+                    v[n].ty = I64;
+                }
+                let i = Instruction {
+                    span: silex_diag::Span::dummy(),
+                    kind: op(v[0], v[1], v[2], v[3]),
+                    outputs: vec![v[4]],
+                };
+                assert_eq!(i.kind.inputs(), v[..4]);
+                assert_eq!(valid(&program, &i), n == 5);
+            }
+            let make_fn = |params: Vec<Value>, inst: Instruction, out: Value| IrFunction {
+                source_name: "stream".into(),
+                name: "stream".into(),
+                linkage: Linkage::InternalFast,
+                params,
+                param_signed: vec![false; 4],
+                ret_signed: false,
+                pointers: vec![false; 4],
+                ret: Some(I32),
+                ret_space: MemorySpace::Host,
+                sret: None,
+                locals: vec![],
+                blocks: vec![crate::IrBlock {
+                    term_span: None,
+                    params: vec![],
+                    insts: vec![inst],
+                    term: Some(IrTerminator::Return(Some(out))),
+                }],
+                stack_probe: true,
+                span: silex_diag::Span::dummy(),
+            };
+            for space in [MemorySpace::Enclave, MemorySpace::DmaShared] {
+                let mut v = [word; 5];
+                for (idx, val) in v.iter_mut().enumerate() {
+                    val.id = idx;
+                }
+                v[1].space = space;
+                let func = make_fn(
+                    v[..4].to_vec(),
+                    Instruction {
+                        span: silex_diag::Span::dummy(),
+                        kind: op(v[0], v[1], v[2], v[3]),
+                        outputs: vec![v[4]],
+                    },
+                    v[4],
+                );
+                assert!(wasm_forbidden(&func));
+            }
+            for triple in [Some("wasm32-unknown-unknown"), None] {
+                let other_layout = silex_ast::TargetLayout::from_triple(triple).unwrap();
+                let mut v = [word; 5];
+                for (idx, val) in v.iter_mut().enumerate() {
+                    val.id = idx;
+                }
+                let bad_prog = IrProgram {
+                    target_layout: other_layout,
+                    source_triple: other_layout.triple,
+                    rodata: vec![],
+                    functions: vec![make_fn(
+                        v[..4].to_vec(),
+                        Instruction {
+                            span: silex_diag::Span::dummy(),
+                            kind: op(v[0], v[1], v[2], v[3]),
+                            outputs: vec![v[4]],
+                        },
+                        v[4],
+                    )],
+                    module_path: vec![],
+                    source_file: None,
+                };
+                let errs = verify_ir(&bad_prog).unwrap_err();
+                assert!(
+                    errs.iter().any(|e| e.contains("wasm32-wasip1")),
+                    "expected wasm32-wasip1 error, got {errs:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn dma_atomic_instruction_types_and_orders() {
+        let program = IrProgram {
+            target_layout: silex_ast::TargetLayout::host(),
+            source_triple: crate::HOST,
+            rodata: vec![],
+            functions: vec![],
+            module_path: vec![],
+            source_file: None,
+        };
+        let address = Value {
+            id: 0,
+            ty: program.word(),
+            space: MemorySpace::DmaShared,
+        };
+        let value = |ty| Value {
+            id: 1,
+            ty,
+            space: MemorySpace::Host,
+        };
+        let load = |ptr, ty, order| {
+            valid(
+                &program,
+                &Instruction {
+                    span: silex_diag::Span::dummy(),
+                    outputs: vec![value(ty)],
+                    kind: IrInst::DmaAtomicLoad(ptr, order),
+                },
+            )
+        };
+        let store = |ptr, ty, order| {
+            valid(
+                &program,
+                &Instruction {
+                    span: silex_diag::Span::dummy(),
+                    outputs: vec![],
+                    kind: IrInst::DmaAtomicStore(ptr, value(ty), order),
+                },
+            )
+        };
+        for ty in [I32, I64] {
+            for order in [Relaxed, Acquire, SeqCst] {
+                assert!(load(address, ty, order));
+            }
+            for order in [Relaxed, Release, SeqCst] {
+                assert!(store(address, ty, order));
+            }
+            for order in [Release, AcqRel] {
+                assert!(!load(address, ty, order));
+            }
+            for order in [Acquire, AcqRel] {
+                assert!(!store(address, ty, order));
+            }
+        }
+        let rmw = |kind, ty| {
+            valid(
+                &program,
+                &Instruction {
+                    span: silex_diag::Span::dummy(),
+                    outputs: vec![value(ty)],
+                    kind,
+                },
+            )
+        };
+        for ty in [I32, I64] {
+            let cas = |desired, success, failure| {
+                IrInst::DmaAtomicCas(address, value(ty), value(desired), success, failure)
+            };
+            assert!(rmw(cas(ty, AcqRel, Acquire), ty));
+            assert!(!rmw(cas(ty, Release, Acquire), ty));
+            assert!(!rmw(cas(ty, SeqCst, Release), ty));
+            assert!(!rmw(cas(I8, SeqCst, Relaxed), ty));
+            assert!(rmw(
+                IrInst::DmaAtomicFetchAdd(address, value(ty), Release),
+                ty
+            ));
+            assert!(!rmw(
+                IrInst::DmaAtomicFetchAdd(address, value(ty), Acquire),
+                I8
+            ));
+        }
+        assert!(!rmw(
+            IrInst::DmaAtomicFetchAdd(address, value(I8), Relaxed),
+            I8
+        ));
+        let bad_ptr = Value { ty: I8, ..address };
+        assert!(!load(bad_ptr, I32, Acquire));
+        assert!(!store(bad_ptr, I32, Release));
+        assert!(!load(address, I8, Acquire));
+        assert!(!store(address, I8, Release));
+    }
+}

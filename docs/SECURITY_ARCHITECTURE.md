@@ -1,0 +1,67 @@
+# Silex Security Architecture
+
+This document defines the Silex threat model, what `silexc` proves at compile time, what remains inside the runtime trust boundary, and the security guarantees of the compiler toolchain itself.
+
+## 1. Threat Model
+
+Silex is designed for systems software that processes untrusted inputs alongside sensitive data (confidential compute enclaves, crypto verifiers, protocol parsers, bare-metal drivers, and sandboxed WebAssembly modules). It defends against:
+
+- **Memory corruption & aliasing bugs** (use-after-free, dangling borrows, overlapping mutable references, out-of-bounds indexing).
+- **Resource leaks & protocol state skips** (forgotten closes, nonce reuse, unconsumed linear obligations).
+- **Silent data exfiltration across memory domains** (passing `@enclave` secrets to `@host` or `@dma_shared` outputs without authorized transfer).
+- **Ambient authority abuse** (libraries or agent-generated helpers quietly accessing files, clocks, entropy, network, GPUs, or unsafe code).
+- **Supply-chain drift** (unpinned dependencies, unverified native objects/archives, unauthorized WASM imports).
+
+## 2. Compile-Time Guarantees vs. Runtime Trust Boundaries
+
+| Property | Compile-Time Guarantee (`silexc`) | Runtime Trust Boundary |
+|---|---|---|
+| **Ownership & aliasing** | MVS modes (`let`/`inout`/`sink`/`copy`), non-escaping borrows, disjoint `inout` checks | Downstream C callers honoring pointer validity & disjointness across `export "C"` |
+| **Linear obligations** | Exact-once consumption across all branches, early returns, and `?` | FFI wrappers that receive linear handles across the boundary |
+| **Memory spaces** | `@host` / `@enclave` / `@dma_shared` / `@gpu` flow enforcement; DMA direct-access prohibition (`E0414`) | Physical TEE hardware isolation, MMU mappings, and coherent RAM configuration |
+| **Capabilities** | Explicit `cap` token passing, monotonic `attenuate`, manifest & lockfile policy enforcement | Host OS, TEE runtime, or WASI launcher providing the underlying capability |
+| **WASI root confinement** | `WasiFd[Root("/in")]` type-checked across calls; exact root matching with `cap Fs` | WASI launcher isolating preopen directories, rights, and symlinks; host preserving guest linear memory |
+| **Refinements & contracts** | Decidable `requires`/`ensures`, loop invariants, `@host` `forall` range checks, `decreases` descent | C ABI callers validating runtime inputs before calling `export "C"` wrappers |
+| **Stack bounds** | Static call-chain estimate on bare-metal and 32-bit WASM (`E0606`) | Machine code prologue, interrupt frames, and external runtime helper stack usage |
+| **GPU kernels** | Disjoint launch arguments (`E0218`), kernel op restrictions (`E0416`), confidential GPU gate (`E0417`) | GPU drivers, hardware attestation, and inter-thread write race absence (not detected by `--gpu=sim`) |
+
+## 3. Binary Verification
+
+### Native Object & Archive Verification (`native_verify`)
+Before publishing any native `.o` or `lib*.a`, both Cranelift and LLVM/MLIR backends verify the output against the expected target and symbol set (`E0607_BINARY_VERIFY_FAILED`):
+
+- Target object format (ELF32, ELF64, or ARM64 Mach-O) matches the requested triple.
+- Public exports and undefined imports match the declared program and permitted runtime helpers.
+- Constructors and disallowed linker directives are rejected.
+- Failed verification prevents artifact publication.
+
+### WebAssembly Verification (`wasm_verify`)
+On `wasm32-unknown-unknown` and `wasm32-wasip1`:
+
+- `wasm32-unknown-unknown` modules must have **zero imports**.
+- `wasm32-wasip1` modules may import only the exact `wasi_snapshot_preview1` functions and signatures authorized by the program's typed calls and `silex.toml` grants (`Clock`, `Rng`, `Fs`).
+- `wasm_verify` checks lowered `(operation, root)` pairs against typed HIR calls and package grants. It does not recover roots from arbitrary third-party WASM integers.
+
+## 4. Cache and Tool-Hash Trust Boundary
+
+`silexc` provides two opt-in local caches for developer iteration:
+
+1. **Check cache (`silexc check --cache-dir` / `SILEX_CACHE_DIR`):** Stores canonical clean-pass records keyed by SHA-256 over sources, manifest, lockfile, embedded core, compiler build fingerprint, target layout, and flags.
+2. **Clang object cache (`silexc build --release --cache-dir`):** Reuses only the Clang LLVM-IR-to-object step. Every build still runs full source admission, type/MVS/linear/space/capability checking, refinement solving, IR lowering, archiving, and binary verification. `build` ignores `SILEX_CACHE_DIR` and bypasses the cache whenever `LD_*` or `DYLD_*` environment variables are set.
+
+To accelerate hashing of large Clang binaries, the object cache keeps a tool-hash sidecar record (`<sha256(path)>.sha256`) keyed by `(resolved_canonical_path, dev, ino, size, mtime_ns, ctime_ns)`:
+- Opens the binary once and verifies matching `fstat` metadata before and after hashing.
+- Refuses to cache records for files smaller than **1 MiB** (wrapper scripts are always hashed directly) or with a `ctime` newer than **2 seconds**.
+- Requires owner-only regular files (mode `0600`) in an owner-only directory (mode `0700`); rehashes on any malformed, unreadable, or mismatched record.
+
+> **Trust boundary:** SHA-256 detects accidental corruption only. Processes running under the **same OS account** can modify cached objects, verification records, and tool-hash sidecars.
+>
+> **Mandatory rule for evidence builds:** Release, CI, signing, and oracle evidence runs MUST disable cache reads by passing `--no-cache` to every `silexc` invocation and setting `SILEX_CACHE_DIR=""`. Keep warm-cache measurements strictly separate.
+
+## 5. Compiler Implementation Safety (`#![forbid(unsafe_code)]`)
+
+All **10 compiler workspace crates** enforce `#![forbid(unsafe_code)]` both in their crate root (`src/lib.rs` / `src/main.rs`) and via `[workspace.lints.rust] unsafe_code = "forbid"` inherited by `[lints] workspace = true` in every member `Cargo.toml`:
+
+`silex-diag`, `silex-ast`, `silex-parser`, `silex-typeck`, `silex-codegen-cranelift`, `silex-refine`, `silex-ir`, `silex-codegen-mlir`, `silex-fmt`, `silexc`.
+
+This guarantee is scoped strictly to the 10 Silex compiler workspace crates. External dependencies in `Cargo.lock` (44 pinned crates), system toolchains (Clang, LLD, `wasm-ld`, MLIR/GPU validators), and generated native/WASM code linked into host runtimes have their own trust boundaries.

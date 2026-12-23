@@ -1,0 +1,6 @@
+[package]
+name = "wasi"
+version = "1.0.0"
+
+[policy]
+capabilities = ["Clock", "Rng"]

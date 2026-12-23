@@ -1,0 +1,126 @@
+module phase0.low_s
+
+// secp256k1 curve order N =
+//   0xFFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFE_BAAEDCE6AF48A03B_BFD25E8CD0364141
+const N0: u64 = 0xFFFFFFFFFFFFFFFFu64;
+const N1: u64 = 0xFFFFFFFFFFFFFFFEu64;
+const N2: u64 = 0xBAAEDCE6AF48A03Bu64;
+const N3: u64 = 0xBFD25E8CD0364141u64;
+
+// secp256k1 half-order N / 2 =
+//   0x7FFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF_5D576E7357A4501D_DFE92F46681B20A0
+const HALF_N0: u64 = 0x7FFFFFFFFFFFFFFFu64;
+const HALF_N1: u64 = 0xFFFFFFFFFFFFFFFFu64;
+const HALF_N2: u64 = 0x5D576E7357A4501Du64;
+const HALF_N3: u64 = 0xDFE92F46681B20A0u64;
+
+fn read_be_u64(let s: Slice[u8], copy offset: usize) -> u64 {
+    let b: [u8; 8] = [
+        s[offset],
+        s[offset + 1],
+        s[offset + 2],
+        s[offset + 3],
+        s[offset + 4],
+        s[offset + 5],
+        s[offset + 6],
+        s[offset + 7],
+    ];
+    from_be_bytes_u64(b)
+}
+
+fn write_be_u64(inout s: MutSlice[u8], copy offset: usize, copy v: u64) {
+    let b: [u8; 8] = to_be_bytes_u64(v);
+    s[offset] = b[0];
+    s[offset + 1] = b[1];
+    s[offset + 2] = b[2];
+    s[offset + 3] = b[3];
+    s[offset + 4] = b[4];
+    s[offset + 5] = b[5];
+    s[offset + 6] = b[6];
+    s[offset + 7] = b[7];
+}
+
+// Compare two 256-bit big-endian unsigned integers represented as (hi..lo) limbs.
+// Returns -1 if a < b, 0 if a == b, 1 if a > b.
+fn cmp_be4(
+    copy a0: u64, copy a1: u64, copy a2: u64, copy a3: u64,
+    copy b0: u64, copy b1: u64, copy b2: u64, copy b3: u64,
+) -> i32 {
+    if a0 < b0 { return -1i32; }
+    if a0 > b0 { return 1i32; }
+    if a1 < b1 { return -1i32; }
+    if a1 > b1 { return 1i32; }
+    if a2 < b2 { return -1i32; }
+    if a2 > b2 { return 1i32; }
+    if a3 < b3 { return -1i32; }
+    if a3 > b3 { return 1i32; }
+    0i32
+}
+
+fn bool_to_u64(copy b: bool) -> u64 {
+    if b { 1u64 } else { 0u64 }
+}
+
+// Returns true iff `s` is a 32-byte big-endian scalar with 1 <= s <= N/2.
+export "C" fn is_low_s(let s: Slice[u8]) -> bool {
+    if s.len != 32 {
+        return false;
+    }
+    let ro: Slice[u8] = s[..];
+    let s0 = read_be_u64(ro, 0);
+    let s1 = read_be_u64(ro, 8);
+    let s2 = read_be_u64(ro, 16);
+    let s3 = read_be_u64(ro, 24);
+    if s0 == 0u64 && s1 == 0u64 && s2 == 0u64 && s3 == 0u64 {
+        return false;
+    }
+    cmp_be4(s0, s1, s2, s3, HALF_N0, HALF_N1, HALF_N2, HALF_N3) <= 0i32
+}
+
+// Normalizes a 32-byte big-endian secp256k1 scalar in place to low-S form.
+// Returns false if `s` has invalid length, is zero, or is >= N.
+export "C" fn normalize_low_s(inout s: MutSlice[u8]) -> bool {
+    if s.len != 32 {
+        return false;
+    }
+    let ro: Slice[u8] = s[..];
+    let s0 = read_be_u64(ro, 0);
+    let s1 = read_be_u64(ro, 8);
+    let s2 = read_be_u64(ro, 16);
+    let s3 = read_be_u64(ro, 24);
+    if s0 == 0u64 && s1 == 0u64 && s2 == 0u64 && s3 == 0u64 {
+        return false;
+    }
+    if cmp_be4(s0, s1, s2, s3, N0, N1, N2, N3) >= 0i32 {
+        return false;
+    }
+    if cmp_be4(s0, s1, s2, s3, HALF_N0, HALF_N1, HALF_N2, HALF_N3) <= 0i32 {
+        return true;
+    }
+
+    var b3: bool = false;
+    let d3 = overflowing_sub_u64(N3, s3, inout b3);
+
+    var b2a: bool = false;
+    let t2 = overflowing_sub_u64(N2, bool_to_u64(b3), inout b2a);
+    var b2b: bool = false;
+    let d2 = overflowing_sub_u64(t2, s2, inout b2b);
+    let c2 = b2a || b2b;
+
+    var b1a: bool = false;
+    let t1 = overflowing_sub_u64(N1, bool_to_u64(c2), inout b1a);
+    var b1b: bool = false;
+    let d1 = overflowing_sub_u64(t1, s1, inout b1b);
+    let c1 = b1a || b1b;
+
+    var b0a: bool = false;
+    let t0 = overflowing_sub_u64(N0, bool_to_u64(c1), inout b0a);
+    var b0b: bool = false;
+    let d0 = overflowing_sub_u64(t0, s0, inout b0b);
+
+    write_be_u64(inout s, 0, d0);
+    write_be_u64(inout s, 8, d1);
+    write_be_u64(inout s, 16, d2);
+    write_be_u64(inout s, 24, d3);
+    true
+}

@@ -1,0 +1,202 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Adapted by Infrastacks, LLC. for Silex v1.0.0 benchmarks.
+module dynamo.enclave_guardrail
+
+extern "C" cap(Crypto) {
+    fn silex_sha256_enclave(let data: Slice[u8]@enclave, inout digest_out: MutSlice[u8]@host) -> u32;
+}
+
+const MAX_MEDIA_PART_BYTES: usize = 4194304;
+const MAX_MEDIA_TOTAL_BYTES: usize = 8388608;
+const MAX_MEDIA_PARTS: usize = 8;
+const MAX_B64_LEN: usize = 5592408;
+
+fn bytes_eq(let a: Slice[u8], let b: Slice[u8]) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn enclave_eq_at(
+    let data: Slice[u8]@enclave,
+    copy offset: usize,
+    let expected: Slice[u8]
+) -> u8@enclave {
+    var diff: u8@enclave = 0u8;
+    for i in 0..expected.len {
+        diff = diff | (data[offset + i] ^ expected[i]);
+    }
+    diff
+}
+
+export "C" fn guardrail_route_from_path(let path: Slice[u8]) -> u8 {
+    let r0 = b"/v1/chat/completions";
+    if bytes_eq(path, r0[..]) {
+        return 0u8;
+    }
+    let r1 = b"/v1/completions";
+    if bytes_eq(path, r1[..]) {
+        return 1u8;
+    }
+    let r2 = b"/v1/embeddings";
+    if bytes_eq(path, r2[..]) {
+        return 2u8;
+    }
+    let r3 = b"/v1/messages";
+    if bytes_eq(path, r3[..]) {
+        return 3u8;
+    }
+    let r4 = b"/v1/responses";
+    if bytes_eq(path, r4[..]) {
+        return 4u8;
+    }
+    255u8
+}
+
+export "C" fn guardrail_route_evaluates_output(let route: u8) -> bool {
+    route == 0u8 || route == 1u8 || route == 3u8 || route == 4u8
+}
+
+// Validates exact magic bytes for supported media MIME codes inside `@enclave`.
+// mime_code:
+//   0 = image/png
+//   1 = image/jpeg
+//   2 = image/gif
+//   3 = image/webp
+//   4 = audio/wav
+//   5 = audio/mpeg
+//   6 = audio/ogg
+//   7 = audio/webm
+export "C" fn guardrail_validate_media_magic(
+    let mime_code: u8,
+    let data: Slice[u8]@enclave,
+    let d: cap Declassify,
+) -> bool {
+    if mime_code == 0u8 {
+        if data.len < 8 {
+            return false;
+        }
+        let png = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8];
+        let diff = enclave_eq_at(data, 0, png[..]);
+        return declassify(diff, d) == 0u8;
+    }
+    if mime_code == 1u8 {
+        if data.len < 3 {
+            return false;
+        }
+        let jpeg = [0xFFu8, 0xD8u8, 0xFFu8];
+        let diff = enclave_eq_at(data, 0, jpeg[..]);
+        return declassify(diff, d) == 0u8;
+    }
+    if mime_code == 2u8 {
+        if data.len < 6 {
+            return false;
+        }
+        let gif87 = b"GIF87a";
+        let gif89 = b"GIF89a";
+        let d87 = enclave_eq_at(data, 0, gif87[..]);
+        let d89 = enclave_eq_at(data, 0, gif89[..]);
+        return declassify(d87, d) == 0u8 || declassify(d89, d) == 0u8;
+    }
+    if mime_code == 3u8 {
+        if data.len < 12 {
+            return false;
+        }
+        let riff = b"RIFF";
+        let webp = b"WEBP";
+        let diff = enclave_eq_at(data, 0, riff[..]) | enclave_eq_at(data, 8, webp[..]);
+        return declassify(diff, d) == 0u8;
+    }
+    if mime_code == 4u8 {
+        if data.len < 12 {
+            return false;
+        }
+        let riff = b"RIFF";
+        let wave = b"WAVE";
+        let diff = enclave_eq_at(data, 0, riff[..]) | enclave_eq_at(data, 8, wave[..]);
+        return declassify(diff, d) == 0u8;
+    }
+    if mime_code == 5u8 {
+        if data.len < 2 {
+            return false;
+        }
+        var ok_id3: bool = false;
+        if data.len >= 3 {
+            let id3 = b"ID3";
+            let d_id3 = enclave_eq_at(data, 0, id3[..]);
+            ok_id3 = declassify(d_id3, d) == 0u8;
+        }
+        let d_sync = (data[0] ^ 0xFFu8) | ((data[1] & 0xE0u8) ^ 0xE0u8);
+        return ok_id3 || declassify(d_sync, d) == 0u8;
+    }
+    if mime_code == 6u8 {
+        if data.len < 4 {
+            return false;
+        }
+        let ogg = b"OggS";
+        let diff = enclave_eq_at(data, 0, ogg[..]);
+        return declassify(diff, d) == 0u8;
+    }
+    if mime_code == 7u8 {
+        if data.len < 4 {
+            return false;
+        }
+        let webm = [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8];
+        let diff = enclave_eq_at(data, 0, webm[..]);
+        return declassify(diff, d) == 0u8;
+    }
+    false
+}
+
+export "C" fn guardrail_check_media_budget(
+    let b64_len: usize,
+    let decoded_len: usize,
+    inout total_bytes: usize,
+    inout parts_count: usize,
+) -> u32 {
+    if parts_count >= MAX_MEDIA_PARTS {
+        return 1u32;
+    }
+    if b64_len > MAX_B64_LEN {
+        return 2u32;
+    }
+    if decoded_len > MAX_MEDIA_PART_BYTES {
+        return 3u32;
+    }
+    if total_bytes > MAX_MEDIA_TOTAL_BYTES || decoded_len > (MAX_MEDIA_TOTAL_BYTES - total_bytes) {
+        return 4u32;
+    }
+    total_bytes = total_bytes + decoded_len;
+    parts_count = parts_count + 1;
+    0u32
+}
+
+export "C" fn guardrail_hash_media(
+    let data: Slice[u8]@enclave,
+    inout digest_out: MutSlice[u8],
+    let c: cap Crypto,
+) -> u32 {
+    if digest_out.len != 32 {
+        return 1u32;
+    }
+    silex_sha256_enclave(data, inout digest_out)
+}
+
+export "C" fn guardrail_parse_verdict(let verdict: Slice[u8]) -> u8 {
+    let allow = b"allow";
+    if bytes_eq(verdict, allow[..]) {
+        return 0u8;
+    }
+    let block = b"block";
+    if bytes_eq(verdict, block[..]) {
+        return 1u8;
+    }
+    2u8
+}

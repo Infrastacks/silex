@@ -1,0 +1,238 @@
+//! Test-only CPU lowering. Every work-item runs sequentially, so this cannot detect races.
+use super::{ReleaseCodegenOptions, clang, llvm_ir};
+use silex_ast::ParamMode;
+use silex_ir::{IrProgram, Linkage, MemorySpace};
+use silex_typeck::{
+    TypedProgram,
+    types::{CapPolicyId, Ty},
+};
+use std::fmt::Write;
+
+pub(crate) const DECLS: &str = r"
+declare void @silex_sim_constant(ptr,i64)
+declare void @silex_sim_push(ptr,i64,i64)
+declare void @silex_sim_pop(i64)
+declare void @silex_sim_fail() noreturn
+declare ptr @silex_sim_fixture(i64,i64,i64)
+declare void @silex_sim_copy_to_gpu(i64,i64,i64,i64,i64)
+declare void @silex_sim_copy_from_gpu(i64,i64,i64,i64,i64)
+declare void @silex_sim_check(i64,i64,i64,i64)
+declare i64 @silex_sim_launch(i64,i64)
+";
+
+pub(crate) fn launch(
+    p: &TypedProgram,
+    ir: &IrProgram,
+    op: &silex_ir::IrInst,
+    key: &str,
+    extend: bool,
+) -> Result<String, String> {
+    let silex_ir::IrInst::GpuLaunch {
+        kernel,
+        grid_x,
+        block_x,
+        args,
+        confidential,
+    } = op
+    else {
+        unreachable!()
+    };
+    let function = &ir.functions[*kernel];
+    let mono = &p.mono_fns[*kernel - p.extern_fns.len()];
+    let mut text =
+        format!("%count{key} = call i64 @silex_sim_launch(i64 {grid_x}, i64 {block_x})\n");
+    let mut values = args.iter();
+    let mut params = vec![format!(
+        "i64 {grid_x}, i64 {block_x}, i64 %block{key}, i64 %thread{key}"
+    )];
+    for (n, id) in mono.params.iter().enumerate() {
+        let v_index = args.len() - values.len();
+        let v = values.next().ok_or("missing kernel argument")?;
+        match &mono.locals[id.0 as usize].ty.ty {
+            Ty::Slice(t) | Ty::MutSlice(t) => {
+                let len = values.next().ok_or("missing kernel length")?;
+                let width = silex_ir::layout(p, t).map_err(|e| e.to_string())?.size;
+                let secret = u8::from(*confidential);
+                writeln!(
+                    text,
+                    "  call void @silex_sim_check(i64 {v}, i64 {len}, i64 {width}, i64 {secret})"
+                )
+                .unwrap();
+                writeln!(text, "  %gpu{key}_{n} = inttoptr {} {v} to ptr", v.ty).unwrap();
+                params.push(format!("ptr %gpu{key}_{n}, {} {len}", len.ty));
+            }
+            _ => params.push(format!(
+                "{} {v}",
+                super::llvm_ir::param(function, v_index, extend)
+            )),
+        }
+    }
+    // Complete all span checks before entering the loop, even for unused arguments.
+    writeln!(
+        text,
+        "  br label %start{key}
+start{key}:
+  br label %work{key}
+work{key}:
+  %item{key} = phi i64 [0, %start{key}], [%next{key}, %work{key}]
+  %block{key} = udiv i64 %item{key}, {block_x}
+  %thread{key} = urem i64 %item{key}, {block_x}
+  call ccc void @{}({})
+  %next{key} = add i64 %item{key}, 1
+  %done{key} = icmp eq i64 %next{key}, %count{key}
+  br i1 %done{key}, label %end{key}, label %work{key}
+end{key}:",
+        function.name,
+        params.join(", ")
+    )
+    .unwrap();
+    Ok(text)
+}
+
+/// Lower the same checked program that supplies the kernel element widths.
+pub fn test_object(
+    proof: &silex_refine::RefinementProofs<'_>,
+    module: usize,
+    tests: &mut Vec<(String, String)>,
+    budget: &mut silex_ir::DataBudget,
+    diags: &mut silex_diag::DiagBag,
+) -> Option<Vec<u8>> {
+    let p = proof.program();
+    let ir = silex_ir::lower_with_budget(p, Some(proof), diags, budget)?;
+    compile(p, ir, module, tests)
+        .map_err(|error| {
+            diags.push(silex_diag::Diagnostic::error(
+                silex_diag::ErrorCode::E0605_CODEGEN_ERROR,
+                silex_diag::Span::dummy(),
+                error,
+            ));
+        })
+        .ok()
+}
+
+/// These names belong to the C test harness and its runtime.
+pub fn reserved_test_symbol(name: &str) -> bool {
+    name.starts_with("silex_sim_")
+        || name.starts_with("silex_gpu_")
+        || matches!(
+            name,
+            "main"
+                | "free"
+                | "calloc"
+                | "memcpy"
+                | "memset"
+                | "memmove"
+                | "_exit"
+                | "fork"
+                | "waitpid"
+                | "printf"
+                | "fflush"
+                | "puts"
+                | "exit"
+                | "abort"
+        )
+}
+
+fn compile(
+    p: &TypedProgram,
+    mut ir: IrProgram,
+    module: usize,
+    tests: &mut Vec<(String, String)>,
+) -> Result<Vec<u8>, String> {
+    if p.root_generics
+        .iter()
+        .any(|name| name.starts_with("sim_test_"))
+    {
+        return Err("sim_test_ cannot be generic".into());
+    }
+    for (i, f) in ir.functions.iter_mut().enumerate() {
+        if f.linkage == Linkage::GpuKernel {
+            let mut name = format!("sim.{module}.{i}.{}__{}", p.module_path.join("_"), f.name);
+            // The numeric module and function IDs remain unique after sanitization.
+            name = name.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_");
+            f.name = name;
+        } else if f.name.starts_with("silex_sim_")
+            || f.name.starts_with("silex_gpu_")
+            || f.linkage == Linkage::ExportC && reserved_test_symbol(&f.name)
+        {
+            return Err("reserved simulator symbol".into());
+        }
+    }
+    let mut ll = llvm_ir::emit(&ir, None, Some(p), false, None)?;
+    for (i, f) in p.mono_fns.iter().enumerate() {
+        if f.origin_fn < p.root_first_fn || !f.name.starts_with("sim_test_") || f.is_kernel {
+            continue;
+        }
+        let target = &ir.functions[p.extern_fns.len() + i];
+        if target.linkage != Linkage::InternalFast
+            || f.refinement.is_some()
+            || f.ret.ty != Ty::Unit
+            || !f.type_args.is_empty()
+        {
+            return Err("sim_test_ requires an internal unit function".into());
+        }
+        let symbol = format!("silex_sim_test_{module}_{i}");
+        writeln!(ll, "define void @{symbol}() {{").unwrap();
+        let mut args = vec![];
+        for id in &f.params {
+            let l = &f.locals[id.0 as usize];
+            if l.refinement.is_some() {
+                return Err("sim_test_ cannot supply refined parameters".into());
+            }
+            match &l.ty.ty {
+                Ty::Cap(k)
+                    if l.ty.space == silex_ast::MemorySpace::Host
+                        && l.param_mode == Some(ParamMode::Let)
+                        && matches!(*k, CapPolicyId::GPU | CapPolicyId::GPU_CONFIDENTIAL)
+                        && p.policy.capabilities.contains(p.policies.resolve(*k)) => {}
+                Ty::Slice(t) | Ty::MutSlice(t) => {
+                    let mode = if matches!(l.ty.ty, Ty::Slice(_)) {
+                        ParamMode::Let
+                    } else {
+                        ParamMode::Inout
+                    };
+                    if l.param_mode != Some(mode) {
+                        return Err("sim_test_ requires let Slice or inout MutSlice".into());
+                    }
+                    let space = MemorySpace::from(l.ty.space);
+                    let gpu = space == MemorySpace::Gpu;
+                    if space == MemorySpace::DmaShared
+                        || gpu && !l.name.starts_with("secret_") && !l.name.starts_with("public_")
+                    {
+                        return Err("GPU test parameters require public_ or secret_ prefix".into());
+                    }
+                    let secret =
+                        space == MemorySpace::Enclave || gpu && l.name.starts_with("secret_");
+                    let width = silex_ir::layout(p, t).map_err(|e| e.to_string())?.size;
+                    if !matches!(**t, Ty::Prim(_)) || width == 0 {
+                        return Err("expected scalar fixture elements".into());
+                    }
+                    let n = id.0;
+                    writeln!(
+                        ll,
+                        "  %buf{n} = call ptr @silex_sim_fixture(i64 {}, i64 {}, i64 {})",
+                        8 * width,
+                        u8::from(gpu),
+                        u8::from(secret)
+                    )
+                    .unwrap();
+                    args.push(format!("ptr %buf{n}, i64 8"));
+                }
+                _ => {
+                    return Err(
+                        "sim_test_ expects slices and manifest-approved GPU capabilities".into(),
+                    );
+                }
+            }
+        }
+        writeln!(
+            ll,
+            "  call fastcc void @{}({})\n  ret void\n}}",
+            target.name,
+            args.join(", ")
+        )
+        .unwrap();
+        tests.push((f.name.clone(), symbol));
+    }
+    clang(&ll, &ReleaseCodegenOptions::default(), false).map_err(|e| e.to_string())
+}

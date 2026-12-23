@@ -1,0 +1,358 @@
+# Silex language specification v1.0.0
+
+## v1.0 Implementation Parity Matrix
+
+The compiler and all ten Cargo workspace packages share version `1.0.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
+
+| Area | Implemented in silexc | Deferred or limited |
+|---|---|---|
+| Ownership and authority | Mutable value semantics, linear consumption, explicit parameter modes, bounded arenas, scoped capabilities and trusted FFI checks | General allocator, OS and network libraries |
+| Proofs | Bounded integer and bit-vector refinements, compile-time evaluation and dedicated `ct_*` operations | Arbitrary predicates and general compile-time execution |
+| Types and parsing (M16) | Type and const parameters, static trait bounds on functions, module coherence, bounded monomorphization, C layouts, parser depth and AST height guards | Dynamic dispatch, implicit receivers and generic C exports |
+| Targets (M17) | Target-sized integers and pointers, static stack budgets, hosted Cranelift dev and LLVM/MLIR release builds for Apple Arm64, Linux Arm64 and Linux x86-64 | Release-only bare metal includes RV32IMAC, Thumb v7EM hard-float, `x86_64-unknown-none-elf` and `aarch64-unknown-none-elf`. Static stack defaults are 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare metal. No board execution. |
+| Embedded core (M18) | Capability-free `FixedVec`, `SpscRing`, endian codecs, `core.codec`, `core.ring`, `core.dma_ring`, `Hasher` and SHA-256 with NIST test vectors | Cross-context endpoint transfer |
+| Packages and tools (M19) | Offline flat vendor graph, explicit `silexc lock`, required `--locked` for dependencies, transitive capability checks, standalone `silex-fmt` crate and JSON formatter errors | Remote registries and downloads |
+| Memory and devices (M20) | Host, enclave, DMA and GPU flow checks, ordered host atomics, MMIO, explicit DMA copies, checked volatile DMA words and fences | No enclave atomic operations, hardware isolation or board support |
+| GPU (M20) | Kernel checks, PTX and SPIR-V emission, optional strict validation, sequential simulation and provisional [host ABI v1](../include/silex_gpu_rt.h) | No GPU race detection, hardware driver or confidential device attestation |
+| Static traits (M21) | Struct and enum bounds, associated constants such as `H::DIGEST_LEN` and default trait methods | No vtables or implicit receivers |
+| Scoped storage (M22) | `@scoped` structs, typed `arena_alloc_slice` and arena-backed `SliceVec` | Views cannot outlive their storage |
+| WebAssembly (M23, M28) | Release builds for `wasm32-unknown-unknown` and `wasm32-wasip1`, final module import and export checks, 4,096-byte default stack budget | Zero imports on wasm32-unknown-unknown. Only authorized Clock, Rng and Fs calls on wasm32-wasip1 |
+| Compiler reports (M24) | `inspect --json` schema 1 reports target layout, types, traits, functions and stack estimates. SARIF 2.1.0 uses UTF-16 columns | Unknown frame and call chain sizes are null |
+| Systems benchmarks (M25) | Native framed codec and state root. Hosted Linux CI verifies the ELF32 RISC-V object and strict WASM execution | No RV32 board execution |
+| Native verification (M26) | Automatic ELF32, ELF64 and ARM64 Mach-O checks for objects and archives before publication | Does not verify a downstream linked executable |
+| Function contracts (M27) | Call-site proofs, return proofs and slice bounds check elimination | No general theorem proving |
+| Workloads (M29) | Contracted TLV parser and WASI entropy digest. CI covers five native profiles and two WebAssembly targets | Host timings only. Hosted results pending |
+| Contracts (M30) | Scalar fields, entry values and proofs on early exits | See M47 for range contracts |
+| Channels and DMA (M31) | Host channel endpoints and volatile atomic status words | Single execution context |
+| WASI streams (M32) | Bounded descriptor reads and writes | Raw descriptors are limited to stdio |
+| Methods (M33) | Inherent methods with type and const parameters, explicit receivers and static dispatch | No vtables |
+| Loop proofs (M34) | Entry and preservation checks for `while` and `for` | No function termination proof |
+| Device rings (M35) | Volatile POD slots, atomic cursors and device fences | Coherent or uncached memory only |
+| Specialization (M36) | Method type and const arguments, `core.codec` and `core.ring` | Bounded instantiation |
+| Local checks (M37) | Opt-in cache of clean passes | No stored proofs or artifacts |
+| Loop descent (M38) | Strict unsigned descent at each back edge | Restricted measure grammar |
+| CPU atomics (M39) | Volatile fetch-add, compare-and-swap and separated SPSC headers | Coherent CPU memory only |
+| WASI files (M40) | Linear handles and checked relative paths | Host enforces preopen confinement |
+| Static methods and debug data (M41) | Generic trait declarations and native DWARF line tables | No variable debug data |
+| Static traits (M42) | Associated types and generic default bodies | No dynamic dispatch or chained projections |
+| Direct recursion (M43) | Checked `decreases` and inspection results | No mutual recursion proofs |
+| DMA and WASI (M44) | Multiple producers with one consumer and exact preopen names | Coherent CPU memory and host-enforced confinement |
+| Native builds (M45) | Opt-in release object reuse | No proof or archive reuse |
+| Associated type bounds (M46) | `T: Trait[Item = U]` constrains the selected implementation | No chained projections |
+| Range contracts (M47) | `(forall i in lo..hi: P)` in contracts and loop invariants | One `@host` view, no nesting |
+| WASI handles (M48) | Linear `WasiFd[Root("/in")]` retains its root across calls | The launcher enforces directory isolation |
+| Candidate checks (M49) | Offline dependency digest, tracked file checks and schema tests | Local checks only |
+| Hardening and assoc-type bounds (M50) | Linux CI disassembler fix, tool-hash sidecar fast-path, `type Item: Bound;` declaration bounds | User-declared single-level bounds only; no `Copy` bound or direct method calls on `T::X` |
+
+### Loop proofs
+
+A `while` loop or a concrete non-kernel `fn` can specify `decreases (<expr>)`. The measure must be a pure unsigned host scalar of the form `x` or `hi - lo`. A failed descent proof gives `E0707_DECREASES_DESCENT`.
+
+For `while i < n invariant (i <= n) decreases (n - i)`, the condition must be pure. The compiler proves strict descent without wraparound on each fall-through or `continue` path. A `break` or `return` has no back edge. Inspection reports `descent_proven` or, for a fixed range, `bounded_range`. The loop proof does not establish termination of calls inside the loop. Each index needs a separate range proof.
+
+For `fn f(let n: u64) decreases (n)`, the measure uses `let` parameters or their fields. Each reachable direct call to the same instance must strictly decrease the measure from its value at function entry without wraparound. Inspection reports `recursion_descent_proven` only when the compiler proves descent and finds values that satisfy the path conditions for at least one such call. If the search exhausts its separate budget, inspection omits the flag. Mutual recursion, recursion across instances, and direct or indirect calls to external C functions or unresolved polymorphic functions give `E0708_UNSUPPORTED_RECURSION_DESCENT`, even in dead code. The proof covers direct recursive descent only. It does not establish total termination or a stack bound.
+
+Place `invariant (i <= buf.len)` after the condition of a `while` loop or the range of a `for` loop. Establish it before the first condition test, even for an empty loop. Failure gives `E0705_LOOP_INVARIANT_ENTRY`. Restore the invariant on each path to the next iteration, including `continue`. Failure gives `E0706_LOOP_INVARIANT_PRESERVATION`. For example, a loop condition of `i < buf.len` permits the indexed read `buf[i]` while that fact holds.
+
+### Universal range contracts
+
+Use `(forall i in lo..hi: s[i] <= 127)` in a `requires`, `ensures` or loop `invariant` clause. The parentheses are required. The fresh `usize` binder includes `lo` and excludes `hi`. Prove `lo <= hi && hi <= s.len`. An empty range gives no information about any element.
+
+Use one statically known `@host` array, `Slice` or `MutSlice` of integers or booleans. Endpoints can be `usize` literals, variables or host lengths. Join comparisons with `&&`. Compare the element at the binder with a scalar literal or variable of the same type. The verifier saves the current bounds. Facts apply only to that view and field. A write invalidates the backing storage facts. A loop can extend a verified prefix by checking or writing its next element.
+
+The compiler emits no code for the contract. In `silexc inspect --json`, the optional function array `forall_proofs` gives the source offsets `start` and `end`, the obligation `kind` and the normalized `predicate`.
+
+### Methods and ownership
+
+A trait can declare `type Item;`. Bind it in the implementation with a definition such as `type Item = u32;`. Use `Self::Item` inside the trait and `T::Item` for a type parameter with the matching bound. A generic method can have a default body. An implementation can inherit that body or provide a matching override.
+
+Use `T: Trait[Item = U]` to require that `T::Item` equals `U`. The compiler reports `E0234_ASSOC_TYPE_MISMATCH` if equalities conflict or the selected implementation gives a different type.
+
+A trait declaration may attach single-level bounds using user-declared traits only, such as `trait Container { type Item: Hashable; }`. Each bound is proved once per `impl` at declaration time in the `impl`'s own parameter context; missing satisfaction fails with `E0228_TRAIT_CONTRACT_MISMATCH`, and the bound trait is resolved in the trait's defining module. Declaration bounds are never proved inside impl selection (avoiding cyclic proof loops; unbounded type growth hits `E0805_GENERIC_INSTANTIATION_LIMIT`), and overlap checking remains blind to them. `T: A[X = U]` rewrites `T::X` to `U` and does not implicitly synthesize `U: B` (declare `U: B` explicitly). Passing `T::X` to a generic parameter bounded by `B` is supported; passing `T::X` where `B[Y = V]` is required fails closed, and direct method calls on `T::X` values remain deferred to `v1.1+`. Associated-type equalities, projections, const arguments, or non-literal array lengths inside a declaration bound fail closed with `E0233_UNSUPPORTED_ASSOC_PROJECTION`.
+
+A trait can declare `fn id[T](let self, copy x: T) -> T;` or `fn read[const N: usize](let self) -> [u8; N];` without a default body. Match the count, kind, const type and bounds at each position in the implementation. Names can differ. Do not shadow enclosing parameters. The substituted signatures must agree on receiver and argument modes, types, spaces, capabilities, refinements and contracts. A concrete receiver supports type and const arguments. A receiver with a trait bound supports explicit type arguments only. Dispatch is static. Each specialization counts against the same budget and uses the defining package, implementation package and root dependency grants.
+
+Declare an inherent `impl C` or `impl[T] Box[T]` in the module that defines the struct or enum. Each method name must be unique for the type across all inherent blocks. A name cannot match a variant. A trait with a default body can share method names with the inherent implementation. Other trait method conflicts give E0228. Mark a method `pub` for use outside the module. Use `C::new()` or `Box[u32]::new(1u32)` for associated functions. Associated calls can also pass the receiver as argument zero.
+
+In a trait or implementation, the first parameter can be `let self`, `copy self`, `inout self` or `sink self`. The type is `Self`. Do not add a type annotation. Existing named parameters such as `let x: Self` keep the associated call syntax. For a receiver method, use `x.read()` for shared access or a copy, `(inout x).advance(buf)` for exclusive access and `(sink x).finish()` for transfer. A return refinement on a receiver method gives E0703. Use `ensures result ...` instead.
+
+An inherent method can declare its own parameters, as in `fn map_with[U](let self, copy x: U) -> U` or `fn read_exact[const N: usize](inout self) -> [u8; N]`. Parameter names must be unique across the implementation and the method. Supply only the method arguments in `x.map_with[u32](v)` or `(inout r).read_exact[4]()`. The receiver supplies the implementation arguments. A method with constant parameters requires explicit arguments. For associated calls, use `C::zeros[4]()` or `Self::read_exact[4](inout self)`. The compiler checks the body of a const-generic function or method when it specializes the declaration. An uncalled template can therefore contain an unchecked body. The compiler permits up to 32 specialization rounds per package. If another round is necessary, it reports `E0805_GENERIC_INSTANTIATION_LIMIT`.
+
+A direct call or constructor result can transfer ownership to a `sink self` method, as in `make().consume()` or `C { n: 1 }.consume()`. A local, field, index or block has no implicit transfer. Use an explicit `sink` on a place. Use of a transferred linear local or a non-linear move-only value (a capability, mutable view or SPSC endpoint) gives `E0302_LINEAR_USE_AFTER_MOVE`. Use of a copyable local after an explicit transfer gives `E0201_SECOND_CLASS_FORBIDDEN`.
+
+In `silexc inspect --json`, a trait with generic methods has a `method_generics` object keyed by method name. Each parameter has a name, bounds and, for a constant, a `const_type`. An implementation record has a `target_type`, a `module` and a list of `methods`. The optional string field `"trait"` gives the source text of the implemented trait reference. An inherent implementation omits this field.
+
+Dot lookup prefers an accessible inherent method. In a default trait body, a call on `self` first selects the declaring trait's method. Ambiguous trait lookup is an error. The compiler checks a generic receiver against its declared bounds. It evaluates the receiver once and passes its place and mode to the normal call checks before evaluating later arguments. Only slices and arrays, including arrays with a projected length, have a built-in `.len()` operation.
+
+### Bare-metal targets (M17)
+
+Use `--release --freestanding` for bare-metal builds. All bare-metal targets and both 32-bit WASM targets require a static stack budget. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare metal. Use `--max-stack-bytes` to set a different limit. Recursion, unknown external stack use and estimates above the limit give `E0606`. Bare-metal code has no hosted stack probes. Check the final machine code and allow space for interrupts and runtime code when you size each stack.
+
+- On `x86_64-unknown-none-elf`, every function definition, including compiler helpers, has the LLVM `noredzone` attribute. Interrupts can use the 128 bytes below `%rsp`. The compiler can use SSE registers (`%xmm`) even for integer copies. Enable SSE before calling this code and preserve SIMD state across interrupts and context switches.
+- On `aarch64-unknown-none-elf`, enable the MMU and map ordinary data and stacks as Normal memory before entry. Generated copies can use unaligned accesses. Permit these accesses to Normal memory and keep the stack pointer 16-byte aligned. Use aligned MMIO operations for Device memory.
+
+### Function contracts and native output
+
+Place `requires` and `ensures` after the return type. For example, the [parser](../benchmarks/systems/verified_slice_parser.sx) uses `requires off <= buf.len && HEADER <= buf.len - off ensures result <= buf.len`. Predicates can use scalar parameters, accessible scalar struct fields, slice and array lengths, and in-scope constants. In `ensures`, an `inout` place denotes its exit value. Use `old(self.off)` for the entry value of a scalar or scalar field. The caller saves entry values and invalidates mutable facts before applying the postcondition. The compiler checks each exit, including the error path of `?` after operand effects. The name `result` denotes a scalar return value. A sink parameter cannot appear in a postcondition. The caller must prove the precondition before the call. The compiler checks the postcondition on each normal return. A failed proof gives `E0702_REFINEMENT_UNPROVEN`. An `export "C"` entry point must check its inputs before calling a contracted helper. Declaring a precondition on that boundary gives `E0704_CONTRACT_BOUNDARY_FORBIDDEN`.
+
+Use `silexc build app.sx --release -g --emit=obj,lib,llvm-ir` for DWARF 4 line tables. The alias is `--debug-info`. Logical paths start at `/silex` and include embedded core and vendor sources. Map that directory to the source tree in the debugger. Optimized code can omit source lines. Any Clang diagnostic during object generation fails the build. Dev builds, tests, checks, WASM and GPU output reject this option. For `x86_64-unknown-none-elf` and `aarch64-unknown-none-elf`, add `--freestanding`.
+
+Both native backends verify the target format, section restrictions, exports and permitted undefined symbols before publishing output. The verifier checks archive members as well as standalone objects. A failed check gives `E0607_BINARY_VERIFY_FAILED` and prevents publication.
+
+### WebAssembly host calls
+
+Use `--release --emit=wasm`. The final module for `wasm32-unknown-unknown` must have zero imports. On `wasm32-wasip1`, `wasi_clock_time_get` needs `cap Clock` and `wasi_random_get` needs `cap Rng` and a mutable host byte slice. Grant each capability in the package policy. A grant alone creates no import. The verifier checks the linked imports against authorized operations and their signatures in `wasi_snapshot_preview1`. Missing grants give `E0503_MANIFEST_CAP_DENIED`. Unauthorized imports give `E0604_UNSUPPORTED_TARGET`.
+
+Handle both variants of each `Result`. Clock IDs 0 through 3 are valid. Other IDs return error 28 without a clock call. The [entropy example](../benchmarks/wasi/wasi_entropy.sx) writes the digest only on success.
+
+On `wasm32-wasip1`, call `wasi_fd_read(fs, fd, inout buf)` with a host byte buffer and `cap Fs[ReadOnly, Root("/")]` or `ReadWrite`. The call `wasi_fd_write(fs, fd, buf)` requires `ReadWrite`. Each returns `Result[usize, u32]`. Check short counts. A zero read indicates EOF. Stop on a zero write to avoid an infinite loop. An absent or oversized success count gives `Err(61)`. The verifier permits only the imports and signatures that the authorized operations need.
+
+Raw `wasi_fd_read` and `wasi_fd_write` accept only stdio `0..=2`. For `fd >= 3`, both return `Err(8)` before a host call. Use `wasi_path_open_ro` with read authority or `wasi_path_open_create` with write authority to create or truncate a file. Each takes an Fs token, a preopened directory descriptor of at least 3 and a relative host byte path. If `dir_fd < 3`, both open operations return `Err(8)` (`EBADF`) before any preopen check. Reject empty paths, paths over 4096 bytes, NUL, backslash, colon and empty, dot or parent components. The final component cannot follow a symlink. The host confines intermediate components. A read-only open can return a directory.
+
+On WASI, the root in a call must match the grant and parameter exactly. ReadWrite permits read access at the same root. For every `Fs` `Root(...)` policy on all targets, use an absolute path of at most 256 graphic ASCII bytes without backslashes, empty components, `.` or `..`. Only `/` can end in a slash. Raw stdio requires `Root("/")`. This root skips preopen name checks. For a narrow root such as `Root("/sandbox")`, both open operations check the guest preopen name byte for byte, including the leading slash. A failed check returns `Err(76)` before path validation or opening. Preopen names do not form a hierarchy. Pass a separate capability for each root.
+
+Both open operations with `cap Fs[Mode, Root(R)]` return `Result[WasiFd[Root(R)], u32]`. The linear type `WasiFd` means exactly `WasiFd[Root("/")]`. Even when the open skips the preopen name check, this type cannot stand for a narrow root. Each handle read, write and close requires the same root as the handle and the required access mode. The compiler preserves the root through wrappers and function calls. You cannot change the root or construct a handle from an integer. The root exists only at compile time. Each handle uses one 32-bit descriptor with no runtime tag.
+
+For `silexc` output, `wasm_verify` checks each function’s lowered operation and root pairs against the typed HIR calls and package grants. It checks the authorized import names and signatures in the linked WASM. It cannot recover roots from WASM integers or certify arbitrary third-party code. The trusted launcher must map the [relay](../benchmarks/wasi_fs_relay/wasi_sandbox_relay.sx) preopens `/in` and `/out` to distinct host directories with the correct rights. The WASI host must enforce containment and symlink restrictions on `path_open`.
+
+The result holds a linear, host-only `WasiFd` or an errno. The compiler closes any returned stdio descriptor and reports `Err(8)`. Pass the handle by `inout` to `wasi_fd_read_handle` or `wasi_fd_write_handle` with the corresponding Fs authority. Call `wasi_fd_close(fs, sink fd)` with at least read authority. Close consumes the handle even on error. Never copy, overwrite or discard an open handle. The host controls guest linear memory. The guest checks faulty counts. It trusts the host to preserve memory integrity.
+
+Silex v1.0 does not support self-hosting.
+
+### DMA word access and GPU transfers
+
+`dma_read_u32` and `dma_read_u64` accept either `Slice[u8]@dma_shared` or `MutSlice[u8]@dma_shared` as a read-only source and take a byte offset of type `usize`. They return an untrusted host scalar. The corresponding `dma_write_u32` and `dma_write_u64` take an `inout MutSlice[u8]@dma_shared`, the offset and a scalar of the specified width. Offsets and stored values must be allowed to flow to host memory. These calls and `dma_fence()` are forbidden in kernels and compile-time functions.
+
+The caller supplies a live byte window. Each access traps on a null base, a wrapped address, a misaligned offset or address, or a range outside the window. The range check first requires `offset <= len`, then `width <= len - offset`. Both 64-bit operations require a 64-bit target. Volatile accesses and device fences do not provide atomic read-modify-write operations.
+
+`dma_read_pod[T](window, offset)` returns an untrusted host copy. `dma_write_pod[T](inout window, offset, value)` writes a host value. Both use the DMA byte windows and checks above with the size and alignment of `T`. The compiler accepts only fixed-width signed or unsigned integers of 8, 16, 32 or 64 bits, nonempty arrays of valid elements, and nonempty `@repr(C)` structs of valid host fields. No internal or tail padding, refinements, linear types or scoped types are permitted. Transfers use volatile accesses and can tear. Validate the private copy before use.
+
+`core.dma_ring` requires coherent or uncached DMA RAM with atomic 32-bit header access. Use one producer and one consumer, the same window on every call, and a power-of-two capacity from 2 through 65536. Initialize the header and both endpoints with the same cursor while both peers are idle. Initialization reads the first slot to check alignment. Both peers must acquire the other cursor, fence before and after slot access, then release their own updated cursor.
+
+Use `spsc_channel_new[T, N]` with plain copyable host data and a power-of-two capacity from 2 through 2³¹. Use `spsc_split(inout q)` once per active loan. Pass the producer and consumer fields separately by `inout`. They cannot escape the frame or cross threads or interrupt contexts. Keep the queue in host memory.
+
+Use `dma_atomic_load_u32` or `dma_atomic_store_u32` for aligned volatile atomic status access. Both accept Relaxed and SeqCst. Loads also accept Acquire and stores accept Release. The u64 forms require a 64-bit target. These operations use the same window checks as DMA word access. Treat loaded data as untrusted.
+
+Use `dma_atomic_fetch_add_u32`, `dma_atomic_fetch_add_u64`, `dma_atomic_cas_u32` and `dma_atomic_cas_u64` only for CPU-to-CPU synchronization on coherent, cacheable, shareable memory. No DMA master or device may write the same atomic word concurrently. Each operation takes an exclusive DMA byte window and a checked byte offset and returns the old word. Addition wraps. CAS takes expected and desired values and separate success and failure orders. Failure cannot release or exceed the success order. RV32 and Thumb support only u32. WASM supports none.
+
+In `core.dma_ring`, use `DmaRing64Producer` and `DmaRing64Consumer` on a 64-byte aligned base. The tail starts at byte 0, the head at 64 and slots at 128. Each CPU publishes with Release and reads the peer cursor with Acquire before access or reuse. A CPU with 128-byte lines needs a 128-byte stride for isolation.
+
+Use [`core.dma_mpsc`](../benchmarks/systems/dma_mpsc64.sx) for multiple CPU producers and one consumer on x86_64 or aarch64. Use coherent, cacheable, shareable memory aligned to 64 bytes. Assign a distinct ring ID per buffer and keep one linear consumer across all processes. For each `ring_id`, all producers and the consumer across cores MUST use the same payload type `T`. Initialize while idle with a power-of-two capacity of at least two and a pointer-free Copy POD payload aligned to at most 64 bytes. The identity, enqueue cursor and slots start at bytes 0, 64 and 128. Only the consumer holds the head cursor. On CPUs with 128-byte cache lines, the 64-byte spacing in `DmaMpscRing64` does not isolate the header from the cursor. Isolation requires a 128-byte stride.
+
+`try_push` returns `Ok(false)` for a full ring and error 3 when the retry budget runs out. The ring can block. If a producer stops after reservation, `try_pop` returns `Ok(None)` even when later slots are ready. Error 1 indicates an invalid layout or identity. Error 2 indicates an impossible peer sequence.
+
+Call `silex_gpu_rt_init(SILEX_GPU_RT_ABI_VERSION)` before opening a session. Serialize calls. Only the simulator transfers synthetic data. Valid transfers in real sessions return `SILEX_GPU_ERR_UNSUPPORTED` without copying. A transfer checks the session, stream and buffer generations, ownership, bounds, direction and protection before copying. Confidential bytes cannot move to ordinary storage. Closing a session invalidates its children and wipes confidential buffers.
+
+### Local verification cache
+
+`silexc check` accepts `--cache-dir PATH`, `--cache-dir=PATH`, `--no-cache` and `--stats`. The explicit path takes precedence over `SILEX_CACHE_DIR`. Under `--locked` only an explicit path enables caching. With no active path or with `--no-cache`, the compiler verifies cold. With `--stats`, stderr contains one status line, `cache: disabled`, `cache: miss` or `cache: hit`. Diagnostic formats share a key.
+
+Admission reads the manifest, lock and module closure before lookup. The SHA-256 key includes their bytes, relative source paths, embedded core, compiler build fingerprint, target layout, package mode, lock mode, freestanding mode and stack limit. A miss verifies the same parsed snapshot. Only a clean pass can publish a record. The compiler creates private directories (0700) and files (0600). A directory that fails validation disables caching. An invalid entry forces verification and stays in place. Remove that entry manually to permit a new record.
+
+Use only a local directory under your control. A process with the same credentials can forge a pass. Never use a hit as release, CI or audit evidence. Use `--no-cache` for those checks. Build, test and inspect always run full verification and never use these records.
+
+### Local Clang object cache
+
+Run `silexc build app.sx --release --emit=obj,lib --out out --cache-dir cache --stats`. Both spellings of `--cache-dir` work. Build ignores `SILEX_CACHE_DIR`. With `--locked`, `--no-cache`, dev code generation or WASM output, the object cache stays off. Statistics go to stderr as `cache: miss`, `cache: hit` or `cache: bypassed`.
+
+Only the Clang step from LLVM IR to a native object can use a hit. Every build runs source admission, type, alias, linearity, space and capability checks, refinement solving and lowering. Release builds generate LLVM IR again. Each build creates the requested archives or links WASM and verifies the resulting objects, archives or WASM before it publishes output. No cache entry supplies a proof.
+
+The SHA-256 key covers the schema, compiler build fingerprint, LLVM IR, ordered arguments, debug mode, resolved Clang executable content and version output. On macOS the compiler resolves the system Clang shim through `xcrun` on every invocation (preserving `DEVELOPER_DIR`/`TOOLCHAINS`). A local tool-hash sidecar record (`<sha256(path)>.sha256`, mode `0600`) maps `(resolved_canonical_path, dev, ino, size, mtime_ns, ctime_ns)` to the executable's `sha256` after opening the binary once and matching `fstat` before and after hashing. Sidecar records are refused for files smaller than 1 MiB (wrapper scripts are always hashed directly) and for files whose `ctime` is less than 2 seconds old. Any malformed, unreadable, or mismatched record forces a rehash. A custom wrapper is the selected executable. The binary digest does not cover tools behind a wrapper or shared libraries such as `libLLVM.so` and `libclang-cpp.so`. If you patch these without changing the executable or its `--version` output, use a new directory or `--no-cache`. The compiler bypasses the object cache if any environment variable starts with `LD_` or `DYLD_`, even if its value is empty.
+
+Use a private directory (0700) separate from the output tree. Unsafe paths disable reuse. The compiler checks owner-only regular files (0600), a manifest of at most 64 KiB and an object of at most 64 MiB. Invalid entries cause a fresh compilation. The compiler replaces the object atomically before it replaces the manifest. SHA-256 detects corruption only. Processes that run as the same OS user are inside the local trust boundary and can replace cached objects, manifests, and tool-hash sidecars. Release, CI, signing, and oracle evidence MUST pass `--no-cache` to every `silexc` build invocation and set `SILEX_CACHE_DIR=""`. The cache has no size limit. Remove the cache directory to clear old entries and stale `.silex-*.tmp` files.
+
+### Tool contracts
+
+Run `silexc fmt [--check] <path...>` on source files or directories. Check mode reports changes in path order and exits with code 1 for differences. An error returns 2. The formatter retains lexemes and comments, reparses the output, compares the full trees without source spans and checks that a second pass is identical. It validates the input set before replacing files individually. Use owner-controlled directories. The writer rejects symlinks, special files and group- or world-writable parent directories. It assumes processes with the same user credentials are trusted.
+
+Diagnostics, AST dumps, capability manifests and test results use the top-level integer `schema_version` with value `1`. A module manifest requires `module`, `policies` and `exports`. It can also contain `gpu_capabilities`. A package requires `package` and `modules`. Each module entry contains a name and a complete versioned manifest. The reader rejects duplicate or unknown fields, unresolved policies, malformed values, trailing data, more than 64 nested containers and inputs larger than 1 MiB.
+
+Use `silexc --explain E0412` or `silexc --explain=E0412_SPACE_LEAK`. Numeric codes are unique. The four reassigned names are `E0217_TYPE_MISMATCH`, `E0218_ALIAS_CONFLICT`, `E0508_CAP_UNAUTHORIZED` and `E0605_CODEGEN_ERROR`.
+
+## Original design notes
+
+## 1. Naming Candidates
+
+| Name | Extension | Etymology & Positioning | Pros |
+|---|---|---|---|
+| **Silex** *(Recommended)* | `.sx` | Latin for *flint* (source of *silicon* & sparks). | Evokes bare metal, silicon root-of-trust, and sharp precision; 5 letters, crisp CLI (`silex`), distinct from Rust/Zig/Mojo/Carbon. |
+| **Vard** | `.vd` | Old Norse for *warden / guard*. | Strong security & capability-boundary vibe; 4 letters, clean phonetic sound. |
+| **Kestrel** | `.ks` | Fast, precise raptor. | Memorable systems name; slightly longer CLI. |
+| **Beryl** | `.by` | Hard mineral crystal (emerald family). | Clean, memorable, evokes formal hardness/clarity. |
+| **Aegis** | `.ag` | Shield of authority. | Very security-forward, though heavily used across security products. |
+
+*This spec uses **Silex** (`.sx`) as the working codename.*
+
+---
+
+## 2. Why a New Language? (State-of-the-Art Gap Analysis)
+
+Modern systems languages each solve *part* of the problem, but none unify bare-metal control, TEE/GPU memory domains, zero ambient authority, and agent-native ergonomics:
+
+| Dimension | Rust | Zig | Austral | Hylo | Verus | **Silex** |
+|---|---|---|---|---|---|---|
+| **Memory safety without GC** | Borrow checker (`'a` lifetimes) | Manual (`defer`, safety checks) | Linear types | Mutable Value Semantics (MVS) | Rust + SMT | **MVS + Linear types + Explicit Arenas** |
+| **Hidden heap allocations** | Yes (global allocator) | No (explicit `Allocator`) | Manual | Implicit | Same as Rust | **Zero (explicit `cap Alloc` / `Arena`)** |
+| **Ambient authority (`Net`/`Fs`)** | Ambient (any crate can open sockets) | Ambient (moving to `Io` param) | **Zero (linear capabilities)** | Ambient | Ambient | **Zero (linear capability tokens + manifest lock)** |
+| **TEE / GPU memory spaces** | Flat address space | Flat address space | Flat | Flat | Flat | **Typed spaces (`host`, `gpu`, `dma_shared`, `enclave`)** |
+| **Compile-time invariants** | Type-level only | `comptime` asserts | Linear typestate | Value invariants | Full SMT (heavy) | **Decidable SMT refinements + linear typestate** |
+| **Agent compile-test loop** | Slow (LLVM + proc-macros) | Fast | Fast | Moderate | Slow | **<200ms Cranelift dev + JSON proof diagnostics** |
+| **GPU kernel target** | External FFI (CUDA/CubeCL) | Experimental | No | No | No | **MLIR release backend (x86_64, ARM64, PTX, SPIR-V, WASM)** |
+
+### Core Thesis
+In the Agent/LLM era, **90%+ of code is drafted, refactored, and audited by agents**. Rust's two biggest friction points for agents are:
+1. **Non-local lifetime inference & proc-macros** (agents burn 4–8 turns fighting lifetime elision and macro-generated errors).
+2. **Ambient authority** (an agent-written helper or transitive dependency can silently touch the network, filesystem, clock, or `unsafe` without declaring it in its signature).
+
+Silex removes both while going *closer* to bare metal than Rust.
+
+---
+
+## 3. Core Language Architecture
+
+```mermaid
+flowchart LR
+    Src[".sx Source (Canonical AST)"] --> Parse["Parser + Typed comptime"]
+    Parse --> Type["Linear / MVS / Memory-Space / Capability Checker"]
+    Type --> SMT["Decidable Refinement Checker (LIA + BV, <50ms/fn)"]
+    Type --> Diag["Structured JSON Proof-Obligation Diagnostics (for Agents)"]
+    SMT --> IR["Silex Core IR (SSA + Memory Spaces)"]
+    IR --> Dev["Cranelift Backend (<200ms Dev/Test Loop)"]
+    IR --> Rel["MLIR Release Backend"]
+    Rel --> CPU["LLVM: x86_64 / AArch64 / RISC-V"]
+    Rel --> GPU["NVPTX / SPIR-V (GPU Kernels)"]
+    Rel --> Edge["WASM / WASI (Sandboxes)"]
+```
+
+---
+
+## 4. The Six Language Pillars (Formal Design)
+
+### 4.1 Ownership & Memory Model: MVS + Linear Types + Explicit Arenas
+Instead of Rust's lifetime-parameterized references (`&'a mut T`, `Pin<Box<T>>`), Silex adopts **Hylo's Mutable Value Semantics** combined with **Austral's linear types** and **Zig's explicit allocators**:
+
+- **Four parameter passing modes (no lifetime annotations needed):**
+  - `let x: T` — immutable, non-escaping scoped borrow (second-class: cannot be stored in structs).
+  - `inout x: T` — exclusive, in-place mutable projection (second-class; supports Hylo-style safe subscripts/slices).
+  - `sink x: T` — consumes/moves ownership (required for `linear` types).
+  - `copy x: T` — explicit trivial copy (only for `Copy` POD types).
+- **Linear (`linear struct`) types:** Must be consumed **exactly once** on every control-flow path (including error paths). Cannot be silently dropped, ignored, or duplicated. This enforces **Higher RAII** (e.g., an unconsumed `Nonce` or `Transaction` or `EnclaveSession` is a compile error).
+- **Zero implicit heap allocation:** There is no global `malloc`. Any function that allocates must accept `inout a: Arena` or `cap alloc: Alloc`. Arenas can be stack-backed, bump-allocated, or fixed-capacity pools (ideal for KV-cache slabs and zero-OOM enclave request handling).
+
+### 4.2 Typed Memory Spaces & Non-Leakage (TEE + GPU Native)
+Every pointer, slice, and buffer carries a **memory-space qualifier** `@space` checked statically at compile time:
+
+| Space | Physical Meaning | Permitted Flows |
+|---|---|---|
+| `@host` | Standard host RAM (default) | Readable/writable by CPU; copyable to `@dma_shared` |
+| `@enclave` | Confidential VM / GPU CC private memory | **Cannot** flow to `@dma_shared`, `Net`, `Fs`, or `Log` without an explicit `declassify` / `encrypt` capability |
+| `@dma_shared` | Unencrypted bounce buffer / host-device ring | Can cross PCIe / NIXL / network boundaries |
+| `@gpu(dev)` | Device HBM memory | Only dereferenceable inside `kernel` functions or moved via typed async DMA |
+
+Outside DMA intrinsics, `E0414_DMA_DIRECT_ACCESS` permits only two uses of a local `Slice[u8]@dma_shared` or `MutSlice[u8]@dma_shared` window. Code can read `.len` or pass the local directly to a compatible parameter declared `@dma_shared`. A mutable window can be borrowed as a read-only slice. Generic inference cannot grant this permission. Indexing, slicing, copying, returning and wrapping the window in another value are forbidden.
+
+**Security guarantee:** Passing a decrypted prompt (`Slice[u8]@enclave`) to a logger or HTTP response writer (`Slice[u8]@dma_shared`) is a **compile-time type error**, not a runtime audit finding.
+
+### 4.3 Zero Ambient Authority (Linear Capability Tokens)
+Every side effect is a first-class capability token rooted in `fn main(sink root: RootCap)`:
+
+- `cap Net` — sockets, DNS, HTTP (attenuable to `Net[AllowHost("127.0.0.1:8081")]` — makes SSRF statically impossible!).
+- `cap Fs` — filesystem access, for example `Fs[ReadOnly, Root("/models")]`. On WASI the launcher enforces directory confinement.
+- `cap Clock` — wall-clock and monotonic time (also makes tests 100% deterministic by passing a fake clock!).
+- `cap Rng` — CSPRNG / hardware entropy.
+- `cap Crypto` — FIPS/hardware crypto primitives (`aws-lc` / BoringCrypto / hardware AES-NI).
+- `cap Gpu` — accelerator dispatch & DMA.
+- `cap Unsafe` — raw pointer arithmetic, inline asm, C FFI.
+
+**Package-level capability manifest (`silex.toml`):** Every dependency must declare its required capabilities. A JSON parser or receipt verifier with `capabilities = []` is **mathematically incapable** of making network calls, reading files, or executing `unsafe` code.
+
+### 4.4 Decidable Refinement Types & Linear Typestate
+Silex includes a **fast, decidable refinement subset** (linear integer arithmetic + bitvectors, capped at a strict per-function solver budget of 50ms so builds never stall):
+
+```silex
+type Hex64 = Slice[u8] where self.len == 64 && all_lower_hex(self)
+type SafeInt = u64 where self <= 9_007_199_254_740_991
+type LowSSig = [u8; 64] where is_canonical_low_s(self)
+```
+
+Combined with `linear` typestate:
+```silex
+linear struct PeerNonce { peer_id: Str, role: PeerRole, bytes: [u8; 32] }
+linear struct VerifiedEvidence { peer_id: Str, role: PeerRole, spki: [u8; 91] }
+
+// Consumes `nonce` (single-use guaranteed!) and requires an explicit verifier capability.
+fn verify_peer(
+    sink nonce: PeerNonce,
+    let evidence: Slice[u8],
+    let verifier: cap PeerEvidenceVerifier,
+) -> Result[VerifiedEvidence, VerifyErr]
+```
+- **Nonce reuse** is a compile error (`nonce` is linear and consumed on the first call).
+- **Skipping verification** to register a peer SPKI is a compile error (`register_peer` only accepts `sink ev: VerifiedEvidence`, which can *only* be constructed by `verify_peer`).
+- **Integer truncation & OOB panics** are eliminated by refinement bounds before codegen.
+
+### 4.5 Concrete Preview: Confidential Metering Proof in Silex
+Compare how Silex expresses our real `ConfidentialMeteringProof` verification from `receipts.rs`:
+
+```silex
+module confidential.metering
+
+import crypto.ecdsa { verify_p256_sha256, Sec1P256PubKey }
+import encoding.base64 { decode_strict_64 }
+
+const METERING_DOMAIN: Slice[u8] = b"infrastacks-metering-v1\n"
+
+struct MeteringProof {
+    receipt_hash: Hex64,
+    request_id_hash: Hex64,
+    enclave_binding: Hex64,
+    key_epoch: SafeInt,
+    input_tokens: SafeInt,
+    output_tokens: SafeInt,
+    timestamp_ms: SafeInt where self > 0,
+    signature_b64: [u8; 88],
+}
+
+// Zero ambient authority: NO Net, NO Fs, NO Heap Alloc (uses caller's stack/arena).
+pub fn verify_metering_proof(
+    let pubkey: Sec1P256PubKey,
+    let proof: MeteringProof,
+    inout scratch: Arena[512],   // Bounded 512-byte stack arena — statically OOM-free
+    let crypto: cap Crypto,
+) -> Result[(), VerifyErr] {
+    let sig: LowSSig = decode_strict_64(proof.signature_b64)?
+        .require_low_s()?;
+
+    let signing_input = build_canonical_input(METERING_DOMAIN, proof, inout scratch)?;
+    verify_p256_sha256(pubkey, signing_input, sig, crypto)
+}
+```
+Notice what you get **for free** in 25 lines:
+- Statically **OOM-free** (bounded 512-byte stack `Arena[512]`, zero heap allocations).
+- Statically **ambient-authority-free** (only `cap Crypto`; cannot touch `Net`, `Fs`, `Clock`, or `Unsafe`).
+- Statically **bounds-checked** (`signature_b64` is `[u8; 88]`, `timestamp_ms > 0`, `Hex64` validated at parse boundary).
+- **Zero lifetime annotations** (`let` / `inout` only).
+
+### 4.6 Agent-First Compiler & Toolchain Design
+1. **No Turing-complete proc-macros:** Replaced with typed, pure `comptime` functions (cannot do I/O, deterministic output).
+2. **One canonical grammar:** No formatting debates; low token entropy for LLMs.
+3. **Machine-readable proof diagnostics (`--diag=json`):**
+   ```json
+   {
+     "code": "E0412_SPACE_LEAK",
+     "span": "src/middleware.sx:142:18",
+     "expected_space": "@dma_shared",
+     "actual_space": "@enclave",
+     "required_capability": "Encrypt[Hpke] | Redact",
+     "suggested_fix": "encrypt_response(inout buf, hpke_ctx)"
+   }
+   ```
+4. **Dual backend:**
+   - `silex check` / `silex test` → **Cranelift** (written in Rust, memory-safe, `<200ms` incremental compile).
+   - `silex build --release` → **MLIR → LLVM / NVPTX / SPIR-V / WASM** with full LTO, SIMD, and C ABI (`extern "C"`).
+
+---
+
+## Implementation and release evidence
+
+See the [benchmark procedures](BENCHMARKS.md), [security architecture](SECURITY_ARCHITECTURE.md), and [changelog](../CHANGELOG.md). Garbage collection, runtime reflection, exception unwinding and a built-in async runtime remain outside the language scope.

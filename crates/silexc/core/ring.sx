@@ -1,0 +1,62 @@
+module core.ring
+
+type Count[const N: usize] = usize where self <= N;
+
+type Index[const N: usize] = usize where self < N;
+
+pub struct RingBuf[T, const N: usize] where N >= 1 {
+    slots: [T; N],
+    head: Index[N],
+    tail: Index[N],
+    count: Count[N],
+}
+
+impl[T, const N: usize] RingBuf[T, N] {
+    pub fn new(copy fill: T) -> Self {
+        Self {
+            slots: [fill; N],
+            head: 0usize,
+            tail: 0usize,
+            count: 0usize
+        }
+    }
+    pub fn len(let self) -> usize ensures result <= N {
+        self.count
+    }
+    pub fn is_empty(let self) -> bool {
+        self.count == 0
+    }
+    pub fn is_full(let self) -> bool {
+        self.count == N
+    }
+    pub fn push(inout self, copy value: T) -> bool {
+        let n = self.count;
+        if n >= N {
+            return false;
+        }
+        let i = self.tail;
+        self.slots[i] = value;
+        if i + 1 >= N {
+            self.tail = 0usize;
+        } else {
+            self.tail = i + 1;
+        }
+        self.count = n + 1;
+        true
+    }
+    pub fn pop(inout self) -> Option[T] {
+        let n = self.count;
+        if n == 0 {
+            return Option::None;
+        }
+        let i = self.head;
+        let value = self.slots[i];
+        if i + 1 >= N {
+            self.head = 0usize;
+        } else {
+            self.head = i + 1;
+        }
+        self.count = n - 1;
+        Option::Some(value)
+    }
+}

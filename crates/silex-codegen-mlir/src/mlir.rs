@@ -1,0 +1,514 @@
+//! Textual SSA projection. Addresses remain words until an LLVM memory operation.
+use silex_ir::{Edge, IrInst as Op, IrProgram, IrTerminator as Term, Linkage, Value};
+use std::fmt::Write;
+
+fn list(values: &[Value], render: impl Fn(&Value) -> String) -> String {
+    values.iter().map(render).collect::<Vec<_>>().join(", ")
+}
+fn edge((id, values): &Edge) -> String {
+    if values.is_empty() {
+        format!("^bb{id}")
+    } else {
+        format!(
+            "^bb{id}({} : {})",
+            list(values, ToString::to_string),
+            list(values, |v| v.ty.to_string())
+        )
+    }
+}
+fn predicate(text: &mut String, key: &str, v: Value) -> String {
+    writeln!(text,"    %zero{key} = arith.constant 0 : {0}\n    %test{key} = arith.cmpi ne, {v}, %zero{key} : {0}",v.ty).unwrap();
+    format!("%test{key}")
+}
+fn address(text: &mut String, key: &str, v: Value, offset: i32, ty: &str) -> String {
+    let name = format!("%ptr{key}");
+    writeln!(text, "    {name} = llvm.inttoptr {v} : {} to {ty}", v.ty).unwrap();
+    if offset == 0 {
+        return name;
+    }
+    writeln!(
+        text,
+        "    {name}o = llvm.getelementptr {name}[{offset}] : ({ty}) -> {ty}, i8"
+    )
+    .unwrap();
+    format!("{name}o")
+}
+fn arithmetic(op: &str) -> &str {
+    match op {
+        "add" => "addi",
+        "sub" => "subi",
+        "mul" => "muli",
+        "and" => "andi",
+        "or" => "ori",
+        "xor" => "xori",
+        "udiv" => "divui",
+        "sdiv" => "divsi",
+        "urem" => "remui",
+        "srem" => "remsi",
+        "shl" => "shli",
+        "ashr" => "shrsi",
+        "lshr" => "shrui",
+        _ => unreachable!(),
+    }
+}
+pub fn emit_mlir(ir: &IrProgram) -> String {
+    emit_mlir_with_mode(ir, false)
+}
+pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
+    let target = ir.target_layout.triple;
+    // The public text API has no error channel. Never emit an invalid kernel.
+    if silex_ir::verify_ir(ir).is_err() {
+        return String::new();
+    }
+    let gpu = ir.functions.iter().any(|f| f.linkage == Linkage::GpuKernel);
+    let mut text = String::from(if gpu {
+        "module attributes {gpu.container_module} {\n  gpu.module @silex_kernels {\n"
+    } else {
+        "module {\n"
+    });
+    let word = ir.word();
+    if let Some(layout) = super::data_layout(target) {
+        let target = super::llvm_triple(target);
+        let gpu_attr = if gpu { "gpu.container_module, " } else { "" };
+        text = format!(
+            "module attributes {{{gpu_attr}llvm.target_triple = \"{target}\", llvm.data_layout = \"{layout}\"}} {{\n"
+        );
+        if gpu {
+            text.push_str("  gpu.module @silex_kernels {\n");
+        }
+    }
+    let mut inside = gpu;
+    let mut globals = String::new();
+    let mut functions: Vec<_> = ir.functions.iter().enumerate().collect();
+    functions.sort_by_key(|(_, f)| f.linkage != Linkage::GpuKernel);
+    for (index, bytes) in ir.rodata.iter().enumerate() {
+        let symbol = format!("@sx.str.{index}");
+        write!(globals, "  llvm.mlir.global private constant {symbol}(\"").unwrap();
+        for byte in bytes {
+            write!(globals, "\\{byte:02X}").unwrap();
+        }
+        writeln!(
+            globals,
+            "\") {{alignment = {} : i64}}",
+            ir.data_alignment(index)
+        )
+        .unwrap();
+    }
+    for (_, fun) in functions {
+        let kernel = fun.linkage == Linkage::GpuKernel;
+        if inside && !kernel {
+            text.push_str("  }\n");
+            inside = false;
+        }
+        let addresses = kernel.then(|| fun.kernel_addresses());
+        let ptr = |a: Value| {
+            if addresses.as_ref().is_some_and(|ids| ids[&a.id]) {
+                "!llvm.ptr<1>"
+            } else {
+                "!llvm.ptr"
+            }
+        };
+        let visibility = if fun.linkage == Linkage::ExportC {
+            ""
+        } else {
+            "private "
+        };
+        let params = list(&fun.params, |v| {
+            format!("{v}: {} {{silex.space = \"{}\"}}", v.ty, v.space.name())
+        });
+        let ret = fun.ret.map_or(String::new(), |t| format!(" -> {t}"));
+        // FuncToLLVM forwards passthrough attributes to llvm.func.
+        let probe = if target == "riscv32imac-unknown-none-elf" {
+            r#", passthrough = [["target-features", "+m,+a,+c"], "nounwind"]"#
+        } else if target == "x86_64-unknown-none-elf" && fun.linkage != Linkage::ExternC {
+            r#", passthrough = ["noredzone", "nounwind"]"#
+        } else if !ir.target_layout.is_bare_metal()
+            && !ir.target_layout.is_wasm()
+            && fun.stack_probe
+            && fun.linkage != Linkage::ExternC
+        {
+            r#", passthrough = [["probe-stack", "inline-asm"], "nounwind"]"#
+        } else {
+            ""
+        };
+        if kernel {
+            write!(
+                text,
+                "  gpu.func @{}({}) kernel",
+                fun.name,
+                list(&fun.params, |v| format!("{v}: {}", v.ty))
+            )
+            .unwrap();
+        } else {
+            write!(
+            text,
+            "  func.func {visibility}@{}({params}){ret} attributes {{silex.linkage = \"{:?}\"{probe}}}",
+            fun.name, fun.linkage
+        )
+        .unwrap();
+        }
+        if fun.linkage == Linkage::ExternC {
+            text.push('\n');
+            continue;
+        }
+        text.push_str(" {\n");
+        for slot in &fun.locals {
+            let v = slot.ptr;
+            writeln!(text,"    {v}n = arith.constant {} : {word}\n    {v}p = llvm.alloca {v}n x i8 {{alignment = {} : i64, silex.space = \"{}\"}} : ({word}) -> !llvm.ptr\n    {v} = llvm.ptrtoint {v}p : !llvm.ptr to {word}",slot.size,slot.align,v.space.name()).unwrap();
+        }
+        for (id, block) in fun.blocks.iter().enumerate() {
+            if id > 0 {
+                write!(text, "  ^bb{id}").unwrap();
+                if !block.params.is_empty() {
+                    write!(
+                        text,
+                        "({})",
+                        list(&block.params, |v| format!("{v}: {}", v.ty))
+                    )
+                    .unwrap();
+                }
+                text.push_str(":\n");
+            }
+            for (ordinal, inst) in block.insts.iter().enumerate() {
+                let key = format!("{id}_{ordinal}");
+                let tmp = format!("%t{key}");
+                let out = inst
+                    .outputs
+                    .first()
+                    .map_or(String::new(), |v| format!("{v} = "));
+                let ty = || inst.outputs[0].ty;
+                let line = match &inst.kind {
+                    Op::GpuThreadIdX | Op::GpuBlockIdX | Op::GpuGridDimX | Op::GpuBlockDimX => {
+                        let op = match inst.kind {
+                            Op::GpuThreadIdX => "thread_id",
+                            Op::GpuBlockIdX => "block_id",
+                            Op::GpuGridDimX => "grid_dim",
+                            _ => "block_dim",
+                        };
+                        writeln!(text, "    {tmp} = gpu.{op} x").unwrap();
+                        format!("arith.index_castui {tmp} : index to {word}")
+                    }
+                    Op::GpuLaunch {
+                        kernel,
+                        grid_x,
+                        block_x,
+                        args,
+                        ..
+                    } => {
+                        writeln!(text,"    {tmp}g = arith.index_castui {grid_x} : {word} to index\n    {tmp}b = arith.index_castui {block_x} : {word} to index\n    {tmp}u = arith.constant 1 : index").unwrap();
+                        let args = if args.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" args({})", list(args, |v| format!("{v} : {}", v.ty)))
+                        };
+                        format!(
+                            "gpu.launch_func @silex_kernels::@{} blocks in ({tmp}g, {tmp}u, {tmp}u) threads in ({tmp}b, {tmp}u, {tmp}u){args}",
+                            ir.functions[*kernel].name
+                        )
+                    }
+                    Op::GpuCopyFrom {
+                        src_ptr,
+                        src_len,
+                        dst_ptr,
+                        dst_len,
+                        confidential,
+                    }
+                    | Op::GpuCopyTo {
+                        src_ptr,
+                        src_len,
+                        dst_ptr,
+                        dst_len,
+                        confidential,
+                    } => {
+                        let (dir, src, dst) = if matches!(inst.kind, Op::GpuCopyTo { .. }) {
+                            ("h2d", "memref<?xi8>", "memref<?xi8, 1>")
+                        } else {
+                            ("d2h", "memref<?xi8, 1>", "memref<?xi8>")
+                        };
+                        for (suffix, p, n, t) in
+                            [("s", src_ptr, src_len, src), ("d", dst_ptr, dst_len, dst)]
+                        {
+                            writeln!(text,"    {tmp}{suffix} = builtin.unrealized_conversion_cast {p}, {n} : {word}, {word} to {t}").unwrap();
+                        }
+                        format!(
+                            "gpu.memcpy {tmp}d, {tmp}s : {dst}, {src} {{silex.direction = \"{dir}\", silex.confidential = {confidential}}}"
+                        )
+                    }
+                    Op::DmaAtomicLoad(a, order) => format!(
+                        "llvm.load volatile {} atomic {} {{alignment = {} : i64}} : !llvm.ptr -> {}",
+                        address(&mut text, &key, *a, 0, "!llvm.ptr"),
+                        super::llvm_ir::atomic_order(*order),
+                        ty().bits() / 8,
+                        ty()
+                    ),
+                    Op::DmaAtomicStore(a, v, order) => format!(
+                        "llvm.store volatile {v}, {} atomic {} {{alignment = {} : i64}} : {}, !llvm.ptr",
+                        address(&mut text, &key, *a, 0, "!llvm.ptr"),
+                        super::llvm_ir::atomic_order(*order),
+                        v.ty.bits() / 8,
+                        v.ty
+                    ),
+                    Op::AtomicLoad(a, order) => format!(
+                        "llvm.load {} atomic {} {{alignment = {} : i64}} : !llvm.ptr -> {}",
+                        address(&mut text, &key, *a, 0, "!llvm.ptr"),
+                        super::llvm_ir::atomic_order(*order),
+                        ty().bits() / 8,
+                        ty()
+                    ),
+                    Op::AtomicStore(a, v, order) => format!(
+                        "llvm.store {v}, {} atomic {} {{alignment = {} : i64}} : {}, !llvm.ptr",
+                        address(&mut text, &key, *a, 0, "!llvm.ptr"),
+                        super::llvm_ir::atomic_order(*order),
+                        v.ty.bits() / 8,
+                        v.ty
+                    ),
+                    Op::DmaAtomicFetchAdd(a, v, order) => format!(
+                        "llvm.atomicrmw volatile add {}, {v} {} {{alignment = {} : i64}} : !llvm.ptr, {}",
+                        address(&mut text, &key, *a, 0, "!llvm.ptr"),
+                        super::llvm_ir::atomic_order(*order),
+                        v.ty.bits() / 8,
+                        v.ty
+                    ),
+                    Op::DmaAtomicCas(a, x, y, success, failure) => {
+                        let addr = address(&mut text, &key, *a, 0, "!llvm.ptr");
+                        writeln!(
+                            text,
+                            "    {tmp}pair = llvm.cmpxchg volatile {addr}, {x}, {y} {} {} {{alignment = {} : i64}} : !llvm.ptr, {}",
+                            super::llvm_ir::atomic_order(*success),
+                            super::llvm_ir::atomic_order(*failure),
+                            x.ty.bits() / 8,
+                            x.ty
+                        )
+                        .unwrap();
+                        format!(
+                            "llvm.extractvalue {tmp}pair[0] : !llvm.struct<({}, i1)>",
+                            x.ty
+                        )
+                    }
+                    Op::AtomicFetchAdd(a, v, order) => format!(
+                        "llvm.atomicrmw add {}, {v} {} : !llvm.ptr, {}",
+                        address(&mut text, &key, *a, 0, "!llvm.ptr"),
+                        super::llvm_ir::atomic_order(*order),
+                        v.ty
+                    ),
+                    Op::AtomicCas(a, x, y, success, failure) => {
+                        let addr = address(&mut text, &key, *a, 0, "!llvm.ptr");
+                        writeln!(
+                            text,
+                            "    {tmp}pair = llvm.cmpxchg {addr}, {x}, {y} {} {} : !llvm.ptr, {}",
+                            super::llvm_ir::atomic_order(*success),
+                            super::llvm_ir::atomic_order(*failure),
+                            x.ty
+                        )
+                        .unwrap();
+                        format!(
+                            "llvm.extractvalue {tmp}pair[0] : !llvm.struct<({}, i1)>",
+                            x.ty
+                        )
+                    }
+                    Op::WasiClockTimeGet(..)
+                    | Op::WasiRandomGet(..)
+                    | Op::WasiFdRead(..)
+                    | Op::WasiFdWrite(..)
+                    | Op::WasiPathOpenRo(..)
+                    | Op::WasiPathOpenCreate(..)
+                    | Op::WasiFdReadHandle(..)
+                    | Op::WasiFdWriteHandle(..)
+                    | Op::WasiFdClose(..) => return String::new(),
+                    Op::MmioRead(a) => format!(
+                        "llvm.load volatile {} {{alignment = {} : i64}} : !llvm.ptr -> {}",
+                        address(&mut text, &key, *a, 0, "!llvm.ptr"),
+                        ty().bits() / 8,
+                        ty()
+                    ),
+                    Op::MmioWrite(a, v) => format!(
+                        "llvm.store volatile {v}, {} {{alignment = {} : i64}} : {}, !llvm.ptr",
+                        address(&mut text, &key, *a, 0, "!llvm.ptr"),
+                        v.ty.bits() / 8,
+                        v.ty
+                    ),
+                    Op::MmioFence => format!(
+                        "llvm.inline_asm has_side_effects \"{}\", \"~{{memory}}\" : () -> ()",
+                        if target.starts_with("riscv32") {
+                            "fence iorw, iorw"
+                        } else if target.starts_with("thumb") || target.starts_with("aarch64") {
+                            "dsb sy"
+                        } else {
+                            "mfence"
+                        }
+                    ),
+                    Op::MmioWidths(x) | Op::Const(x) => {
+                        let bits = ty().bits();
+                        let n = (x << (64 - bits)) >> (64 - bits);
+                        format!("arith.constant {n} : {}", ty())
+                    }
+                    Op::CtEq(a, b) => {
+                        format!("func.call @__silex_ct_eq_u64({a}, {b}) : (i64, i64) -> i8")
+                    }
+                    Op::CtSelect(c, a, b) => format!(
+                        "func.call @__silex_ct_select_u64({c}, {a}, {b}) : (i8, i64, i64) -> i64"
+                    ),
+                    Op::CtEqBytes(a, n, b, m) => format!(
+                        "func.call @__silex_ct_eq_bytes({a}, {n}, {b}, {m}) : ({word}, {word}, {word}, {word}) -> i8"
+                    ),
+                    Op::Bytes(index) => {
+                        let symbol = format!("@sx.str.{index}");
+                        writeln!(text, "    {tmp} = llvm.mlir.addressof {symbol} : !llvm.ptr")
+                            .unwrap();
+                        format!("llvm.ptrtoint {tmp} : !llvm.ptr to {word}")
+                    }
+                    Op::Binary(op, x, y) => format!("arith.{} {x}, {y} : {}", arithmetic(op), x.ty),
+                    Op::Compare(op, x, y) => {
+                        writeln!(text, "    {tmp} = arith.cmpi {op}, {x}, {y} : {}", x.ty).unwrap();
+                        format!("arith.extui {tmp} : i1 to i8")
+                    }
+                    Op::Checked(op, x, y) => {
+                        let width = x.ty;
+                        let wide = format!("i{}", width.bits() * 2);
+                        let ext = if op.starts_with('s') {
+                            "extsi"
+                        } else {
+                            "extui"
+                        };
+                        let operation = arithmetic(&op[1..]);
+                        let value = inst.outputs[0];
+                        let flag = inst.outputs[1];
+                        writeln!(text,"    {tmp}a = arith.{ext} {x} : {width} to {wide}\n    {tmp}b = arith.{ext} {y} : {width} to {wide}\n    {tmp} = arith.{operation} {tmp}a, {tmp}b : {wide}\n    {value} = arith.trunci {tmp} : {wide} to {width}\n    {tmp}c = arith.{ext} {value} : {width} to {wide}\n    {tmp}d = arith.cmpi ne, {tmp}, {tmp}c : {wide}\n    {flag} = arith.extui {tmp}d : i1 to i8").unwrap();
+                        continue;
+                    }
+                    Op::Cast(op, x) => format!(
+                        "arith.{} {x} : {} to {}",
+                        match *op {
+                            "trunc" => "trunci",
+                            "zext" => "extui",
+                            _ => "extsi",
+                        },
+                        x.ty,
+                        ty()
+                    ),
+                    Op::Swap(x) => format!("\"llvm.intr.bswap\"({x}) : ({0}) -> {0}", x.ty),
+                    Op::Select(c, x, y) => format!(
+                        "arith.select {}, {x}, {y} : {}",
+                        predicate(&mut text, &key, *c),
+                        x.ty
+                    ),
+                    Op::Load(a, o) => format!(
+                        "llvm.load {} {{alignment = 1 : i64, silex.space = \"{}\"}} : {} -> {}",
+                        address(&mut text, &key, *a, *o, ptr(*a)),
+                        a.space.name(),
+                        ptr(*a),
+                        ty()
+                    ),
+                    Op::Store(v, a, o) => format!(
+                        "llvm.store {v}, {} {{alignment = 1 : i64, silex.space = \"{}\"}} : {}, {}",
+                        address(&mut text, &key, *a, *o, ptr(*a)),
+                        a.space.name(),
+                        v.ty,
+                        ptr(*a)
+                    ),
+                    Op::Move(dst, src, n) => {
+                        let d = address(&mut text, &key, *dst, 0, "!llvm.ptr");
+                        let a = address(&mut text, &format!("{key}s"), *src, 0, "!llvm.ptr");
+                        format!(
+                            "\"llvm.intr.memmove\"({d}, {a}, {n}) {{isVolatile = false}} : (!llvm.ptr, !llvm.ptr, {word}) -> ()"
+                        )
+                    }
+                    Op::InitArena(ptr, len) | Op::VolatileZeroize { ptr, len } => {
+                        let addr = address(&mut text, &key, *ptr, 0, "!llvm.ptr");
+                        let wipe = matches!(inst.kind, Op::VolatileZeroize { .. });
+                        writeln!(text,"    {tmp}n = arith.constant {len} : {word}\n    {tmp}z = arith.constant 0 : i8\n    \"llvm.intr.memset\"({addr}, {tmp}z, {tmp}n) {{isVolatile = {wipe}, silex.space = \"{}\"}} : (!llvm.ptr, i8, {word}) -> ()",ptr.space.name()).unwrap();
+                        if wipe {
+                            writeln!(text,"    llvm.inline_asm has_side_effects \"\", \"r,~{{memory}}\" {addr} : (!llvm.ptr) -> ()").unwrap();
+                        }
+                        continue;
+                    }
+                    Op::DmaCopyFrom {
+                        src_ptr,
+                        src_len,
+                        dst_ptr,
+                        ..
+                    }
+                    | Op::DmaCopyTo {
+                        src_ptr,
+                        src_len,
+                        dst_ptr,
+                        ..
+                    } => {
+                        writeln!(
+                            text,
+                            "    {tmp}z = arith.constant 0 : {word}
+    cf.br ^dma{key}({tmp}z : {word})
+  ^dma{key}({tmp}i: {word}):
+    {tmp}done = arith.cmpi eq, {tmp}i, {src_len} : {word}
+    cf.cond_br {tmp}done, ^ok{key}, ^copy{key}
+  ^copy{key}:
+    {tmp}a = arith.addi {src_ptr}, {tmp}i : {word}
+    {tmp}b = arith.addi {dst_ptr}, {tmp}i : {word}
+    {tmp}s = llvm.inttoptr {tmp}a : {word} to !llvm.ptr
+    {tmp}d = llvm.inttoptr {tmp}b : {word} to !llvm.ptr
+    {tmp}byte = llvm.load volatile {tmp}s {{silex.space = \"{}\"}} : !llvm.ptr -> i8
+    llvm.store volatile {tmp}byte, {tmp}d {{silex.space = \"{}\"}} : i8, !llvm.ptr
+    {tmp}one = arith.constant 1 : {word}
+    {tmp}next = arith.addi {tmp}i, {tmp}one : {word}
+    cf.br ^dma{key}({tmp}next : {word})
+  ^ok{key}:",
+                            src_ptr.space.name(),
+                            dst_ptr.space.name()
+                        )
+                        .unwrap();
+                        continue;
+                    }
+                    Op::DeclassifyBarrier { value, ty: t } => {
+                        let (constraint, result) = if out.is_empty() {
+                            ("r", "()".into())
+                        } else {
+                            ("=r,0", t.to_string())
+                        };
+                        format!(
+                            "llvm.inline_asm has_side_effects \"\", \"{constraint},~{{memory}}\" {value} : ({t}) -> {result}"
+                        )
+                    }
+                    Op::BoundsCheck { .. } | Op::EndArena(_) => continue,
+                    Op::TrapIf { cond, .. } => format!(
+                        "cf.cond_br {}, ^trap, ^ok{key}\n  ^ok{key}:",
+                        predicate(&mut text, &key, *cond)
+                    ),
+                    Op::Call(callee, args) => format!(
+                        "func.call @{}({}) : ({}) -> {}",
+                        ir.functions[*callee].name,
+                        list(args, ToString::to_string),
+                        list(args, |v| v.ty.to_string()),
+                        ir.functions[*callee]
+                            .ret
+                            .map_or_else(|| "()".into(), |t| t.to_string())
+                    ),
+                };
+                writeln!(text, "    {out}{line}").unwrap();
+            }
+            let line = match block.term.as_ref().unwrap() {
+                Term::Jump(a) => format!("cf.br {}", edge(a)),
+                Term::Branch(c, a, d) => format!(
+                    "cf.cond_br {}, {}, {}",
+                    predicate(&mut text, &format!("end{id}"), *c),
+                    edge(a),
+                    edge(d)
+                ),
+                Term::Return(Some(v)) => format!("func.return {v} : {}", v.ty),
+                Term::Return(None) if kernel => "gpu.return".into(),
+                Term::Return(None) => "func.return".into(),
+                Term::Trap => "cf.br ^trap".into(),
+            };
+            writeln!(text, "    {line}").unwrap();
+        }
+        text.push_str("  ^trap:\n    \"llvm.intr.trap\"() : () -> ()\n    llvm.unreachable\n  }\n");
+    }
+    if inside {
+        text.push_str("  }\n");
+    }
+    if ir.uses_ct() {
+        write!(text,"  func.func private @__silex_ct_eq_u64(i64, i64) -> i8\n  func.func private @__silex_ct_select_u64(i8, i64, i64) -> i64\n  func.func private @__silex_ct_eq_bytes({word}, {word}, {word}, {word}) -> i8\n").unwrap();
+    }
+    text.push_str(&globals);
+    text.push_str("}\n");
+    text
+}

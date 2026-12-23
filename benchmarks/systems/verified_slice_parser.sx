@@ -1,0 +1,37 @@
+module systems.verified_slice_parser
+
+const HEADER: usize = 3usize;
+
+// One nonzero tag and a big-endian u16 length. Zero indicates a malformed frame.
+fn next_frame(let buf: Slice[u8], let off: usize) -> usize requires off <= buf.len && HEADER <= buf.len - off ensures result <= buf.len {
+    let tag = buf[off];
+    let size = ((buf[off + 1] as usize) * 256) | (buf[off + 2] as usize);
+    let start = off + HEADER;
+    if tag == 0u8 || size > buf.len - start {
+        return 0usize;
+    }
+    let end = start + size;
+    if end <= buf.len {
+        return end;
+    }
+    0usize
+}
+
+export "C" fn verified_slice_parser(let buf: Slice[u8], let off: usize) -> usize {
+    if off <= buf.len && HEADER <= buf.len - off {
+        return next_frame(buf, off);
+    }
+    0usize
+}
+
+// Optional ASCII validation for text frames. Binary frames need no text check.
+fn ascii_prefix(let buf: Slice[u8]) -> usize {
+    var k: usize = 0usize;
+    while k < buf.len invariant (k <= buf.len) invariant (forall i in 0..k: buf[i] <= 127) {
+        if buf[k] > 127u8 {
+            return k;
+        }
+        k = k + 1usize;
+    }
+    k
+}

@@ -1,0 +1,70 @@
+module core.codec
+
+pub @scoped struct Reader {
+    pub buf: Slice[u8],
+    pub off: usize,
+}
+
+pub @scoped struct Writer {
+    pub buf: MutSlice[u8],
+    pub off: usize,
+}
+
+impl Reader {
+    pub fn remaining(let self) -> usize {
+        if self.off > self.buf.len {
+            return 0usize;
+        }
+        self.buf.len - self.off
+    }
+    pub fn read_exact[const N: usize](inout self) -> Result[[u8; N], u32] {
+        let start = self.off;
+        if start > self.buf.len || N > self.buf.len - start {
+            return Result::Err(1u32);
+        }
+        var out = [0u8; N];
+        for i in 0..N invariant (start <= self.buf.len && N <= self.buf.len - start) {
+            out[i] = self.buf[start + i];
+        }
+        self.off = start + N;
+        Result::Ok(out)
+    }
+    pub fn read_u8(inout self) -> Result[u8, u32] {
+        let bytes = (inout self).read_exact[1]()?;
+        Result::Ok(bytes[0])
+    }
+    pub fn read_u32_le(inout self) -> Result[u32, u32] {
+        let bytes = (inout self).read_exact[4]()?;
+        Result::Ok(from_le_bytes_u32(bytes))
+    }
+    pub fn read_u64_le(inout self) -> Result[u64, u32] {
+        let bytes = (inout self).read_exact[8]()?;
+        Result::Ok(from_le_bytes_u64(bytes))
+    }
+}
+
+impl Writer {
+    pub fn remaining(inout self) -> usize {
+        if self.off > self.buf.len {
+            return 0usize;
+        }
+        self.buf.len - self.off
+    }
+    pub fn write_exact[const N: usize](inout self, let bytes: [u8; N]) -> Result[(), u32] {
+        let start = self.off;
+        if start > self.buf.len || N > self.buf.len - start {
+            return Result::Err(1u32);
+        }
+        for i in 0..N invariant (start <= self.buf.len && N <= self.buf.len - start) {
+            self.buf[start + i] = bytes[i];
+        }
+        self.off = start + N;
+        Result::Ok(())
+    }
+    pub fn write_u8(inout self, copy x: u8) -> Result[(), u32] {
+        (inout self).write_exact[1]([x])
+    }
+    pub fn write_u32_le(inout self, copy x: u32) -> Result[(), u32] {
+        (inout self).write_exact[4](to_le_bytes_u32(x))
+    }
+}

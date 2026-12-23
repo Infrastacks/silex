@@ -1,0 +1,20 @@
+[package]
+name = "silex-fmt"
+description = "Canonical AST-preserving source formatter for Silex (.sx) modules."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[dependencies]
+silex-ast = { path = "../silex-ast" }
+silex-diag = { path = "../silex-diag" }
+silex-parser = { path = "../silex-parser" }
+
+[lints]
+workspace = true

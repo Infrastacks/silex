@@ -1,0 +1,184 @@
+# CLI Reference & Diagnostics
+
+Complete reference for `silexc` subcommands, flags, exit codes, package manifests, stability guarantees, and all compiler error codes (`E01xx`–`E09xx`).
+
+## Subcommands & Flags
+
+```text
+silexc --version
+silexc --explain <CODE>
+silexc inspect --json <file.sx|dir|silex.toml> [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]
+silexc lock <dir|silex.toml> [--locked] [--diag=human|json|sarif]
+silexc fmt [--check] [--diag=human|json] <path...>
+silexc parse <file.sx> [--ast=json|--emit=ast-json] [--diag=human|json]
+silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]
+silexc build <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--require-gpu-tools] [--diag=human|json|sarif]
+silexc test <file.sx|dir|silex.toml> [--locked] [--release] [--gpu=sim] [--emit=mlir,ptx,spv] [--require-gpu-tools] [--diag=human|json]
+```
+
+### Flag Summary
+
+| Flag | Commands | Description |
+|---|---|---|
+| `--version` | top-level | Print `silexc <version>` and exit `0` |
+| `--explain <CODE>` | top-level | Print explanation for a short (`E0412`) or full (`E0412_SPACE_LEAK`) error code |
+| `--cache-dir <path>` | `check`, `build` | Enable opt-in local verification or Clang object cache (`build --release` only) |
+| `--no-cache` | `check`, `build` | Disable cache reads and writes (required for CI, release, signing, and audit runs) |
+| `--stats` | `check`, `build` | Print `cache: hit\|miss\|disabled\|bypassed` to stderr |
+| `--locked` | `check`, `build`, `test`, `inspect`, `lock` | Require up-to-date `silex.lock`; disables `SILEX_CACHE_DIR` and object cache |
+| `--target <triple>` | `check`, `build`, `inspect` | Target triple (default: host) |
+| `--freestanding` | `check`, `build`, `inspect` | Freestanding mode (required for bare-metal; requires `--release` for `build`) |
+| `--max-stack-bytes <N>` | `check`, `build`, `inspect` | Positive static stack limit (default: 4096 on 32-bit, 16384 on 64-bit bare metal) |
+| `--dev` / `--release` | `build` (`--release` on `test`) | Select Cranelift dev or LLVM/MLIR release backend (mutually exclusive) |
+| `-g` / `--debug-info` | `build` | Emit DWARF 4 line tables under `/silex` (native `--release` with `obj,lib,llvm-ir` only) |
+| `--out <dir>` | `build` | Output directory for generated artifacts |
+| `--name <pkg>` | `build` | Override package artifact stem |
+| `--emit=<list>` | `build`, `test` | Comma-separated outputs (`obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm`; `h` aliases `header`) |
+| `--gpu=sim` | `test` | Run kernels sequentially on CPU (does not detect inter-thread GPU write races) |
+| `--require-wasm-tools` | `build` | Fail if `clang` or `wasm-ld` is missing |
+| `--require-gpu-tools` | `build`, `test` | Fail if required GPU validators (`mlir-opt`, `ptxas`, `mlir-translate`, `spirv-val`) are missing |
+| `--json` | `inspect` | Print schema v1 JSON inspection report |
+| `--ast=json` / `--emit=ast-json` | `parse` | Print parsed AST as JSON |
+| `--check` | `fmt` | Check formatting without modifying files (exits `1` if changes are needed) |
+| `--diag=human\|json\|sarif` | most commands | Diagnostic format (`sarif` supported on `check`, `build`, `lock`, `inspect`) |
+
+## Exit Codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success (no errors; `fmt --check` found no differences) |
+| `1` | Verification, compilation, test, or formatting-check failure |
+| `2` | Invalid CLI usage, unknown flag/command/error code, or formatter I/O/syntax error |
+
+## Package Manifest (`silex.toml`) & Lockfile (`silex.lock`)
+
+Packages declare metadata and explicit capability grants in `silex.toml`:
+
+```toml
+[package]
+name = "wasi_fs_relay"
+version = "1.0.0"
+
+[policy]
+capabilities = ["Fs[ReadOnly, Root(\"/in\")]", "Fs[ReadWrite, Root(\"/out\")]"]
+```
+
+- Every capability used by a package or its vendored dependencies must be authorized in `[policy]`.
+- `silexc lock` writes `silex.lock` for offline flat vendored dependency graphs.
+- Pass `--locked` in CI and release builds to verify that `silex.lock` matches the sources on disk.
+
+## Stability Policy (`v1.0.0`)
+
+- **Language syntax:** Core syntax for modules, MVS modes, linear types, memory spaces, capabilities, traits/associated types, refinements, `forall` range contracts, and `decreases` is stable across `v1.x`.
+- **Machine-readable schemas (`schema_version: 1`):**
+  - `--diag=json` (diagnostics) — schema version `1`
+  - `--diag=sarif` — SARIF `2.1.0` with UTF-16 columns
+  - `inspect --json` — schema version `1`
+  - Test results & capability manifests — schema version `1`
+- **Error codes:** Numeric prefixes (`E0101`–`E0903`) and code identifiers are stable within `v1.x`. New checks add new codes rather than reusing retired numbers.
+- **Rust MSRV:** `1.96` (edition 2024). Bumping MSRV is treated as a minor-or-major release note item.
+
+## Error Code Reference (`E01xx`–`E09xx`)
+
+Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (98 codes). Run `silexc --explain <CODE>` to inspect any entry from the CLI.
+
+| Code | Obligation Kind | Explanation |
+|---|---|---|
+| `E0101_INVALID_UTF8_BOM` | `syntax` | Remove the byte order mark and save as UTF-8. |
+| `E0102_UNEXPECTED_TOKEN` | `syntax` | Check the syntax at the indicated token. |
+| `E0103_UNTERMINATED_LITERAL` | `syntax` | Close the literal or block comment. |
+| `E0104_INVALID_ESCAPE` | `syntax` | Use a supported escape sequence. |
+| `E0105_INVALID_INT_LITERAL` | `syntax` | Check the integer digits, range and suffix. |
+| `E0106_EXPECTED_ITEM` | `syntax` | Supply a module declaration or a valid top-level item. |
+| `E0107_EXPECTED_EXPR` | `syntax` | Supply an expression at this position. |
+| `E0108_EXPECTED_TYPE` | `syntax` | Supply a valid type here. |
+| `E0109_RESERVED_GPU_SPACE` | `syntax` | Check the GPU space annotation. |
+| `E0110_NESTED_MEMORY_SPACE` | `syntax` | Put the memory space on the outer type only. |
+| `E0111_EXPECTED_PATTERN` | `syntax` | Supply a binding or match pattern. |
+| `E0112_INVALID_CALL_ARG_MODE` | `syntax` | Use a call mode supported by the parameter. |
+| `E0113_NESTING_LIMIT_EXCEEDED` | `syntax` | Reduce nesting or split the expression. Parser and AST depth are limited to 128. |
+| `E0201_SECOND_CLASS_FORBIDDEN` | `mvs_alias` | Keep borrowed views within their permitted scope. |
+| `E0202_TYPE_MISMATCH` | `type` | Make the expression type agree with the expected type. |
+| `E0203_ALIAS_CONFLICT` | `mvs_alias` | Separate overlapping borrows before mutation. |
+| `E0204_BORROWED_MUTATION` | `mvs_alias` | End the live borrow before changing its root. |
+| `E0205_MUT_SLICE_FROM_IMMUT` | `mvs_alias` | Create a mutable slice from writable storage. |
+| `E0206_SECOND_CLASS_ASSIGN` | `mvs_alias` | Do not store a borrowed view in this location. |
+| `E0207_BORROW_OUTLIVES_ROOT` | `mvs_alias` | Keep the root alive for the entire borrow. |
+| `E0208_UNKNOWN_IDENT` | `type` | Declare or import the identifier before use. |
+| `E0209_MONO_DEPTH_EXCEEDED` | `type` | Reduce recursive generic specialization. |
+| `E0210_NON_EXHAUSTIVE_MATCH` | `type` | Add arms for all remaining cases. |
+| `E0211_INVALID_PLACE` | `type` | Use an addressable value here. |
+| `E0212_IMMUTABLE_ASSIGN` | `type` | Use a mutable binding for assignment. |
+| `E0213_NOT_COPY` | `type` | Move the value or use a copyable type. |
+| `E0214_INVALID_CONST` | `type` | Supply a valid compile-time constant. |
+| `E0215_ARG_COUNT_MISMATCH` | `type` | Match the argument count to the declaration. |
+| `E0216_INVALID_TRY_CONTEXT` | `type` | Use ? only with a compatible return type. |
+| `E0217_TYPE_MISMATCH` | `type` | Check the constructor and its type arguments. |
+| `E0218_ALIAS_CONFLICT` | `mvs_alias` | Give GPU launch arguments disjoint storage. |
+| `E0220_IMPORT_CYCLE` | `type` | Break the cycle in the module imports. |
+| `E0221_PRIVATE_ITEM` | `type` | Export the item with pub before importing it. |
+| `E0222_UNKNOWN_MODULE` | `type` | Check the module path and package sources. |
+| `E0223_UNKNOWN_IMPORT_SYMBOL` | `type` | Check the spelling of the imported declaration. |
+| `E0224_TEST_SIGNATURE` | `type` | Use a parameterless test with a supported result. |
+| `E0225_INVALID_ARENA_CAPACITY` | `type` | Supply a supported constant arena capacity. |
+| `E0226_TRAIT_ORPHAN_IMPL` | `type` | Implement a trait on a nominal type in the module that defines the trait or type. |
+| `E0227_TRAIT_IMPL_OVERLAP` | `type` | Remove overlapping implementations. Alias expansion and generic substitution must leave one matching impl. |
+| `E0228_TRAIT_CONTRACT_MISMATCH` | `type` | Satisfy every bound and match all method names, parameter modes, types, spaces, refinements and capabilities exactly. |
+| `E0229_MISSING_ASSOC_TYPE` | `type` | Use a unique declared associated type and a supported projection. |
+| `E0230_UNKNOWN_ASSOC_TYPE` | `type` | Use a unique declared associated type and a supported projection. |
+| `E0231_DUPLICATE_ASSOC_TYPE` | `type` | Use a unique declared associated type and a supported projection. |
+| `E0232_AMBIGUOUS_ASSOC_TYPE` | `type` | Use a unique declared associated type and a supported projection. |
+| `E0233_UNSUPPORTED_ASSOC_PROJECTION` | `type` | Use a unique declared associated type and a supported projection. |
+| `E0234_ASSOC_TYPE_MISMATCH` | `type` | Use the associated type required by the trait bound. |
+| `E0301_LINEAR_NOT_CONSUMED` | `linear_state` | Consume the linear value on every exit. |
+| `E0302_LINEAR_USE_AFTER_MOVE` | `linear_state` | The value has moved. Use its new owner. |
+| `E0303_LINEAR_OVERWRITE` | `linear_state` | Consume the previous value before assignment. |
+| `E0304_LINEAR_BRANCH_MISMATCH` | `linear_state` | Consume the same linear values on all branches. |
+| `E0306_LINEAR_SHADOW` | `linear_state` | Consume the live binding before shadowing it. |
+| `E0307_LINEAR_IN_NON_LINEAR` | `linear_state` | Declare the container linear or remove its linear field. |
+| `E0308_PRIVATE_FIELD` | `linear_state` | Access the field through its defining module. |
+| `E0309_LINEAR_UNUSED_EXPR` | `linear_state` | Bind and consume the linear result. |
+| `E0310_LINEAR_ARRAY_UNSUPPORTED` | `linear_state` | Use a supported container for linear values. |
+| `E0311_LINEAR_PARTIAL_MOVE` | `linear_state` | Move the entire linear value. |
+| `E0401_SPACE_MISMATCH` | `memory_space` | Use compatible memory spaces for this operation. |
+| `E0406_SPACE_ON_TYPE_PARAM` | `memory_space` | Apply the space to a concrete outer type. |
+| `E0412_SPACE_LEAK` | `memory_space` | Data would escape its protected memory space. Keep it in that space or use an authorized transfer. |
+| `E0414_DMA_DIRECT_ACCESS` | `memory_space` | Use the supported DMA access operation. |
+| `E0415_GPU_HOST_DEREF` | `memory_space` | Use an explicit transfer before host access to GPU data. |
+| `E0416_KERNEL_FORBIDDEN_OP` | `memory_space` | Check the kernel signature and permitted operations. |
+| `E0417_GPU_CONFIDENTIAL_REQUIRED` | `memory_space` | Use confidential GPU authority for enclave data. |
+| `E0501_CAP_FORGE` | `capability` | Obtain authority from a valid capability source. |
+| `E0502_MISSING_CAP` | `capability` | Pass the required capability explicitly. |
+| `E0503_MANIFEST_CAP_DENIED` | `capability` | Check the capability grant in the package manifest. |
+| `E0504_UNTRUSTED_FFI` | `capability` | Bind the external function to a trusted FFI declaration. |
+| `E0505_FFI_SYMBOL_COLLISION` | `capability` | Use distinct names for external symbols. |
+| `E0506_INVALID_MANIFEST` | `capability` | Correct the package manifest at the indicated field. |
+| `E0507_CAP_ESCALATION` | `capability` | Attenuation must preserve or reduce authority. |
+| `E0508_CAP_UNAUTHORIZED` | `capability` | The build policy does not authorize this capability. |
+| `E0509_INVALID_CAP_POLICY` | `capability` | Check policy arguments and their canonical order. |
+| `E0601_ABI_FORBIDDEN_TYPE` | `abi` | Use a type supported by the C ABI. |
+| `E0602_REPR_C_PADDING` | `abi` | Make C layout padding explicit. |
+| `E0603_CODEGEN_ERROR` | `abi` | Check the backend diagnostic and target configuration. |
+| `E0604_UNSUPPORTED_TARGET` | `abi` | Select a supported target triple. |
+| `E0605_CODEGEN_ERROR` | `abi` | Check GPU dispatch, target support and validator tools. |
+| `E0606_STACK_BUDGET_EXCEEDED` | `abi` | Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Verify final machine and runtime stack usage separately. |
+| `E0607_BINARY_VERIFY_FAILED` | `abi` | Native object or archive verification failed. Check the target, declared C imports, public code exports and archive index. Constructors and linker directives are forbidden. No artifacts were published. |
+| `E0701_REFINEMENT_TIMEOUT` | `refinement` | Simplify the refinement to fit the proof budget. |
+| `E0702_REFINEMENT_UNPROVEN` | `refinement` | Establish the required predicate on every path. |
+| `E0703_REFINEMENT_INVALID_PREDICATE` | `refinement` | Use a supported refinement expression. |
+| `E0704_CONTRACT_BOUNDARY_FORBIDDEN` | `refinement` | Remove the contract from this boundary or use explicit returns. |
+| `E0705_LOOP_INVARIANT_ENTRY` | `refinement` | Establish the invariant before entering the loop. |
+| `E0706_LOOP_INVARIANT_PRESERVATION` | `refinement` | Restore the invariant before continuing the loop. |
+| `E0707_DECREASES_DESCENT` | `refinement` | Prove strict unsigned descent without wraparound on every loop back edge and direct recursive call. |
+| `E0708_UNSUPPORTED_RECURSION_DESCENT` | `refinement` | Use a concrete function with direct recursion on the same instance. |
+| `E0801_COMPTIME_FUEL_EXCEEDED` | `type` | Reduce the work done during constant evaluation. |
+| `E0802_COMPTIME_FORBIDDEN_OP` | `type` | Remove operations forbidden during constant evaluation. |
+| `E0803_COMPTIME_TRAP` | `type` | Check constant operands for arithmetic traps. |
+| `E0804_COMPTIME_CYCLE` | `type` | Break the cycle in constant evaluation. |
+| `E0805_GENERIC_INSTANTIATION_LIMIT` | `type` | Reduce the number of generic instantiations. |
+| `E0806_GENERIC_FFI_FORBIDDEN` | `abi` | Expose a concrete function at the FFI boundary. |
+| `E0807_INVALID_LAYOUT_ATTR` | `abi` | Check the representation and alignment attributes. |
+| `E0808_INVALID_ATOMIC_ORDER` | `type` | Choose a memory order valid for this atomic operation. |
+| `E0901_FMT_INVALID_INPUT` | `syntax` | Correct the source syntax before formatting. |
+| `E0902_FMT_AST_MISMATCH` | `syntax` | Formatting did not preserve the syntax tree. Report this formatter bug. |
+| `E0903_FMT_IO_ERROR` | `syntax` | Check format arguments, permissions and paths. Symlinks are forbidden. |

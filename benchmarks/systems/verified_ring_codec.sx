@@ -1,0 +1,89 @@
+module systems.verified_ring_codec
+import core.codec {
+    Reader,
+    Writer
+};
+
+import core.ring {
+    RingBuf
+};
+
+// Each frame holds eight data bytes and their XOR checksum.
+export "C" fn frame_checksum(let payload: Slice[u8]) -> u8 {
+    var sum = 0u8;
+    var i = 0usize;
+    while i < payload.len invariant (i <= payload.len) decreases (payload.len - i) {
+        sum = sum ^ payload[i];
+        i = i + 1;
+    }
+    sum
+}
+
+trait FrameSource {
+    fn read[const N: usize](let self, inout r: Reader) -> Result[[u8; N], u32];
+}
+
+struct Frame {}
+
+impl FrameSource for Frame {
+    fn read[const N: usize](let self, inout r: Reader) -> Result[[u8; N], u32] {
+        (inout r).read_exact[N]()
+    }
+}
+
+fn relay(let src: Slice[u8], inout dst: MutSlice[u8]) -> Result[(), u32] {
+    var r = Reader {
+        buf: src,
+        off: 0usize
+    };
+    let frame = Frame {};
+    let data = frame.read[8](inout r)?;
+    let expected = (inout r).read_u8()?;
+    if frame_checksum(data[..]) != expected {
+        return Result::Err(2u32);
+    }
+    var q = RingBuf[u8, 8]::new(0u8);
+    for i in 0..8usize invariant (i <= 8usize) {
+        if !(inout q).push(data[i]) {
+            return Result::Err(3u32);
+        }
+    }
+    var out = [0u8; 8];
+    for i in 0..8usize invariant (i <= 8usize) {
+        out[i] = match (inout q).pop() {
+            Option::Some(x) => x,
+            Option::None => return Result::Err(3u32)
+        };
+    }
+    var w = Writer {
+        buf: dst[..],
+        off: 0usize
+    };
+    (inout w).write_exact[8](out)?;
+    (inout w).write_u8(frame_checksum(out[..]))
+}
+
+export "C" fn relay_frame(let src: Slice[u8], inout dst: MutSlice[u8]) -> u32 {
+    match relay(src, inout dst) {
+        Result::Ok(v) => 0u32,
+        Result::Err(e) => e
+    }
+}
+
+test "relay accepts a valid frame and rejects a changed checksum" {
+    var frame = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 8u8];
+    var storage = [0u8; 9];
+    let out: MutSlice[u8] = storage[..];
+    if relay_frame(frame[..], inout out) != 0u32 {
+        trap();
+    }
+    for i in 0..9usize invariant (i <= 9usize) {
+        if frame[i] != out[i] {
+            trap();
+        }
+    }
+    frame[8] = 0u8;
+    if relay_frame(frame[..], inout out) != 2u32 {
+        trap();
+    }
+}

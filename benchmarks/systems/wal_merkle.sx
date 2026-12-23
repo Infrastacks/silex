@@ -1,0 +1,58 @@
+module systems.wal_merkle
+import core.hash {
+    sha256
+};
+
+import core.bytes {
+    read_le_u32
+};
+
+// The 40-byte header contains the WAL1 marker, block number and SHA-256 root.
+const WAL_DOMAIN: u32 = 0x314C4157u32;
+
+fn word_matches(let header: Slice[u8], copy offset: usize, copy expected: u32) -> bool {
+    match read_le_u32(header, offset) {
+        Option::Some(value) => value == expected,
+        Option::None => false,
+    }
+}
+
+// Keep the digest-only ABI for callers that have already computed the tree.
+export "C" fn verify_block(let header: Slice[u8], let digest: Slice[u8], let block: u32) -> u8 {
+    if header.len != 40 || digest.len != 32 {
+        return 0u8;
+    }
+    if !word_matches(header, 0, WAL_DOMAIN) || !word_matches(header, 4, block) {
+        return 0u8;
+    }
+    ct_eq_bytes(header[8..40], digest)
+}
+
+fn leaf(let records: Slice[u8], copy offset: usize) -> [u8; 32] {
+    var input = [0u8; 9];
+    for i in 0..8 {
+        input[i + 1] = records[offset + i];
+    }
+    sha256(input[..])
+}
+
+fn parent(let left: [u8; 32], let right: [u8; 32]) -> [u8; 32] {
+    var input = [0u8; 65];
+    input[0] = 1u8;
+    for i in 0..32 {
+        input[i + 1] = left[i];
+        input[i + 33] = right[i];
+    }
+    sha256(input[..])
+}
+
+// A block has four ordered, eight-byte records. Prefix leaves with 0 and parents with 1.
+export "C" fn verify_tree(let header: Slice[u8], let records: Slice[u8], let block: u32) -> u8 {
+    if records.len != 32 || header.len != 40 {
+        return 0u8;
+    }
+    let left = parent(leaf(records, 0), leaf(records, 8));
+    let right = parent(leaf(records, 16), leaf(records, 24));
+    let root = parent(left, right);
+    verify_block(header, root[..], block)
+}

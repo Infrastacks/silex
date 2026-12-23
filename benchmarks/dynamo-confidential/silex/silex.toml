@@ -1,0 +1,19 @@
+[package]
+name = "dynamo_confidential"
+version = "0.1.0"
+
+[policy]
+capabilities = ["Crypto", "Declassify"]
+trusted_ffi_files = ["enclave_guardrail.sx", "receipts.sx", "peer_attestation.sx"]
+
+[[ffi_imports]]
+symbol = "silex_sha256_enclave"
+caps = ["Crypto"]
+params = ["let Slice[u8]@enclave", "inout MutSlice[u8]@host"]
+ret = "u32@host"
+
+[[ffi_imports]]
+symbol = "silex_verify_p384_raw"
+caps = ["Crypto"]
+params = ["let Slice[u8]@host", "let Slice[u8]@host", "let Slice[u8]@host"]
+ret = "bool@host"

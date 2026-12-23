@@ -1,0 +1,23 @@
+module systems.spsc_host_pipeline
+
+fn transfer(
+    inout p: SpscProducer[u32, 2],
+    inout c: SpscConsumer[u32, 2],
+    let sample: u32
+) -> u32 {
+    if !spsc_push(inout p, sample) {
+        return 0u32;
+    }
+    match spsc_pop(inout c) {
+        Option::Some(v) => v,
+        Option::None => 0u32
+    }
+}
+
+export "C" fn spsc_host_pipeline(inout status: MutSlice[u8]@dma_shared, let sample: u32) -> u32 {
+    var q = spsc_channel_new[u32, 2](0u32);
+    var ends = spsc_split(inout q);
+    let v = transfer(inout ends.producer, inout ends.consumer, sample);
+    dma_atomic_store_u32(inout status, 0usize, v, Release);
+    dma_atomic_load_u32(status, 0usize, Acquire)
+}

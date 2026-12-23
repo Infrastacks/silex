@@ -1,0 +1,30 @@
+[package]
+name = "silexc"
+description = "Command-line compiler driver, package checker, lockfile manager, and test runner for Silex."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[[bin]]
+name = "silexc"
+path = "src/main.rs"
+
+[dependencies]
+silex-fmt = { path = "../silex-fmt" }
+silex-refine = { path = "../silex-refine" }
+silex-codegen-mlir = { path = "../silex-codegen-mlir" }
+silex-ir = { path = "../silex-ir" }
+silex-diag = { path = "../silex-diag" }
+silex-ast = { path = "../silex-ast" }
+silex-parser = { path = "../silex-parser" }
+silex-typeck = { path = "../silex-typeck" }
+silex-codegen-cranelift = { path = "../silex-codegen-cranelift" }
+
+[lints]
+workspace = true

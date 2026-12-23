@@ -1,0 +1,117 @@
+# Silex (`.sx`)
+
+> Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
+
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`1.0.0`)
+
+The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
+
+See the [Apache License 2.0](LICENSE-APACHE), [MIT License](LICENSE-MIT), [attribution notices](NOTICE) and [dependency licenses](THIRD_PARTY_LICENSES.md).
+Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use the [security policy](SECURITY.md) to report a vulnerability or verify a release.
+
+## Documentation
+
+- [Getting Started](docs/GETTING_STARTED.md) — Building from source, platform support matrix, first native & WASI programs.
+- [Language Guide](docs/LANGUAGE_GUIDE.md) — MVS modes, linear types, memory spaces, capabilities, traits & `type Item: Bound;`, refinements, `forall` range contracts, `decreases`, FFI, WASI handles, and known limitations.
+- [CLI & Diagnostics](docs/CLI_AND_DIAGNOSTICS.md) — Complete CLI flags, exit codes, stability policy, and all `E01xx`–`E09xx` error codes.
+- [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
+- [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
+- [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v1.0.0`.
+
+## Highlights
+
+Use `T: Trait[Item = U]` to require a specific associated type and `type Item: Bound;` on trait declarations to require user-declared trait bounds on implementations. The [parser benchmark](benchmarks/systems/verified_slice_parser.sx) checks an ASCII prefix with `(forall i in 0..k: buf[i] <= 127)`. The range excludes `k` and uses one `@host` view.
+
+The [WASI relay](benchmarks/wasi_fs_relay/) reads from `/in` and writes to `/out`. A linear `WasiFd[Root("/in")]` requires the matching root on every operation. Close each handle once. The launcher must isolate the two directories.
+
+The [frame relay](benchmarks/systems/verified_ring_codec.sx) proves loop descent with `decreases` and calls a const-generic trait method. Traits support associated types and generic default methods. Direct recursive calls can prove descent with `decreases`. The [64-byte SPSC ring](benchmarks/systems/dma_ring64.sx) uses coherent CPU fetch-add and compare-and-swap. Keep device writers away from the atomic words.
+
+Use [the MPSC ring](benchmarks/systems/dma_mpsc64.sx) for multiple CPU producers and one consumer. For WASI files, match the exact guest directory name in the grant and launcher preopen.
+
+Run `silexc build app.sx --release --out out --cache-dir cache --stats` twice to reuse the Clang object. Build always verifies the program and output. It ignores `SILEX_CACHE_DIR`. Dev, WASM, `--locked` and `--no-cache` builds bypass this cache. SHA-256 detects corruption only. Processes on the same account can change cache objects and tool hash records. For release, CI, signing and oracle evidence, pass `--no-cache` to every build. For builds through `build.rs`, set `SILEX_CACHE_DIR=""` and verify that no command passes `--cache-dir`. Stop if cache reads are enabled. Run warm-cache measurements in a separate step.
+
+Use `silexc build app.sx --release -g --emit=obj,llvm-ir` for DWARF line tables under `/silex`. Bare-metal x86-64 and AArch64 accept `x86_64-unknown-none-elf` and `aarch64-unknown-none-elf` with `--freestanding`.
+
+Run `silexc check app.sx --cache-dir "$HOME/.cache/silex" --stats` twice. A clean first run reports `cache: miss`. An unchanged second run reports `cache: hit`. An unavailable cache reports `cache: disabled`. Status goes to stderr. Use `--no-cache` for a cold check. The compiler ignores `SILEX_CACHE_DIR` under `--locked`. An explicit directory still works.
+
+Keep the cache outside the Git checkout. Use mode `0700` for the directory and `0600` for entries. Anyone with your account can forge a pass. Always use cold checks for CI, releases and audits. Build, test and inspect always verify from source.
+
+Check the initial state for `E0705` and each loop update for `E0706`. Reduce generic specializations for `E0805`. The [DMA loopback](benchmarks/systems/dma_descriptor_ring.sx) sends a descriptor through a single-producer, single-consumer ring.
+
+## Targets and GPU tests
+
+Use `silexc build --target=<triple>` with `aarch64-apple-darwin`,
+`x86_64-unknown-linux-gnu`, or `aarch64-unknown-linux-gnu`. The default is
+the compiler host. Both backends support these hosted targets.
+
+The 32-bit bare-metal targets `thumbv7em-none-eabihf` and `riscv32imac-unknown-none-elf`
+have **compile-and-layout-verified** support. Use `--release --freestanding`
+for builds. Object and archive output require a Clang backend for the target.
+Use `--emit=llvm-ir,mlir` to generate text without Clang.
+
+For WebAssembly, use `wasm32-unknown-unknown` or `wasm32-wasip1` with
+`--release --emit=wasm --require-wasm-tools`. Install Clang and `wasm-ld`.
+The unknown target requires zero imports. On `wasm32-wasip1`, the package
+policy and explicit `cap Clock` and `cap Rng` tokens can authorize
+`clock_time_get` and `random_get`. The compiler checks the linked imports.
+See the [WASI entropy example](benchmarks/wasi/wasi_entropy.sx).
+
+Use a linear `WasiFd` for [file I/O](benchmarks/wasi_fs/wasi_file_io.sx). Raw reads and writes accept only stdio 0 through 2. The [stream hash](benchmarks/wasi_fs/wasi_stream_hash.sx) uses a separate Fs-only policy. It reads descriptor 0 and writes a 32-byte SHA-256 digest to descriptor 1. The host controls descriptors and guest memory.
+
+The [frame cursor](benchmarks/systems/verified_frame_cursor.sx) uses inherent methods and proves `old(self.off)` contracts on normal and early exits. Write `(inout c).advance(buf)` for a mutation and `(sink c).finish()` for a transfer. The [host pipeline](benchmarks/systems/spsc_host_pipeline.sx) keeps its split channel in host memory and uses volatile DMA atomics for status.
+
+Both native backends verify every object and archive before publication.
+The [TLV parser](benchmarks/systems/verified_slice_parser.sx) checks the
+header range at the C boundary. Its internal helper uses `requires` and
+`ensures`. The compiler proves all three header reads are in bounds.
+See the [measurements](docs/BENCHMARKS.md) and [v1.0 specification](docs/SPEC.md).
+
+```sh
+silexc check app.sx --target thumbv7em-none-eabihf
+silexc build app.sx --target thumbv7em-none-eabihf --release --freestanding --emit=obj,lib
+```
+
+Both commands accept `--max-stack-bytes N`. The default is 4096 bytes on
+32-bit targets. Hosted targets have no default limit. With a limit, the
+compiler checks every function and rejects recursion and calls to external
+functions with unknown stack use. It adds local storage, padding, and a
+register and argument allowance along each call path. Verify the final
+machine stack size separately, including runtime helpers and interrupts.
+
+Use `silexc test --gpu=sim` to run kernels sequentially on the CPU.
+The simulator checks functional results, buffer bounds, and confidentiality.
+**It cannot detect inter-thread GPU write races.** Production builds reject this flag.
+
+In simulation mode, the runner also calls internal functions with the
+`sim_test_` prefix that return unit. It supplies each slice with eight
+zeroed scalar elements. Name each GPU slice `public_...` or `secret_...`.
+The prefix sets the allocation policy once. A launch must match the policy of
+every GPU slice. List each required GPU capability in `silex.toml`.
+Use an enclave slice for confidential readback. The runner rejects zero
+dimensions, blocks larger than 1024 threads, and launches that exceed
+16,777,216 work-items.
+
+```sx,ignore
+module example
+kernel fn increment(inout data:MutSlice[u8]@gpu) {
+    let i = gpu_block_id_x() * gpu_block_dim_x() + gpu_thread_id_x();
+    data[i] = data[i] + 1u8;
+}
+fn sim_test_increment(inout src:MutSlice[u8], inout dst:MutSlice[u8],
+                      inout public_data:MutSlice[u8]@gpu, let g:cap Gpu) {
+    src[7] = 41u8;
+    copy_to_gpu(src, inout public_data, g);
+    gpu_launch(increment, 2usize, 4usize, g, inout public_data);
+    copy_from_gpu(public_data, inout dst, g);
+    if dst[7] != 42u8 { let failed = dst[9]; }
+}
+```
+
+For `build` and `test`, select GPU formats with `--emit=mlir,ptx,spv`.
+The test command validates these formats without saving them. The build
+command writes the selected files. MLIR uses `mlir-opt`. PTX uses `ptxas`.
+SPIR-V uses `mlir-translate` to serialize the MLIR before `spirv-val` runs.
+Missing tools cause an explicit skip. A validator failure stops the command.
+Use `--require-gpu-tools` to fail on missing tools too. With this flag,
+omitting `--emit` selects all three GPU formats.

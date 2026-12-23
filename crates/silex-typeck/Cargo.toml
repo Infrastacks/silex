@@ -1,0 +1,22 @@
+[package]
+name = "silex-typeck"
+description = "Type, MVS alias, linear state, memory-space, trait, and capability checker for the Silex compiler."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[dependencies]
+silex-diag = { path = "../silex-diag" }
+silex-ast = { path = "../silex-ast" }
+
+[dev-dependencies]
+silex-parser = { path = "../silex-parser" }
+
+[lints]
+workspace = true

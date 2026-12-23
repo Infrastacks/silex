@@ -1,0 +1,28 @@
+[package]
+name = "silex-codegen-cranelift"
+description = "Cranelift dev and test code generator, C header emitter, and static archive bundler for Silex."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[dependencies]
+silex-refine = { path = "../silex-refine" }
+silex-ir = { path = "../silex-ir" }
+silex-diag = { path = "../silex-diag" }
+silex-ast = { path = "../silex-ast" }
+silex-typeck = { path = "../silex-typeck" }
+cranelift-codegen = { version = "0.119", default-features = false, features = ["std", "arm64", "x86"] }
+cranelift-frontend = "0.119"
+cranelift-module = "0.119"
+cranelift-object = "0.119"
+target-lexicon = "0.13"
+ar_archive_writer = "0.5"
+
+[lints]
+workspace = true

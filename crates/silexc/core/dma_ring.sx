@@ -1,0 +1,228 @@
+module core.dma_ring
+
+// Use coherent or uncached DMA RAM with atomic u32 header access. Initialize
+// while both peers are idle. Supply the same window on every call. Both
+// peers must fence before and after slot access. Multiword copies can tear.
+// Validate all device fields on the private copy before use.
+pub const DMA_RING_ERR_CORRUPT_PEER: u32 = 2u32;
+
+pub const DMA_RING_ERR_INVALID: u32 = 1u32;
+
+pub linear struct DmaRingProducer[T, const N: usize] {
+    tail: u32
+}
+
+pub linear struct DmaRingConsumer[T, const N: usize] {
+    head: u32
+}
+
+fn slots[T]() -> usize {
+    let a = align_of[T]();
+    ((8usize + (a - 1)) / a) * a
+}
+
+pub fn dma_ring_init_header(inout dma: MutSlice[u8]@dma_shared, copy initial_cursor: u32) -> Result[(), u32] {
+    if dma.len < 8 {
+        return Result::Err(DMA_RING_ERR_INVALID);
+    }
+    dma_atomic_store_u32(inout dma, 0, initial_cursor, Release);
+    dma_atomic_store_u32(inout dma, 4, initial_cursor, Release);
+    dma_fence();
+    Result::Ok(())
+}
+
+fn valid[T, const N: usize](let dma: Slice[u8]@dma_shared, copy cursor: u32) -> bool {
+    if N < 2 || N > 65536 || (N & (N - 1)) != 0 {
+        return false;
+    }
+    if dma.len < slots[T]() + N * size_of[T]() {
+        return false;
+    }
+    // Check the descriptor type and slot alignment while both peers are idle.
+    dma_read_pod[T](dma, slots[T]());
+    dma_atomic_load_u32(dma, 0, Acquire) == cursor && dma_atomic_load_u32(dma, 4, Acquire) == cursor
+}
+
+pub fn dma_ring_producer_init[T, const N: usize](let dma: Slice[u8]@dma_shared, copy initial_cursor: u32) -> Result[DmaRingProducer[T, N], u32] {
+    if !valid[T, N](dma, initial_cursor) {
+        return Result::Err(DMA_RING_ERR_INVALID);
+    }
+    Result::Ok(DmaRingProducer[T, N] {
+        tail: initial_cursor
+    })
+}
+
+pub fn dma_ring_consumer_init[T, const N: usize](let dma: Slice[u8]@dma_shared, copy initial_cursor: u32) -> Result[DmaRingConsumer[T, N], u32] {
+    if !valid[T, N](dma, initial_cursor) {
+        return Result::Err(DMA_RING_ERR_INVALID);
+    }
+    Result::Ok(DmaRingConsumer[T, N] {
+        head: initial_cursor
+    })
+}
+
+impl[T, const N: usize] DmaRingProducer[T, N] {
+    pub fn close(sink self) {
+        let DmaRingProducer {
+            tail
+        }
+        = sink self;
+    }
+    pub fn push(inout self, inout dma: MutSlice[u8]@dma_shared, copy val: T) -> Result[bool, u32] {
+        let peer = dma_atomic_load_u32(dma, 0, Acquire);
+        let used = wrapping_sub_u32(self.tail, peer);
+        if used > (N as u32) {
+            return Result::Err(DMA_RING_ERR_CORRUPT_PEER);
+        }
+        if used == (N as u32) {
+            return Result::Ok(false);
+        }
+        dma_fence();
+        let offset = slots[T]() + ((self.tail as usize) & (N - 1)) * size_of[T]();
+        dma_write_pod[T](inout dma, offset, val);
+        dma_fence();
+        self.tail = wrapping_add_u32(self.tail, 1u32);
+        dma_atomic_store_u32(inout dma, 4, self.tail, Release);
+        Result::Ok(true)
+    }
+}
+
+impl[T, const N: usize] DmaRingConsumer[T, N] {
+    pub fn close(sink self) {
+        let DmaRingConsumer {
+            head
+        }
+        = sink self;
+    }
+    pub fn pop(inout self, inout dma: MutSlice[u8]@dma_shared) -> Result[Option[T], u32] {
+        let peer = dma_atomic_load_u32(dma, 4, Acquire);
+        let used = wrapping_sub_u32(peer, self.head);
+        if used > (N as u32) {
+            return Result::Err(DMA_RING_ERR_CORRUPT_PEER);
+        }
+        if used == 0u32 {
+            return Result::Ok(Option::None);
+        }
+        dma_fence();
+        let offset = slots[T]() + ((self.head as usize) & (N - 1)) * size_of[T]();
+        let val = dma_read_pod[T](dma, offset);
+        dma_fence();
+        self.head = wrapping_add_u32(self.head, 1u32);
+        dma_atomic_store_u32(inout dma, 0, self.head, Release);
+        Result::Ok(Option::Some(val))
+    }
+}
+
+// SPSC only. Initialize while both CPUs are idle. Use the same coherent,
+// cacheable, shareable CPU-to-CPU window on every call. No DMA master or
+// device may write an atomic word concurrently. Validate private copies.
+// Tail at 0, head at 64, payload at 128. CPUs with 128-byte cache lines
+// require a 128-byte stride for hardware line isolation.
+@repr(C) @align(64) struct Ring64Header {
+    pub words: [u32; 16]
+}
+
+pub linear struct DmaRing64Producer[T, const N: usize] {
+    tail: u32
+}
+
+pub linear struct DmaRing64Consumer[T, const N: usize] {
+    head: u32
+}
+
+pub fn dma_ring64_init_header(inout dma: MutSlice[u8]@dma_shared, copy initial_cursor: u32) -> Result[(), u32] {
+    if dma.len < 128 {
+        return Result::Err(DMA_RING_ERR_INVALID);
+    }
+    dma_read_pod[Ring64Header](dma, 0);
+    dma_atomic_store_u32(inout dma, 64, initial_cursor, Release);
+    dma_atomic_store_u32(inout dma, 0, initial_cursor, Release);
+    dma_fence();
+    Result::Ok(())
+}
+
+fn valid64[T, const N: usize](let dma: Slice[u8]@dma_shared, copy cursor: u32) -> bool {
+    if N < 2 || N > 65536 || (N & (N - 1)) != 0 {
+        return false;
+    }
+    let stride = size_of[T]();
+    if align_of[T]() > 64 || stride == 0 || dma.len < 128 {
+        return false;
+    }
+    if stride > (dma.len - 128) / N {
+        return false;
+    }
+    dma_read_pod[Ring64Header](dma, 0);
+    dma_read_pod[T](dma, 128usize);
+    dma_atomic_load_u32(dma, 64, Acquire) == cursor && dma_atomic_load_u32(dma, 0, Acquire) == cursor
+}
+
+pub fn dma_ring64_producer_init[T, const N: usize](let dma: Slice[u8]@dma_shared, copy initial_cursor: u32) -> Result[DmaRing64Producer[T, N], u32] {
+    if !valid64[T, N](dma, initial_cursor) {
+        return Result::Err(DMA_RING_ERR_INVALID);
+    }
+    Result::Ok(DmaRing64Producer[T, N] {
+        tail: initial_cursor
+    })
+}
+
+pub fn dma_ring64_consumer_init[T, const N: usize](let dma: Slice[u8]@dma_shared, copy initial_cursor: u32) -> Result[DmaRing64Consumer[T, N], u32] {
+    if !valid64[T, N](dma, initial_cursor) {
+        return Result::Err(DMA_RING_ERR_INVALID);
+    }
+    Result::Ok(DmaRing64Consumer[T, N] {
+        head: initial_cursor
+    })
+}
+
+impl[T, const N: usize] DmaRing64Producer[T, N] {
+    pub fn close(sink self) {
+        let DmaRing64Producer {
+            tail
+        }
+        = sink self;
+    }
+    pub fn push(inout self, inout dma: MutSlice[u8]@dma_shared, copy val: T) -> Result[bool, u32] {
+        let peer = dma_atomic_load_u32(dma, 64, Acquire);
+        let used = wrapping_sub_u32(self.tail, peer);
+        if used > (N as u32) {
+            return Result::Err(DMA_RING_ERR_CORRUPT_PEER);
+        }
+        if used == (N as u32) {
+            return Result::Ok(false);
+        }
+        dma_fence();
+        let offset = 128usize + ((self.tail as usize) & (N - 1)) * size_of[T]();
+        dma_write_pod[T](inout dma, offset, val);
+        dma_fence();
+        self.tail = wrapping_add_u32(self.tail, 1u32);
+        dma_atomic_store_u32(inout dma, 0, self.tail, Release);
+        Result::Ok(true)
+    }
+}
+
+impl[T, const N: usize] DmaRing64Consumer[T, N] {
+    pub fn close(sink self) {
+        let DmaRing64Consumer {
+            head
+        }
+        = sink self;
+    }
+    pub fn pop(inout self, inout dma: MutSlice[u8]@dma_shared) -> Result[Option[T], u32] {
+        let peer = dma_atomic_load_u32(dma, 0, Acquire);
+        let used = wrapping_sub_u32(peer, self.head);
+        if used > (N as u32) {
+            return Result::Err(DMA_RING_ERR_CORRUPT_PEER);
+        }
+        if used == 0u32 {
+            return Result::Ok(Option::None);
+        }
+        dma_fence();
+        let offset = 128usize + ((self.head as usize) & (N - 1)) * size_of[T]();
+        let val = dma_read_pod[T](dma, offset);
+        dma_fence();
+        self.head = wrapping_add_u32(self.head, 1u32);
+        dma_atomic_store_u32(inout dma, 64, self.head, Release);
+        Result::Ok(Option::Some(val))
+    }
+}

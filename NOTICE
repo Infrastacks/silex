@@ -1,0 +1,12 @@
+Silex language and compiler (silexc)
+Copyright 2026 Infrastacks, LLC.
+
+NVIDIA Dynamo
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+The following reference workloads are ports of NVIDIA Dynamo confidential-compute
+modules. Silex adapted them for parity tests and benchmarks. They are distributed
+under the Apache License, Version 2.0 (Apache-2.0). See LICENSE-APACHE.
+
+    benchmarks/dynamo-confidential/src/rust_ref.rs
+    benchmarks/dynamo-confidential/silex/*.sx

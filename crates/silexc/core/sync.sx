@@ -1,0 +1,41 @@
+module core.sync
+
+// Use SpscChannel[T, N] for a host queue with separate endpoints.
+// Call spsc_split(inout channel), then pass each field in place to
+// spsc_push(inout split.producer, value) or spsc_pop(inout split.consumer).
+// Both endpoints stay in the current context. SpscRing keeps the whole-ring API.
+pub struct SpscRing[T, const N: usize] where N >= 2 && N <= 2147483648usize && (N & (N - 1)) == 0 {
+    head: AtomicU32,
+    tail: AtomicU32,
+    slots: [T; N],
+}
+
+pub fn ring_new[T, const N: usize](copy fill: T) -> SpscRing[T, N] {
+    SpscRing[T, N] {
+        head: atomic_u32_new(0u32),
+        tail: atomic_u32_new(0u32),
+        slots: [fill; N]
+    }
+}
+
+pub fn ring_push[T, const N: usize](inout ring: SpscRing[T, N], copy value: T) -> bool {
+    let head = atomic_load(ring.head, Relaxed);
+    let tail = atomic_load(ring.tail, Acquire);
+    if wrapping_sub_u32(head, tail) >= (N as u32) {
+        return false;
+    }
+    ring.slots[(head as usize) & (N - 1)] = value;
+    atomic_store(ring.head, wrapping_add_u32(head, 1u32), Release);
+    true
+}
+
+pub fn ring_pop[T, const N: usize](inout ring: SpscRing[T, N]) -> Option[T] {
+    let tail = atomic_load(ring.tail, Relaxed);
+    let head = atomic_load(ring.head, Acquire);
+    if head == tail {
+        return Option::None;
+    }
+    let value = ring.slots[(tail as usize) & (N - 1)];
+    atomic_store(ring.tail, wrapping_add_u32(tail, 1u32), Release);
+    Option::Some(value)
+}

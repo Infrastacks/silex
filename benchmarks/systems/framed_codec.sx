@@ -1,0 +1,80 @@
+module systems.framed_codec
+import core.hash {
+    Hasher,
+    Sha256,
+    sha256_new
+};
+
+import core.collections {
+    SliceVec,
+    slice_vec_push
+};
+
+import core.bytes {
+    read_le_u64
+};
+
+struct Codec[H: Hasher] {
+    state: H,
+}
+
+fn digest[H: Hasher](inout codec: Codec[H], let data: Slice[u8]) -> [u8; H::DIGEST_LEN] {
+    H::update(inout codec.state, data);
+    H::finish(inout codec.state)
+}
+
+// A complete frame contains the low length byte, payload and SHA-256 tag.
+// A zero length byte means 0 bytes in a 33-byte frame or 256 in a 289-byte frame.
+export "C" fn verify_frame(let frame: Slice[u8]) -> u8 {
+    if frame.len < 33 || frame.len > 289 {
+        return 0u8;
+    }
+    if frame[0] != (((frame.len - 33) & 255usize) as u8) {
+        return 0u8;
+    }
+    let end = frame.len - 32;
+    var decoder = Codec[Sha256] {
+        state: sha256_new()
+    };
+    let expected = digest(inout decoder, frame[0..end]);
+    ct_eq_bytes(expected[..], frame[end..frame.len])
+}
+
+export "C" fn framed_codec(let payload: Slice[u8]) -> u64 {
+    if payload.len > 256 {
+        return 0u64;
+    }
+    var arena: Arena[289] = Arena::new();
+    let storage = match arena_alloc_slice[u8](inout arena, 289) {
+        Ok(buf) => buf,
+        Err(_) => trap(),
+    };
+    var frame = SliceVec[u8] {
+        buf: storage,
+        len: 0usize
+    };
+    if !slice_vec_push(inout frame, (payload.len & 255usize) as u8) {
+        trap();
+    }
+    for i in 0..payload.len {
+        if !slice_vec_push(inout frame, payload[i]) {
+            trap();
+        }
+    }
+    var encoder = Codec[Sha256] {
+        state: sha256_new()
+    };
+    let tag = digest(inout encoder, frame.buf[0..frame.len]);
+    for i in 0..32 {
+        if !slice_vec_push(inout frame, tag[i]) {
+            trap();
+        }
+    }
+    if verify_frame(frame.buf[0..frame.len]) != 1u8 {
+        return 0u64;
+    }
+    match read_le_u64(tag[..], 0) {
+        Option::Some(word) => word,
+        Option::None => trap(),
+    }
+}

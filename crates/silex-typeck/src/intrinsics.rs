@@ -1,0 +1,759 @@
+//! Built-in Silex v0.1 compiler intrinsics registry.
+
+use silex_ast::{IntPrim, MemorySpace, ParamMode, PrimType};
+
+use crate::types::{CapPolicyId, SpacedTy, Ty};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ordering {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
+impl Ordering {
+    pub fn parse(e: &silex_ast::Expr) -> Option<Self> {
+        let silex_ast::ExprKind::Ident(n) = &e.kind else {
+            return None;
+        };
+        Self::from_name(&n.name)
+    }
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "Relaxed" => Self::Relaxed,
+            "Acquire" => Self::Acquire,
+            "Release" => Self::Release,
+            "AcqRel" => Self::AcqRel,
+            "SeqCst" => Self::SeqCst,
+            _ => return None,
+        })
+    }
+    pub fn permits_failure(self, failure: Self) -> bool {
+        use Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
+        match failure {
+            Relaxed => true,
+            Acquire => matches!(self, Acquire | AcqRel | SeqCst),
+            SeqCst => self == SeqCst,
+            Release | AcqRel => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntrinsicKind {
+    AtomicNew(IntPrim),
+    AtomicLoad(IntPrim, Ordering),
+    AtomicStore(IntPrim, Ordering),
+    AtomicFetchAdd(IntPrim, Ordering),
+    AtomicCas(IntPrim, Ordering, Ordering),
+    MmioRegion,
+    WasiClockTimeGet,
+    WasiRandomGet,
+    WasiFdRead,
+    WasiFdWrite,
+    WasiPathOpenRo,
+    WasiPathOpenCreate,
+    WasiFdReadHandle,
+    WasiFdWriteHandle,
+    WasiFdClose,
+    MmioRead(IntPrim),
+    MmioWrite(IntPrim),
+    MmioFence,
+    CtEq,
+    CtSelect,
+    CtEqBytes,
+    ArenaNew,
+    ArenaAlloc,
+    ArenaReset,
+    ArenaUsed,
+    ArenaRemaining,
+    // RootCap capability extractors
+    CapExtract(CapPolicyId),
+    ExtractFs,
+    Attenuate,
+    // Memory-space & DMA intrinsics
+    Declassify,
+    SpscNew,
+    SpscSplit,
+    SpscPush,
+    SpscPop,
+    DmaAtomicLoad(IntPrim, Ordering),
+    DmaAtomicStore(IntPrim, Ordering),
+    DmaAtomicFetchAdd(IntPrim, Ordering),
+    DmaAtomicCas(IntPrim, Ordering, Ordering),
+    DmaReadPod,
+    DmaWritePod,
+    DmaRead(IntPrim),
+    DmaWrite(IntPrim),
+    DmaFence,
+    CopyFromDma,
+    CopyToDma,
+    CopyToGpu,
+    CopyFromGpu,
+    GpuLaunch(crate::types::MonoFnId),
+    GpuThreadIdX,
+    GpuBlockIdX,
+    GpuBlockDimX,
+    GpuGridDimX,
+    // Non-trapping arithmetic intrinsics
+    CheckedAdd(IntPrim),
+    CheckedSub(IntPrim),
+    CheckedMul(IntPrim),
+    OverflowingSubU64,
+    WrappingAdd(IntPrim),
+    WrappingSub(IntPrim),
+    WrappingCast { src: IntPrim, dst: IntPrim },
+    BitcastU64ToI64,
+    BitcastI64ToU64,
+    DivCeilUsize,
+    // Byte-order conversion intrinsics
+    FromBeBytes(IntPrim),
+    ToBeBytes(IntPrim),
+    FromLeBytes(IntPrim),
+    ToLeBytes(IntPrim),
+}
+
+#[derive(Debug, Clone)]
+pub struct IntrinsicParam {
+    pub mode: ParamMode,
+    pub ty: SpacedTy,
+}
+
+#[derive(Debug, Clone)]
+pub struct IntrinsicSig {
+    pub kind: IntrinsicKind,
+    pub is_generic_declassify: bool,
+    pub params: Vec<IntrinsicParam>,
+    pub ret: SpacedTy,
+}
+
+impl IntrinsicKind {
+    /// Handle signatures specify the minimum mode. Only raw stdio fixes the root.
+    pub fn wasi_requirement(
+        self,
+        minimum: &silex_ast::CapKind,
+        actual: &silex_ast::CapKind,
+    ) -> silex_ast::CapKind {
+        use silex_ast::CapKind::Fs;
+        match (self, minimum, actual) {
+            (
+                Self::WasiPathOpenRo
+                | Self::WasiPathOpenCreate
+                | Self::WasiFdReadHandle
+                | Self::WasiFdWriteHandle
+                | Self::WasiFdClose,
+                Fs { mode, .. },
+                Fs { root, .. },
+            ) => Fs {
+                mode: *mode,
+                root: root.clone(),
+            },
+            _ => minimum.clone(),
+        }
+    }
+
+    pub fn wasi(self) -> bool {
+        matches!(
+            self,
+            Self::WasiClockTimeGet
+                | Self::WasiRandomGet
+                | Self::WasiFdRead
+                | Self::WasiFdWrite
+                | Self::WasiPathOpenRo
+                | Self::WasiPathOpenCreate
+                | Self::WasiFdReadHandle
+                | Self::WasiFdWriteHandle
+                | Self::WasiFdClose
+        )
+    }
+    pub fn mmio(self) -> bool {
+        matches!(
+            self,
+            Self::MmioRegion | Self::MmioRead(_) | Self::MmioWrite(_) | Self::MmioFence
+        )
+    }
+    pub fn atomic_access(self) -> bool {
+        matches!(
+            self,
+            Self::AtomicLoad(..)
+                | Self::AtomicStore(..)
+                | Self::AtomicFetchAdd(..)
+                | Self::AtomicCas(..)
+        )
+    }
+}
+
+/// Resolve a built-in intrinsic name, if any.
+pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
+    match name {
+        "atomic_u32_new" => return Some(IntrinsicKind::AtomicNew(IntPrim::U32)),
+        "atomic_u64_new" => return Some(IntrinsicKind::AtomicNew(IntPrim::U64)),
+        "wasi_clock_time_get" => return Some(IntrinsicKind::WasiClockTimeGet),
+        "wasi_path_open_ro" => return Some(IntrinsicKind::WasiPathOpenRo),
+        "wasi_path_open_create" => return Some(IntrinsicKind::WasiPathOpenCreate),
+        "wasi_fd_read_handle" => return Some(IntrinsicKind::WasiFdReadHandle),
+        "wasi_fd_write_handle" => return Some(IntrinsicKind::WasiFdWriteHandle),
+        "wasi_fd_close" => return Some(IntrinsicKind::WasiFdClose),
+        "wasi_fd_read" => return Some(IntrinsicKind::WasiFdRead),
+        "wasi_fd_write" => return Some(IntrinsicKind::WasiFdWrite),
+        "wasi_random_get" => return Some(IntrinsicKind::WasiRandomGet),
+        "mmio_region" => return Some(IntrinsicKind::MmioRegion),
+        "mmio_read_u32" => return Some(IntrinsicKind::MmioRead(IntPrim::U32)),
+        "mmio_read_u64" => return Some(IntrinsicKind::MmioRead(IntPrim::U64)),
+        "mmio_write_u32" => return Some(IntrinsicKind::MmioWrite(IntPrim::U32)),
+        "mmio_write_u64" => return Some(IntrinsicKind::MmioWrite(IntPrim::U64)),
+        "mmio_fence" => return Some(IntrinsicKind::MmioFence),
+        "ct_eq_u64" => return Some(IntrinsicKind::CtEq),
+        "ct_select_u64" => return Some(IntrinsicKind::CtSelect),
+        "ct_eq_bytes" => return Some(IntrinsicKind::CtEqBytes),
+        "arena_alloc" => return Some(IntrinsicKind::ArenaAlloc),
+        "arena_reset" => return Some(IntrinsicKind::ArenaReset),
+        "arena_used" => return Some(IntrinsicKind::ArenaUsed),
+        "arena_remaining" => return Some(IntrinsicKind::ArenaRemaining),
+        "cap_net" => return Some(IntrinsicKind::CapExtract(CapPolicyId::NET)),
+        "attenuate" => return Some(IntrinsicKind::Attenuate),
+        "cap_fs" => return Some(IntrinsicKind::ExtractFs),
+        "cap_clock" => return Some(IntrinsicKind::CapExtract(CapPolicyId::CLOCK)),
+        "cap_rng" => return Some(IntrinsicKind::CapExtract(CapPolicyId::RNG)),
+        "cap_crypto" => return Some(IntrinsicKind::CapExtract(CapPolicyId::CRYPTO)),
+        "cap_gpu_confidential" => {
+            return Some(IntrinsicKind::CapExtract(CapPolicyId::GPU_CONFIDENTIAL));
+        }
+        "copy_to_gpu" => return Some(IntrinsicKind::CopyToGpu),
+        "copy_from_gpu" => return Some(IntrinsicKind::CopyFromGpu),
+        "gpu_thread_id_x" => return Some(IntrinsicKind::GpuThreadIdX),
+        "gpu_block_id_x" => return Some(IntrinsicKind::GpuBlockIdX),
+        "gpu_block_dim_x" => return Some(IntrinsicKind::GpuBlockDimX),
+        "gpu_grid_dim_x" => return Some(IntrinsicKind::GpuGridDimX),
+        "cap_gpu" => return Some(IntrinsicKind::CapExtract(CapPolicyId::GPU)),
+        "cap_alloc" => return Some(IntrinsicKind::CapExtract(CapPolicyId::ALLOC)),
+        "cap_unsafe" => return Some(IntrinsicKind::CapExtract(CapPolicyId::UNSAFE)),
+        "cap_declassify" => return Some(IntrinsicKind::CapExtract(CapPolicyId::DECLASSIFY)),
+        "declassify" => return Some(IntrinsicKind::Declassify),
+        "dma_read_u32" => return Some(IntrinsicKind::DmaRead(IntPrim::U32)),
+        "dma_read_u64" => return Some(IntrinsicKind::DmaRead(IntPrim::U64)),
+        "dma_write_u32" => return Some(IntrinsicKind::DmaWrite(IntPrim::U32)),
+        "dma_write_u64" => return Some(IntrinsicKind::DmaWrite(IntPrim::U64)),
+        "dma_fence" => return Some(IntrinsicKind::DmaFence),
+        "copy_from_dma" => return Some(IntrinsicKind::CopyFromDma),
+        "copy_to_dma" => return Some(IntrinsicKind::CopyToDma),
+        "overflowing_sub_u64" => return Some(IntrinsicKind::OverflowingSubU64),
+        "bitcast_u64_to_i64" => return Some(IntrinsicKind::BitcastU64ToI64),
+        "bitcast_i64_to_u64" => return Some(IntrinsicKind::BitcastI64ToU64),
+        "div_ceil_usize" => return Some(IntrinsicKind::DivCeilUsize),
+        _ => {}
+    }
+
+    if let Some(s) = name.strip_prefix("checked_add_") {
+        return parse_int_prim(s).map(IntrinsicKind::CheckedAdd);
+    }
+    if let Some(s) = name.strip_prefix("checked_sub_") {
+        return parse_int_prim(s).map(IntrinsicKind::CheckedSub);
+    }
+    if let Some(s) = name.strip_prefix("checked_mul_") {
+        return parse_int_prim(s).map(IntrinsicKind::CheckedMul);
+    }
+    if let Some(s) = name.strip_prefix("wrapping_add_") {
+        return parse_int_prim(s).map(IntrinsicKind::WrappingAdd);
+    }
+    if let Some(s) = name.strip_prefix("wrapping_sub_") {
+        return parse_int_prim(s).map(IntrinsicKind::WrappingSub);
+    }
+    if let Some(rest) = name.strip_prefix("wrapping_cast_")
+        && let Some((src_s, dst_s)) = rest.split_once("_to_")
+    {
+        return Some(IntrinsicKind::WrappingCast {
+            src: parse_int_prim(src_s)?,
+            dst: parse_int_prim(dst_s)?,
+        });
+    }
+    if let Some(s) = name.strip_prefix("from_be_bytes_") {
+        return parse_byte_order_int(s).map(IntrinsicKind::FromBeBytes);
+    }
+    if let Some(s) = name.strip_prefix("to_be_bytes_") {
+        return parse_byte_order_int(s).map(IntrinsicKind::ToBeBytes);
+    }
+    if let Some(s) = name.strip_prefix("from_le_bytes_") {
+        return parse_byte_order_int(s).map(IntrinsicKind::FromLeBytes);
+    }
+    if let Some(s) = name.strip_prefix("to_le_bytes_") {
+        return parse_byte_order_int(s).map(IntrinsicKind::ToLeBytes);
+    }
+    None
+}
+
+fn parse_int_prim(s: &str) -> Option<IntPrim> {
+    match s {
+        "u8" => Some(IntPrim::U8),
+        "u16" => Some(IntPrim::U16),
+        "u32" => Some(IntPrim::U32),
+        "u64" => Some(IntPrim::U64),
+        "isize" => Some(IntPrim::Isize),
+        "usize" => Some(IntPrim::Usize),
+        "i8" => Some(IntPrim::I8),
+        "i16" => Some(IntPrim::I16),
+        "i32" => Some(IntPrim::I32),
+        "i64" => Some(IntPrim::I64),
+        _ => None,
+    }
+}
+
+fn parse_byte_order_int(s: &str) -> Option<IntPrim> {
+    match s {
+        "u16" => Some(IntPrim::U16),
+        "u32" => Some(IntPrim::U32),
+        "u64" => Some(IntPrim::U64),
+
+        "i16" => Some(IntPrim::I16),
+        "i32" => Some(IntPrim::I32),
+        "i64" => Some(IntPrim::I64),
+        _ => None,
+    }
+}
+
+pub const fn byte_len_of_int(int: IntPrim, target: silex_ast::TargetLayout) -> u64 {
+    match int {
+        IntPrim::U8 | IntPrim::I8 => 1,
+        IntPrim::U16 | IntPrim::I16 => 2,
+        IntPrim::U32 | IntPrim::I32 => 4,
+        IntPrim::Usize | IntPrim::Isize => target.pointer_bytes as u64,
+        IntPrim::U64 | IntPrim::I64 => 8,
+    }
+}
+
+/// Return the canonical signature of an intrinsic.
+/// For `IntrinsicKind::Declassify`, `Ty::TypeParam(0)` stands for the inferred value type `T`.
+pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> IntrinsicSig {
+    use IntrinsicKind as K;
+    let p_copy = |ty: Ty| IntrinsicParam {
+        mode: ParamMode::Copy,
+        ty: SpacedTy::host(ty),
+    };
+    let int_ty = |i: IntPrim| Ty::Prim(PrimType::Int(i));
+    let u8_ty = Ty::Prim(PrimType::Int(IntPrim::U8));
+
+    let gpu_cap = IntrinsicParam {
+        mode: ParamMode::Let,
+        ty: SpacedTy::host(Ty::Cap(CapPolicyId::GPU)),
+    };
+    let shared = |ty| IntrinsicParam {
+        mode: ParamMode::Let,
+        ty: SpacedTy::host(ty),
+    };
+    let sig = |params, ty| IntrinsicSig {
+        kind,
+        is_generic_declassify: false,
+        params,
+        ret: SpacedTy::host(ty),
+    };
+    let word = || p_copy(int_ty(IntPrim::U64));
+    match kind {
+        K::WasiPathOpenRo | K::WasiPathOpenCreate => {
+            let cap = if kind == K::WasiPathOpenRo {
+                CapPolicyId::FS_READ
+            } else {
+                CapPolicyId::FS_WRITE
+            };
+            sig(
+                vec![
+                    shared(Ty::Cap(cap)),
+                    p_copy(int_ty(IntPrim::U32)),
+                    shared(Ty::Slice(Box::new(u8_ty))),
+                ],
+                Ty::Result {
+                    ok: Box::new(Ty::WasiFd("/".into())),
+                    err: Box::new(int_ty(IntPrim::U32)),
+                },
+            )
+        }
+        K::WasiFdClose => sig(
+            vec![
+                shared(Ty::Cap(CapPolicyId::FS_READ)),
+                IntrinsicParam {
+                    mode: ParamMode::Sink,
+                    ty: SpacedTy::host(Ty::WasiFd("/".into())),
+                },
+            ],
+            Ty::Result {
+                ok: Box::new(Ty::Unit),
+                err: Box::new(int_ty(IntPrim::U32)),
+            },
+        ),
+        K::WasiFdRead | K::WasiFdWrite | K::WasiFdReadHandle | K::WasiFdWriteHandle => {
+            let (cap, buf) = if matches!(kind, K::WasiFdRead | K::WasiFdReadHandle) {
+                (
+                    CapPolicyId::FS_READ,
+                    IntrinsicParam {
+                        mode: ParamMode::Inout,
+                        ty: SpacedTy::host(Ty::MutSlice(Box::new(u8_ty))),
+                    },
+                )
+            } else {
+                (CapPolicyId::FS_WRITE, shared(Ty::Slice(Box::new(u8_ty))))
+            };
+            sig(
+                vec![
+                    shared(Ty::Cap(cap)),
+                    if matches!(kind, K::WasiFdReadHandle | K::WasiFdWriteHandle) {
+                        IntrinsicParam {
+                            mode: ParamMode::Inout,
+                            ty: SpacedTy::host(Ty::WasiFd("/".into())),
+                        }
+                    } else {
+                        p_copy(int_ty(IntPrim::U32))
+                    },
+                    buf,
+                ],
+                Ty::Result {
+                    ok: Box::new(int_ty(IntPrim::Usize)),
+                    err: Box::new(int_ty(IntPrim::U32)),
+                },
+            )
+        }
+        K::WasiClockTimeGet | K::WasiRandomGet => {
+            let (cap, arg, ok) = if kind == K::WasiClockTimeGet {
+                (
+                    CapPolicyId::CLOCK,
+                    p_copy(int_ty(IntPrim::U32)),
+                    IntPrim::U64,
+                )
+            } else {
+                (
+                    CapPolicyId::RNG,
+                    IntrinsicParam {
+                        mode: ParamMode::Inout,
+                        ty: SpacedTy::host(Ty::MutSlice(Box::new(u8_ty))),
+                    },
+                    IntPrim::Usize,
+                )
+            };
+            sig(
+                vec![shared(Ty::Cap(cap)), arg],
+                Ty::Result {
+                    ok: Box::new(int_ty(ok)),
+                    err: Box::new(int_ty(IntPrim::U32)),
+                },
+            )
+        }
+        K::AtomicNew(i) => sig(vec![p_copy(int_ty(i))], Ty::Atomic(i)),
+        K::AtomicLoad(i, _) => sig(vec![shared(Ty::Atomic(i))], int_ty(i)),
+        K::AtomicStore(i, _) | K::AtomicFetchAdd(i, _) => sig(
+            vec![shared(Ty::Atomic(i)), p_copy(int_ty(i))],
+            if matches!(kind, K::AtomicStore(..)) {
+                Ty::Unit
+            } else {
+                int_ty(i)
+            },
+        ),
+        K::AtomicCas(i, ..) => sig(
+            vec![shared(Ty::Atomic(i)), p_copy(int_ty(i)), p_copy(int_ty(i))],
+            int_ty(i),
+        ),
+        K::MmioRegion => sig(vec![word(); 4], Ty::MmioRegion),
+        K::MmioRead(i) => sig(vec![shared(Ty::MmioRegion), word()], int_ty(i)),
+        K::MmioWrite(i) => sig(
+            vec![shared(Ty::MmioRegion), word(), p_copy(int_ty(i))],
+            Ty::Unit,
+        ),
+        K::SpscNew | K::SpscSplit | K::SpscPush | K::SpscPop => {
+            unreachable!("SPSC signatures require a concrete element and capacity")
+        }
+        K::DmaReadPod
+        | K::DmaWritePod
+        | K::DmaAtomicLoad(..)
+        | K::DmaAtomicStore(..)
+        | K::DmaAtomicFetchAdd(..)
+        | K::DmaAtomicCas(..)
+        | K::DmaRead(_)
+        | K::DmaWrite(_) => {
+            let write = matches!(
+                kind,
+                K::DmaWritePod
+                    | K::DmaWrite(_)
+                    | K::DmaAtomicStore(..)
+                    | K::DmaAtomicFetchAdd(..)
+                    | K::DmaAtomicCas(..)
+            );
+            let element = match kind {
+                K::DmaAtomicLoad(i, _)
+                | K::DmaAtomicStore(i, _)
+                | K::DmaAtomicFetchAdd(i, _)
+                | K::DmaAtomicCas(i, _, _)
+                | K::DmaRead(i)
+                | K::DmaWrite(i) => int_ty(i),
+                _ => Ty::TypeParam(0),
+            };
+            let bytes = Box::new(u8_ty);
+            let mut params = vec![
+                IntrinsicParam {
+                    mode: if write {
+                        ParamMode::Inout
+                    } else {
+                        ParamMode::Let
+                    },
+                    ty: SpacedTy::new(
+                        if write {
+                            Ty::MutSlice(bytes)
+                        } else {
+                            Ty::Slice(bytes)
+                        },
+                        MemorySpace::DmaShared,
+                    ),
+                },
+                p_copy(int_ty(IntPrim::Usize)),
+            ];
+            if write {
+                params.push(p_copy(element.clone()));
+            }
+            if matches!(kind, K::DmaAtomicCas(..)) {
+                params.push(p_copy(element.clone()));
+            }
+            let returns_old = matches!(kind, K::DmaAtomicFetchAdd(..) | K::DmaAtomicCas(..));
+            sig(
+                params,
+                if write && !returns_old {
+                    Ty::Unit
+                } else {
+                    element
+                },
+            )
+        }
+        K::DmaFence | K::MmioFence => sig(vec![], Ty::Unit),
+        IntrinsicKind::CtEq | IntrinsicKind::CtSelect | IntrinsicKind::CtEqBytes => {
+            let word = int_ty(IntPrim::U64);
+            let mut params = vec![];
+            if kind == IntrinsicKind::CtSelect {
+                params.push(p_copy(u8_ty.clone()));
+            }
+            let arg = if kind == IntrinsicKind::CtEqBytes {
+                IntrinsicParam {
+                    mode: ParamMode::Let,
+                    ty: SpacedTy::host(Ty::Slice(Box::new(u8_ty.clone()))),
+                }
+            } else {
+                p_copy(word.clone())
+            };
+            params.extend([arg.clone(), arg]);
+            IntrinsicSig {
+                kind,
+                is_generic_declassify: false,
+                params,
+                ret: SpacedTy::host(if kind == IntrinsicKind::CtSelect {
+                    word
+                } else {
+                    u8_ty
+                }),
+            }
+        }
+        IntrinsicKind::GpuThreadIdX
+        | IntrinsicKind::GpuBlockIdX
+        | IntrinsicKind::GpuBlockDimX
+        | IntrinsicKind::GpuGridDimX => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![],
+            ret: SpacedTy::new(int_ty(IntPrim::Usize), MemorySpace::Gpu),
+        },
+        IntrinsicKind::GpuLaunch(_) => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![
+                p_copy(int_ty(IntPrim::Usize)),
+                p_copy(int_ty(IntPrim::Usize)),
+                gpu_cap,
+            ],
+            ret: SpacedTy::unit(),
+        },
+        IntrinsicKind::CopyToGpu | IntrinsicKind::CopyFromGpu => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![
+                IntrinsicParam {
+                    mode: ParamMode::Let,
+                    ty: SpacedTy::host(Ty::Slice(Box::new(u8_ty.clone()))),
+                },
+                IntrinsicParam {
+                    mode: ParamMode::Inout,
+                    ty: SpacedTy::host(Ty::MutSlice(Box::new(u8_ty))),
+                },
+                gpu_cap,
+            ],
+            ret: SpacedTy::unit(),
+        },
+        IntrinsicKind::ArenaNew
+        | IntrinsicKind::ArenaAlloc
+        | IntrinsicKind::ArenaReset
+        | IntrinsicKind::ArenaUsed
+        | IntrinsicKind::ArenaRemaining => {
+            let mut params = vec![];
+            if kind != IntrinsicKind::ArenaNew {
+                params.push(IntrinsicParam {
+                    mode: if matches!(kind, IntrinsicKind::ArenaAlloc | IntrinsicKind::ArenaReset) {
+                        ParamMode::Inout
+                    } else {
+                        ParamMode::Let
+                    },
+                    ty: SpacedTy::host(Ty::TypeParam(0)),
+                });
+            }
+            let ret = match kind {
+                IntrinsicKind::ArenaNew => Ty::TypeParam(0),
+                IntrinsicKind::ArenaReset => Ty::Unit,
+                IntrinsicKind::ArenaAlloc => {
+                    params.push(p_copy(int_ty(IntPrim::Usize)));
+                    Ty::Result {
+                        ok: Box::new(Ty::MutSlice(Box::new(u8_ty))),
+                        err: Box::new(Ty::Enum {
+                            id: crate::types::ALLOC_ERR,
+                            args: vec![],
+                        }),
+                    }
+                }
+                _ => int_ty(IntPrim::Usize),
+            };
+            IntrinsicSig {
+                kind,
+                params,
+                ret: SpacedTy::host(ret),
+                is_generic_declassify: false,
+            }
+        }
+        IntrinsicKind::Attenuate | IntrinsicKind::ExtractFs => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![IntrinsicParam {
+                mode: ParamMode::Let,
+                ty: SpacedTy::error(),
+            }],
+            ret: SpacedTy::error(),
+        },
+        IntrinsicKind::CapExtract(cap) => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![IntrinsicParam {
+                mode: ParamMode::Let,
+                ty: SpacedTy::host(Ty::RootCap),
+            }],
+            ret: SpacedTy::host(Ty::Cap(cap)),
+        },
+        IntrinsicKind::Declassify => IntrinsicSig {
+            kind,
+            is_generic_declassify: true,
+            params: vec![
+                IntrinsicParam {
+                    mode: ParamMode::Let,
+                    ty: SpacedTy::new(Ty::TypeParam(0), MemorySpace::Enclave),
+                },
+                IntrinsicParam {
+                    mode: ParamMode::Let,
+                    ty: SpacedTy::host(Ty::Cap(CapPolicyId::DECLASSIFY)),
+                },
+            ],
+            ret: SpacedTy::host(Ty::TypeParam(0)),
+        },
+        IntrinsicKind::CopyFromDma => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![
+                IntrinsicParam {
+                    mode: ParamMode::Let,
+                    ty: SpacedTy::new(Ty::Slice(Box::new(u8_ty.clone())), MemorySpace::DmaShared),
+                },
+                IntrinsicParam {
+                    mode: ParamMode::Inout,
+                    ty: SpacedTy::host(Ty::MutSlice(Box::new(u8_ty))),
+                },
+            ],
+            ret: SpacedTy::unit(),
+        },
+        IntrinsicKind::CopyToDma => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![
+                IntrinsicParam {
+                    mode: ParamMode::Let,
+                    ty: SpacedTy::host(Ty::Slice(Box::new(u8_ty.clone()))),
+                },
+                IntrinsicParam {
+                    mode: ParamMode::Inout,
+                    ty: SpacedTy::new(Ty::MutSlice(Box::new(u8_ty)), MemorySpace::DmaShared),
+                },
+            ],
+            ret: SpacedTy::unit(),
+        },
+        IntrinsicKind::CheckedAdd(i)
+        | IntrinsicKind::CheckedSub(i)
+        | IntrinsicKind::CheckedMul(i) => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![p_copy(int_ty(i)), p_copy(int_ty(i))],
+            ret: SpacedTy::host(Ty::Option(Box::new(int_ty(i)))),
+        },
+        IntrinsicKind::OverflowingSubU64 => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![
+                p_copy(int_ty(IntPrim::U64)),
+                p_copy(int_ty(IntPrim::U64)),
+                IntrinsicParam {
+                    mode: ParamMode::Inout,
+                    ty: SpacedTy::host(Ty::Prim(PrimType::Bool)),
+                },
+            ],
+            ret: SpacedTy::host(int_ty(IntPrim::U64)),
+        },
+        IntrinsicKind::WrappingAdd(i) | IntrinsicKind::WrappingSub(i) => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![p_copy(int_ty(i)), p_copy(int_ty(i))],
+            ret: SpacedTy::host(int_ty(i)),
+        },
+        IntrinsicKind::WrappingCast { src, dst } => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![p_copy(int_ty(src))],
+            ret: SpacedTy::host(int_ty(dst)),
+        },
+        IntrinsicKind::BitcastU64ToI64 => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![p_copy(int_ty(IntPrim::U64))],
+            ret: SpacedTy::host(int_ty(IntPrim::I64)),
+        },
+        IntrinsicKind::BitcastI64ToU64 => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![p_copy(int_ty(IntPrim::I64))],
+            ret: SpacedTy::host(int_ty(IntPrim::U64)),
+        },
+        IntrinsicKind::DivCeilUsize => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![
+                p_copy(int_ty(IntPrim::Usize)),
+                p_copy(int_ty(IntPrim::Usize)),
+            ],
+            ret: SpacedTy::host(int_ty(IntPrim::Usize)),
+        },
+        IntrinsicKind::FromBeBytes(i) | IntrinsicKind::FromLeBytes(i) => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![p_copy(Ty::Array {
+                elem: Box::new(u8_ty),
+                len: byte_len_of_int(i, target),
+            })],
+            ret: SpacedTy::host(int_ty(i)),
+        },
+        IntrinsicKind::ToBeBytes(i) | IntrinsicKind::ToLeBytes(i) => IntrinsicSig {
+            kind,
+            is_generic_declassify: false,
+            params: vec![p_copy(int_ty(i))],
+            ret: SpacedTy::host(Ty::Array {
+                elem: Box::new(u8_ty),
+                len: byte_len_of_int(i, target),
+            }),
+        },
+    }
+}

@@ -1,0 +1,67 @@
+module systems.dma_ring64
+import core.dma_ring {
+    dma_ring64_init_header,
+    dma_ring64_producer_init,
+    dma_ring64_consumer_init
+};
+
+// Two u32 slots at byte 128. The completion count starts at byte 136.
+// The caller supplies an idle, coherent, 64-byte aligned window.
+fn valid_window(let bytes: usize) -> bool {
+    bytes >= 140usize
+}
+
+// Success returns the u32 count. Errors return 2^32.
+export "C" fn loopback64(inout d: MutSlice[u8]@dma_shared, let count: u32) -> u64 {
+    if !valid_window(d.len) {
+        return 4294967296u64;
+    }
+    match dma_ring64_init_header(inout d, 0u32) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return 4294967296u64
+    };
+    let rp = dma_ring64_producer_init[u32, 2](d, 0u32);
+    var p = match sink rp {
+        Result::Ok(x) => sink x,
+        Result::Err(_) => return 4294967296u64
+    };
+    let rc = dma_ring64_consumer_init[u32, 2](d, 0u32);
+    var c = match sink rc {
+        Result::Ok(x) => sink x,
+        Result::Err(e) => trap()
+    };
+    dma_atomic_store_u32(inout d, 136, 0u32, Release);
+    var left = count;
+    while left > 0u32 decreases (left) {
+        match (inout p).push(inout d, left) {
+            Result::Ok(b) => {
+                if !b {
+                    trap();
+                }
+            },
+            Result::Err(e) => trap()
+        };
+        match (inout c).pop(inout d) {
+            Result::Ok(o) => match o {
+                Option::Some(x) => {
+                    if x != left {
+                        trap();
+                    }
+                },
+                Option::None => trap()
+            },
+            Result::Err(e) => trap()
+        };
+        dma_atomic_fetch_add_u32(inout d, 136, 1u32, AcqRel);
+        left = left - 1u32;
+    }
+    (sink p).close();
+    (sink c).close();
+    dma_atomic_cas_u32(inout d, 136, count, 0u32, AcqRel, Acquire) as u64
+}
+
+test "completion counter fits after both slots" {
+    if valid_window(139usize) || !valid_window(140usize) {
+        trap();
+    }
+}

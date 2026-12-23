@@ -1,0 +1,55 @@
+module systems.dma_mpsc64
+import core.dma_mpsc {
+    init,
+    producer_init,
+    try_push,
+    try_pop
+};
+
+// Supply a 64-byte aligned, idle 256-byte window.
+export "C" fn loopback_mpsc(inout d: MutSlice[u8]@dma_shared, let start: u64) -> u32 {
+    let rc = init[u64](inout d, 2u64, 7u64, start);
+    var c = match sink rc {
+        Ok(x) => sink x,
+        Err(e) => return e
+    };
+    let rp = producer_init[u64](2u64, 7u64);
+    var p = match sink rp {
+        Ok(x) => sink x,
+        Err(_) => trap()
+    };
+    var left = 3u64;
+    while left > 0u64 decreases (left) {
+        match try_push[u64](inout p, inout d, left, 1u64) {
+            Ok(b) => {
+                if b != (left > 1u64) {
+                    trap();
+                }
+            },
+            Err(_) => trap()
+        };
+        left = left - 1u64;
+    }
+    var n = 3u64;
+    while n > 0u64 decreases (n) {
+        match try_pop[u64](inout c, inout d) {
+            Ok(o) => match o {
+                Option::Some(x) => {
+                    if x != n || n == 1u64 {
+                        trap();
+                    }
+                },
+                Option::None => {
+                    if n != 1u64 {
+                        trap();
+                    }
+                }
+            },
+            Err(_) => trap()
+        };
+        n = n - 1u64;
+    }
+    (sink p).close();
+    (sink c).close();
+    0u32
+}

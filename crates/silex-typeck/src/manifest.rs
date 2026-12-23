@@ -1,0 +1,868 @@
+//! Zero-dependency root `silex.toml` build-policy loader.
+//!
+//! Root `silex.toml` is authoritative for the root package and all dependencies:
+//! ```toml
+//! [package]
+//! name = "my_pkg"
+//! version = "0.1.0"
+//!
+//! [policy]
+//! capabilities = ["Crypto", "Declassify"]
+//! trusted_ffi_files = ["src/ffi_crypto.sx"]
+//!
+//! [[ffi_imports]]
+//! symbol = "ct_eq_bytes"
+//! caps = ["Crypto"]
+//! params = ["let Slice[u8]@enclave", "let Slice[u8]@enclave"]
+//! ret = "bool@host"
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use silex_ast::CapKind;
+use silex_diag::{DiagBag, Diagnostic, ErrorCode, FileId, SourceMap, Span};
+
+/// Approved `extern "C"` import signature in the root build policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfiImportPolicy {
+    pub symbol: String,
+    pub caps: Vec<CapKind>,
+    pub params: Vec<String>,
+    pub ret: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DependencySpec {
+    pub path: String,
+    pub capabilities: BTreeSet<CapKind>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PackageId {
+    Root,
+    Core,
+    Dep { key: String, lock_digest: String },
+}
+
+/// Authoritative root build policy parsed from `silex.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildPolicy {
+    pub dependencies: BTreeMap<String, DependencySpec>,
+    /// Verified snapshots, populated only by the offline loader.
+    pub loaded_dependencies: BTreeMap<String, (String, BuildPolicy)>,
+    pub package_name: Option<String>,
+    pub package_version: Option<String>,
+    pub capabilities: BTreeSet<CapKind>,
+    pub trusted_ffi_files: BTreeSet<String>,
+    pub ffi_imports: Vec<FfiImportPolicy>,
+}
+
+fn valid_dependency(name: &str, spec: &DependencySpec) -> bool {
+    !name.is_empty()
+        && !name.eq_ignore_ascii_case("core")
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || i > 0 && b.is_ascii_digit())
+        && spec.path.strip_prefix("vendor/").is_some_and(|s| {
+            !s.is_empty() && !s.contains(['.', '/', '\\', '"']) && !s.contains(char::is_control)
+        })
+}
+
+impl BuildPolicy {
+    pub(crate) fn grant(&self, k: &CapKind, s: Span, d: &mut DiagBag) {
+        if !self
+            .capabilities
+            .iter()
+            .any(|g| silex_ast::policy_subsumes(k, g))
+        {
+            d.push(
+                Diagnostic::error(
+                    if *k == CapKind::Alloc {
+                        ErrorCode::E0508_CAP_UNAUTHORIZED
+                    } else {
+                        ErrorCode::E0503_MANIFEST_CAP_DENIED
+                    },
+                    s,
+                    format!("policy does not grant {}", k.as_str()),
+                )
+                .with_required_capability(k.as_str()),
+            );
+        }
+    }
+
+    pub(crate) fn check_import_grants(&self, span: Span, diags: &mut DiagBag) {
+        for import in &self.ffi_imports {
+            for cap in &import.caps {
+                self.grant(cap, span, diags);
+            }
+        }
+    }
+
+    pub(crate) fn check_dependency_grant(
+        &self,
+        key: &str,
+        cap: &CapKind,
+        span: Span,
+        d: &mut DiagBag,
+    ) {
+        if !self.dependencies.get(key).is_some_and(|spec| {
+            spec.capabilities
+                .iter()
+                .any(|g| silex_ast::policy_subsumes(cap, g))
+        }) {
+            d.push(
+                Diagnostic::error(
+                    ErrorCode::E0503_MANIFEST_CAP_DENIED,
+                    span,
+                    format!("root does not grant {} to {key}", cap.as_str()),
+                )
+                .with_required_capability(cap.as_str()),
+            );
+        }
+    }
+
+    pub(crate) fn check_dependencies(&self, span: Span, d: &mut DiagBag) {
+        let mut names = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        for (key, spec) in &self.dependencies {
+            if !valid_dependency(key, spec)
+                || !names.insert(key.to_ascii_lowercase())
+                || !paths.insert(spec.path.to_ascii_lowercase())
+            {
+                invalid(span, d, "invalid or colliding dependency key or path");
+            }
+        }
+        for (key, (_, dep)) in &self.loaded_dependencies {
+            if !self.dependencies.contains_key(key) || !dep.loaded_dependencies.is_empty() {
+                invalid(span, d, "unexpected loaded dependency");
+                continue;
+            }
+            if !dep.ffi_imports.is_empty() || !dep.trusted_ffi_files.is_empty() {
+                d.push(Diagnostic::error(
+                    ErrorCode::E0504_UNTRUSTED_FFI,
+                    span,
+                    "dependency cannot declare C interfaces",
+                ));
+            }
+            for cap in &dep.capabilities {
+                self.check_dependency_grant(key, cap, span, d);
+            }
+            for (name, edge) in &dep.dependencies {
+                if self
+                    .dependencies
+                    .get(name)
+                    .is_none_or(|spec| spec.path != edge.path)
+                    || !self.loaded_dependencies.contains_key(name)
+                {
+                    invalid(span, d, "missing or mismatched dependency edge");
+                    return;
+                }
+            }
+        }
+        let mut done = BTreeSet::new();
+        while done.len() < self.loaded_dependencies.len() {
+            let n = done.len();
+            for (key, (_, dep)) in &self.loaded_dependencies {
+                if dep.dependencies.keys().all(|k| done.contains(k)) {
+                    done.insert(key);
+                }
+            }
+            if n == done.len() {
+                invalid(span, d, "dependency cycle");
+                return;
+            }
+        }
+    }
+
+    /// Discover the nearest `silex.toml` walking up from `source_path`.
+    /// Returns `Some(BuildPolicy::default())` (fail-closed) when no manifest exists.
+    pub fn discover_from_file(
+        source_path: &Path,
+        sources: &mut SourceMap,
+        diags: &mut DiagBag,
+    ) -> Option<(Self, Option<PathBuf>)> {
+        Self::discover_with_reader(source_path, sources, diags, None, |p| fs::read_to_string(p))
+    }
+
+    pub fn discover_with_reader(
+        source_path: &Path,
+        sources: &mut SourceMap,
+        diags: &mut DiagBag,
+        display_name: Option<&str>,
+        load_manifest: impl Fn(&Path) -> std::io::Result<String>,
+    ) -> Option<(Self, Option<PathBuf>)> {
+        let start_dir = if source_path.is_dir() {
+            source_path.to_path_buf()
+        } else {
+            source_path.parent()?.to_path_buf()
+        };
+
+        // A direct entry point must not promote a vendored manifest to root.
+        // Resolve aliases and relative paths (including an implicit cwd) first.
+        let base = if start_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &start_dir
+        };
+        let Ok(real) = base.canonicalize() else {
+            invalid(Span::dummy(), diags, "cannot resolve package directory");
+            return None;
+        };
+        if real.ancestors().any(|a| {
+            a.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("vendor"))
+                && a.parent().is_some_and(|p| p.join("silex.toml").is_file())
+        }) {
+            invalid(
+                Span::dummy(),
+                diags,
+                "compile vendored sources through their enclosing root package",
+            );
+            return None;
+        }
+        for current in real.ancestors() {
+            let candidate = current.join("silex.toml");
+            match fs::symlink_metadata(&candidate) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(meta) if meta.is_file() => (),
+                _ => {
+                    invalid(Span::dummy(), diags, "invalid root silex.toml");
+                    return None;
+                }
+            }
+            let Ok(content) = load_manifest(&candidate) else {
+                diags.push(Diagnostic::error(
+                    ErrorCode::E0506_INVALID_MANIFEST,
+                    Span::dummy(),
+                    "failed to read silex.toml",
+                ));
+                return None;
+            };
+            let display =
+                display_name.map_or_else(|| candidate.display().to_string(), str::to_owned);
+            let file_id = sources.add_file(display, content.clone());
+            let policy = Self::parse(&content, file_id, diags)?;
+            return Some((policy, Some(current.to_path_buf())));
+        }
+        Some((Self::default(), None))
+    }
+
+    /// Parse a root `silex.toml` document strictly.
+    pub fn parse(content: &str, file_id: FileId, diags: &mut DiagBag) -> Option<Self> {
+        Self::parse_document(content, file_id, diags, false)
+    }
+    pub fn parse_dependency(content: &str, file_id: FileId, diags: &mut DiagBag) -> Option<Self> {
+        Self::parse_document(content, file_id, diags, true)
+    }
+    fn parse_document(
+        content: &str,
+        file_id: FileId,
+        diags: &mut DiagBag,
+        vendored: bool,
+    ) -> Option<Self> {
+        let mut edges: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+        let mut table = "";
+        if content.starts_with('\u{feff}') {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0506_INVALID_MANIFEST,
+                Span::new(file_id, 0, 3),
+                "silex.toml must not start with a UTF-8 BOM",
+            ));
+            return None;
+        }
+
+        let mut policy = Self::default();
+        let mut section = Section::Root;
+        let mut sections = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        let mut current_import: Option<RawFfiImport> = None;
+        let mut offset: usize = 0;
+
+        for raw_line in content.split_inclusive('\n') {
+            let line_start = u32::try_from(offset).unwrap_or(u32::MAX);
+            offset += raw_line.len();
+            let line_end = u32::try_from(offset).unwrap_or(u32::MAX);
+            let line_span = Span::new(file_id, line_start, line_end);
+
+            let line = strip_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            if line.starts_with("[[") && line.ends_with("]]") {
+                if let Some(raw) = current_import.take() {
+                    finalize_ffi_import(raw, &mut policy, diags);
+                }
+                let name = line[2..line.len() - 2].trim();
+                if name == "ffi_imports" && !vendored {
+                    keys.clear();
+                    section = Section::FfiImport;
+                    current_import = Some(RawFfiImport {
+                        span: line_span,
+                        symbol: None,
+                        caps: None,
+                        params: Vec::new(),
+                        ret: None,
+                    });
+                } else {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0506_INVALID_MANIFEST,
+                        line_span,
+                        format!("unknown array-of-tables section `[[{name}]]` in silex.toml"),
+                    ));
+                    section = Section::Unknown;
+                }
+                continue;
+            }
+
+            if line.starts_with('[') && line.ends_with(']') {
+                if let Some(raw) = current_import.take() {
+                    finalize_ffi_import(raw, &mut policy, diags);
+                }
+                let name = line[1..line.len() - 1].trim();
+                keys.clear();
+                if !sections.insert(name) {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0506_INVALID_MANIFEST,
+                        line_span,
+                        format!("duplicate section `[{name}]` in silex.toml"),
+                    ));
+                    section = Section::Unknown;
+                    continue;
+                }
+                section = match name {
+                    "dependencies" => Section::Dependencies,
+                    n if n.starts_with("dependencies.") => {
+                        table = &n["dependencies.".len()..];
+                        if edges.insert(table, vec![]).is_some() {
+                            invalid(line_span, diags, "duplicate dependency");
+                        }
+                        Section::Edge
+                    }
+                    "package" => Section::Package,
+                    "policy" => Section::Policy,
+                    _ => {
+                        diags.push(Diagnostic::error(
+                            ErrorCode::E0506_INVALID_MANIFEST,
+                            line_span,
+                            format!("unknown section `[{name}]` in silex.toml"),
+                        ));
+                        Section::Unknown
+                    }
+                };
+                continue;
+            }
+
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                diags.push(Diagnostic::error(
+                    ErrorCode::E0506_INVALID_MANIFEST,
+                    line_span,
+                    format!("expected `key = value` in silex.toml, found `{line}`"),
+                ));
+                continue;
+            };
+            let key = raw_key.trim();
+            if !keys.insert(key) {
+                diags.push(Diagnostic::error(
+                    ErrorCode::E0506_INVALID_MANIFEST,
+                    line_span,
+                    format!("duplicate key `{key}` in silex.toml"),
+                ));
+                continue;
+            }
+            let val = raw_val.trim();
+
+            match section {
+                Section::Edge => edges.get_mut(table).unwrap().push((key, val)),
+                Section::Dependencies => {
+                    let fields = if let Some(body) =
+                        val.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+                    {
+                        inline_fields(body)
+                    } else {
+                        Some(vec![("path", val)])
+                    };
+                    if fields.is_none() || edges.insert(key, fields.unwrap_or_default()).is_some() {
+                        invalid(line_span, diags, "invalid or duplicate dependency");
+                    }
+                }
+                Section::Package => match key {
+                    "name" => {
+                        if let Some(s) = parse_toml_string(val, line_span, diags) {
+                            policy.package_name = Some(s);
+                        }
+                    }
+                    "version" => {
+                        if let Some(s) = parse_toml_string(val, line_span, diags) {
+                            policy.package_version = Some(s);
+                        }
+                    }
+                    _ => {
+                        diags.push(Diagnostic::error(
+                            ErrorCode::E0506_INVALID_MANIFEST,
+                            line_span,
+                            format!("unknown key `{key}` in `[package]`"),
+                        ));
+                    }
+                },
+                Section::Root => diags.push(Diagnostic::error(
+                    ErrorCode::E0506_INVALID_MANIFEST,
+                    line_span,
+                    format!("key `{key}` outside a section in silex.toml"),
+                )),
+                Section::Policy => match key {
+                    "capabilities" => {
+                        if let Some(items) = parse_toml_string_array(val, line_span, diags) {
+                            for item in items {
+                                if let Some(cap) = parse_cap_kind(&item) {
+                                    policy.capabilities.insert(cap);
+                                } else {
+                                    diags.push(Diagnostic::error(
+                                        policy_error(&item),
+                                        line_span,
+                                        format!("unknown capability `{item}` in silex.toml"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    "trusted_ffi_files" if !vendored => {
+                        if let Some(items) = parse_toml_string_array(val, line_span, diags) {
+                            for item in items {
+                                if let Some(norm) = normalize_relative_path(&item) {
+                                    policy.trusted_ffi_files.insert(norm);
+                                } else {
+                                    diags.push(Diagnostic::error(
+                                        ErrorCode::E0506_INVALID_MANIFEST,
+                                        line_span,
+                                        format!(
+                                            "`trusted_ffi_files` entry `{item}` must be a clean relative path without `..` or root prefix"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        diags.push(Diagnostic::error(
+                            ErrorCode::E0506_INVALID_MANIFEST,
+                            line_span,
+                            format!("unknown key `{key}` in `[policy]`"),
+                        ));
+                    }
+                },
+                Section::FfiImport => {
+                    if let Some(raw) = current_import.as_mut() {
+                        match key {
+                            "symbol" => {
+                                raw.symbol = parse_toml_string(val, line_span, diags);
+                            }
+                            "caps" => {
+                                if let Some(items) = parse_toml_string_array(val, line_span, diags)
+                                {
+                                    let mut caps = Vec::with_capacity(items.len());
+                                    for item in items {
+                                        if let Some(cap) = parse_cap_kind(&item) {
+                                            caps.push(cap);
+                                        } else {
+                                            diags.push(Diagnostic::error(
+                                                policy_error(&item),
+                                                line_span,
+                                                format!(
+                                                    "unknown capability `{item}` in `[[ffi_imports]]`"
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    raw.caps = Some(caps);
+                                }
+                            }
+                            "params" => {
+                                if let Some(items) = parse_toml_string_array(val, line_span, diags)
+                                {
+                                    raw.params = items;
+                                }
+                            }
+                            "ret" => {
+                                raw.ret = parse_toml_string(val, line_span, diags);
+                            }
+                            _ => {
+                                diags.push(Diagnostic::error(
+                                    ErrorCode::E0506_INVALID_MANIFEST,
+                                    line_span,
+                                    format!("unknown key `{key}` in `[[ffi_imports]]`"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Section::Unknown => {}
+            }
+        }
+
+        if let Some(raw) = current_import.take() {
+            finalize_ffi_import(raw, &mut policy, diags);
+        }
+
+        let span = Span::new(file_id, 0, 0);
+        let mut names = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        for (name, fields) in edges {
+            let mut spec = DependencySpec::default();
+            let mut seen = BTreeSet::new();
+            for (key, value) in fields {
+                if !seen.insert(key) {
+                    invalid(span, diags, "duplicate dependency field");
+                }
+                match key {
+                    "path" => spec.path = parse_toml_string(value, span, diags).unwrap_or_default(),
+                    "capabilities" if !vendored => {
+                        for item in parse_toml_string_array(value, span, diags).unwrap_or_default()
+                        {
+                            if let Some(k) = parse_cap_kind(&item) {
+                                spec.capabilities.insert(k);
+                            } else {
+                                let code = if malformed_fs_root(&item) {
+                                    ErrorCode::E0503_MANIFEST_CAP_DENIED
+                                } else {
+                                    ErrorCode::E0506_INVALID_MANIFEST
+                                };
+                                diags.push(Diagnostic::error(
+                                    code,
+                                    span,
+                                    "invalid dependency capability",
+                                ));
+                            }
+                        }
+                    }
+                    _ => invalid(span, diags, "unknown or forbidden dependency field"),
+                }
+            }
+            if !valid_dependency(name, &spec)
+                || !names.insert(name.to_ascii_lowercase())
+                || !paths.insert(spec.path.to_ascii_lowercase())
+            {
+                invalid(
+                    span,
+                    diags,
+                    "invalid or colliding dependency key or vendor path",
+                );
+            }
+            policy.dependencies.insert(name.to_owned(), spec);
+        }
+        policy.check_import_grants(Span::new(file_id, 0, 0), diags);
+        if diags.has_errors() {
+            None
+        } else {
+            Some(policy)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Dependencies,
+    Edge,
+    Root,
+    Package,
+    Policy,
+    FfiImport,
+    Unknown,
+}
+
+struct RawFfiImport {
+    span: Span,
+    symbol: Option<String>,
+    caps: Option<Vec<CapKind>>,
+    params: Vec<String>,
+    ret: Option<String>,
+}
+
+fn finalize_ffi_import(raw: RawFfiImport, policy: &mut BuildPolicy, diags: &mut DiagBag) {
+    let Some(symbol) = raw.symbol else {
+        diags.push(Diagnostic::error(
+            ErrorCode::E0506_INVALID_MANIFEST,
+            raw.span,
+            "`[[ffi_imports]]` entry is missing required `symbol` field",
+        ));
+        return;
+    };
+    if symbol.is_empty() {
+        diags.push(Diagnostic::error(
+            ErrorCode::E0506_INVALID_MANIFEST,
+            raw.span,
+            "`[[ffi_imports]]` `symbol` must not be empty",
+        ));
+        return;
+    }
+    if policy
+        .ffi_imports
+        .iter()
+        .any(|entry| entry.symbol == symbol)
+    {
+        diags.push(Diagnostic::error(
+            ErrorCode::E0505_FFI_SYMBOL_COLLISION,
+            raw.span,
+            format!("duplicate FFI authorization for {symbol}"),
+        ));
+        return;
+    }
+    let caps = raw.caps.unwrap_or_else(|| vec![CapKind::Unsafe]);
+    policy.ffi_imports.push(FfiImportPolicy {
+        symbol,
+        caps,
+        params: raw.params,
+        ret: raw.ret,
+    });
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+        } else if ch == '#' {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn parse_toml_string(raw: &str, span: Span, diags: &mut DiagBag) -> Option<String> {
+    if !raw.starts_with('"') || !raw.ends_with('"') || raw.len() < 2 {
+        diags.push(Diagnostic::error(
+            ErrorCode::E0506_INVALID_MANIFEST,
+            span,
+            format!("expected double-quoted string in silex.toml, found `{raw}`"),
+        ));
+        return None;
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                _ => {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0506_INVALID_MANIFEST,
+                        span,
+                        "invalid escape sequence in silex.toml string",
+                    ));
+                    return None;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn parse_toml_string_array(raw: &str, span: Span, diags: &mut DiagBag) -> Option<Vec<String>> {
+    if !raw.starts_with('[') || !raw.ends_with(']') {
+        diags.push(Diagnostic::error(
+            ErrorCode::E0506_INVALID_MANIFEST,
+            span,
+            format!("expected array `[...]` in silex.toml, found `{raw}`"),
+        ));
+        return None;
+    }
+    let inner = raw[1..raw.len() - 1].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+        } else if ch == ',' {
+            let elem = inner[start..idx].trim();
+            items.push(parse_toml_string(elem, span, diags)?);
+            start = idx + 1;
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        items.push(parse_toml_string(tail, span, diags)?);
+    }
+    Some(items)
+}
+
+fn malformed_fs_root(item: &str) -> bool {
+    ["Fs[ReadOnly, Root(", "Fs[ReadWrite, Root("]
+        .iter()
+        .any(|prefix| item.starts_with(prefix))
+}
+
+fn policy_error(item: &str) -> ErrorCode {
+    if malformed_fs_root(item) {
+        return ErrorCode::E0503_MANIFEST_CAP_DENIED;
+    }
+    if item == "Fs" || item.contains(['[', ']']) || item.trim() != item {
+        ErrorCode::E0509_INVALID_CAP_POLICY
+    } else {
+        // Preserve the shipped diagnostic for an unknown capability name.
+        ErrorCode::E0506_INVALID_MANIFEST
+    }
+}
+
+pub fn parse_cap_kind(name: &str) -> Option<CapKind> {
+    CapKind::parse(name)
+}
+
+/// Normalize a relative POSIX-style path, rejecting absolute paths and `..` traversal.
+pub fn normalize_relative_path(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('\\') {
+        return None;
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => parts.push(seg.to_str()?),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn invalid(span: Span, d: &mut DiagBag, message: &str) {
+    d.push(Diagnostic::error(
+        ErrorCode::E0506_INVALID_MANIFEST,
+        span,
+        message,
+    ));
+}
+
+// Keep commas in capability arrays and quoted path names.
+fn inline_fields(body: &str) -> Option<Vec<(&str, &str)>> {
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut array = false;
+    let mut fields = Vec::new();
+    let mut start = 0;
+    for (i, c) in body.char_indices().chain([(body.len(), ',')]) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '[' if !quoted => array = true,
+            ']' if !quoted => array = false,
+            ',' if !quoted && !array => {
+                let (k, v) = body[start..i].split_once('=')?;
+                fields.push((k.trim(), v.trim()));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    (!quoted && !array).then_some(fields)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_policy() {
+        let toml = r#"
+[package]
+name = "dynamo_confidential"
+version = "0.1.0"
+
+[policy]
+capabilities = ["Crypto", "Declassify"]
+trusted_ffi_files = ["src/ffi_crypto.sx"]
+
+[[ffi_imports]]
+symbol = "ct_eq_bytes"
+caps = ["Crypto"]
+params = ["let Slice[u8]@enclave", "let Slice[u8]@enclave"]
+ret = "bool@host"
+"#;
+        let mut diags = DiagBag::new();
+        let policy = BuildPolicy::parse(toml, FileId(0), &mut diags).expect("valid policy");
+        assert!(!diags.has_errors());
+        assert_eq!(policy.package_name.as_deref(), Some("dynamo_confidential"));
+        assert!(policy.capabilities.contains(&CapKind::Crypto));
+        assert!(policy.capabilities.contains(&CapKind::Declassify));
+        assert!(policy.trusted_ffi_files.contains("src/ffi_crypto.sx"));
+        assert_eq!(policy.ffi_imports.len(), 1);
+        assert_eq!(policy.ffi_imports[0].symbol, "ct_eq_bytes");
+    }
+
+    #[test]
+    fn invalid_dependencies() {
+        for entry in [
+            r#"x="vendor/..""#,
+            r#"x="vendor/a/b""#,
+            r#"x="/vendor/a""#,
+            r#"x="vendor/.""#,
+            r#"x="other/x""#,
+            r#"x="vendor/""#,
+            r#"Core="vendor/c""#,
+            r#"a-b="vendor/c""#,
+            r#"0a="vendor/c""#,
+            r#"x={path="vendor/a",foo=[]}"#,
+            r#"x={path="vendor/a",capabilities=["Bogus"]}"#,
+            "x=\"vendor/a\"\nX=\"vendor/b\"",
+            "x=\"vendor/a\"\ny=\"vendor/A\"",
+            "x=\"vendor/a\"\n[dependencies.x]\npath=\"vendor/a\"",
+        ] {
+            let mut d = DiagBag::new();
+            assert!(
+                BuildPolicy::parse(&format!("[dependencies]\n{entry}"), FileId(0), &mut d)
+                    .is_none(),
+                "{entry}"
+            );
+            assert_eq!(d.items()[0].code, ErrorCode::E0506_INVALID_MANIFEST);
+        }
+    }
+    #[test]
+    fn rejects_parent_traversal_in_trusted_ffi() {
+        let toml = r#"
+[policy]
+trusted_ffi_files = ["../escape.sx"]
+"#;
+        let mut diags = DiagBag::new();
+        assert!(BuildPolicy::parse(toml, FileId(0), &mut diags).is_none());
+        assert_eq!(diags.items()[0].code, ErrorCode::E0506_INVALID_MANIFEST);
+    }
+}

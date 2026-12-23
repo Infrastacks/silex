@@ -1,0 +1,13 @@
+[package]
+name = "enclave_non_leakage"
+version = "0.1.0"
+
+[policy]
+capabilities = ["Crypto", "Declassify"]
+trusted_ffi_files = ["enclave_non_leakage.sx"]
+
+[[ffi_imports]]
+symbol = "sha256_enclave"
+caps = ["Crypto"]
+params = ["let Slice[u8]@enclave", "inout MutSlice[u8]@host"]
+ret = "u32@host"

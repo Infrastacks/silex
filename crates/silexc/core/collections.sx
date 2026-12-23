@@ -1,0 +1,180 @@
+module core.collections
+
+type Length[const N: usize] = usize where self <= N;
+
+pub struct FixedVec[T, const N: usize] {
+    slots: [T; N],
+    len: Length[N],
+}
+
+pub fn fixed_vec_new[T, const N: usize](copy fill: T) -> FixedVec[T, N] {
+    FixedVec[T, N] {
+        slots: [fill; N],
+        len: 0usize
+    }
+}
+
+pub fn fixed_vec_len[T, const N: usize](let v: FixedVec[T, N]) -> usize {
+    v.len
+}
+
+pub fn fixed_vec_capacity[T, const N: usize](let v: FixedVec[T, N]) -> usize {
+    N
+}
+
+pub fn fixed_vec_is_empty[T, const N: usize](let v: FixedVec[T, N]) -> bool {
+    v.len == 0
+}
+
+pub fn fixed_vec_is_full[T, const N: usize](let v: FixedVec[T, N]) -> bool {
+    v.len == N
+}
+
+pub fn fixed_vec_push[T, const N: usize](inout v: FixedVec[T, N], copy value: T) -> bool {
+    let i = v.len;
+    if i >= N {
+        return false;
+    }
+    v.slots[i] = value;
+    v.len = i + 1;
+    true
+}
+
+pub fn fixed_vec_pop[T, const N: usize](inout v: FixedVec[T, N]) -> Option[T] {
+    let n = v.len;
+    if n == 0 {
+        return Option::None;
+    }
+    v.len = n - 1;
+    Option::Some(v.slots[n - 1])
+}
+
+pub fn fixed_vec_get[T, const N: usize](let v: FixedVec[T, N], copy i: usize) -> Option[T] {
+    if i >= v.len {
+        return Option::None;
+    }
+    Option::Some(v.slots[i])
+}
+
+pub fn fixed_vec_set[T, const N: usize](inout v: FixedVec[T, N], copy i: usize, copy value: T) -> bool {
+    if i >= v.len {
+        return false;
+    }
+    v.slots[i] = value;
+    true
+}
+
+pub fn fixed_vec_clear[T, const N: usize](inout v: FixedVec[T, N]) {
+    v.len = 0usize;
+}
+
+pub fn fixed_vec_len_enclave[T, const N: usize](let v: FixedVec[T, N]@enclave) -> usize@enclave {
+    v.len
+}
+
+pub fn fixed_vec_is_empty_enclave[T, const N: usize](let v: FixedVec[T, N]@enclave) -> bool@enclave {
+    v.len == 0
+}
+
+pub fn fixed_vec_is_full_enclave[T, const N: usize](let v: FixedVec[T, N]@enclave) -> bool@enclave {
+    v.len == N
+}
+
+pub fn fixed_vec_push_enclave[T, const N: usize](inout v: FixedVec[T, N]@enclave, copy value: T) -> bool@enclave {
+    let i = v.len;
+    if i >= N {
+        return false;
+    }
+    v.slots[i] = value;
+    v.len = i + 1;
+    true
+}
+
+pub fn fixed_vec_set_enclave[T, const N: usize](inout v: FixedVec[T, N]@enclave, copy i: usize, copy value: T) -> bool@enclave {
+    if i >= v.len {
+        return false;
+    }
+    v.slots[i] = value;
+    true
+}
+
+pub @scoped struct SliceVec[T] {
+    pub buf: MutSlice[T],
+    pub len: usize,
+}
+
+pub fn slice_vec_push[T](inout v: SliceVec[T], copy value: T) -> bool {
+    let i = v.len;
+    if i >= v.buf.len {
+        return false;
+    }
+    v.buf[i] = value;
+    v.len = i + 1;
+    true
+}
+
+pub fn slice_vec_pop[T](inout v: SliceVec[T]) -> Option[T] {
+    let n = v.len;
+    if n == 0 {
+        return Option::None;
+    }
+    v.len = n - 1;
+    Option::Some(v.buf[n - 1])
+}
+
+pub fn slice_vec_get[T](inout v: SliceVec[T], copy i: usize) -> Option[T] {
+    if i >= v.len {
+        return Option::None;
+    }
+    Option::Some(v.buf[i])
+}
+
+pub fn slice_vec_set[T](inout v: SliceVec[T], copy i: usize, copy value: T) -> bool {
+    if i >= v.len {
+        return false;
+    }
+    v.buf[i] = value;
+    true
+}
+
+pub fn slice_vec_clear[T](inout v: SliceVec[T]) {
+    v.len = 0usize;
+}
+
+pub fn slice_vec_push_enclave[T](inout v: SliceVec[T]@enclave, copy value: T) -> bool@enclave {
+    let i = v.len;
+    if i >= v.buf.len {
+        return false;
+    }
+    v.buf[i] = value;
+    v.len = i + 1;
+    true
+}
+
+pub fn slice_vec_pop_enclave[T](inout v: SliceVec[T]@enclave) -> Option[T]@enclave {
+    let n = v.len;
+    if n == 0 {
+        return Option::None;
+    }
+    v.len = n - 1;
+    Option::Some(v.buf[n - 1])
+}
+
+pub fn slice_vec_get_enclave[T](inout v: SliceVec[T]@enclave, copy i: usize) -> Option[T]@enclave {
+    if i >= v.len {
+        return Option::None;
+    }
+    Option::Some(v.buf[i])
+}
+
+pub fn slice_vec_set_enclave[T](inout v: SliceVec[T]@enclave, copy i: usize, copy value: T) -> bool@enclave {
+    if i >= v.len {
+        return false;
+    }
+    v.buf[i] = value;
+    true
+}
+
+pub fn slice_vec_clear_enclave[T](inout v: SliceVec[T]@enclave) {
+    v.len = 0usize;
+}

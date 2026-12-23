@@ -1,0 +1,244 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Adapted by Infrastacks, LLC. for Silex v1.0.0 benchmarks.
+module dynamo.receipts
+
+extern "C" cap(Crypto) {
+    fn silex_sha256_enclave(let data: Slice[u8]@enclave, inout digest_out: MutSlice[u8]@host) -> u32;
+}
+
+// NIST P-256 curve order N =
+//   0xFFFFFFFF00000000_FFFFFFFFFFFFFFFF_BCE6FAADA7179E84_F3B9CAC2FC632551
+const P256_N0: u64 = 0xFFFFFFFF00000000u64;
+const P256_N1: u64 = 0xFFFFFFFFFFFFFFFFu64;
+const P256_N2: u64 = 0xBCE6FAADA7179E84u64;
+const P256_N3: u64 = 0xF3B9CAC2FC632551u64;
+
+// NIST P-256 half-order N / 2 =
+//   0x7FFFFFFF80000000_7FFFFFFFFFFFFFFF_DE737D56D38BCF42_79DCE5617E3192A8
+const P256_HALF_N0: u64 = 0x7FFFFFFF80000000u64;
+const P256_HALF_N1: u64 = 0x7FFFFFFFFFFFFFFFu64;
+const P256_HALF_N2: u64 = 0xDE737D56D38BCF42u64;
+const P256_HALF_N3: u64 = 0x79DCE5617E3192A8u64;
+const MAX_SAFE_INT: u64 = 9007199254740991u64;
+const VERDICT_DISABLED: u8 = 4u8;
+
+fn read_be_u64(let s: Slice[u8], copy offset: usize) -> u64 {
+    let b: [u8; 8] = [
+        s[offset],
+        s[offset + 1],
+        s[offset + 2],
+        s[offset + 3],
+        s[offset + 4],
+        s[offset + 5],
+        s[offset + 6],
+        s[offset + 7],
+    ];
+    from_be_bytes_u64(b)
+}
+
+fn write_be_u64(inout s: MutSlice[u8], copy offset: usize, copy v: u64) {
+    let b: [u8; 8] = to_be_bytes_u64(v);
+    s[offset] = b[0];
+    s[offset + 1] = b[1];
+    s[offset + 2] = b[2];
+    s[offset + 3] = b[3];
+    s[offset + 4] = b[4];
+    s[offset + 5] = b[5];
+    s[offset + 6] = b[6];
+    s[offset + 7] = b[7];
+}
+
+fn cmp_be4(
+    copy a0: u64,
+    copy a1: u64,
+    copy a2: u64,
+    copy a3: u64,
+    copy b0: u64,
+    copy b1: u64,
+    copy b2: u64,
+    copy b3: u64,
+) -> i32 {
+    if a0 < b0 {
+        return -1i32;
+    }
+    if a0 > b0 {
+        return 1i32;
+    }
+    if a1 < b1 {
+        return -1i32;
+    }
+    if a1 > b1 {
+        return 1i32;
+    }
+    if a2 < b2 {
+        return -1i32;
+    }
+    if a2 > b2 {
+        return 1i32;
+    }
+    if a3 < b3 {
+        return -1i32;
+    }
+    if a3 > b3 {
+        return 1i32;
+    }
+    0i32
+}
+
+fn bool_to_u64(copy b: bool) -> u64 {
+    if b {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+fn is_zero4(copy a0: u64, copy a1: u64, copy a2: u64, copy a3: u64) -> bool {
+    a0 == 0u64 && a1 == 0u64 && a2 == 0u64 && a3 == 0u64
+}
+
+fn hex_nibble(copy n: u8) -> u8 {
+    if n < 10u8 {
+        b'0' + n
+    } else {
+        b'a' + (n - 10u8)
+    }
+}
+
+export "C" fn receipt_is_canonical_low_s(let sig: Slice[u8]) -> bool {
+    if sig.len != 64 {
+        return false;
+    }
+    let r0 = read_be_u64(sig, 0);
+    let r1 = read_be_u64(sig, 8);
+    let r2 = read_be_u64(sig, 16);
+    let r3 = read_be_u64(sig, 24);
+    if is_zero4(r0, r1, r2, r3) {
+        return false;
+    }
+    if cmp_be4(r0, r1, r2, r3, P256_N0, P256_N1, P256_N2, P256_N3) >= 0i32 {
+        return false;
+    }
+    let s0 = read_be_u64(sig, 32);
+    let s1 = read_be_u64(sig, 40);
+    let s2 = read_be_u64(sig, 48);
+    let s3 = read_be_u64(sig, 56);
+    if is_zero4(s0, s1, s2, s3) {
+        return false;
+    }
+    cmp_be4(s0, s1, s2, s3, P256_HALF_N0, P256_HALF_N1, P256_HALF_N2, P256_HALF_N3) <= 0i32
+}
+
+export "C" fn receipt_normalize_low_s(inout sig: MutSlice[u8]) -> bool {
+    if sig.len != 64 {
+        return false;
+    }
+    let ro: Slice[u8] = sig[..];
+    let r0 = read_be_u64(ro, 0);
+    let r1 = read_be_u64(ro, 8);
+    let r2 = read_be_u64(ro, 16);
+    let r3 = read_be_u64(ro, 24);
+    if is_zero4(r0, r1, r2, r3) {
+        return false;
+    }
+    if cmp_be4(r0, r1, r2, r3, P256_N0, P256_N1, P256_N2, P256_N3) >= 0i32 {
+        return false;
+    }
+    let s0 = read_be_u64(ro, 32);
+    let s1 = read_be_u64(ro, 40);
+    let s2 = read_be_u64(ro, 48);
+    let s3 = read_be_u64(ro, 56);
+    if is_zero4(s0, s1, s2, s3) {
+        return false;
+    }
+    if cmp_be4(s0, s1, s2, s3, P256_N0, P256_N1, P256_N2, P256_N3) >= 0i32 {
+        return false;
+    }
+    if cmp_be4(s0, s1, s2, s3, P256_HALF_N0, P256_HALF_N1, P256_HALF_N2, P256_HALF_N3) <= 0i32 {
+        return true;
+    }
+    var b3: bool = false;
+    let d3 = overflowing_sub_u64(P256_N3, s3, inout b3);
+    var b2a: bool = false;
+    let t2 = overflowing_sub_u64(P256_N2, bool_to_u64(b3), inout b2a);
+    var b2b: bool = false;
+    let d2 = overflowing_sub_u64(t2, s2, inout b2b);
+    let c2 = b2a || b2b;
+    var b1a: bool = false;
+    let t1 = overflowing_sub_u64(P256_N1, bool_to_u64(c2), inout b1a);
+    var b1b: bool = false;
+    let d1 = overflowing_sub_u64(t1, s1, inout b1b);
+    let c1 = b1a || b1b;
+    var b0a: bool = false;
+    let t0 = overflowing_sub_u64(P256_N0, bool_to_u64(c1), inout b0a);
+    var b0b: bool = false;
+    let d0 = overflowing_sub_u64(t0, s0, inout b0b);
+    write_be_u64(inout sig, 32, d0);
+    write_be_u64(inout sig, 40, d1);
+    write_be_u64(inout sig, 48, d2);
+    write_be_u64(inout sig, 56, d3);
+    true
+}
+
+export "C" fn receipt_check_payload_invariants(
+    let verdict: u8,
+    let has_manifest: bool,
+    let input_tokens: u64,
+    let output_tokens: u64,
+    let timestamp_ms: u64,
+    let is_hybrid: bool,
+    let has_pq_key: bool,
+) -> u32 {
+    if verdict > VERDICT_DISABLED {
+        return 1u32;
+    }
+    if (verdict == VERDICT_DISABLED) != (!has_manifest) {
+        return 2u32;
+    }
+    if input_tokens > MAX_SAFE_INT || output_tokens > MAX_SAFE_INT {
+        return 3u32;
+    }
+    if timestamp_ms == 0u64 || timestamp_ms > MAX_SAFE_INT {
+        return 4u32;
+    }
+    if is_hybrid != has_pq_key {
+        return 5u32;
+    }
+    0u32
+}
+
+export "C" fn receipt_hash_request_id(
+    let req_id: Slice[u8]@enclave,
+    inout hex_out: MutSlice[u8],
+    let c: cap Crypto,
+) -> u32 {
+    let prefix = b"infrastacks-request-id-v1\n";
+    if hex_out.len != 64 || req_id.len > 4096 - prefix.len {
+        return 1u32;
+    }
+    var scratch: Arena[4096]@enclave = Arena::new();
+    let total_len = prefix.len + req_id.len;
+    let buf: MutSlice[u8]@enclave = match arena_alloc(inout scratch, total_len) {
+        Ok(b) => b,
+        Err(_) => trap(),
+    };
+    for i in 0..prefix.len {
+        buf[i] = prefix[i];
+    }
+    for i in 0..req_id.len {
+        buf[prefix.len + i] = req_id[i];
+    }
+    var digest: [u8; 32] = [0u8; 32];
+    let digest_slice: MutSlice[u8] = digest[..];
+    let rc = silex_sha256_enclave(buf[0..total_len], inout digest_slice);
+    if rc != 0u32 {
+        return rc;
+    }
+    for i in 0..32 {
+        let byte = digest[i];
+        hex_out[i * 2] = hex_nibble((byte >> 4u8) & 0x0Fu8);
+        hex_out[i * 2 + 1] = hex_nibble(byte & 0x0Fu8);
+    }
+    0u32
+}

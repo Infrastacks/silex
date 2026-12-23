@@ -1,0 +1,25 @@
+module phase0.enclave_non_leakage
+
+extern "C" cap(Crypto) {
+    fn sha256_enclave(let secret: Slice[u8]@enclave, inout out: MutSlice[u8]@host) -> u32;
+}
+
+// Valid enclave-to-host hash via policy-approved FFI import under `cap Crypto`.
+export "C" fn hash_enclave_prompt(
+    let secret: Slice[u8]@enclave,
+    inout out: MutSlice[u8],
+    let c: cap Crypto,
+) -> u32 {
+    if out.len < 32 {
+        return 1u32;
+    }
+    sha256_enclave(secret, inout out)
+}
+
+// Valid explicit declassification under `cap Declassify`.
+export "C" fn declassify_tag(
+    let tag: u64@enclave,
+    let d: cap Declassify,
+) -> u64 {
+    declassify(tag, d)
+}

@@ -1,0 +1,157 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Adapted by Infrastacks, LLC. for Silex v1.0.0 benchmarks.
+module dynamo.peer_attestation
+
+extern "C" cap(Crypto) {
+    fn silex_verify_p384_raw(let pubkey: Slice[u8], let msg: Slice[u8], let sig: Slice[u8]) -> bool;
+}
+
+const SNP_REPORT_LEN: usize = 1184;
+const MEASUREMENT_LEN: usize = 48;
+const REPORT_DATA_LEN: usize = 64;
+const POLICY_FORBIDDEN_MASK: u64 = 0xC0000u64;
+
+linear struct PeerNonce {
+    id: u64,
+}
+
+fn consume_peer_nonce(sink n: PeerNonce) -> u64 {
+    let PeerNonce {
+        id
+    }
+    = sink n;
+    id
+}
+
+fn read_le_u32(let s: Slice[u8], copy offset: usize) -> u32 {
+    let b: [u8; 4] = [
+        s[offset],
+        s[offset + 1],
+        s[offset + 2],
+        s[offset + 3],
+    ];
+    from_le_bytes_u32(b)
+}
+
+fn read_le_u64(let s: Slice[u8], copy offset: usize) -> u64 {
+    let b: [u8; 8] = [
+        s[offset],
+        s[offset + 1],
+        s[offset + 2],
+        s[offset + 3],
+        s[offset + 4],
+        s[offset + 5],
+        s[offset + 6],
+        s[offset + 7],
+    ];
+    from_le_bytes_u64(b)
+}
+
+export "C" fn peer_validate_id(let peer_id: Slice[u8]) -> u8 {
+    if peer_id.len == 0 || peer_id.len > 128 {
+        return 1u8;
+    }
+    if peer_id[0] == 0x20u8 || peer_id[peer_id.len - 1] == 0x20u8 {
+        return 1u8;
+    }
+    for i in 0..peer_id.len {
+        let ch = peer_id[i];
+        if ch < 0x20u8 || ch > 0x7Eu8 {
+            return 1u8;
+        }
+    }
+    0u8
+}
+
+export "C" fn peer_record_expired(
+    let now_ms: u64,
+    let expires_at_ms: u64,
+    let now_mono_ms: u64,
+    let expires_at_mono_ms: u64,
+) -> bool {
+    now_ms >= expires_at_ms || now_mono_ms >= expires_at_mono_ms
+}
+
+export "C" fn peer_check_policy(
+    let hardware_mode: bool,
+    let require_blackwell: bool,
+    let is_blackwell: bool,
+    let require_fips: bool,
+    let is_fips: bool,
+) -> u8 {
+    if !hardware_mode {
+        return 1u8;
+    }
+    if require_blackwell && !is_blackwell {
+        return 2u8;
+    }
+    if require_fips && !is_fips {
+        return 3u8;
+    }
+    0u8
+}
+
+export "C" fn peer_verify_snp_report(
+    let report: Slice[u8],
+    let allowed_measurements: Slice[u8],
+    let vcek_pubkey: Slice[u8],
+    inout report_data_out: MutSlice[u8],
+    let c: cap Crypto,
+    let d: cap Declassify,
+) -> u8 {
+    if report.len != SNP_REPORT_LEN || report_data_out.len != REPORT_DATA_LEN {
+        return 1u8;
+    }
+    let version = read_le_u32(report, 0);
+    if version != 2u32 && version != 3u32 {
+        return 2u8;
+    }
+    let vmpl = read_le_u32(report, 0x30);
+    if vmpl != 0u32 {
+        return 3u8;
+    }
+    let policy = read_le_u64(report, 0x08);
+    if (policy & POLICY_FORBIDDEN_MASK) != 0u64 {
+        return 4u8;
+    }
+    let algorithm = read_le_u32(report, 0x34);
+    if algorithm != 1u32 {
+        return 5u8;
+    }
+    for i in 0..24 {
+        if report[0x2d0 + i] != 0u8 || report[0x318 + i] != 0u8 {
+            return 6u8;
+        }
+    }
+    var sig: [u8; 96] = [0u8; 96];
+    for i in 0..48 {
+        sig[i] = report[0x2a0 + 47 - i];
+        sig[48 + i] = report[0x2e8 + 47 - i];
+    }
+    if !silex_verify_p384_raw(vcek_pubkey, report[0..0x2a0], sig[0..96]) {
+        return 7u8;
+    }
+    if allowed_measurements.len == 0 || (allowed_measurements.len % MEASUREMENT_LEN) != 0 {
+        return 8u8;
+    }
+    let count = allowed_measurements.len / MEASUREMENT_LEN;
+    let nonce = PeerNonce {
+        id: policy
+    };
+    var matched: u8@enclave = 0u8;
+    let report_meas = report[0x90..0xc0];
+    for idx in 0..count {
+        let start = idx * MEASUREMENT_LEN;
+        let end = start + MEASUREMENT_LEN;
+        matched = matched | ct_eq_bytes(allowed_measurements[start..end], report_meas);
+    }
+    let _consumed = consume_peer_nonce(sink nonce);
+    if declassify(matched, d) == 0u8 {
+        return 9u8;
+    }
+    for i in 0..REPORT_DATA_LEN {
+        report_data_out[i] = report[0x50 + i];
+    }
+    0u8
+}

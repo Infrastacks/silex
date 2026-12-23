@@ -1,0 +1,59 @@
+module systems.ringbuf_mmio
+
+@repr(C) struct SensorFrame {
+    pub timestamp: u64,
+    pub sample: u32,
+    pub channel: u32,
+}
+
+struct RingBuf[T, const N: usize] {
+    slots: [T; N],
+    sequence: AtomicU64,
+    wraps: AtomicU64,
+}
+
+// Only the counters are shared. Payload updates need exclusive ring access.
+fn push[T, const N: usize](inout ring: RingBuf[T, N], copy value: T) {
+    let seq = atomic_load(ring.sequence, Acquire);
+    let index = (seq as usize) % N;
+    if index == 0 && seq != 0u64 {
+        atomic_fetch_add(ring.wraps, 1u64, Release);
+    }
+    ring.slots[index] = value;
+    atomic_store(ring.sequence, wrapping_add_u64(seq, 1u64), Release);
+}
+
+export "C" fn ring_sample(let sample: u32) -> u64 {
+    let zero = SensorFrame {
+        timestamp: 0u64,
+        sample: 0u32,
+        channel: 0u32
+    };
+    var ring = RingBuf[SensorFrame, 16] {
+        slots: [zero; 16],
+        // atomic_u64_new initializes fresh storage. All later access is atomic.
+        sequence: atomic_u64_new(0u64),
+        wraps: atomic_u64_new(0u64),
+    };
+    for i in 0..17 {
+        let frame = SensorFrame {
+            timestamp: i as u64,
+            sample: sample,
+            channel: 2u32
+        };
+        push[SensorFrame, 16](inout ring, frame);
+    }
+    let count = atomic_load(ring.sequence, Acquire);
+    if atomic_load(ring.wraps, Acquire) != 1u64 {
+        return 0u64;
+    }
+    count + ring.slots[0].timestamp + (ring.slots[0].sample as u64)
+}
+
+// The caller supplies a live, 8-byte aligned register window.
+export "C" fn sensor_register(let base: u64, let len: u64, let value: u32, let u: cap Unsafe) -> u32 {
+    let region = mmio_region(base, len, ReadWrite, u32 | u64);
+    mmio_write_u32(region, 4u64, value);
+    mmio_fence();
+    mmio_read_u32(region, 4u64)
+}

@@ -1,0 +1,38 @@
+module systems.verified_frame_cursor
+
+struct FrameCursor {
+    off: usize
+}
+
+fn check_word(let word: u32) -> Option[u32] {
+    if word == 0u32 {
+        return Option::None;
+    }
+    Option::Some(word)
+}
+
+impl FrameCursor {
+    fn advance(inout self, let buf: Slice[u8]) requires self.off <= buf.len requires 4usize <= buf.len - self.off ensures self.off >= old(self.off) ensures self.off == old(self.off) + 4 {
+        self.off = self.off + 4;
+    }
+    fn read_u32_be(inout self, let buf: Slice[u8]) -> Option[u32] requires self.off <= buf.len requires 4usize <= buf.len - self.off ensures self.off >= old(self.off) {
+        let word = ((buf[self.off] as u32) << 24u32) | ((buf[self.off + 1] as u32) << 16u32) | ((buf[self.off + 2] as u32) << 8u32) | (buf[self.off + 3] as u32);
+        let valid = check_word(word)?;
+        (inout self).advance(buf);
+        Option::Some(valid)
+    }
+}
+
+export "C" fn verified_frame_cursor(let buf: Slice[u8]) -> u32 {
+    if buf.len < 8usize {
+        return 0u32;
+    }
+    var c = FrameCursor {
+        off: 0usize
+    };
+    (inout c).advance(buf);
+    match (inout c).read_u32_be(buf) {
+        Option::Some(v) => v,
+        Option::None => 0u32
+    }
+}

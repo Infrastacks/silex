@@ -1,0 +1,950 @@
+#![forbid(unsafe_code)]
+//! Verify the interface and framing of trusted backend output. This does not
+//! inspect instructions or constrain a downstream linker or runtime.
+use silex_ir::{IrProgram, Linkage};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Default)]
+pub struct NativeExpected {
+    pub exports: BTreeSet<String>,
+    pub externs: BTreeSet<String>,
+}
+
+impl NativeExpected {
+    pub fn merge(&mut self, other: Self) {
+        self.exports.extend(other.exports);
+        self.externs.extend(other.externs);
+    }
+}
+
+pub fn expected_from_ir(ir: &IrProgram) -> NativeExpected {
+    let mut expected = NativeExpected::default();
+    for f in &ir.functions {
+        match f.linkage {
+            Linkage::ExportC => {
+                expected.exports.insert(f.name.clone());
+            }
+            Linkage::ExternC => {
+                expected.externs.insert(f.name.clone());
+            }
+            _ => {}
+        }
+    }
+    expected
+}
+
+type Check<T> = Result<T, String>;
+fn require(ok: bool, reason: &str) -> Check<()> {
+    if ok { Ok(()) } else { Err(reason.into()) }
+}
+
+#[derive(Clone, Copy)]
+struct Reader<'a>(&'a [u8]);
+impl<'a> Reader<'a> {
+    fn slice(self, offset: usize, size: usize) -> Check<Self> {
+        let end = offset.checked_add(size).ok_or("offset overflow")?;
+        self.0
+            .get(offset..end)
+            .map(Self)
+            .ok_or_else(|| "truncated native binary".into())
+    }
+    fn take(&mut self, n: usize) -> Check<Self> {
+        let (head, tail) = self.0.split_at_checked(n).ok_or("truncated table")?;
+        self.0 = tail;
+        Ok(Self(head))
+    }
+    fn array<const N: usize>(self, offset: usize) -> Check<[u8; N]> {
+        self.slice(offset, N)?
+            .0
+            .try_into()
+            .map_err(|_| "invalid field".into())
+    }
+    fn short(self, at: usize) -> Check<usize> {
+        Ok(u16::from_le_bytes(self.array(at)?) as usize)
+    }
+    fn uint(self, at: usize) -> Check<usize> {
+        Ok(u32::from_le_bytes(self.array(at)?) as usize)
+    }
+    fn word(self, at: usize, wide: bool) -> Check<usize> {
+        if !wide {
+            return self.uint(at);
+        }
+        usize::try_from(u64::from_le_bytes(self.array(at)?)).map_err(|_| "oversized field".into())
+    }
+    fn table(self, at: usize, count: usize, stride: usize) -> Check<impl Iterator<Item = Self>> {
+        let bytes = self.slice(at, count.checked_mul(stride).ok_or("table overflow")?)?;
+        Ok(bytes.0.chunks_exact(stride).map(Self))
+    }
+    fn name(self, at: usize) -> Check<&'a str> {
+        let tail = self.0.get(at..).ok_or("bad string offset")?;
+        let end = tail
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or("unterminated name")?;
+        ascii(&tail[..end])
+    }
+}
+fn ascii(bytes: &[u8]) -> Check<&str> {
+    std::str::from_utf8(bytes).map_err(|_| "invalid name".into())
+}
+
+#[derive(Default)]
+struct Symbols<'a> {
+    definitions: BTreeMap<&'a str, usize>,
+    imports: BTreeSet<&'a str>,
+}
+impl<'a> Symbols<'a> {
+    fn define(&mut self, name: &'a str, member: usize) -> Check<()> {
+        if name.is_empty() || self.definitions.insert(name, member).is_some() {
+            return Err(format!("empty or duplicate export {name}"));
+        }
+        Ok(())
+    }
+    fn object(&mut self, r: Reader<'a>, target: &str, member: usize) -> Check<()> {
+        match target {
+            "aarch64-apple-darwin" => self.macho(r, member),
+            "x86_64-unknown-linux-gnu" => self.elf(r, member, true, 62),
+            "aarch64-unknown-linux-gnu" => self.elf(r, member, true, 183),
+            "thumbv7em-none-eabihf" => self.elf(r, member, false, 40),
+            "riscv32imac-unknown-none-elf" => self.elf(r, member, false, 243),
+            _ => Err("unsupported native target".into()),
+        }
+    }
+    fn check(&self, target: &str, expected: &NativeExpected, archive: bool) -> Check<()> {
+        for name in &expected.exports {
+            if !self.definitions.contains_key(name.as_str()) {
+                return Err(format!("missing export {name}"));
+            }
+        }
+        for &name in self.definitions.keys() {
+            if !expected.exports.contains(name) {
+                return Err(format!("unexpected export {name}"));
+            }
+        }
+        for &name in &self.imports {
+            if !(expected.externs.contains(name)
+                || archive && self.definitions.contains_key(name)
+                || silex_ast::compiler_runtime_helpers(target).any(|s| s == name))
+            {
+                return Err(format!("undeclared import {name}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn elf(&mut self, r: Reader<'a>, member: usize, wide: bool, machine: usize) -> Check<()> {
+        let (header, stride, symbol) = if wide { (64, 64, 24) } else { (52, 40, 16) };
+        require(
+            r.array::<4>(0)? == *b"\x7fELF"
+                && r.array::<3>(4)? == [if wide { 2 } else { 1 }, 1, 1]
+                && r.short(16)? == 1
+                && r.short(18)? == machine
+                && r.uint(20)? == 1,
+            "wrong ELF target or type",
+        )?;
+        let flags = r.uint(header - 16)?;
+        require(
+            match machine {
+                243 => flags == 1,
+                // EABI5 relocatables normally omit the float ABI bit. Only
+                // an explicit hard-float marker is compatible with eabihf.
+                40 => matches!(flags, 0x0500_0000 | 0x0500_0400),
+                _ => true,
+            },
+            "wrong ELF flags",
+        )?;
+        require(
+            r.short(header - 12)? == header && r.short(header - 6)? == stride,
+            "invalid ELF header sizes",
+        )?;
+        let count = r.short(header - 4)?;
+        require(count < 0xff00, "reserved ELF section count")?;
+        let sections: Vec<_> = r
+            .table(r.word(if wide { 40 } else { 32 }, wide)?, count, stride)?
+            .collect();
+        let section = |idx: usize| sections.get(idx).copied().ok_or("invalid section index");
+        let data = |s: Reader<'a>| {
+            let offset = s.word(if wide { 24 } else { 16 }, wide)?;
+            let size = s.word(if wide { 32 } else { 20 }, wide)?;
+            r.slice(offset, if s.uint(4)? == 8 { 0 } else { size })
+        };
+        let strings = |idx| -> Check<Reader<'a>> {
+            let s = section(idx)?;
+            require(s.uint(4)? == 3, "expected ELF string table")?;
+            let table = data(s)?;
+            require(
+                table.0.first() == Some(&0) && table.0.last() == Some(&0),
+                "invalid string table",
+            )?;
+            Ok(table)
+        };
+        require(
+            section(0)?.0.iter().all(|&b| b == 0),
+            "invalid null section",
+        )?;
+        let names = strings(r.short(header - 2)?)?;
+        let mut found = false;
+        for s in sections.iter().copied() {
+            let kind = s.uint(4)?;
+            let name = names.name(s.uint(0)?)?;
+            require(
+                !matches!(kind, 14..=16 | 0x6fff_4c01 | 0x6fff_4c04 | 11),
+                "forbidden ELF section type",
+            )?;
+            require(
+                !matches!(name, ".init" | ".fini" | ".ctors" | ".dtors")
+                    && ![
+                        ".ctors.",
+                        ".dtors.",
+                        ".init_array",
+                        ".fini_array",
+                        ".preinit_array",
+                    ]
+                    .iter()
+                    .any(|p| name.starts_with(p)),
+                "forbidden ELF section name",
+            )?;
+            let bytes = data(s)?;
+            let link = s.uint(if wide { 40 } else { 24 })?;
+            let linked = section(link)?;
+            let entry = s.word(stride - if wide { 8 } else { 4 }, wide)?;
+            require(
+                entry == 0 || bytes.0.len().is_multiple_of(entry),
+                "bad section entry size",
+            )?;
+            if matches!(kind, 4 | 9) {
+                let size = if wide { 8 } else { 4 } * if kind == 4 { 3 } else { 2 };
+                require(
+                    entry == size
+                        && linked.uint(4)? == 2
+                        && s.uint(if wide { 44 } else { 28 })? < count,
+                    "invalid relocation section",
+                )?;
+            }
+            if kind != 2 {
+                continue;
+            }
+            require(
+                !found && entry == symbol && bytes.0.len() >= symbol,
+                "invalid ELF symbol table",
+            )?;
+            found = true;
+            let strtab = strings(link)?;
+            let first_global = s.uint(if wide { 44 } else { 28 })?;
+            require(
+                (1..=bytes.0.len() / symbol).contains(&first_global),
+                "bad symbol boundary",
+            )?;
+            for (i, b) in bytes.0.chunks_exact(symbol).enumerate() {
+                let sym = Reader(b);
+                let name = strtab.name(sym.uint(0)?)?;
+                let at = if wide { 4 } else { 12 };
+                let bind = b[at] >> 4;
+                let ty = b[at] & 15;
+                let idx = sym.short(at + 2)?;
+                require(
+                    ty != 10 && idx != 0xfff2 && (bind == 0) == (i < first_global),
+                    "invalid ELF symbol",
+                )?;
+                if i == 0 {
+                    require(b.iter().all(|&v| v == 0), "invalid null symbol")?;
+                    continue;
+                }
+                require(
+                    idx == 0 || !matches!(name, "_init" | "_fini"),
+                    "forbidden ELF definition",
+                )?;
+                if idx == 0 {
+                    require(
+                        matches!(bind, 1 | 2) && !name.is_empty(),
+                        "invalid undefined symbol",
+                    )?;
+                    self.imports.insert(name);
+                } else if bind == 0 {
+                    require(idx < count || idx == 0xfff1, "invalid local section")?;
+                } else {
+                    require(
+                        bind == 1
+                            && ty == 2
+                            && b[at + 1].trailing_zeros() >= 2
+                            && section(idx)?.uint(4)? == 1
+                            // Require ALLOC and EXECINSTR, forbid EXCLUDE and GROUP.
+                            && section(idx)?.word(8, wide)? & (0x8000_0000 | 0x200 | 6) == 6,
+                        "invalid public ELF function",
+                    )?;
+                    self.define(name, member)?;
+                }
+            }
+        }
+        require(found, "missing ELF symbol table")
+    }
+
+    fn macho(&mut self, r: Reader<'a>, member: usize) -> Check<()> {
+        require(
+            r.uint(0)? == 0xfeed_facf
+                && r.uint(4)? == 0x0100_000c
+                // CPU_SUBTYPE_ARM64_ALL, excluding the high capability byte.
+                && r.array::<3>(8)? == [0; 3]
+                && r.uint(12)? == 1,
+            "wrong Mach-O target or type",
+        )?;
+        let mut cmds = r.slice(32, r.uint(20)?)?;
+        let mut code = Vec::new();
+        let mut symtab = None;
+        for _ in 0..r.uint(16)? {
+            let size = cmds.uint(4)?;
+            require(size >= 8 && size % 8 == 0, "invalid load command size")?;
+            let cmd = cmds.take(size)?;
+            match cmd.uint(0)? {
+                0x2d => return Err("forbidden LC_LINKER_OPTION".into()),
+                2 => require(
+                    size == 24 && symtab.replace(cmd).is_none(),
+                    "invalid LC_SYMTAB",
+                )?,
+                0x19 => {
+                    let count = cmd.uint(64)?;
+                    require(
+                        size >= 72 && (size - 72) % 80 == 0 && count == (size - 72) / 80,
+                        "invalid segment",
+                    )?;
+                    r.slice(cmd.word(40, true)?, cmd.word(48, true)?)?;
+                    for s in cmd.table(72, count, 80)? {
+                        let name = s.0[..16].split(|&b| b == 0).next().ok_or("missing name")?;
+                        let flags = s.uint(64)?;
+                        require(
+                            !matches!(flags & 0xff, 9 | 10 | 0x15 | 0x16)
+                                && !matches!(
+                                    name,
+                                    b"__mod_init_func" | b"__mod_term_func" | b"__init_offsets"
+                                ),
+                            "forbidden Mach-O section",
+                        )?;
+                        let backed = !matches!(flags & 0xff, 1 | 12 | 18);
+                        if backed {
+                            r.slice(s.uint(48)?, s.word(40, true)?)?;
+                        }
+                        let _relocations = r.table(s.uint(56)?, s.uint(60)?, 8)?;
+                        code.push(backed && (flags & 0x8000_0000 != 0 || name == b"__text"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        require(cmds.0.is_empty(), "unconsumed load commands")?;
+        let cmd = symtab.ok_or("missing LC_SYMTAB")?;
+        let string_offset = cmd.uint(16)?;
+        let strings = r.slice(string_offset, cmd.uint(20)?)?;
+        // Both supported writers end the Mach-O object with its string table.
+        // The checked slice above proves this sum fits in the file.
+        let tail = &r.0[string_offset + strings.0.len()..];
+        require(
+            tail.is_empty() || member != 0 && tail.len() <= 7 && tail.iter().all(|&b| b == b'\n'),
+            "invalid Mach-O member padding",
+        )?;
+        for sym in r.table(cmd.uint(8)?, cmd.uint(12)?, 16)? {
+            let raw = strings.name(sym.uint(0)?)?;
+            let ty = sym.0[4];
+            let idx = usize::from(sym.0[5]);
+            require(ty & 0xf0 == 0, "private or debug Mach-O symbol")?;
+            if ty & 0x0e != 0 {
+                require(
+                    sym.short(6)? & 0x0100 == 0,
+                    "Mach-O symbol resolver is forbidden",
+                )?;
+            }
+            if ty & 0x0e == 0x0e {
+                require(idx > 0 && idx <= code.len(), "invalid Mach-O section")?;
+            }
+            if ty & 1 == 0 {
+                require(matches!(ty, 14 | 2), "invalid local symbol")?;
+                continue;
+            }
+            let name = raw
+                .strip_prefix('_')
+                .filter(|s| !s.is_empty())
+                .ok_or("missing Mach-O prefix")?;
+            match ty {
+                1 if idx == 0 && sym.word(8, true)? == 0 => {
+                    self.imports.insert(name);
+                }
+                15 if code[idx - 1] && sym.short(6)? & 0x80 == 0 => self.define(name, member)?,
+                _ => return Err(format!("invalid public Mach-O symbol {raw}")),
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn verify_native_object(
+    bytes: &[u8],
+    target: &str,
+    expected: &NativeExpected,
+) -> Result<(), String> {
+    let mut symbols = Symbols::default();
+    symbols.object(Reader(bytes), target, 0)?;
+    symbols.check(target, expected, false)
+}
+
+fn decimal(s: &str) -> Check<usize> {
+    require(
+        s.bytes().all(|b| b.is_ascii_digit()),
+        "invalid archive number",
+    )?;
+    s.parse().map_err(|_| "bad archive size or offset".into())
+}
+
+fn archive_index<'a>(
+    mut r: Reader<'a>,
+    name: &str,
+    target: &str,
+) -> Check<BTreeMap<&'a str, usize>> {
+    let mut index = BTreeMap::new();
+    let mut record = |raw: &'a str, offset| -> Check<()> {
+        let key = if target == "aarch64-apple-darwin" {
+            raw.strip_prefix('_').ok_or("invalid index prefix")?
+        } else {
+            raw
+        };
+        require(
+            !key.is_empty() && index.insert(key, offset).is_none(),
+            "invalid or duplicate archive index entry",
+        )
+    };
+    if name == "/" {
+        let count = u32::from_be_bytes(r.take(4)?.array(0)?) as usize;
+        let offsets = r.take(count.checked_mul(4).ok_or("index overflow")?)?;
+        for entry in offsets.table(0, count, 4)? {
+            let key = r.name(0)?;
+            r.take(key.len() + 1)?;
+            record(key, u32::from_be_bytes(entry.array(0)?) as usize)?;
+        }
+    } else {
+        let wide = name.starts_with("__.SYMDEF_64");
+        let width = if wide { 8 } else { 4 };
+        let size = r.take(width)?.word(0, wide)?;
+        require(size % (2 * width) == 0, "invalid ranlib size")?;
+        let entries = r.take(size)?;
+        let len = r.take(width)?.word(0, wide)?;
+        let strings = r.take(len)?;
+        for entry in entries.table(0, size / (2 * width), 2 * width)? {
+            record(
+                strings.name(entry.word(0, wide)?)?,
+                entry.word(width, wide)?,
+            )?;
+        }
+    }
+    require(
+        r.0.len() <= 7 && r.0.iter().all(|&b| matches!(b, 0 | b'\n')),
+        "invalid archive index padding",
+    )?;
+    Ok(index)
+}
+
+pub fn verify_native_archive(
+    bytes: &[u8],
+    target: &str,
+    expected: &NativeExpected,
+) -> Result<(), String> {
+    let mut r = Reader(bytes);
+    require(r.take(8)?.0 == b"!<arch>\n", "bad archive magic")?;
+    let mut symbols = Symbols::default();
+    let mut names = None;
+    let mut index = None;
+    let mut objects = 0;
+    while !r.0.is_empty() {
+        let offset = bytes.len() - r.0.len();
+        let header = r.take(60)?;
+        require(&header.0[58..] == b"`\n", "invalid archive header")?;
+        for field in [
+            &header.0[16..28],
+            &header.0[28..34],
+            &header.0[34..40],
+            &header.0[40..48],
+        ] {
+            require(
+                field.iter().all(|b| b.is_ascii_digit() || *b == b' '),
+                "invalid archive metadata",
+            )?;
+        }
+        let size = decimal(ascii(&header.0[48..58])?.trim_end_matches(' '))?;
+        let mut body = r.take(size)?;
+        if size % 2 == 1 {
+            require(r.take(1)?.0 == b"\n", "invalid archive padding")?;
+        }
+        let field = ascii(&header.0[..16])?.trim_end_matches(' ');
+        if field == "//" {
+            require(names.replace(body.0).is_none(), "duplicate GNU name table")?;
+            continue;
+        }
+        let name = if let Some(n) = field.strip_prefix("#1/") {
+            ascii(body.take(decimal(n)?)?.0)?.trim_end_matches('\0')
+        } else if field == "/" {
+            field
+        } else if let Some(n) = field.strip_prefix('/') {
+            let table = names.ok_or("missing GNU names")?;
+            let at = decimal(n)?;
+            let tail = table.get(at..).ok_or("bad GNU name offset")?;
+            require(at == 0 || table[at - 1] == b'\n', "invalid name boundary")?;
+            let end = tail
+                .windows(2)
+                .position(|s| s == b"/\n")
+                .ok_or("unterminated GNU name")?;
+            ascii(&tail[..end])?
+        } else {
+            field.strip_suffix('/').unwrap_or(field)
+        };
+        require(
+            !name.is_empty() && !name.contains(['\0', '\n']),
+            "invalid archive name",
+        )?;
+        if matches!(
+            name,
+            "/" | "__.SYMDEF" | "__.SYMDEF SORTED" | "__.SYMDEF_64" | "__.SYMDEF_64 SORTED"
+        ) {
+            require(index.is_none(), "duplicate archive index")?;
+            require(offset == 8, "archive index must be first")?;
+            require(
+                if target == "aarch64-apple-darwin" {
+                    name.starts_with("__.SYMDEF")
+                } else {
+                    field == "/"
+                },
+                "wrong archive index format",
+            )?;
+            index = Some(archive_index(body, name, target)?);
+        } else {
+            // Darwin includes alignment newlines in the member size. Section
+            // offsets remain relative to the object after the extended name.
+            symbols
+                .object(body, target, offset)
+                .map_err(|e| format!("{name}: {e}"))?;
+            objects += 1;
+        }
+    }
+    require(objects != 0, "empty archive")?;
+    symbols.check(target, expected, true)?;
+    require(
+        symbols.definitions.is_empty() || index.is_some(),
+        "missing archive index",
+    )?;
+    if let Some(index) = index {
+        require(
+            index == symbols.definitions,
+            "archive index does not match defining members",
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ELF: &str = "x86_64-unknown-linux-gnu";
+    const MAC: &str = "aarch64-apple-darwin";
+    const RV: &str = "riscv32imac-unknown-none-elf";
+    fn rejects(result: Check<()>, reason: &str) {
+        let error = result.unwrap_err();
+        assert!(error.contains(reason), "expected {reason:?}, got {error:?}");
+    }
+    fn expected() -> NativeExpected {
+        NativeExpected {
+            exports: ["demo".into()].into(),
+            ..Default::default()
+        }
+    }
+    fn put(b: &mut [u8], at: usize, n: u32) {
+        b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    // Shared section/symbol strings, executable text and two non-null symbols.
+    const TEXT: usize = 128;
+    const STR: usize = 192;
+    const SYM: usize = 256;
+    const EXPORT: usize = 344;
+    const IMPORT: usize = 368;
+    fn elf() -> Vec<u8> {
+        let mut b = vec![0; 400];
+        b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        b[16] = 1;
+        b[18] = 62;
+        b[20] = 1;
+        b[40] = 64;
+        b[52] = 64;
+        b[58] = 64;
+        b[60] = 4;
+        b[62] = 2;
+        b[TEXT] = 1;
+        b[TEXT + 4] = 1;
+        b[TEXT + 8] = 6;
+        put(&mut b, TEXT + 24, 392);
+        b[TEXT + 32] = 1;
+        b[STR + 4] = 3;
+        put(&mut b, STR + 24, 400);
+        b[SYM + 4] = 2;
+        put(&mut b, SYM + 24, 320);
+        b[SYM + 32] = 72;
+        b[SYM + 40] = 2;
+        b[SYM + 44] = 1;
+        b[SYM + 56] = 24;
+        b[EXPORT] = 17;
+        b[EXPORT + 4] = 0x12;
+        b[EXPORT + 6] = 1;
+        b[IMPORT] = 22;
+        b[IMPORT + 4] = 0x10;
+        let names = b"\0.text\0          demo\0memcpy\0";
+        b[STR + 32] = u8::try_from(names.len()).unwrap();
+        b.extend(names);
+        b
+    }
+    #[test]
+    fn elf_policy() {
+        let good = elf();
+        let verify = |b: &[u8]| verify_native_object(b, ELF, &expected());
+        verify(&good).unwrap();
+        for end in 0..good.len() {
+            rejects(verify(&good[..end]), "truncated native binary");
+        }
+        for (at, value, reason) in [
+            (18, 183, "wrong ELF target or type"),
+            (58, 1, "invalid ELF header sizes"),
+            (TEXT + 8, 2, "invalid public ELF function"),
+            (TEXT + 8, 4, "invalid public ELF function"),
+            (SYM + 40, 1, "expected ELF string table"),
+            (SYM + 56, 8, "invalid ELF symbol table"),
+            (EXPORT + 5, 2, "invalid public ELF function"),
+            (EXPORT + 4, 0x22, "invalid public ELF function"),
+            (EXPORT + 4, 0x1a, "invalid ELF symbol"),
+            (EXPORT + 6, 2, "invalid public ELF function"),
+            (EXPORT + 6, 0, "missing export demo"),
+            (IMPORT + 4, 0x1a, "invalid ELF symbol"),
+        ] {
+            let mut bad = good.clone();
+            bad[at] = value;
+            rejects(verify(&bad), reason);
+        }
+        for (at, value, reason) in [
+            (40, u32::MAX, "truncated native binary"),
+            (STR + 24, u32::MAX, "truncated native binary"),
+            (EXPORT, u32::MAX, "bad string offset"),
+            (EXPORT + 6, 0xfff2, "invalid ELF symbol"),
+            (TEXT + 8, 0x206, "invalid public ELF function"),
+            (TEXT + 8, 0x8000_0006, "invalid public ELF function"),
+        ] {
+            let mut bad = good.clone();
+            put(&mut bad, at, value);
+            rejects(verify(&bad), reason);
+        }
+        let mut reserved = good.clone();
+        reserved[61] = 0xff;
+        reserved[60] = 0;
+        rejects(verify(&reserved), "reserved ELF section count");
+        // Relocate the section table so the extra entry cannot overlap any data.
+        let mut extended = good.clone();
+        extended.resize(432, 0);
+        extended.extend_from_slice(&good[64..320]);
+        extended.extend([0; 64]);
+        put(&mut extended, 40, 432);
+        extended[60] = 5;
+        put(&mut extended, 432 + 256 + 4, 1);
+        verify(&extended).unwrap();
+        for kind in [14, 15, 16, 0x6fff_4c01, 0x6fff_4c04] {
+            put(&mut extended, 432 + 256 + 4, kind);
+            rejects(verify(&extended), "forbidden ELF section type");
+        }
+        for name in ["_init", "_fini"] {
+            let mut bad = good.clone();
+            bad[EXPORT] = 10;
+            bad[410..415].copy_from_slice(name.as_bytes());
+            bad[415] = 0;
+            rejects(verify(&bad), "forbidden ELF definition");
+            bad[EXPORT + 4] = 2;
+            bad[SYM + 44] = 2;
+            rejects(verify(&bad), "forbidden ELF definition");
+        }
+        for name in [
+            ".init_array.100",
+            ".ctors.100",
+            ".dtors.100",
+            ".init",
+            ".fini",
+            ".preinit_array",
+            ".fini_array",
+        ] {
+            let mut bad = good.clone();
+            bad[401..417].fill(0);
+            bad[401..401 + name.len()].copy_from_slice(name.as_bytes());
+            rejects(verify(&bad), "forbidden ELF section name");
+        }
+        for binding in [0x10, 0x20] {
+            let mut bad = good.clone();
+            bad[IMPORT + 4] = binding;
+            verify(&bad).unwrap();
+            bad[422..428].copy_from_slice(b"malloc");
+            rejects(verify(&bad), "undeclared import malloc");
+            let mut explicit = expected();
+            explicit.externs.insert("malloc".into());
+            verify_native_object(&bad, ELF, &explicit).unwrap();
+        }
+        rejects(
+            verify_native_object(&good, ELF, &NativeExpected::default()),
+            "unexpected export demo",
+        );
+        let mut extra = expected();
+        extra.exports.insert("other".into());
+        rejects(
+            verify_native_object(&good, ELF, &extra),
+            "missing export other",
+        );
+    }
+
+    #[test]
+    fn elf32_flags() {
+        let mut b = vec![0; 190];
+        b[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        b[16] = 1;
+        b[18] = 243;
+        b[20] = 1;
+        b[32] = 52;
+        b[36] = 1;
+        b[40] = 52;
+        b[46] = 40;
+        b[48] = 3;
+        b[50] = 1;
+        b[96] = 3;
+        b[108] = 188;
+        b[112] = 2;
+        b[136] = 2;
+        b[148] = 172;
+        b[152] = 16;
+        b[156] = 1;
+        b[160] = 1;
+        b[168] = 16;
+        for (target, machine, flags) in [(RV, 243, 1), ("thumbv7em-none-eabihf", 40, 0x0500_0000)] {
+            b[18] = machine;
+            put(&mut b, 36, flags);
+            verify_native_object(&b, target, &NativeExpected::default()).unwrap();
+            if machine == 40 {
+                put(&mut b, 36, flags | 0x200);
+                rejects(
+                    verify_native_object(&b, target, &NativeExpected::default()),
+                    "wrong ELF flags",
+                );
+            }
+            put(&mut b, 36, 0);
+            rejects(
+                verify_native_object(&b, target, &NativeExpected::default()),
+                "wrong ELF flags",
+            );
+        }
+    }
+
+    fn member(a: &mut Vec<u8>, name: &str, data: &[u8]) {
+        a.extend(
+            format!(
+                "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                0,
+                0,
+                0,
+                644,
+                data.len()
+            )
+            .as_bytes(),
+        );
+        a.extend(data);
+        if a.len() % 2 == 1 {
+            a.push(b'\n');
+        }
+    }
+    fn darwin(obj: &[u8]) -> Vec<u8> {
+        let mut a = b"!<arch>\n".to_vec();
+        let mut index = b"__.SYMDEF_64".to_vec();
+        for n in [16u64, 0, 120, 6] {
+            index.extend(n.to_le_bytes());
+        }
+        index.extend(b"_demo\0\0\0");
+        member(&mut a, "#1/12", &index);
+        let mut body = b"file".to_vec();
+        body.extend(obj);
+        while body.len() % 8 != 4 {
+            body.push(b'\n');
+        }
+        member(&mut a, "#1/4", &body);
+        a
+    }
+    fn macho() -> Vec<u8> {
+        let mut b = vec![0; 236];
+        put(&mut b, 0, 0xfeed_facf);
+        put(&mut b, 4, 0x0100_000c);
+        b[12] = 1;
+        b[16] = 2;
+        b[20] = 176;
+        b[32] = 0x19;
+        b[36] = 152;
+        b[72] = 208;
+        b[80] = 4;
+        b[96] = 1;
+        b[104..110].copy_from_slice(b"__text");
+        b[144] = 4;
+        b[152] = 208;
+        b[171] = 128;
+        b[184] = 2;
+        b[188] = 24;
+        b[192] = 212;
+        b[196] = 1;
+        b[200] = 228;
+        b[204] = 8;
+        b[212] = 1;
+        b[216] = 15;
+        b[217] = 1;
+        b[229..234].copy_from_slice(b"_demo");
+        b
+    }
+    #[test]
+    fn mach_resolver() {
+        for ty in [15, 14, 2] {
+            let mut b = macho();
+            b[216] = ty;
+            b[219] = 1;
+            assert_eq!(
+                verify_native_object(&b, MAC, &expected()).unwrap_err(),
+                "Mach-O symbol resolver is forbidden"
+            );
+        }
+    }
+
+    #[test]
+    fn mach_policy_and_darwin64() {
+        let b = macho();
+        let object = |obj: &[u8]| verify_native_object(obj, MAC, &expected());
+        let archive = |a: &[u8]| verify_native_archive(a, MAC, &expected());
+        object(&b).unwrap();
+        archive(&darwin(&b)).unwrap();
+        for (at, value, reason) in [
+            (168, 9, "forbidden Mach-O section"),
+            (168, 10, "forbidden Mach-O section"),
+            (168, 0x15, "forbidden Mach-O section"),
+            (168, 0x16, "forbidden Mach-O section"),
+            (216, 0x1f, "private or debug Mach-O symbol"),
+            (218, 0x80, "invalid public Mach-O symbol _demo"),
+            (200, 255, "truncated native binary"),
+            (192, 255, "truncated native binary"),
+            (217, 0, "invalid Mach-O section"),
+            (4, 7, "wrong Mach-O target or type"),
+            (8, 2, "wrong Mach-O target or type"),
+        ] {
+            let mut bad = b.clone();
+            bad[at] = value;
+            rejects(object(&bad), reason);
+            rejects(archive(&darwin(&bad)), reason);
+        }
+        for name in ["__mod_init_func", "__mod_term_func", "__init_offsets"] {
+            let mut bad = b.clone();
+            bad[104..104 + name.len()].copy_from_slice(name.as_bytes());
+            rejects(object(&bad), "forbidden Mach-O section");
+        }
+        let mut option = b.clone();
+        option.splice(208..208, [0; 16]);
+        option[16] = 3;
+        for at in [20, 72, 152, 192, 200] {
+            option[at] += 16;
+        }
+        option[212] = 16;
+        option[216] = 1;
+        option[220..223].copy_from_slice(b"-lx");
+        object(&option).unwrap();
+        option[208] = 0x2d;
+        rejects(object(&option), "LC_LINKER_OPTION");
+        let mut import = b.clone();
+        import.splice(228..228, [0; 16]);
+        import[196] = 2;
+        import[200] += 16;
+        import[204] += 8;
+        import[228] = 8;
+        import[232] = 1;
+        import.extend(b"_malloc\0");
+        rejects(object(&import), "undeclared import malloc");
+        import[236] = 1;
+        rejects(object(&import), "invalid public Mach-O symbol _malloc");
+        let mut data = b.clone();
+        data[104..110].copy_from_slice(b"__data");
+        data[171] = 0;
+        rejects(object(&data), "invalid public Mach-O symbol _demo");
+        let mut padded = darwin(&b);
+        *padded.last_mut().unwrap() = 0;
+        rejects(archive(&padded), "invalid Mach-O member padding");
+        let mut a = darwin(&b);
+        a[96] += 1;
+        rejects(archive(&a), "archive index does not match");
+    }
+
+    #[test]
+    fn archive_resolves_only_defined_siblings() {
+        let mut caller = elf();
+        caller[422..429].copy_from_slice(b"work\0\0\0");
+        let mut worker = elf();
+        worker[417..422].copy_from_slice(b"work\0");
+
+        rejects(
+            verify_native_object(&caller, ELF, &expected()),
+            "undeclared import work",
+        );
+        let mut combined = expected();
+        combined.exports.insert("work".into());
+        let mut a = b"!<arch>\n".to_vec();
+        // Index size 22. Each object occupies 490 bytes including header and padding.
+        member(&mut a, "/", b"\0\0\0\x02\0\0\0\x5a\0\0\x02\x44demo\0work\0");
+        member(&mut a, "caller/", &caller);
+        member(&mut a, "callee/", &worker);
+        verify_native_archive(&a, ELF, &combined).unwrap();
+        a[90 + 60 + 422] = b'x';
+        rejects(
+            verify_native_archive(&a, ELF, &combined),
+            "undeclared import xork",
+        );
+    }
+
+    #[test]
+    fn gnu_index_and_members() {
+        let mut a = b"!<arch>\n".to_vec();
+        member(&mut a, "/", b"\0\0\0\x01\0\0\0\x52demo\0\0");
+        member(&mut a, "data/", &elf());
+        let verify = |a: &[u8]| verify_native_archive(a, ELF, &expected());
+        verify(&a).unwrap();
+        for end in 0..a.len() {
+            let reason = match end {
+                8 | 82 => "empty archive",
+                _ => "truncated table",
+            };
+            rejects(verify(&a[..end]), reason);
+        }
+        let mut bad = a.clone();
+        bad[75] += 1;
+        rejects(verify(&bad), "archive index does not match");
+        let mut bad = a.clone();
+        bad[..8].copy_from_slice(b"!<thin>\n");
+        rejects(verify(&bad), "bad archive magic");
+        for (body, reason) in [
+            (&elf()[..], "duplicate export demo"),
+            (&a[..], "wrong ELF target or type"),
+            (b"garbage", "wrong ELF target or type"),
+        ] {
+            let mut bad = a.clone();
+            member(&mut bad, "other/ ", body);
+            rejects(verify(&bad), reason);
+        }
+        let mut missing = b"!<arch>\n".to_vec();
+        member(&mut missing, "file/", &elf());
+        rejects(verify(&missing), "missing archive index");
+        member(&mut missing, "/", &[]);
+        rejects(verify(&missing), "archive index must be first");
+        rejects(verify(&darwin(&macho())), "wrong archive index format");
+        rejects(
+            verify_native_archive(&a, MAC, &expected()),
+            "wrong archive index format",
+        );
+        let mut long = b"!<arch>\n".to_vec();
+        member(&mut long, "/", b"\0\0\0\x01\0\0\0\xa6demo\0\0");
+        member(&mut long, "//", b"very_long_filename.txt/\n");
+        member(&mut long, "/0", &elf());
+        verify(&long).unwrap();
+    }
+}

@@ -1,0 +1,430 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SILEX_CACHE_DIR: ""
+
+jobs:
+  check-and-test:
+    name: Linux x86_64 Offline Check, Test, Fmt & C ABI
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install LLVM cross-target disassembler
+        run: sudo apt-get update && sudo apt-get install -y llvm clang
+
+      - name: Verify pinned Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Fetch locked Cargo dependencies (single online step)
+        run: cargo fetch --locked
+
+      - name: Clippy (offline, locked, warnings denied)
+        run: cargo clippy --offline --locked --all-targets -- -D warnings
+
+      - name: Unit and integration tests including M37 and M45 cache parity, invalidation and permissions
+        run: cargo test --offline --locked --all-targets
+
+      - name: Build release silexc (offline, locked)
+        run: cargo build --offline --locked --release -p silexc
+
+      - name: Formatter check on benchmarks and embedded core
+        run: ./target/release/silexc fmt --check benchmarks/systems benchmarks/wasi benchmarks/wasi_fs benchmarks/wasi_fs_relay benchmarks/dynamo-confidential/silex crates/silexc/core
+
+      - name: Check codec, ring and DMA core imports and frame round trip
+        run: |
+          ./target/release/silexc check --no-cache benchmarks/systems/dma_ring64.sx
+          ./target/release/silexc test benchmarks/systems/dma_ring64.sx --release
+          ./target/release/silexc check --no-cache benchmarks/systems/dma_mpsc64.sx
+          ./target/release/silexc fmt --check benchmarks/systems/{dma_ring64,dma_mpsc64}.sx
+          ./target/release/silexc check --no-cache benchmarks/systems/verified_ring_codec.sx
+          ./target/release/silexc check --no-cache benchmarks/systems/dma_descriptor_ring.sx
+          ./target/release/silexc test benchmarks/systems/verified_ring_codec.sx --release
+          ./target/release/silexc fmt --check crates/silexc/core/{codec,ring,dma_ring,dma_mpsc}.sx
+
+      - name: Validate inspection, SARIF and RV32 layout
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, pathlib, subprocess, tempfile
+          root = pathlib.Path.cwd()
+          compiler = root / "target/release/silexc"
+
+          def report(*args, success=True):
+              p = subprocess.run([compiler, *args], capture_output=True, text=True)
+              assert (p.returncode == 0) == success, p
+              assert str(root) not in p.stdout + p.stderr, p
+              return json.loads(p.stdout)
+
+          for name in ("framed_codec", "state_root", "verified_frame_cursor", "spsc_host_pipeline", "verified_ring_codec", "dma_descriptor_ring"):
+              source = root / f"benchmarks/systems/{name}.sx"
+              doc = report("inspect", "--json", source)
+              assert doc["schema_version"] == 1 and doc["compiler_version"] == "1.0.0"
+              assert doc["target"]["pointer_bytes"] == 8
+              for key in ("modules", "functions", "traits", "impls", "types"):
+                  assert isinstance(doc[key], list)
+              assert doc["modules"] and any(f["is_export_c"] for f in doc["functions"])
+
+          with tempfile.TemporaryDirectory(dir=root / "target") as tmp:
+              bad = pathlib.Path(tmp) / "bad.sx"
+              bad.write_text("module bad fn broken() -> u32 { true }")
+              for path, ok in ((source, True), (bad, False)):
+                  doc = report("check", "--no-cache", "--diag=sarif", path, success=ok)
+                  assert doc["version"] == "2.1.0"
+                  run, = doc["runs"]
+                  assert run["columnKind"] == "utf16CodeUnits"
+                  assert run["tool"]["driver"]["version"] == "1.0.0"
+                  assert isinstance(run["results"], list)
+                  assert (run["results"] == []) == ok
+                  if not ok:
+                      result, = run["results"]
+                      assert result["level"] == "error"
+                      assert result["ruleId"] == "E0202_TYPE_MISMATCH"
+                      location = result["locations"][0]["physicalLocation"]
+                      assert location["artifactLocation"]["uri"] == "bad.sx"
+          PY
+          ./target/release/silexc build --no-cache benchmarks/systems/state_root.sx --release --freestanding \
+            --target riscv32imac-unknown-none-elf --emit=llvm-ir --out target/rv32
+          grep -F 'target triple = "riscv32-unknown-none-elf"' target/rv32/state_root.ll
+          grep -F 'p:32:32' target/rv32/state_root.ll
+
+      - name: Check native reference outputs, allocations and cross-target layouts
+        run: python3 benchmarks/run_benchmarks.py
+
+      - name: Native Linux x86_64 C ABI compile, link, and execute (Cranelift dev)
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          cat > "$tmp/abi_smoke.sx" <<'EOF'
+          module ci.abi_smoke
+
+          export "C" fn add_mix(let a: u64, let b: u64) -> u64 {
+              return (a + b) ^ 0x55aa;
+          }
+          EOF
+
+          ./target/release/silexc build --no-cache "$tmp/abi_smoke.sx" \
+            --target x86_64-unknown-linux-gnu \
+            --dev \
+            --emit=lib,header,caps \
+            --out "$tmp/out" \
+            --name abi_smoke
+
+          cat > "$tmp/main.c" <<'EOF'
+          #include <stdint.h>
+          #include <stdio.h>
+          #include "abi_smoke.h"
+
+          int main(void) {
+              uint64_t got = add_mix(100, 23);
+              uint64_t want = (100ULL + 23ULL) ^ 0x55aaULL;
+              if (got != want) {
+                  fprintf(stderr, "mismatch: got=%llu want=%llu\n",
+                          (unsigned long long)got, (unsigned long long)want);
+                  return 1;
+              }
+              return 0;
+          }
+          EOF
+
+          cc -Wall -Wextra -Werror -I"$tmp/out" "$tmp/main.c" "$tmp/out/libabi_smoke.a" -o "$tmp/abi_smoke_bin"
+          "$tmp/abi_smoke_bin"
+
+      - name: Standalone parity on both backends
+        run: |
+          for profile in dev release; do
+            SILEX_PROFILE="$profile" cargo test --offline --locked --manifest-path benchmarks/dynamo-confidential/Cargo.toml
+          done
+
+  native-elf:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, class: ELF64, machine: "Advanced Micro Devices X86-64" }
+          - { target: riscv32imac-unknown-none-elf, class: ELF32, machine: RISC-V }
+          - { target: thumbv7em-none-eabihf, class: ELF32, machine: ARM }
+          - { target: aarch64-unknown-linux-gnu, class: ELF64, machine: AArch64 }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build and verify object and archive with Clang 18 and M26
+        env:
+          TRIPLE: ${{ matrix.target }}
+          CLASS: ${{ matrix.class }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-18 binutils
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          clang --version | grep -F 'clang version 18.'
+          cargo fetch --locked
+          cargo build --offline --locked --release -p silexc
+          python3 benchmarks/run_benchmarks.py "$TRIPLE"
+          # silexc selects -mno-outline-atomics for Linux AArch64.
+          ./target/release/silexc build --no-cache benchmarks/systems/verified_slice_parser.sx \
+            --release -g --freestanding --target "$TRIPLE" --emit=obj,lib --out target/native
+          readelf -SW target/native/verified_slice_parser.o > target/sections
+          grep -F '.debug_line ' target/sections
+          grep -F '.debug_info ' target/sections
+          for file in target/native/verified_slice_parser.o target/native/libverified_slice_parser.a; do
+            readelf -h "$file" > target/header
+            grep -E "Class: +$CLASS" target/header
+            grep -E "Machine: +$MACHINE" target/header
+            grep -E 'Type: +REL ' target/header
+          done
+
+  native-macho:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Verify ARM64 Mach-O object and archive on both backends
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          cargo fetch --locked
+          cargo test --offline --locked -p silexc --test m26 --test m29 --test m30 --test m31 --test m33 --test m37 --test m38 --test m39 --test m40 --test m41 --test m42 --test m43 --test m44 --test m45 --test m46 --test m47 --test m48 --test m49 --test m50 --test m51 --test m52
+          cargo build --offline --locked --release -p silexc
+          python3 benchmarks/run_benchmarks.py aarch64-apple-darwin
+          for profile in dev release; do
+            ./target/release/silexc build --no-cache benchmarks/systems/verified_slice_parser.sx \
+              --"$profile" --target aarch64-apple-darwin --emit=obj,lib --out "target/$profile-native"
+            for file in "target/$profile-native/verified_slice_parser.o" "target/$profile-native/libverified_slice_parser.a"; do
+              nm -g "$file" | grep -E ' T _verified_slice_parser$'
+              otool -hv "$file" | grep -E 'ARM64 +ALL .*OBJECT'
+            done
+          done
+
+  gpu-strict-validation:
+    name: Strict --require-gpu-tools Validation & Fail-Closed Control
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install MLIR and SPIR-V validator tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mlir-18-tools spirv-tools
+          for tool in mlir-opt mlir-translate; do
+            if ! command -v "$tool" >/dev/null 2>&1 && command -v "${tool}-18" >/dev/null 2>&1; then
+              sudo ln -sf "$(command -v "${tool}-18")" "/usr/local/bin/${tool}"
+            fi
+          done
+          mlir-opt --version
+          mlir-translate --version
+          spirv-val --version
+
+      - name: Fetch locked Cargo dependencies & build silexc
+        run: |
+          cargo fetch --locked
+          cargo build --offline --locked --release -p silexc
+
+      - name: Strict MLIR + SPIR-V validation (positive) and missing/failing validator negative controls
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          cat > "$tmp/gpu_smoke.sx" <<'EOF'
+          module ci.gpu_smoke
+
+          kernel fn choose_val(copy flag: bool) {
+              let v: u64 = if flag { 10u64 } else { 20u64 };
+          }
+          EOF
+
+          # A host-only channel must fail even when validator tools are present.
+          sed 's/let v: u64/let q = spsc_channel_new[u32, 2](0u32); let v: u64/' "$tmp/gpu_smoke.sx" > "$tmp/bad.sx"
+          if ./target/release/silexc check --no-cache "$tmp/bad.sx" >"$tmp/host.log" 2>&1; then
+            exit 1
+          fi
+          grep -F E0416 "$tmp/host.log"
+          # Positive: strict MLIR + SPIR-V emission + mlir-opt/mlir-translate/spirv-val passes
+          ./target/release/silexc build --no-cache "$tmp/gpu_smoke.sx" \
+            --emit=mlir,spv \
+            --require-gpu-tools \
+            --out "$tmp/out_ok" \
+            --name gpu_smoke
+          test -s "$tmp/out_ok/gpu_smoke.mlir"
+          test -s "$tmp/out_ok/gpu_smoke.spv.mlir"
+
+          # Negative control 1: failing spirv-val must fail closed with no usable .spv.mlir output
+          mkdir -p "$tmp/fake_bin"
+          cat > "$tmp/fake_bin/spirv-val" <<'EOF'
+          #!/bin/sh
+          if [ "$1" = --version ]; then exit 0; fi
+          echo "simulated spirv-val failure" >&2
+          exit 1
+          EOF
+          chmod +x "$tmp/fake_bin/spirv-val"
+
+          if PATH="$tmp/fake_bin:$PATH" ./target/release/silexc build --no-cache "$tmp/gpu_smoke.sx" \
+            --emit=spv \
+            --require-gpu-tools \
+            --out "$tmp/out_fail" \
+            --name gpu_smoke >"$tmp/fail.log" 2>&1; then
+            echo "ERROR: expected --require-gpu-tools to fail when spirv-val exits non-zero" >&2
+            exit 1
+          fi
+          grep -F 'spirv-val validation failed' "$tmp/fail.log"
+          test ! -e "$tmp/out_fail/gpu_smoke.spv.mlir"
+
+          # Negative control 2: missing spirv-val must fail closed
+          mkdir "$tmp/no_validator"
+          ln -s "$(command -v mlir-translate)" "$tmp/no_validator/mlir-translate"
+          if PATH="$tmp/no_validator" ./target/release/silexc build --no-cache "$tmp/gpu_smoke.sx" \
+            --emit=spv \
+            --require-gpu-tools \
+            --out "$tmp/out_missing" \
+            --name gpu_smoke >"$tmp/missing.log" 2>&1; then
+            echo "ERROR: expected --require-gpu-tools to fail when spirv-val is absent" >&2
+            exit 1
+          fi
+          grep -F 'missing GPU tools: spirv-val' "$tmp/missing.log"
+          test ! -e "$tmp/out_missing/gpu_smoke.spv.mlir"
+
+  wasm-strict-validation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Verify Node before extraction
+        run: |
+          set -euo pipefail
+          node_dir="$(mktemp -d)"
+          cd "$node_dir"
+          curl -fsSLo node.tar.xz https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-x64.tar.xz
+          echo 'f4cb75bb036f0d0eddf6b79d9596df1aaab9ddccd6a20bf489be5abe9467e84e  node.tar.xz' | sha256sum -c -
+          tar -xJf node.tar.xz --strip-components=1
+          echo "$node_dir/bin" >> "$GITHUB_PATH"
+      # Leave node-version unset so setup-node uses the verified binary on PATH.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          package-manager-cache: false
+      - name: Install and verify WASM tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          bin="$(mktemp -d)"
+          ln -s "$(command -v clang-18)" "$bin/clang"
+          ln -s "$(command -v wasm-ld-18)" "$bin/wasm-ld"
+          echo "$bin" >> "$GITHUB_PATH"
+          export PATH="$bin:$PATH"
+          clang --version | grep -F 'clang version 18.'
+          wasm-ld --version
+          test "$(node --version)" = v22.16.0
+      - name: Fetch locked dependencies and build offline
+        run: cargo fetch --locked && cargo build --offline --locked --release -p silexc
+      - name: Compile the two isolated WASI packages with the release compiler
+        run: |
+          ./target/release/silexc build --no-cache benchmarks/wasi/wasi_entropy.sx --release \
+            --target wasm32-wasip1 --require-wasm-tools --emit=wasm --out target/wasi
+          test -s target/wasi/wasi_entropy.wasm
+          ./target/release/silexc build --no-cache benchmarks/wasi_fs/wasi_stream_hash.sx --release \
+            --target wasm32-wasip1 --require-wasm-tools --emit=wasm --out target/wasi_fs
+          test -s target/wasi_fs/wasi_stream_hash.wasm
+          if ./target/release/silexc check --no-cache benchmarks/wasi_fs/wasi_stream_hash.sx \
+              --target wasm32-unknown-unknown >target/no-wasi.log 2>&1; then
+            exit 1
+          fi
+          grep -F E0604 target/no-wasi.log
+      - name: Run M23, M28, M29, M32, M33, M40, M44, M45 and M48 (wasi_entropy, stream I/O, WasiFd path_open, exact imports, Node digest and rejection controls)
+        run: SILEX_REQUIRE_WASM_TOOLS=1 cargo test --offline --locked -p silexc --test m23 --test m28 --test m29 --test m32 --test m33 --test m40 --test m45 --test m44 --test m48
+      - name: Verify the RV32 ELF object
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          ./target/release/silexc build --no-cache --release --freestanding --target riscv32imac-unknown-none-elf \
+            benchmarks/systems/state_root.sx --emit=obj,llvm-ir --out "$tmp/rv32"
+          readelf -h "$tmp/rv32/state_root.o" > "$tmp/header"
+          grep -F ELF32 "$tmp/header"
+          grep -F RISC-V "$tmp/header"
+          grep -E 'Type: +REL ' "$tmp/header"
+      - name: Check zero imports, state roots and both rejection paths
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          compiler="$PWD/target/release/silexc"
+          flags=(build --no-cache benchmarks/systems/state_root.sx --release --emit=wasm --require-wasm-tools)
+          for triple in wasm32-unknown-unknown wasm32-wasip1; do
+            "$compiler" "${flags[@]}" --target "$triple" --out "$tmp/$triple"
+            test -s "$tmp/$triple/state_root.wasm"
+          done
+          node - "$tmp" <<'JS'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const roots = ['wasm32-unknown-unknown', 'wasm32-wasip1'].map(target => {
+            const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2] + '/' + target + '/state_root.wasm'));
+            assert.deepEqual(WebAssembly.Module.imports(mod), []);
+            return new WebAssembly.Instance(mod).exports.state_root_word;
+          });
+          for (const [seed, round] of [[0x12345678, 7], [0, 0], [0xffffffff, 42]]) {
+            const input = Buffer.alloc(8);
+            input.writeUInt32LE(seed);
+            input.writeUInt32LE(round, 4);
+            const expected = crypto.createHash('sha256').update(input).digest();
+            for (const word of roots) {
+              const actual = Buffer.alloc(32);
+              for (let i = 0; i < 4; i++) actual.writeBigInt64LE(word(seed, round, i), i * 8);
+              assert.deepEqual(actual, expected);
+            }
+          }
+          JS
+
+          reject() {
+            local out="$tmp/$1"
+            local log="$tmp/$1.log"
+            mkdir "$out"
+            if PATH="$2" "$compiler" "${flags[@]}" --target wasm32-unknown-unknown --out "$out" >"$log" 2>&1; then
+              echo "Unexpected success for $1"
+              exit 1
+            fi
+            grep -F E0604_UNSUPPORTED_TARGET "$log"
+            test -z "$(ls -A "$out")"
+          }
+          mkdir "$tmp/clang_only"
+          ln -s "$(command -v clang)" "$tmp/clang_only/clang"
+          reject missing "$tmp/clang_only"
+          grep -F 'requires working clang and wasm-ld' "$tmp/missing.log"
+          mkdir "$tmp/bin"
+          cat > "$tmp/bin/wasm-ld" <<'SH'
+          #!/bin/sh
+          set -eu
+          if [ "$1" = --version ]; then echo "LLD 18.0.0"; exit 0; fi
+          while [ "$1" != -o ]; do shift; done
+          # Valid module with one immutable i32 global imported from h.g.
+          printf '\000asm\001\000\000\000\002\010\001\001h\001g\003\177\000' > "$2"
+          SH
+          chmod +x "$tmp/bin/wasm-ld"
+          reject imported "$tmp/bin:$PATH"
+          grep -F 'WASM imports are forbidden' "$tmp/imported.log"

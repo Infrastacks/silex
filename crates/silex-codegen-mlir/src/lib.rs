@@ -1,0 +1,427 @@
+#![forbid(unsafe_code)]
+//! Text backends for Silex SSA. Clang receives IR on stdin and returns an object on stdout.
+mod gpu;
+pub mod native_verify;
+pub mod sim;
+pub mod wasm_verify;
+pub use gpu::{emit_ptx, emit_spirv_mlir};
+mod debug;
+mod llvm_ir;
+mod mlir;
+pub use llvm_ir::emit_llvm_ir;
+pub use mlir::{emit_mlir, emit_mlir_with_mode};
+pub fn emit_debug_llvm_ir(
+    ir: &silex_ir::IrProgram,
+    target: Option<&str>,
+    sources: &silex_diag::SourceMap,
+) -> Result<String, String> {
+    llvm_ir::emit(ir, target, None, false, Some(sources))
+}
+pub fn emit_llvm_ir_with_mode(
+    ir: &silex_ir::IrProgram,
+    target: Option<&str>,
+    freestanding: bool,
+) -> Result<String, String> {
+    llvm_ir::emit(ir, target, None, freestanding, None)
+}
+use silex_diag::{DiagBag, Diagnostic, ErrorCode, Span};
+use silex_typeck::TypedProgram;
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+};
+#[derive(Debug, Default, Clone, Copy)]
+pub enum OptLevel {
+    O0,
+    O1,
+    O2,
+    #[default]
+    O3,
+}
+#[derive(Debug, Clone)]
+pub struct ReleaseCodegenOptions {
+    pub freestanding: bool,
+    pub max_stack_bytes: Option<u64>,
+    pub target_triple: Option<String>,
+    pub module_name: String,
+    pub opt_level: OptLevel,
+}
+impl Default for ReleaseCodegenOptions {
+    fn default() -> Self {
+        Self {
+            target_triple: None,
+            freestanding: false,
+            max_stack_bytes: None,
+            module_name: "silex".into(),
+            opt_level: OptLevel::O3,
+        }
+    }
+}
+#[derive(Debug, Default)]
+pub struct ReleaseArtifacts {
+    pub native_expected: native_verify::NativeExpected,
+    pub wasm_imports: wasm_verify::Imports,
+    pub wasm_exports: wasm_verify::Exports,
+    pub object: Vec<u8>,
+    pub archive: Vec<u8>,
+    pub header: String,
+    pub caps_json: String,
+    pub ir_text: String,
+    pub llvm_ir: String,
+    pub mlir_text: String,
+    pub ptx: String,
+    pub spv: String,
+}
+fn driver() -> Command {
+    let mut cmd = Command::new("clang");
+    cmd.env_remove("CCC_OVERRIDE_OPTIONS");
+    cmd
+}
+
+fn check_version(version: &str, arch: &str) -> std::io::Result<u32> {
+    let (vendor, number) = version
+        .lines()
+        .next()
+        .and_then(|line| line.split_once("clang version "))
+        .ok_or_else(|| std::io::Error::other("unknown clang version"))?;
+    let major = number
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| std::io::Error::other("invalid clang version"))?;
+    let required = if vendor.trim() == "Apple" {
+        16
+    } else if arch == "x86_64" {
+        11
+    } else {
+        18
+    };
+    if major < required {
+        return Err(std::io::Error::other(format!(
+            "inline stack probes require clang {required} or later for {arch}, found {major}"
+        )));
+    }
+    Ok(major)
+}
+
+/// Use the same driver configuration for LLVM objects and the C test runner.
+pub fn clang_driver(target: Option<&str>) -> std::io::Result<Command> {
+    Ok(versioned_driver(target)?.0)
+}
+
+fn versioned_driver(target: Option<&str>) -> std::io::Result<(Command, Vec<u8>)> {
+    let layout = silex_ast::TargetLayout::from_triple(target).map_err(std::io::Error::other)?;
+    let arch = target
+        .and_then(|t| t.split('-').next())
+        .unwrap_or(std::env::consts::ARCH);
+    let mut cmd = driver();
+    let mut version = driver()
+        .args(["--no-default-config", "--version"])
+        .output()?;
+    let config_disabled = version.status.success();
+    if config_disabled {
+        cmd.arg("--no-default-config");
+    } else if String::from_utf8_lossy(&version.stderr)
+        .lines()
+        .any(|line| line.ends_with("error: unknown argument: '--no-default-config'"))
+    {
+        version = driver().arg("--version").output()?;
+    }
+    if !version.status.success() {
+        return Err(std::io::Error::other(String::from_utf8_lossy(
+            &version.stderr,
+        )));
+    }
+    let major = if layout.is_32bit() {
+        0
+    } else {
+        check_version(&String::from_utf8_lossy(&version.stdout), arch)?
+    };
+    // Only legacy x86 drivers may lack the default-config switch.
+    if !config_disabled && major >= 16 {
+        return Err(std::io::Error::other(
+            "clang cannot disable default configuration",
+        ));
+    }
+    // Canonical Darwin uses the same deployment floor as the dev backend.
+    let selected = layout.triple;
+    // Clang takes the RV32 extensions in -march, separately from the triple.
+    if selected == "riscv32imac-unknown-none-elf" {
+        cmd.args([
+            "-target",
+            "riscv32-unknown-none-elf",
+            "-march=rv32imac",
+            "-mabi=ilp32",
+        ]);
+        return Ok((cmd, version.stdout));
+    }
+    cmd.args([
+        "-target",
+        if selected == "aarch64-apple-darwin" {
+            "arm64-apple-macosx13.0.0"
+        } else {
+            selected
+        },
+    ]);
+    Ok((cmd, version.stdout))
+}
+
+/// Exact native compilation inputs after driver configuration.
+pub struct ClangInvocation<'a> {
+    pub program: std::ffi::OsString,
+    pub argv: Vec<std::ffi::OsString>,
+    pub version: &'a [u8],
+    pub llvm_ir: &'a [u8],
+    pub debug: bool,
+}
+fn clang(ll: &str, o: &ReleaseCodegenOptions, debug: bool) -> std::io::Result<Vec<u8>> {
+    clang_with_cache(ll, o, debug, |_, run| run())
+}
+fn clang_with_cache(
+    ll: &str,
+    o: &ReleaseCodegenOptions,
+    debug: bool,
+    compile: impl FnOnce(
+        ClangInvocation<'_>,
+        &mut dyn FnMut() -> std::io::Result<Vec<u8>>,
+    ) -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<Vec<u8>> {
+    let free = o.freestanding
+        || silex_ast::TargetLayout::from_triple(o.target_triple.as_deref())
+            .is_ok_and(silex_ast::TargetLayout::is_32bit);
+    let (mut cmd, version) = versioned_driver(o.target_triple.as_deref())?;
+    if matches!(
+        o.target_triple
+            .as_deref()
+            .unwrap_or(silex_ast::TargetLayout::HOST),
+        "aarch64-unknown-linux-gnu" | "aarch64-unknown-none-elf"
+    ) {
+        cmd.arg("-mno-outline-atomics");
+    }
+    cmd.arg(if free { "-ffreestanding" } else { "-fPIC" });
+    if silex_ast::TargetLayout::from_triple(o.target_triple.as_deref())
+        .is_ok_and(silex_ast::TargetLayout::is_wasm)
+    {
+        cmd.args(["-mcpu=mvp", "-mbulk-memory"]);
+    }
+    cmd.arg(format!("-{:?}", o.opt_level)).args([
+        "-c",
+        "-x",
+        "ir",
+        "-Wno-override-module",
+        "-",
+        "-o",
+        "-",
+    ]);
+    let program = cmd.get_program().to_owned();
+    let args = cmd.get_args().map(ToOwned::to_owned).collect::<Vec<_>>();
+    let invocation = ClangInvocation {
+        program,
+        argv: args,
+        version: &version,
+        llvm_ir: ll.as_bytes(),
+        debug,
+    };
+    compile(invocation, &mut || {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || input.write_all(ll.as_bytes()));
+            let out = child.wait_with_output()?;
+            let written = writer.join().unwrap();
+            if !out.status.success() || (debug && !out.stderr.is_empty()) {
+                return Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr)));
+            }
+            written?;
+            Ok(out.stdout)
+        })
+    })
+}
+/// Reject unauthorized lowering before the linker can combine units' grants.
+pub fn checked_wasm_imports(
+    p: &TypedProgram,
+    ir: &silex_ir::IrProgram,
+    d: &mut DiagBag,
+) -> Option<wasm_verify::Imports> {
+    let imports = wasm_verify::authorized_imports(p, ir);
+    if imports.is_none() {
+        d.push(Diagnostic::error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            Span::dummy(),
+            "unauthorized WASI operation in this compilation unit",
+        ));
+    }
+    imports
+}
+
+pub fn wasm_object(ir: &silex_ir::IrProgram, ll: &str) -> std::io::Result<Vec<u8>> {
+    if !ir.target_layout.is_wasm() {
+        return Err(std::io::Error::other("expected WASM target"));
+    }
+    clang(
+        ll,
+        &ReleaseCodegenOptions {
+            target_triple: Some(ir.target_layout.triple.into()),
+            ..Default::default()
+        },
+        false,
+    )
+}
+
+pub const MAX_WASM_STACK_BYTES: u64 = 1 << 28;
+
+pub fn link_wasm(
+    objects: &[(String, Vec<u8>)],
+    exports: &wasm_verify::Exports,
+    imports: &wasm_verify::Imports,
+    dir: &std::path::Path,
+    budget: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::{fs, io::Error};
+    let stack = budget
+        .max(65536)
+        .checked_next_multiple_of(16)
+        .filter(|&n| n <= MAX_WASM_STACK_BYTES)
+        .ok_or_else(|| Error::other("E0606_STACK_BUDGET_EXCEEDED: WASM stack exceeds 256 MiB"))?;
+    let mut cmd = Command::new("wasm-ld");
+    cmd.args([
+        "--no-entry",
+        "--stack-first",
+        "-z",
+        &format!("stack-size={stack}"),
+    ]);
+    for (i, (_, object)) in objects.iter().enumerate() {
+        let path = dir.join(format!("{i}.o"));
+        fs::write(&path, object)?;
+        cmd.arg(path);
+    }
+    let path = dir.join("linked.wasm");
+    let output = cmd.arg("-o").arg(&path).output()?;
+    if !output.status.success() {
+        return Err(Error::other(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    let bytes = fs::read(path)?;
+    wasm_verify::verify_with_imports(&bytes, exports, imports).map_err(Error::other)?;
+    Ok(bytes)
+}
+
+pub fn emit_all_release(
+    p: &TypedProgram,
+    o: &ReleaseCodegenOptions,
+    d: &mut DiagBag,
+) -> Option<ReleaseArtifacts> {
+    emit_all_release_with_proofs(p, o, d, None)
+}
+pub fn emit_all_release_with_proofs(
+    p: &TypedProgram,
+    o: &ReleaseCodegenOptions,
+    d: &mut DiagBag,
+    proofs: Option<&silex_refine::RefinementProofs<'_>>,
+) -> Option<ReleaseArtifacts> {
+    emit_release_with_sources(p, o, d, proofs, None)
+}
+pub fn emit_release_with_sources(
+    p: &TypedProgram,
+    o: &ReleaseCodegenOptions,
+    d: &mut DiagBag,
+    proofs: Option<&silex_refine::RefinementProofs<'_>>,
+    sources: Option<&silex_diag::SourceMap>,
+) -> Option<ReleaseArtifacts> {
+    emit_release_with_cache(p, o, d, proofs, sources, |_, run| run())
+}
+/// Only the LLVM IR to object step can be replaced. The caller must verify the result.
+pub fn emit_release_with_cache(
+    p: &TypedProgram,
+    o: &ReleaseCodegenOptions,
+    d: &mut DiagBag,
+    proofs: Option<&silex_refine::RefinementProofs<'_>>,
+    sources: Option<&silex_diag::SourceMap>,
+    compile: impl FnOnce(
+        ClangInvocation<'_>,
+        &mut dyn FnMut() -> std::io::Result<Vec<u8>>,
+    ) -> std::io::Result<Vec<u8>>,
+) -> Option<ReleaseArtifacts> {
+    silex_ir::check_target(p, o.target_triple.as_deref(), false, d)?;
+    if p.target_layout.is_wasm() {
+        d.push(Diagnostic::error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            Span::dummy(),
+            "use verified WASM emission instead of object or archive output",
+        ));
+        return None;
+    }
+    let ir = silex_ir::lower_checked(p, proofs, d)?;
+    silex_ir::verify_stack_budget(&ir, o.max_stack_bytes, d)?;
+    ir.require_cpu_dispatch(d)?;
+    let target = o.target_triple.as_deref();
+    let mut fail = |e: String| {
+        d.push(Diagnostic::error(
+            ErrorCode::E0603_CODEGEN_ERROR,
+            Span::dummy(),
+            e,
+        ));
+    };
+    let (header, caps_json) = silex_codegen_cranelift::render_interface(p, &o.module_name)
+        .map_err(|e| fail(e.to_string()))
+        .ok()?;
+    let llvm_ir = llvm_ir::emit(&ir, target, None, o.freestanding, sources)
+        .map_err(&mut fail)
+        .ok()?;
+    let object = clang_with_cache(&llvm_ir, o, sources.is_some(), compile)
+        .map_err(|e| fail(format!("clang: {e}")))
+        .ok()?;
+    let archive = silex_codegen_cranelift::bundle_archive(
+        &[(o.module_name.clone(), object.clone())],
+        target,
+        d,
+    )?;
+    Some(ReleaseArtifacts {
+        object,
+        archive,
+        header,
+        caps_json,
+        ir_text: ir.to_text(),
+        llvm_ir,
+        mlir_text: mlir::emit_mlir_with_mode(&ir, o.freestanding),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn stack_probe_versions() {
+    for (vendor, arch, min) in [
+        ("Apple ", "arm64", 16),
+        ("", "aarch64", 18),
+        ("", "x86_64", 11),
+    ] {
+        let check = |n| check_version(&format!("{vendor}clang version {n}.0.0"), arch);
+        assert!(check(min - 1).is_err());
+        assert!(check(min).is_ok());
+    }
+    assert!(check_version("unknown", "x86_64").is_err());
+}
+
+fn llvm_triple(target: &str) -> &str {
+    if target == "riscv32imac-unknown-none-elf" {
+        "riscv32-unknown-none-elf"
+    } else {
+        target
+    }
+}
+
+fn data_layout(triple: &str) -> Option<&'static str> {
+    match triple {
+        "wasm32-unknown-unknown" | "wasm32-wasip1" => {
+            Some("e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20")
+        }
+        "thumbv7em-none-eabihf" => Some("e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"),
+        "riscv32imac-unknown-none-elf" => Some("e-m:e-p:32:32-i64:64-n32-S128"),
+        _ => None,
+    }
+}

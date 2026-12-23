@@ -1,0 +1,357 @@
+module phase0.canonical_json
+
+// Bounded canonical (compact, no whitespace) JSON validator.
+// Enforces:
+//   - nesting depth <= 64
+//   - total parsed nodes <= 4096
+//   - zero heap allocation (fixed stack state + node counters)
+//   - strict RFC 8259 string, number, and literal syntax
+//   - no trailing bytes and no non-canonical whitespace
+//
+// Return codes:
+//   0 = valid canonical JSON
+//   1 = empty input or trailing bytes
+//   2 = invalid JSON syntax
+//   3 = nesting depth exceeds 64
+//   4 = node count exceeds 4096
+//   5 = non-canonical whitespace
+//   6 = invalid escape or unescaped control byte in string
+
+const MAX_DEPTH: usize = 64;
+const MAX_NODES: usize = 4096;
+
+// Container parser states stored on stack:
+const ST_OBJ_KEY_OR_END: u8 = 1u8;
+const ST_OBJ_KEY: u8 = 2u8;
+const ST_OBJ_COLON: u8 = 3u8;
+const ST_OBJ_VALUE: u8 = 4u8;
+const ST_OBJ_COMMA_OR_END: u8 = 5u8;
+const ST_ARR_VAL_OR_END: u8 = 6u8;
+const ST_ARR_VALUE: u8 = 7u8;
+const ST_ARR_COMMA_OR_END: u8 = 8u8;
+
+fn is_ws(copy b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+fn is_digit(copy b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn is_hex(copy b: u8) -> bool {
+    (b >= b'0' && b <= b'9')
+        || (b >= b'a' && b <= b'f')
+        || (b >= b'A' && b <= b'F')
+}
+
+// Scans a JSON string starting at `pos` (which must point to `"`).
+// On success returns 0 and updates `pos` to the byte after closing `"`.
+fn scan_string(let input: Slice[u8], inout pos: usize) -> u32 {
+    if pos >= input.len || input[pos] != b'"' {
+        return 2u32;
+    }
+    pos = pos + 1;
+    while pos < input.len {
+        let ch = input[pos];
+        if ch == b'"' {
+            pos = pos + 1;
+            return 0u32;
+        }
+        if ch < 0x20u8 {
+            return 6u32;
+        }
+        if ch == b'\\' {
+            pos = pos + 1;
+            if pos >= input.len {
+                return 2u32;
+            }
+            let esc = input[pos];
+            if esc == b'"' || esc == b'\\' || esc == b'/' || esc == b'b'
+                || esc == b'f' || esc == b'n' || esc == b'r' || esc == b't'
+            {
+                pos = pos + 1;
+            } else if esc == b'u' {
+                pos = pos + 1;
+                if pos + 4 > input.len {
+                    return 6u32;
+                }
+                for k in 0..4 {
+                    if !is_hex(input[pos + k]) {
+                        return 6u32;
+                    }
+                }
+                pos = pos + 4;
+            } else {
+                return 6u32;
+            }
+        } else {
+            pos = pos + 1;
+        }
+    }
+    2u32
+}
+
+// Scans a JSON number starting at `pos`.
+// On success returns 0 and updates `pos`.
+fn scan_number(let input: Slice[u8], inout pos: usize) -> u32 {
+    if pos >= input.len {
+        return 2u32;
+    }
+    if input[pos] == b'-' {
+        pos = pos + 1;
+        if pos >= input.len {
+            return 2u32;
+        }
+    }
+    if input[pos] == b'0' {
+        pos = pos + 1;
+    } else if input[pos] >= b'1' && input[pos] <= b'9' {
+        pos = pos + 1;
+        while pos < input.len && is_digit(input[pos]) {
+            pos = pos + 1;
+        }
+    } else {
+        return 2u32;
+    }
+
+    if pos < input.len && input[pos] == b'.' {
+        pos = pos + 1;
+        if pos >= input.len || !is_digit(input[pos]) {
+            return 2u32;
+        }
+        while pos < input.len && is_digit(input[pos]) {
+            pos = pos + 1;
+        }
+    }
+
+    if pos < input.len && (input[pos] == b'e' || input[pos] == b'E') {
+        pos = pos + 1;
+        if pos < input.len && (input[pos] == b'+' || input[pos] == b'-') {
+            pos = pos + 1;
+        }
+        if pos >= input.len || !is_digit(input[pos]) {
+            return 2u32;
+        }
+        while pos < input.len && is_digit(input[pos]) {
+            pos = pos + 1;
+        }
+    }
+    0u32
+}
+
+fn match_literal(let input: Slice[u8], inout pos: usize, let lit: Slice[u8]) -> bool {
+    if pos + lit.len > input.len {
+        return false;
+    }
+    for i in 0..lit.len {
+        if input[pos + i] != lit[i] {
+            return false;
+        }
+    }
+    pos = pos + lit.len;
+    true
+}
+
+export "C" fn validate_canonical_json(let input: Slice[u8]) -> u32 {
+    if input.len == 0 {
+        return 1u32;
+    }
+
+    var stack: [u8; 64] = [0u8; 64];
+    var depth: usize = 0;
+    var nodes: usize = 0;
+    var pos: usize = 0;
+    var done: bool = false;
+
+    while !done {
+        if pos >= input.len {
+            return 2u32;
+        }
+        let ch = input[pos];
+        if is_ws(ch) {
+            return 5u32;
+        }
+
+        // Handle container expectations when inside an object or array.
+        if depth > 0 {
+            let st = stack[depth - 1];
+            if st == ST_OBJ_KEY_OR_END {
+                if ch == b'}' {
+                    pos = pos + 1;
+                    depth = depth - 1;
+                    if depth == 0 {
+                        done = true;
+                    } else {
+                        let parent = stack[depth - 1];
+                        if parent == ST_OBJ_VALUE {
+                            stack[depth - 1] = ST_OBJ_COMMA_OR_END;
+                        } else {
+                            stack[depth - 1] = ST_ARR_COMMA_OR_END;
+                        }
+                    }
+                    continue;
+                }
+                if ch != b'"' {
+                    return 2u32;
+                }
+                let rc = scan_string(input, inout pos);
+                if rc != 0u32 {
+                    return rc;
+                }
+                stack[depth - 1] = ST_OBJ_COLON;
+                continue;
+            }
+            if st == ST_OBJ_KEY {
+                if ch != b'"' {
+                    return 2u32;
+                }
+                let rc = scan_string(input, inout pos);
+                if rc != 0u32 {
+                    return rc;
+                }
+                stack[depth - 1] = ST_OBJ_COLON;
+                continue;
+            }
+            if st == ST_OBJ_COLON {
+                if ch != b':' {
+                    return 2u32;
+                }
+                pos = pos + 1;
+                stack[depth - 1] = ST_OBJ_VALUE;
+                continue;
+            }
+            if st == ST_OBJ_COMMA_OR_END {
+                if ch == b',' {
+                    pos = pos + 1;
+                    stack[depth - 1] = ST_OBJ_KEY;
+                    continue;
+                }
+                if ch == b'}' {
+                    pos = pos + 1;
+                    depth = depth - 1;
+                    if depth == 0 {
+                        done = true;
+                    } else {
+                        let parent = stack[depth - 1];
+                        if parent == ST_OBJ_VALUE {
+                            stack[depth - 1] = ST_OBJ_COMMA_OR_END;
+                        } else {
+                            stack[depth - 1] = ST_ARR_COMMA_OR_END;
+                        }
+                    }
+                    continue;
+                }
+                return 2u32;
+            }
+            if st == ST_ARR_VAL_OR_END {
+                if ch == b']' {
+                    pos = pos + 1;
+                    depth = depth - 1;
+                    if depth == 0 {
+                        done = true;
+                    } else {
+                        let parent = stack[depth - 1];
+                        if parent == ST_OBJ_VALUE {
+                            stack[depth - 1] = ST_OBJ_COMMA_OR_END;
+                        } else {
+                            stack[depth - 1] = ST_ARR_COMMA_OR_END;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if st == ST_ARR_COMMA_OR_END {
+                if ch == b',' {
+                    pos = pos + 1;
+                    stack[depth - 1] = ST_ARR_VALUE;
+                    continue;
+                }
+                if ch == b']' {
+                    pos = pos + 1;
+                    depth = depth - 1;
+                    if depth == 0 {
+                        done = true;
+                    } else {
+                        let parent = stack[depth - 1];
+                        if parent == ST_OBJ_VALUE {
+                            stack[depth - 1] = ST_OBJ_COMMA_OR_END;
+                        } else {
+                            stack[depth - 1] = ST_ARR_COMMA_OR_END;
+                        }
+                    }
+                    continue;
+                }
+                return 2u32;
+            }
+        }
+
+        // Expecting a JSON value here.
+        nodes = nodes + 1;
+        if nodes > MAX_NODES {
+            return 4u32;
+        }
+
+        if ch == b'{' {
+            if depth >= MAX_DEPTH {
+                return 3u32;
+            }
+            stack[depth] = ST_OBJ_KEY_OR_END;
+            depth = depth + 1;
+            pos = pos + 1;
+            continue;
+        }
+        if ch == b'[' {
+            if depth >= MAX_DEPTH {
+                return 3u32;
+            }
+            stack[depth] = ST_ARR_VAL_OR_END;
+            depth = depth + 1;
+            pos = pos + 1;
+            continue;
+        }
+        if ch == b'"' {
+            let rc = scan_string(input, inout pos);
+            if rc != 0u32 {
+                return rc;
+            }
+        } else if ch == b'-' || is_digit(ch) {
+            let rc = scan_number(input, inout pos);
+            if rc != 0u32 {
+                return rc;
+            }
+        } else if ch == b't' {
+            let lit = b"true";
+            if !match_literal(input, inout pos, lit[..]) {
+                return 2u32;
+            }
+        } else if ch == b'f' {
+            let lit = b"false";
+            if !match_literal(input, inout pos, lit[..]) {
+                return 2u32;
+            }
+        } else if ch == b'n' {
+            let lit = b"null";
+            if !match_literal(input, inout pos, lit[..]) {
+                return 2u32;
+            }
+        } else {
+            return 2u32;
+        }
+
+        if depth == 0 {
+            done = true;
+        } else {
+            let parent = stack[depth - 1];
+            if parent == ST_OBJ_VALUE {
+                stack[depth - 1] = ST_OBJ_COMMA_OR_END;
+            } else {
+                stack[depth - 1] = ST_ARR_COMMA_OR_END;
+            }
+        }
+    }
+
+    if pos != input.len {
+        return 1u32;
+    }
+    0u32
+}

@@ -1,0 +1,904 @@
+use silex_ir::{
+    IrFunction, IrInst as Op, IrProgram, IrTerminator as Term, IrType, Linkage, Value, verify_ir,
+};
+use std::fmt::Write;
+
+fn result(function: &IrFunction, extend: bool) -> String {
+    let cc = if function.linkage == Linkage::InternalFast {
+        "fastcc"
+    } else {
+        "ccc"
+    };
+    let ty = function.ret.map_or_else(
+        || "void".into(),
+        |t| {
+            if extend && t.bits() < 32 {
+                let ext = if function.ret_signed {
+                    "signext"
+                } else {
+                    "zeroext"
+                };
+                format!("{ext} {t}")
+            } else {
+                t.to_string()
+            }
+        },
+    );
+    format!("{cc} {ty}")
+}
+pub(super) fn param(function: &IrFunction, n: usize, extend: bool) -> String {
+    if n == 0
+        && let Some(size) = function.sret
+    {
+        return format!("ptr sret([{size} x i8])");
+    }
+    let t = function.params[n].ty;
+    if function.pointers[n] {
+        "ptr".into()
+    } else if extend && t.bits() < 32 {
+        let ext = if function.param_signed[n] {
+            "signext"
+        } else {
+            "zeroext"
+        };
+        format!("{t} {ext}")
+    } else {
+        t.to_string()
+    }
+}
+fn ptr(text: &mut String, key: &str, v: Value, off: i32) -> String {
+    let word = v.ty;
+    let p = format!("%p{key}");
+    writeln!(text, "  {p} = inttoptr {word} {v} to ptr").unwrap();
+    if off == 0 {
+        return p;
+    }
+    writeln!(text, "  {p}o = getelementptr i8, ptr {p}, {word} {off}").unwrap();
+    format!("{p}o")
+}
+const PRELUDE: &str = r"declare void @llvm.trap()
+declare void @llvm.memset.p0.{word}(ptr, i8, {word}, i1 immarg)
+declare void @llvm.memmove.p0.p0.{word}(ptr, ptr, {word}, i1 immarg)
+";
+const DMA_HELPER: &str = r"define internal fastcc void @sx.dma(ptr %src, ptr %dst, {word} %n) nounwind{redzone} {
+entry:
+  br label %test
+test:
+  %inst = phi {word} [ 0, %entry ], [ %next, %body ]
+  %done = icmp eq {word} %inst, %n
+  br i1 %done, label %exit, label %body
+body:
+  %a = getelementptr i8, ptr %src, {word} %inst
+  %block = getelementptr i8, ptr %dst, {word} %inst
+  %byte = load volatile i8, ptr %a, align 1
+  store volatile i8 %byte, ptr %block, align 1
+  %next = add {word} %inst, 1
+  br label %test
+exit:
+  ret void
+}
+";
+pub fn emit_llvm_ir(ir: &IrProgram, target: Option<&str>) -> Result<String, String> {
+    emit(ir, target, None, false, None)
+}
+pub(crate) fn emit(
+    ir: &IrProgram,
+    target: Option<&str>,
+    sim: Option<&silex_typeck::TypedProgram>,
+    _freestanding: bool,
+    sources: Option<&silex_diag::SourceMap>,
+) -> Result<String, String> {
+    let triple =
+        silex_ir::canonical_target(target).map_err(|e| format!("E0604_UNSUPPORTED_TARGET: {e}"))?;
+    if triple != ir.target_layout.triple {
+        return Err("E0604_UNSUPPORTED_TARGET: LLVM target does not match IR".into());
+    }
+    let word = ir.word();
+    // Keep bool as a byte so malformed C values trap before conversion.
+    let extend = !matches!(
+        triple,
+        "aarch64-unknown-linux-gnu" | "aarch64-unknown-none-elf"
+    );
+    verify_ir(ir).map_err(|e| e.join("\n"))?;
+    let mut text = String::new();
+    let mut marks = std::collections::BTreeMap::new();
+    if let Some(layout) = super::data_layout(triple) {
+        writeln!(text, "target datalayout = \"{layout}\"").unwrap();
+    }
+    if let Some(t) = target.map(super::llvm_triple) {
+        writeln!(text, "target triple = \"{t}\"").unwrap();
+    }
+    let imports = super::wasm_verify::lowered_imports(ir);
+    if imports.contains("clock_time_get") {
+        text.push_str(r#"
+declare i32 @__silex_clock_time_get(i32, i64, i32) "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="clock_time_get"
+define internal i32 @__silex_clock(i32 %id, i32 %payload) nounwind "target-cpu"="mvp" "target-features"="+bulk-memory" {
+entry:
+  %invalid = icmp ugt i32 %id, 3
+  br i1 %invalid, label %bad, label %invoke
+bad:
+  ret i32 28
+invoke:
+  %slot = alloca i64, align 8
+  %addr = ptrtoint ptr %slot to i32
+  %errno = call i32 @__silex_clock_time_get(i32 %id, i64 0, i32 %addr)
+  %ok = icmp eq i32 %errno, 0
+  br i1 %ok, label %read, label %done
+read:
+  %ts = load i64, ptr %slot, align 8
+  %dst = inttoptr i32 %payload to ptr
+  store i64 %ts, ptr %dst, align 1
+  br label %done
+done:
+  ret i32 %errno
+}
+"#);
+    }
+    if imports.contains("fd_close") {
+        text.push_str(r#"
+declare i32 @__silex_fd_close(i32) "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_close"
+"#);
+    }
+    let mut roots = std::collections::BTreeMap::new();
+    if imports.contains("fd_prestat_get") {
+        text.push_str(r#"
+declare i32 @__silex_prestat_get(i32, ptr) "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_prestat_get"
+declare i32 @__silex_prestat_name(i32, ptr, i32) "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="fd_prestat_dir_name"
+"#);
+        for inst in ir
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+        {
+            if let Op::WasiPathOpenRo(.., root) | Op::WasiPathOpenCreate(.., root) = &inst.kind
+                && root != "/"
+                && !roots.contains_key(root)
+            {
+                let id = roots.len();
+                emit_preopen(&mut text, id, root);
+                roots.insert(root, id);
+            }
+        }
+    }
+    if imports.contains("path_open") {
+        text.push_str(include_str!("wasi_open.ll"));
+    }
+    for name in ["fd_read", "fd_write"] {
+        if imports.contains(name) {
+            writeln!(text,r#"
+declare i32 @__silex_{name}(i32, i32, i32, i32) "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="{name}"
+define internal i32 @__silex_checked_{name}(i32 %fd, i32 %buf, i32 %len, i32 %payload, i1 %handle) noinline nounwind "target-cpu"="mvp" "target-features"="+bulk-memory" {{
+entry:
+  %iov = alloca [2 x i32], align 8
+  %slot = alloca i32, align 4
+  %file = icmp uge i32 %fd, 3
+  %allowed = icmp eq i1 %file, %handle
+  br i1 %allowed, label %io, label %badfd
+badfd:
+  ret i32 8
+io:
+  %size = getelementptr i32, ptr %iov, i32 1
+  store i32 %buf, ptr %iov, align 8
+  store i32 %len, ptr %size, align 4
+  store volatile i32 -1, ptr %slot, align 4
+  %i = ptrtoint ptr %iov to i32
+  %s = ptrtoint ptr %slot to i32
+  %errno = call i32 @__silex_{name}(i32 %fd, i32 %i, i32 1, i32 %s)
+  %ok = icmp eq i32 %errno, 0
+  br i1 %ok, label %check, label %error
+error:
+  ret i32 %errno
+check:
+  %n = load volatile i32, ptr %slot, align 4
+  %written = icmp ne i32 %n, -1
+  %bounded = icmp ule i32 %n, %len
+  %valid = and i1 %written, %bounded
+  br i1 %valid, label %success, label %overflow
+overflow:
+  ret i32 61
+success:
+  %dst = inttoptr i32 %payload to ptr
+  store i32 %n, ptr %dst, align 1
+  ret i32 0
+}}
+"#).unwrap();
+        }
+    }
+    if imports.contains("random_get") {
+        text.push_str(r#"
+declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="random_get"
+"#);
+    }
+    text.push_str(&PRELUDE.replace("{word}", &word.to_string()));
+    let red_zone_attr = if triple == "x86_64-unknown-none-elf" {
+        " noredzone"
+    } else {
+        ""
+    };
+    if !ir.target_layout.is_wasm() {
+        text.push_str(
+            &DMA_HELPER
+                .replace("{word}", &word.to_string())
+                .replace("{redzone}", red_zone_attr),
+        );
+    }
+    if sim.is_some() {
+        text.push_str(super::sim::DECLS);
+    }
+    if ir.uses_ct() {
+        let helper_attrs = if ir.target_layout.is_wasm() {
+            r#""no-builtins" "target-cpu"="mvp" "target-features"="+bulk-memory""#
+        } else {
+            r#""no-builtins""#
+        };
+        text.push_str(
+            &CT_HELPERS
+                .replace("{redzone}", red_zone_attr)
+                .replace(r#""no-builtins""#, helper_attrs),
+        );
+        text.push_str(
+            &CT_BYTES
+                .replace("{redzone}", red_zone_attr)
+                .replace(r#""no-builtins""#, helper_attrs)
+                .replace("{word}", &word.to_string())
+                .replace("{shift}", &(word.bits() - 1).to_string()),
+        );
+    }
+    for t in [8, 16, 32, 64].map(IrType) {
+        for op in ["uadd", "usub", "umul", "sadd", "ssub", "smul"] {
+            if ir.target_layout.is_wasm() && t.bits() == 64 && matches!(op, "umul" | "smul") {
+                continue;
+            }
+            writeln!(
+                text,
+                "declare {{ {t}, i1 }} @llvm.{op}.with.overflow.{t}({t}, {t})"
+            )
+            .unwrap();
+        }
+        if t.bits() > 8 {
+            writeln!(text, "declare {t} @llvm.bswap.{t}({t})").unwrap();
+        }
+    }
+    for (index, bytes) in ir.rodata.iter().enumerate() {
+        let g = format!("@sx.str.{index}");
+        write!(text, "{g} = private constant [{} x i8] c\"", bytes.len()).unwrap();
+        for byte in bytes {
+            write!(text, "\\{byte:02X}").unwrap();
+        }
+        writeln!(text, "\", align {}", ir.data_alignment(index)).unwrap();
+    }
+    for function in &ir.functions {
+        let prefix = match function.linkage {
+            Linkage::GpuKernel if sim.is_some() => "define internal",
+            Linkage::GpuKernel => continue,
+            Linkage::InternalFast => "define internal",
+            Linkage::ExportC => "define",
+            Linkage::ExternC => "declare",
+        };
+        let mut args = function
+            .params
+            .iter()
+            .enumerate()
+            .map(|(n, v)| {
+                let a = param(function, n, extend);
+                if function.pointers[n] {
+                    format!("{a} %arg{n}")
+                } else {
+                    format!("{a} {v}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if function.linkage == Linkage::GpuKernel {
+            if !args.is_empty() {
+                args.insert_str(0, ", ");
+            }
+            args.insert_str(0, "i64 %grid, i64 %dim, i64 %block, i64 %thread");
+        }
+        writeln!(
+            text,
+            "{prefix} {} @{}({args}) nounwind",
+            result(function, extend),
+            function.name
+        )
+        .unwrap();
+        if function.linkage == Linkage::ExternC {
+            continue;
+        }
+        if ir.target_layout.is_wasm() {
+            if function.linkage == Linkage::ExportC {
+                write!(text, r#""wasm-export-name"="{}" "#, function.name).unwrap();
+            }
+            text.push_str("\"target-cpu\"=\"mvp\" \"target-features\"=\"+bulk-memory\" {\n");
+        } else if ir.target_layout.is_bare_metal() {
+            text.push_str(red_zone_attr);
+            text.push_str(" {\n");
+        } else {
+            text.push_str("\"probe-stack\"=\"inline-asm\" {\n");
+        }
+        for (id, block) in function.blocks.iter().enumerate() {
+            if sources.is_some() {
+                marks.insert(text.len(), function.span);
+            }
+            writeln!(text, "b{id}:").unwrap();
+            if id == 0 {
+                for (n, v) in function.params.iter().enumerate() {
+                    if function.pointers[n] {
+                        writeln!(text, "  {v} = ptrtoint ptr %arg{n} to {word}").unwrap();
+                    }
+                }
+                for l in &function.locals {
+                    let v = l.ptr;
+                    writeln!(
+                        text,
+                        "  {v}a = alloca i8, {word} {}, align {}\n  {v} = ptrtoint ptr {v}a to {word}",
+                        l.size, l.align
+                    )
+                    .unwrap();
+                    if sim.is_some() {
+                        writeln!(
+                            text,
+                            "  call void @silex_sim_push(ptr {v}a, i64 {}, i64 {})",
+                            l.size,
+                            u8::from(v.space == silex_ir::MemorySpace::Enclave)
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            for (n, v) in block.params.iter().enumerate() {
+                let mut incoming = vec![];
+                for (pred, predecessor) in function.blocks.iter().enumerate() {
+                    for (to, values) in predecessor.term.as_ref().unwrap().edges() {
+                        if *to == id {
+                            incoming.push(format!("[ {}, %tail{pred} ]", values[n]));
+                        }
+                    }
+                }
+                writeln!(text, "  {v} = phi {} {}", v.ty, incoming.join(", ")).unwrap();
+            }
+            for (ordinal, inst) in block.insts.iter().enumerate() {
+                if sources.is_some() {
+                    marks.insert(text.len(), inst.span);
+                }
+                let key = format!("{id}_{ordinal}");
+                let tmp = format!("%t{key}");
+                let out = inst
+                    .outputs
+                    .first()
+                    .map_or(String::new(), |v| format!("{v} = "));
+                let ty = || inst.outputs[0].ty;
+                let line = match &inst.kind {
+                    Op::CtEq(a, b) => format!("call i8 @__silex_ct_eq_u64(i64 {a}, i64 {b})"),
+                    Op::CtSelect(c, a, b) => {
+                        format!("call i64 @__silex_ct_select_u64(i8 {c}, i64 {a}, i64 {b})")
+                    }
+                    Op::CtEqBytes(a, n, b, m) => {
+                        format!(
+                            "call i8 @__silex_ct_eq_bytes({word} {a}, {word} {n}, {word} {b}, {word} {m})"
+                        )
+                    }
+                    Op::DmaAtomicLoad(a, order) => format!(
+                        "load atomic volatile {}, ptr {} {}, align {}",
+                        ty(),
+                        ptr(&mut text, &key, *a, 0),
+                        atomic_order(*order),
+                        ty().bits() / 8
+                    ),
+                    Op::DmaAtomicStore(a, v, order) => format!(
+                        "store atomic volatile {} {v}, ptr {} {}, align {}",
+                        v.ty,
+                        ptr(&mut text, &key, *a, 0),
+                        atomic_order(*order),
+                        v.ty.bits() / 8
+                    ),
+                    Op::AtomicLoad(a, order) => format!(
+                        "load atomic {}, ptr {} {}, align {}",
+                        ty(),
+                        ptr(&mut text, &key, *a, 0),
+                        atomic_order(*order),
+                        ty().bits() / 8
+                    ),
+                    Op::AtomicStore(a, v, order) => format!(
+                        "store atomic {} {v}, ptr {} {}, align {}",
+                        v.ty,
+                        ptr(&mut text, &key, *a, 0),
+                        atomic_order(*order),
+                        v.ty.bits() / 8
+                    ),
+                    Op::DmaAtomicFetchAdd(a, v, order) => format!(
+                        "atomicrmw volatile add ptr {}, {} {v} {}, align {}",
+                        ptr(&mut text, &key, *a, 0),
+                        v.ty,
+                        atomic_order(*order),
+                        v.ty.bits() / 8
+                    ),
+                    Op::DmaAtomicCas(a, x, y, success, failure) => {
+                        let p = ptr(&mut text, &key, *a, 0);
+                        writeln!(
+                            text,
+                            "  {tmp}pair = cmpxchg volatile ptr {p}, {0} {x}, {0} {y} {1} {2}, align {3}",
+                            x.ty,
+                            atomic_order(*success),
+                            atomic_order(*failure),
+                            x.ty.bits() / 8
+                        )
+                        .unwrap();
+                        format!("extractvalue {{ {}, i1 }} {tmp}pair, 0", x.ty)
+                    }
+                    Op::AtomicFetchAdd(a, v, order) => format!(
+                        "atomicrmw add ptr {}, {} {v} {}",
+                        ptr(&mut text, &key, *a, 0),
+                        v.ty,
+                        atomic_order(*order)
+                    ),
+                    Op::AtomicCas(a, x, y, success, failure) => {
+                        let p = ptr(&mut text, &key, *a, 0);
+                        writeln!(
+                            text,
+                            "  {tmp}pair = cmpxchg ptr {p}, {0} {x}, {0} {y} {1} {2}",
+                            x.ty,
+                            atomic_order(*success),
+                            atomic_order(*failure)
+                        )
+                        .unwrap();
+                        format!("extractvalue {{ {}, i1 }} {tmp}pair, 0", x.ty)
+                    }
+                    Op::WasiClockTimeGet(id, out) => {
+                        format!("call i32 @__silex_clock(i32 {id}, i32 {out})")
+                    }
+                    Op::WasiFdClose(fd, _) => format!("call i32 @__silex_fd_close(i32 {fd})"),
+                    Op::WasiPathOpenRo(fd, ptr, len, out, root)
+                    | Op::WasiPathOpenCreate(fd, ptr, len, out, root) => {
+                        let suffix = if root == "/" {
+                            String::new()
+                        } else {
+                            format!(".{}", roots[root])
+                        };
+                        let create = matches!(inst.kind, Op::WasiPathOpenCreate(..));
+                        format!(
+                            "call i32 @__silex_open{suffix}(i32 {fd}, i32 {ptr}, i32 {len}, i32 {out}, i1 {create})"
+                        )
+                    }
+                    Op::WasiFdRead(fd, ptr, len, out)
+                    | Op::WasiFdReadHandle(fd, ptr, len, out, _)
+                    | Op::WasiFdWrite(fd, ptr, len, out)
+                    | Op::WasiFdWriteHandle(fd, ptr, len, out, _) => {
+                        let handle = matches!(
+                            inst.kind,
+                            Op::WasiFdReadHandle(..) | Op::WasiFdWriteHandle(..)
+                        );
+                        let name =
+                            if matches!(inst.kind, Op::WasiFdRead(..) | Op::WasiFdReadHandle(..)) {
+                                "fd_read"
+                            } else {
+                                "fd_write"
+                            };
+                        format!(
+                            "call i32 @__silex_checked_{name}(i32 {fd}, i32 {ptr}, i32 {len}, i32 {out}, i1 {handle})"
+                        )
+                    }
+                    Op::WasiRandomGet(ptr, len) => {
+                        format!("call i32 @__silex_random_get(i32 {ptr}, i32 {len})")
+                    }
+                    Op::MmioRead(a) => format!(
+                        "load volatile {}, ptr {}, align {}",
+                        ty(),
+                        ptr(&mut text, &key, *a, 0),
+                        ty().bits() / 8
+                    ),
+                    Op::MmioWrite(a, v) => format!(
+                        "store volatile {} {v}, ptr {}, align {}",
+                        v.ty,
+                        ptr(&mut text, &key, *a, 0),
+                        v.ty.bits() / 8
+                    ),
+                    Op::MmioFence if ir.target_layout.is_wasm() => {
+                        return Err("E0604_UNSUPPORTED_TARGET: device fence on WASM".into());
+                    }
+                    Op::MmioFence => format!(
+                        "call void asm sideeffect \"{}\", \"~{{memory}}\"()",
+                        if triple.starts_with("riscv32") {
+                            "fence iorw, iorw"
+                        } else if triple.starts_with("thumb") || triple.starts_with("aarch64") {
+                            "dsb sy"
+                        } else {
+                            "mfence"
+                        }
+                    ),
+                    Op::MmioWidths(x) | Op::Const(x) => format!("add {} 0, {x}", ty()),
+                    Op::Bytes(index) => {
+                        let g = format!("@sx.str.{index}");
+                        if sim.is_some() {
+                            writeln!(
+                                text,
+                                "  call void @silex_sim_constant(ptr {g}, i64 {})",
+                                ir.rodata[*index].len()
+                            )
+                            .unwrap();
+                        }
+                        format!("ptrtoint ptr {g} to {word}")
+                    }
+                    Op::Binary(op, x, y) => format!("{op} {} {x}, {y}", x.ty),
+                    Op::Compare(op, x, y) => {
+                        writeln!(text, "  {tmp} = icmp {op} {} {x}, {y}", x.ty).unwrap();
+                        format!("zext i1 {tmp} to i8")
+                    }
+                    Op::Checked(op @ ("umul" | "smul"), x, y)
+                        if ir.target_layout.is_wasm() && x.ty.bits() == 64 =>
+                    {
+                        wasm_mul(&mut text, &tmp, *op == "smul", *x, *y, &inst.outputs);
+                        continue;
+                    }
+                    Op::Checked(op, x, y) => {
+                        let t = x.ty;
+                        let pair = format!("{{ {t}, i1 }}");
+                        writeln!(text,"  {tmp} = call {pair} @llvm.{op}.with.overflow.{t}({t} {x}, {t} {y})\n  {} = extractvalue {pair} {tmp}, 0\n  {tmp}function = extractvalue {pair} {tmp}, 1\n  {} = zext i1 {tmp}function to i8",inst.outputs[0],inst.outputs[1]).unwrap();
+                        continue;
+                    }
+                    Op::Cast(op, x) => format!("{op} {} {x} to {}", x.ty, ty()),
+                    Op::Swap(x) => format!("call {0} @llvm.bswap.{0}({0} {x})", x.ty),
+                    Op::Select(c, x, y) => {
+                        writeln!(text, "  {tmp} = icmp ne {} {c}, 0", c.ty).unwrap();
+                        format!("select i1 {tmp}, {0} {x}, {0} {y}", x.ty)
+                    }
+                    Op::Load(a, o) => {
+                        format!(
+                            "load {}, ptr {}, align 1",
+                            ty(),
+                            ptr(&mut text, &key, *a, *o)
+                        )
+                    }
+                    Op::Store(v, a, o) => format!(
+                        "store {} {v}, ptr {}, align 1",
+                        v.ty,
+                        ptr(&mut text, &key, *a, *o)
+                    ),
+                    Op::Move(d, a, n) => {
+                        let dst = ptr(&mut text, &key, *d, 0);
+                        let src = ptr(&mut text, &format!("{key}s"), *a, 0);
+                        format!(
+                            "call void @llvm.memmove.p0.p0.{word}(ptr {dst}, ptr {src}, {word} {n}, i1 false)"
+                        )
+                    }
+                    Op::InitArena(a, len) | Op::VolatileZeroize { ptr: a, len } => {
+                        let p = ptr(&mut text, &key, *a, 0);
+                        let wipe = matches!(inst.kind, Op::VolatileZeroize { .. });
+                        writeln!(text,"  call void @llvm.memset.p0.{word}(ptr align 1 {p}, i8 0, {word} {len}, i1 {wipe})").unwrap();
+                        if wipe {
+                            writeln!(
+                                text,
+                                "  call void asm sideeffect \"\", \"r,~{{memory}}\"(ptr {p})"
+                            )
+                            .unwrap();
+                        }
+                        continue;
+                    }
+                    Op::GpuLaunch { .. } if sim.is_some() => {
+                        super::sim::launch(sim.unwrap(), ir, &inst.kind, &key, extend)?
+                    }
+                    Op::GpuCopyTo {
+                        src_ptr,
+                        src_len,
+                        dst_ptr,
+                        confidential,
+                        ..
+                    } if sim.is_some() => format!(
+                        "call void @silex_sim_copy_to_gpu(i64 {src_ptr}, i64 {dst_ptr}, i64 {src_len}, i64 {}, i64 {})",
+                        u8::from(*confidential),
+                        u8::from(src_ptr.space == silex_ir::MemorySpace::Enclave)
+                    ),
+                    Op::GpuCopyFrom {
+                        src_ptr,
+                        src_len,
+                        dst_ptr,
+                        confidential,
+                        ..
+                    } if sim.is_some() => format!(
+                        "call void @silex_sim_copy_from_gpu(i64 {src_ptr}, i64 {dst_ptr}, i64 {src_len}, i64 {}, i64 {})",
+                        u8::from(*confidential),
+                        u8::from(dst_ptr.space == silex_ir::MemorySpace::Enclave)
+                    ),
+                    Op::GpuThreadIdX if sim.is_some() => "add i64 %thread, 0".into(),
+                    Op::GpuBlockIdX if sim.is_some() => "add i64 %block, 0".into(),
+                    Op::GpuGridDimX if sim.is_some() => "add i64 %grid, 0".into(),
+                    Op::GpuBlockDimX if sim.is_some() => "add i64 %dim, 0".into(),
+                    Op::GpuLaunch { .. }
+                    | Op::GpuCopyFrom { .. }
+                    | Op::GpuCopyTo { .. }
+                    | Op::GpuThreadIdX
+                    | Op::GpuBlockIdX
+                    | Op::GpuBlockDimX
+                    | Op::GpuGridDimX => {
+                        return Err(
+                            "GPU dispatch requires --emit=mlir, --emit=ptx or --emit=spv".into(),
+                        );
+                    }
+                    Op::DmaCopyFrom {
+                        src_ptr,
+                        src_len,
+                        dst_ptr,
+                        ..
+                    }
+                    | Op::DmaCopyTo {
+                        src_ptr,
+                        src_len,
+                        dst_ptr,
+                        ..
+                    } => {
+                        let a = ptr(&mut text, &key, *src_ptr, 0);
+                        let d = ptr(&mut text, &format!("{key}d"), *dst_ptr, 0);
+                        format!("call fastcc void @sx.dma(ptr {a}, ptr {d}, {word} {src_len})")
+                    }
+                    Op::DeclassifyBarrier { value, ty: t } => {
+                        if out.is_empty() {
+                            format!("call void asm sideeffect \"\", \"r,~{{memory}}\"({t} {value})")
+                        } else {
+                            format!(
+                                "call {t} asm sideeffect \"\", \"=r,0,~{{memory}}\"({t} {value})"
+                            )
+                        }
+                    }
+                    Op::BoundsCheck { .. } | Op::EndArena(_) => continue,
+                    Op::TrapIf { cond: c, .. } => format!(
+                        "{tmp} = icmp ne {} {c}, 0\n  br i1 {tmp}, label %trap, label %ok{key}\nok{key}:",
+                        c.ty
+                    ),
+                    Op::Call(c, args) => {
+                        let callee = &ir.functions[*c];
+                        let mut vs = vec![];
+                        for (n, a) in args.iter().enumerate() {
+                            let v = if callee.pointers[n] {
+                                ptr(&mut text, &format!("{key}_{n}"), *a, 0)
+                            } else {
+                                a.to_string()
+                            };
+                            vs.push(format!("{} {v}", param(callee, n, extend)));
+                        }
+                        format!(
+                            "call {} @{}({})",
+                            result(callee, extend),
+                            callee.name,
+                            vs.join(", ")
+                        )
+                    }
+                };
+                writeln!(text, "  {out}{line}").unwrap();
+            }
+            if sources.is_some() {
+                marks.insert(text.len(), block.term_span.unwrap_or(function.span));
+            }
+            writeln!(text, "  br label %tail{id}\ntail{id}:").unwrap();
+            if sim.is_some()
+                && !function.locals.is_empty()
+                && matches!(block.term, Some(Term::Return(_)))
+            {
+                writeln!(
+                    text,
+                    "  call void @silex_sim_pop(i64 {})",
+                    function.locals.len()
+                )
+                .unwrap();
+            }
+            let line = match block.term.as_ref().unwrap() {
+                Term::Jump((a, _)) => format!("br label %b{a}"),
+                Term::Branch(c, (a, _), (d, _)) => format!(
+                    "%c{id} = icmp ne {} {c}, 0\n  br i1 %c{id}, label %b{a}, label %b{d}",
+                    c.ty
+                ),
+                Term::Return(Some(v)) => format!("ret {} {v}", v.ty),
+                Term::Return(None) => "ret void".into(),
+                Term::Trap => "br label %trap".into(),
+            };
+            writeln!(text, "  {line}").unwrap();
+        }
+        if sources.is_some() {
+            marks.insert(text.len(), function.span);
+        }
+        let trap = if sim.is_some() {
+            "silex_sim_fail"
+        } else {
+            "llvm.trap"
+        };
+        writeln!(text, "trap:\n  call void @{trap}()\n  unreachable\n}}").unwrap();
+    }
+    let riscv = triple == "riscv32imac-unknown-none-elf";
+    text = super::debug::annotate(text, ir, sources, marks, riscv)?;
+    if riscv {
+        text = text.replace(" nounwind", r#" nounwind "target-features"="+m,+a,+c""#);
+    }
+    Ok(text)
+}
+
+const CT_HELPERS: &str = r#"
+define internal i8 @__silex_ct_eq_u64(i64 %a, i64 %b) noinline nounwind{redzone} "no-builtins" {
+  %diff = xor i64 %a, %b
+  %neg = sub i64 0, %diff
+  %bits = or i64 %diff, %neg
+  %nz = lshr i64 %bits, 63
+  %opaque = call i64 asm sideeffect "", "=r,0"(i64 %nz)
+  %eq = xor i64 %opaque, 1
+  %result = trunc i64 %eq to i8
+  ret i8 %result
+}
+define internal i64 @__silex_ct_select_u64(i8 %c, i64 %a, i64 %b) noinline nounwind{redzone} "no-builtins" {
+  %wide = zext i8 %c to i64
+  %neg = sub i64 0, %wide
+  %bits = or i64 %wide, %neg
+  %nz = lshr i64 %bits, 63
+  %raw = sub i64 0, %nz
+  %mask = call i64 asm sideeffect "", "=r,0"(i64 %raw)
+  %inv = xor i64 %mask, -1
+  %other = call i64 asm sideeffect "", "=r,0"(i64 %inv)
+  %left = and i64 %a, %mask
+  %right = and i64 %b, %other
+  %result = or i64 %left, %right
+  ret i64 %result
+}
+"#;
+const CT_BYTES: &str = r#"define internal i8 @__silex_ct_eq_bytes({word} %a, {word} %n, {word} %b, {word} %m) noinline nounwind{redzone} "no-builtins" {
+entry:
+  %same = icmp eq {word} %n, %m
+  br i1 %same, label %test, label %mismatch
+mismatch:
+  ret i8 0
+test:
+  %i = phi {word} [0, %entry], [%next, %body]
+  %acc = phi {word} [0, %entry], [%merged, %body]
+  %done = icmp eq {word} %i, %n
+  br i1 %done, label %exit, label %body
+body:
+  %x = add {word} %a, %i
+  %y = add {word} %b, %i
+  %p = inttoptr {word} %x to ptr
+  %q = inttoptr {word} %y to ptr
+  %l = load i8, ptr %p
+  %r = load i8, ptr %q
+  %diff = xor i8 %l, %r
+  %wide = zext i8 %diff to {word}
+  %combined = or {word} %acc, %wide
+  %merged = call {word} asm sideeffect "", "=r,0"({word} %combined)
+  %next = add {word} %i, 1
+  br label %test
+exit:
+  %neg = sub {word} 0, %acc
+  %bits = or {word} %acc, %neg
+  %nz = lshr {word} %bits, {shift}
+  %opaque = call {word} asm sideeffect "", "=r,0"({word} %nz)
+  %eq = xor {word} %opaque, 1
+  %result = trunc {word} %eq to i8
+  ret i8 %result
+}
+"#;
+
+pub(super) fn atomic_order(order: silex_ir::AtomicOrdering) -> &'static str {
+    use silex_ir::AtomicOrdering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
+    match order {
+        Relaxed => "monotonic",
+        Acquire => "acquire",
+        Release => "release",
+        AcqRel => "acq_rel",
+        SeqCst => "seq_cst",
+    }
+}
+
+#[test]
+fn llvm_atomic_ordering_spellings() {
+    use silex_ir::AtomicOrdering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
+    assert_eq!(
+        [Relaxed, Acquire, Release, AcqRel, SeqCst].map(atomic_order),
+        ["monotonic", "acquire", "release", "acq_rel", "seq_cst"]
+    );
+}
+
+// wasm32 has no compiler-rt __multi3. Compute the high 64 bits via 32-bit
+// partial products so LLVM -O3 never re-synthesizes @llvm.*mul.with.overflow.i64.
+fn wasm_mul(text: &mut String, t: &str, signed: bool, x: Value, y: Value, outputs: &[Value]) {
+    let (product, flag) = (outputs[0], outputs[1]);
+    writeln!(text, "  {product} = mul i64 {x}, {y}").unwrap();
+    let (ux, uy) = if signed {
+        writeln!(text, "  {t}na = icmp slt i64 {x}, 0").unwrap();
+        writeln!(text, "  {t}nb = icmp slt i64 {y}, 0").unwrap();
+        writeln!(text, "  {t}nx = sub i64 0, {x}").unwrap();
+        writeln!(text, "  {t}ny = sub i64 0, {y}").unwrap();
+        writeln!(text, "  {t}ux = select i1 {t}na, i64 {t}nx, i64 {x}").unwrap();
+        writeln!(text, "  {t}uy = select i1 {t}nb, i64 {t}ny, i64 {y}").unwrap();
+        (format!("{t}ux"), format!("{t}uy"))
+    } else {
+        (x.to_string(), y.to_string())
+    };
+    writeln!(text, "  {t}alo = and i64 {ux}, 4294967295").unwrap();
+    writeln!(text, "  {t}ahi = lshr i64 {ux}, 32").unwrap();
+    writeln!(text, "  {t}blo = and i64 {uy}, 4294967295").unwrap();
+    writeln!(text, "  {t}bhi = lshr i64 {uy}, 32").unwrap();
+    writeln!(text, "  {t}p0 = mul i64 {t}alo, {t}blo").unwrap();
+    writeln!(text, "  {t}p1 = mul i64 {t}ahi, {t}blo").unwrap();
+    writeln!(text, "  {t}p2 = mul i64 {t}alo, {t}bhi").unwrap();
+    writeln!(text, "  {t}p3 = mul i64 {t}ahi, {t}bhi").unwrap();
+    writeln!(text, "  {t}p0hi = lshr i64 {t}p0, 32").unwrap();
+    writeln!(text, "  {t}p1lo = and i64 {t}p1, 4294967295").unwrap();
+    writeln!(text, "  {t}p2lo = and i64 {t}p2, 4294967295").unwrap();
+    writeln!(text, "  {t}m0 = add i64 {t}p0hi, {t}p1lo").unwrap();
+    writeln!(text, "  {t}mid = add i64 {t}m0, {t}p2lo").unwrap();
+    writeln!(text, "  {t}mhi = lshr i64 {t}mid, 32").unwrap();
+    writeln!(text, "  {t}p1hi = lshr i64 {t}p1, 32").unwrap();
+    writeln!(text, "  {t}p2hi = lshr i64 {t}p2, 32").unwrap();
+    writeln!(text, "  {t}h0 = or i64 {t}p3, {t}p1hi").unwrap();
+    writeln!(text, "  {t}h1 = or i64 {t}h0, {t}p2hi").unwrap();
+    writeln!(text, "  {t}hi = or i64 {t}h1, {t}mhi").unwrap();
+    writeln!(text, "  {t}hi_ov = icmp ne i64 {t}hi, 0").unwrap();
+    let overflow = if signed {
+        writeln!(text, "  {t}uprod = mul i64 {ux}, {uy}").unwrap();
+        writeln!(text, "  {t}nres = xor i1 {t}na, {t}nb").unwrap();
+        writeln!(
+            text,
+            "  {t}lim = select i1 {t}nres, i64 -9223372036854775808, i64 9223372036854775807"
+        )
+        .unwrap();
+        writeln!(text, "  {t}mag_ov = icmp ugt i64 {t}uprod, {t}lim").unwrap();
+        writeln!(text, "  {t}ov = or i1 {t}hi_ov, {t}mag_ov").unwrap();
+        "ov"
+    } else {
+        "hi_ov"
+    };
+    writeln!(text, "  {flag} = zext i1 {t}{overflow} to i8").unwrap();
+}
+
+// Keep expected bytes in instructions, outside host-writable linear memory.
+fn emit_preopen(text: &mut String, id: usize, root: &str) {
+    let n = root.len();
+    let bytes = n + 8;
+    writeln!(text,r#"
+define internal i32 @__silex_open.{id}(i32 %dir, i32 %buf, i32 %len, i32 %payload, i1 %create) noinline nounwind "target-cpu"="mvp" "target-features"="+bulk-memory" {{
+entry:
+  %pre = alloca [{bytes} x i8], align 4
+  %name = getelementptr i8, ptr %pre, i32 8
+  %stdio = icmp ult i32 %dir, 3
+  br i1 %stdio, label %badfd, label %fill
+badfd:
+  ret i32 8
+fill:
+  %i = phi i32 [0, %entry], [%next, %fill]
+  %p = getelementptr i8, ptr %pre, i32 %i
+  store volatile i8 -1, ptr %p, align 1
+  %next = add i32 %i, 1
+  %done = icmp eq i32 %next, {bytes}
+  br i1 %done, label %get, label %fill
+get:
+  %err = call i32 @__silex_prestat_get(i32 %dir, ptr %pre)
+  %ok = icmp eq i32 %err, 0
+  %tag = load volatile i8, ptr %pre, align 1
+  %directory = icmp eq i8 %tag, 0
+  %lp = getelementptr i8, ptr %pre, i32 4
+  %size = load volatile i32, ptr %lp, align 4
+  %exact = icmp eq i32 %size, {n}
+  %valid = and i1 %ok, %directory
+  %ready = and i1 %valid, %exact
+  br i1 %ready, label %read, label %deny
+read:
+  %status = call i32 @__silex_prestat_name(i32 %dir, ptr %name, i32 {n})
+  %match0 = icmp eq i32 %status, 0"#).unwrap();
+    for (i, byte) in root.bytes().enumerate() {
+        let next = i + 1;
+        writeln!(
+            text,
+            "  %addr{i} = getelementptr i8, ptr %name, i32 {i}
+  %byte{i} = load volatile i8, ptr %addr{i}, align 1
+  %eq{i} = icmp eq i8 %byte{i}, {byte}
+  %match{next} = and i1 %match{i}, %eq{i}"
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        "  br i1 %match{n}, label %open, label %deny
+deny:
+  ret i32 76
+open:
+  %result = call i32 @__silex_open(i32 %dir, i32 %buf, i32 %len, i32 %payload, i1 %create)
+  ret i32 %result
+}}"
+    )
+    .unwrap();
+}

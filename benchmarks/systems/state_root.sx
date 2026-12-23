@@ -1,0 +1,32 @@
+module systems.state_root
+import core.hash {
+    sha256
+};
+
+import core.bytes {
+    write_le_u32,
+    read_le_u64
+};
+
+// Transition from a compact seed and round to a 256-bit root.
+// Each call returns one little-endian word of the same root.
+export "C" fn state_root_word(let seed: u32, let round: u32, let idx: u32) -> u64 {
+    if idx >= 4u32 {
+        return 0u64;
+    }
+    let record = encode(seed, round);
+    let root = sha256(record[..]);
+    match read_le_u64(root[..], (idx as usize) * 8) {
+        Option::Some(word) => word,
+        Option::None => trap(),
+    }
+}
+
+fn encode(let seed: u32, let round: u32) -> [u8; 8] {
+    var record = [0u8; 8];
+    let bytes: MutSlice[u8] = record[..];
+    if !write_le_u32(inout bytes, 0, seed) || !write_le_u32(inout bytes, 4, round) {
+        trap();
+    }
+    record
+}

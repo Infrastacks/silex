@@ -1,0 +1,209 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Adapted by Infrastacks, LLC. for Silex v1.0.0 benchmarks.
+module dynamo.padding
+
+const MIN_BUCKET: usize = 64;
+const MAX_BUCKET: usize = 65536;
+const MAX_JITTER_MS: u64 = 250u64;
+const MAX_NUM_DIGITS: usize = 15;
+const PAD_BYTE: u8 = 48u8;
+
+pub repr(C) struct JitterState {
+    pub max_jitter_ms: u64,
+    pub remaining_ms: u64,
+}
+
+fn is_ascii_digit(copy b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn match_prefix(let raw: Slice[u8], inout pos: usize, let lit: Slice[u8]) -> bool {
+    if pos + lit.len > raw.len {
+        return false;
+    }
+    for i in 0..lit.len {
+        if raw[pos + i] != lit[i] {
+            return false;
+        }
+    }
+    pos = pos + lit.len;
+    true
+}
+
+// Parses a canonical decimal unsigned integer terminated by `delim` (or end-of-slice
+// when `has_delim` is false). Rejects empty values, lengths > 15, non-digits, and
+// leading zeros (except single "0" when `allow_zero` is true).
+fn parse_canonical_u64(
+    let raw: Slice[u8],
+    inout pos: usize,
+    copy delim: u8,
+    copy has_delim: bool,
+    copy allow_zero: bool,
+    inout out_val: u64,
+) -> bool {
+    let start = pos;
+    while pos < raw.len {
+        let ch = raw[pos];
+        if has_delim && ch == delim {
+            break;
+        }
+        if !is_ascii_digit(ch) {
+            return false;
+        }
+        if pos - start >= MAX_NUM_DIGITS {
+            return false;
+        }
+        pos = pos + 1;
+    }
+    let len = pos - start;
+    if len == 0 {
+        return false;
+    }
+    if has_delim {
+        if pos >= raw.len || raw[pos] != delim {
+            return false;
+        }
+    } else if pos != raw.len {
+        return false;
+    }
+    let first = raw[start];
+    if first == b'0' {
+        if len != 1 || !allow_zero {
+            return false;
+        }
+        out_val = 0u64;
+        if has_delim {
+            pos = pos + 1;
+        }
+        return true;
+    }
+    var acc: u64 = 0u64;
+    for i in 0..len {
+        let d = (raw[start + i] - b'0') as u64;
+        acc = acc * 10u64 + d;
+    }
+    out_val = acc;
+    if has_delim {
+        pos = pos + 1;
+    }
+    true
+}
+
+export "C" fn padding_is_valid_bucket(
+    let value: usize,
+    let min_val: usize,
+    let max_val: usize,
+) -> bool {
+    value >= min_val && value <= max_val && value > 0 && (value & (value - 1)) == 0
+}
+
+export "C" fn padding_parse_header(
+    let raw: Slice[u8],
+    inout out_req: usize,
+    inout out_res: usize,
+    inout out_jitter: u64,
+) -> bool {
+    var pos: usize = 0;
+    let req_pfx = b"req=";
+    if !match_prefix(raw, inout pos, req_pfx[..]) {
+        return false;
+    }
+    var req_val: u64 = 0u64;
+    if !parse_canonical_u64(raw, inout pos, b';', true, false, inout req_val) {
+        return false;
+    }
+    let res_pfx = b"res=";
+    if !match_prefix(raw, inout pos, res_pfx[..]) {
+        return false;
+    }
+    var res_val: u64 = 0u64;
+    if !parse_canonical_u64(raw, inout pos, b';', true, true, inout res_val) {
+        return false;
+    }
+    let jit_pfx = b"jitter=";
+    if !match_prefix(raw, inout pos, jit_pfx[..]) {
+        return false;
+    }
+    var jitter_val: u64 = 0u64;
+    if !parse_canonical_u64(raw, inout pos, 0u8, false, true, inout jitter_val) {
+        return false;
+    }
+    if pos != raw.len {
+        return false;
+    }
+    let req = req_val as usize;
+    let res = res_val as usize;
+    if !padding_is_valid_bucket(req, MIN_BUCKET, MAX_BUCKET) {
+        return false;
+    }
+    if res != 0 && !padding_is_valid_bucket(res, MIN_BUCKET, MAX_BUCKET) {
+        return false;
+    }
+    if jitter_val > MAX_JITTER_MS {
+        return false;
+    }
+    if res == 0 && jitter_val != 0u64 {
+        return false;
+    }
+    out_req = req;
+    out_res = res;
+    out_jitter = jitter_val;
+    true
+}
+
+export "C" fn padding_jitter_next_delay(
+    inout state: JitterState,
+    let raw_rand: u64,
+) -> u64 {
+    let max_ms = if state.max_jitter_ms > MAX_JITTER_MS {
+        MAX_JITTER_MS
+    } else {
+        state.max_jitter_ms
+    };
+    if max_ms == 0u64 || state.remaining_ms == 0u64 {
+        return 0u64;
+    }
+    let span = max_ms + 1u64;
+    let chosen = raw_rand % span;
+    let delay = if chosen > state.remaining_ms {
+        state.remaining_ms
+    } else {
+        chosen
+    };
+    state.remaining_ms = state.remaining_ms - delay;
+    delay
+}
+
+// Verifies padded frame alignment and trailing ASCII '0' pad bytes inside `@enclave`.
+// Returns:
+//   0 = valid
+//   1 = invalid bucket size
+//   2 = empty or misaligned frame length
+//   3 = invalid pad_start / pad_len bounds
+//   4 = non-'0' byte detected in padding region
+export "C" fn padding_verify_frame(
+    let padded: Slice[u8]@enclave,
+    let bucket: usize,
+    let pad_start: usize,
+    let pad_len: usize,
+    let d: cap Declassify,
+) -> u32 {
+    if !padding_is_valid_bucket(bucket, MIN_BUCKET, MAX_BUCKET) {
+        return 1u32;
+    }
+    if padded.len == 0 || (padded.len % bucket) != 0 {
+        return 2u32;
+    }
+    if pad_len >= bucket || pad_start > padded.len || (padded.len - pad_start) < pad_len {
+        return 3u32;
+    }
+    var bad: u8@enclave = 0u8;
+    for i in 0..pad_len {
+        bad = bad | (padded[pad_start + i] ^ PAD_BYTE);
+    }
+    if declassify(bad, d) != 0u8 {
+        return 4u32;
+    }
+    0u32
+}

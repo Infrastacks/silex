@@ -1,0 +1,55 @@
+module wasi.entropy
+import core.hash {
+    Hasher,
+    Sha256,
+    sha256_new
+};
+
+import core.bytes {
+    write_le_u64
+};
+
+// Return WASI errno. Publish the digest only after both calls succeed.
+export "C" fn wasi_entropy(
+    let clock: cap Clock,
+    let rng: cap Rng,
+    let id: u32,
+    inout out: MutSlice[u8]@host
+) -> u32 {
+    if out.len < 32 {
+        return 28u32;
+    }
+    var record = [0u8; 40];
+    let bytes: MutSlice[u8] = record[..];
+    let status = collect(clock, rng, id, inout bytes);
+    if status != 0u32 {
+        return status;
+    }
+    var state: Sha256 = sha256_new();
+    Sha256::update(inout state, record[..]);
+    let digest = Sha256::finish(inout state);
+    for i in 0..32 {
+        out[i] = digest[i];
+    }
+    0u32
+}
+
+fn collect(
+    let clock: cap Clock,
+    let rng: cap Rng,
+    let id: u32,
+    inout bytes: MutSlice[u8]@host
+) -> u32 {
+    let timestamp = match wasi_clock_time_get(clock, id) {
+        Ok(t) => t,
+        Err(e) => return e as u32,
+    };
+    if !write_le_u64(inout bytes, 0, timestamp) {
+        return 28u32;
+    }
+    let entropy: MutSlice[u8] = bytes[8..40];
+    match wasi_random_get(rng, inout entropy) {
+        Ok(_) => 0u32,
+        Err(e) => e as u32,
+    }
+}

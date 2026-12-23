@@ -1,0 +1,10 @@
+module vector
+kernel fn add(let a:Slice[u8]@gpu,let b:Slice[u8]@gpu,inout out:MutSlice[u8]@gpu){
+ let i=gpu_block_id_x()*gpu_block_dim_x()+gpu_thread_id_x();
+ if i<out.len(){out[i]=a[i]+b[i];}
+}
+fn run(let src:Slice[u8]@enclave,inout dst:MutSlice[u8]@enclave,let a:Slice[u8]@gpu,let b:Slice[u8]@gpu,inout out:MutSlice[u8]@gpu,let g:cap Gpu[Confidential]){
+ copy_to_gpu(src,inout out,g);
+ gpu_launch(add,1usize,64usize,g,a,b,inout out);
+ copy_from_gpu(out,inout dst,g);
+}

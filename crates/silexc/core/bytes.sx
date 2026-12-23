@@ -1,0 +1,309 @@
+module core.bytes
+
+pub fn read_le_u16(let bytes: Slice[u8], copy offset: usize) -> Option[u16] {
+    if offset > bytes.len || 2usize > bytes.len - offset {
+        return Option::None;
+    }
+    let word = [bytes[offset + 0], bytes[offset + 1]];
+    Option::Some(from_le_bytes_u16(word))
+}
+
+pub fn write_le_u16(inout bytes: MutSlice[u8], copy offset: usize, copy value: u16) -> bool {
+    if offset > bytes.len || 2usize > bytes.len - offset {
+        return false;
+    }
+    let word = to_le_bytes_u16(value);
+    for i in 0..2 {
+        bytes[offset + i] = word[i];
+    }
+    true
+}
+
+pub fn read_le_u16_enclave(let bytes: Slice[u8]@enclave, copy offset: usize) -> Option[u16]@enclave {
+    if offset > bytes.len || 2usize > bytes.len - offset {
+        return Option::None;
+    }
+    let word = [bytes[offset + 0], bytes[offset + 1]];
+    Option::Some(from_le_bytes_u16(word))
+}
+
+pub fn write_le_u16_enclave(
+    inout bytes: MutSlice[u8]@enclave,
+    copy offset: usize,
+    copy value: u16@enclave
+) -> bool@enclave {
+    if offset > bytes.len || 2usize > bytes.len - offset {
+        return false;
+    }
+    let word = to_le_bytes_u16(value);
+    for i in 0..2 {
+        bytes[offset + i] = word[i];
+    }
+    true
+}
+
+pub fn read_le_u32(let bytes: Slice[u8], copy offset: usize) -> Option[u32] {
+    if offset > bytes.len || 4usize > bytes.len - offset {
+        return Option::None;
+    }
+    let word = [
+        bytes[offset + 0],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3]
+    ];
+    Option::Some(from_le_bytes_u32(word))
+}
+
+pub fn write_le_u32(inout bytes: MutSlice[u8], copy offset: usize, copy value: u32) -> bool {
+    if offset > bytes.len || 4usize > bytes.len - offset {
+        return false;
+    }
+    let word = to_le_bytes_u32(value);
+    for i in 0..4 {
+        bytes[offset + i] = word[i];
+    }
+    true
+}
+
+pub fn read_le_u32_enclave(let bytes: Slice[u8]@enclave, copy offset: usize) -> Option[u32]@enclave {
+    if offset > bytes.len || 4usize > bytes.len - offset {
+        return Option::None;
+    }
+    let word = [
+        bytes[offset + 0],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3]
+    ];
+    Option::Some(from_le_bytes_u32(word))
+}
+
+pub fn write_le_u32_enclave(
+    inout bytes: MutSlice[u8]@enclave,
+    copy offset: usize,
+    copy value: u32@enclave
+) -> bool@enclave {
+    if offset > bytes.len || 4usize > bytes.len - offset {
+        return false;
+    }
+    let word = to_le_bytes_u32(value);
+    for i in 0..4 {
+        bytes[offset + i] = word[i];
+    }
+    true
+}
+
+pub fn read_le_u64(let bytes: Slice[u8], copy offset: usize) -> Option[u64] {
+    if offset > bytes.len || 8usize > bytes.len - offset {
+        return Option::None;
+    }
+    let word = [
+        bytes[offset + 0],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7]
+    ];
+    Option::Some(from_le_bytes_u64(word))
+}
+
+pub fn write_le_u64(inout bytes: MutSlice[u8], copy offset: usize, copy value: u64) -> bool {
+    if offset > bytes.len || 8usize > bytes.len - offset {
+        return false;
+    }
+    let word = to_le_bytes_u64(value);
+    for i in 0..8 {
+        bytes[offset + i] = word[i];
+    }
+    true
+}
+
+pub fn read_le_u64_enclave(let bytes: Slice[u8]@enclave, copy offset: usize) -> Option[u64]@enclave {
+    if offset > bytes.len || 8usize > bytes.len - offset {
+        return Option::None;
+    }
+    let word = [
+        bytes[offset + 0],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7]
+    ];
+    Option::Some(from_le_bytes_u64(word))
+}
+
+pub fn write_le_u64_enclave(
+    inout bytes: MutSlice[u8]@enclave,
+    copy offset: usize,
+    copy value: u64@enclave
+) -> bool@enclave {
+    if offset > bytes.len || 8usize > bytes.len - offset {
+        return false;
+    }
+    let word = to_le_bytes_u64(value);
+    for i in 0..8 {
+        bytes[offset + i] = word[i];
+    }
+    true
+}
+
+pub fn read_be_u16(let bytes: Slice[u8], copy offset: usize) -> Option[u16] {
+    if offset > bytes.len || 2usize > bytes.len - offset {
+        return Option::None;
+    }
+    let word = [bytes[offset + 0], bytes[offset + 1]];
+    Option::Some(from_be_bytes_u16(word))
+}
+
+pub fn write_be_u16(inout bytes: MutSlice[u8], copy offset: usize, copy value: u16) -> bool {
+    if offset > bytes.len || 2usize > bytes.len - offset {
+        return false;
+    }
+    let word = to_be_bytes_u16(value);
+    for i in 0..2 {
+        bytes[offset + i] = word[i];
+    }
+    true
+}
+
+pub fn read_be_u16_enclave(let bytes: Slice[u8]@enclave, copy offset: usize) -> Option[u16]@enclave {
+    if offset > bytes.len || 2usize > bytes.len - offset {
+        return Option::None;
+    }
+    let word = [bytes[offset + 0], bytes[offset + 1]];
+    Option::Some(from_be_bytes_u16(word))
+}
+
+pub fn write_be_u16_enclave(
+    inout bytes: MutSlice[u8]@enclave,
+    copy offset: usize,
+    copy value: u16@enclave
+) -> bool@enclave {
+    if offset > bytes.len || 2usize > bytes.len - offset {
+        return false;
+    }
+    let word = to_be_bytes_u16(value);
+    for i in 0..2 {
+        bytes[offset + i] = word[i];
+    }
+    true
+}
+
+pub fn read_be_u32(let bytes: Slice[u8], copy offset: usize) -> Option[u32] {
+    if offset > bytes.len || 4usize > bytes.len - offset {
+        return Option::None;
+    }
+    let word = [
+        bytes[offset + 0],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3]
+    ];
+    Option::Some(from_be_bytes_u32(word))
+}
+
+pub fn write_be_u32(inout bytes: MutSlice[u8], copy offset: usize, copy value: u32) -> bool {
+    if offset > bytes.len || 4usize > bytes.len - offset {
+        return false;
+    }
+    let word = to_be_bytes_u32(value);
+    for i in 0..4 {
+        bytes[offset + i] = word[i];
+    }
+    true
+}
+
+pub fn read_be_u32_enclave(let bytes: Slice[u8]@enclave, copy offset: usize) -> Option[u32]@enclave {
+    if offset > bytes.len || 4usize > bytes.len - offset {
+        return Option::None;
+    }
+    let word = [
+        bytes[offset + 0],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3]
+    ];
+    Option::Some(from_be_bytes_u32(word))
+}
+
+pub fn write_be_u32_enclave(
+    inout bytes: MutSlice[u8]@enclave,
+    copy offset: usize,
+    copy value: u32@enclave
+) -> bool@enclave {
+    if offset > bytes.len || 4usize > bytes.len - offset {
+        return false;
+    }
+    let word = to_be_bytes_u32(value);
+    for i in 0..4 {
+        bytes[offset + i] = word[i];
+    }
+    true
+}
+
+pub fn read_be_u64(let bytes: Slice[u8], copy offset: usize) -> Option[u64] {
+    if offset > bytes.len || 8usize > bytes.len - offset {
+        return Option::None;
+    }
+    let word = [
+        bytes[offset + 0],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7]
+    ];
+    Option::Some(from_be_bytes_u64(word))
+}
+
+pub fn write_be_u64(inout bytes: MutSlice[u8], copy offset: usize, copy value: u64) -> bool {
+    if offset > bytes.len || 8usize > bytes.len - offset {
+        return false;
+    }
+    let word = to_be_bytes_u64(value);
+    for i in 0..8 {
+        bytes[offset + i] = word[i];
+    }
+    true
+}
+
+pub fn read_be_u64_enclave(let bytes: Slice[u8]@enclave, copy offset: usize) -> Option[u64]@enclave {
+    if offset > bytes.len || 8usize > bytes.len - offset {
+        return Option::None;
+    }
+    let word = [
+        bytes[offset + 0],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7]
+    ];
+    Option::Some(from_be_bytes_u64(word))
+}
+
+pub fn write_be_u64_enclave(
+    inout bytes: MutSlice[u8]@enclave,
+    copy offset: usize,
+    copy value: u64@enclave
+) -> bool@enclave {
+    if offset > bytes.len || 8usize > bytes.len - offset {
+        return false;
+    }
+    let word = to_be_bytes_u64(value);
+    for i in 0..8 {
+        bytes[offset + i] = word[i];
+    }
+    true
+}

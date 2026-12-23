@@ -1,0 +1,24 @@
+[package]
+name = "silex-ir"
+description = "Core SSA intermediate representation, target validation, and static stack-budget analyzer for Silex."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+silex-parser = { path = "../silex-parser" }
+
+[dependencies]
+silex-refine = { path = "../silex-refine" }
+silex-ast = { path = "../silex-ast" }
+silex-diag = { path = "../silex-diag" }
+silex-typeck = { path = "../silex-typeck" }

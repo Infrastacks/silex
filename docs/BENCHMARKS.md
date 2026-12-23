@@ -1,0 +1,158 @@
+# Silex v1.0.0 benchmarks
+
+## Native object cache
+
+These are local wall times on Apple Silicon (arm64 Darwin 27.3.0) with rustc 1.96.1, Apple Clang 21.0.0, LLD 22.1.2 and Node v24.15.0. All runs used `target/release/silexc`. See [GETTING_STARTED.md](GETTING_STARTED.md) for reproduction prerequisites.
+
+First, build each source in `benchmarks/systems/` with `build SOURCE --release --emit=obj,lib --out OUT`. Use separate output directories. Run once with `--no-cache`, then twice with `--cache-dir CACHE --stats` in a fresh cache. Each workload gave one `cache: miss` and one `cache: hit`. Both the object and archive matched the uncached bytes on both runs.
+
+| Workload | Modules | Cold median | Warm median | Uncached median | Object / archive bytes |
+|---|---|---:|---:|---:|---:|
+| `verified_slice_parser.sx` | Single | 377.78 ms | 27.90 ms | 36.76 ms | 488 / 712 |
+| `dma_mpsc64.sx` | Includes `core.dma_mpsc` | 398.13 ms | 31.79 ms | 56.84 ms | 3,440 / 3,640 |
+
+For timing, omit `--stats`. Use 11 new directories per source. In each directory, run cold, warm with the same cache, then uncached. Use a separate output path for each build. Measure each process from launch through exit with Python `perf_counter_ns` and take the median of each column. This includes startup, verification, Clang hashing for cache admission and output writes. Cold refers to the Silex cache only. On this host a warm hit saved 8.86 ms for the parser and 25.05 ms for the ring. The first cache write took longer than an uncached build for both workloads.
+
+## Uncached workloads
+
+| Operation | Median of 11 |
+|---|---:|
+| Native release build of the parser with the ASCII prefix proof | 36.76 ms |
+| Native release build of the 64-byte MPSC ring workload | 56.84 ms |
+| WASI relay release build and link (2,716 bytes) | 62.47 ms |
+| Node launch and five relay cases | 25.06 ms |
+
+The native times use the uncached runs above. The parser retains the three header proofs. Its separate `ascii_prefix` loop proves `(forall i in 0..k: buf[i] <= 127)` at entry and after each update. This measures compiler work only. The binary parser still accepts arbitrary payload bytes.
+
+For each relay run, use a fresh directory and run `silexc build benchmarks/wasi_fs_relay/wasi_sandbox_relay.sx --release --no-cache --target wasm32-wasip1 --require-wasm-tools --emit=wasm --out OUT`. In that directory, run `node -e` with the [M48 harness](../crates/silexc/tests/m48.rs) and change its module filename to `wasi_sandbox_relay.wasm`. Time the two processes separately. Node creates the preopens, limits transfers to one byte and checks output, status and both closes for valid, partial, malformed, nonprintable and empty input.
+
+## Historical Phase 9 checks
+
+The [relay](../benchmarks/systems/verified_ring_codec.sx) reads eight bytes through a generic trait method and proves descent of the checksum loop. The [DMA loopback](../benchmarks/systems/dma_ring64.sx) uses a coherent 64-byte aligned window of at least 140 bytes. It transfers a countdown through two slots and checks the completion counter with fetch-add and CAS. Its Silex test checks the window boundary. The native test supplies aligned memory. Run `cargo test --offline --locked -p silexc --test m41` for these workloads and portable DWARF checks. M40 tests exercise linear `WasiFd` file I/O and reject raw access outside stdio.
+
+The v0.9.0 run on Apple Silicon with Rust 1.96.1 and Apple Clang 21 measured these local times. Check times are medians of 11 runs. Object sizes exclude debug data.
+
+| Workload | Cold check | Warm check | Dev build / bytes | Release build / bytes |
+|---|---:|---:|---:|---:|
+| Frame relay | 9.58 ms | 3.41 ms | 11.24 ms / 5,616 | 57.33 ms / 2,864 |
+| 64-byte SPSC ring | 7.70 ms | 3.24 ms | 10.02 ms / 6,968 | 40.71 ms / 1,160 |
+
+## Earlier v0.8 frame codec and DMA descriptor ring
+
+Run `cargo build --offline --locked --release -p silexc` and then `python3 benchmarks/run_benchmarks.py`. The runner starts a new compiler process for each check. Each of 11 pairs uses a fresh directory for a cold miss and the same directory for a warm hit. The timer includes process startup, admission and cache I/O. The runner checks both status lines. These local times give no release assurance.
+
+The following measurements used macOS 27.3 on Apple Silicon, Rust 1.96.1 and Apple Clang 21.0.0. Check times are medians. Build times and stripped object sizes are single observations.
+
+| Workload | Cold check | Warm check | Dev build / bytes | Release build / bytes |
+|---|---:|---:|---:|---:|
+| Eight-byte frame relay | 8.93 ms | 3.31 ms | 12.39 ms / 5,576 | 48.13 ms / 2,960 |
+| DMA descriptor loopback | 7.77 ms | 3.11 ms | 9.47 ms / 6,912 | 39.28 ms / 1,408 |
+
+The relay validates an XOR checksum, queues the payload and encodes it again. The runner isolates `frame_checksum` in LLVM IR. It requires the loop comparison, byte load and XOR, with zero unsigned bounds guards. This result applies only to that loop. The codec still checks frame lengths.
+
+The DMA workload transfers a pair of 32-bit fields through eight slots. The runner checks volatile slots and atomic cursors in freestanding x86-64, AArch64 and RV32IMAC IR. Linux CI also builds objects. These checks do not measure device throughput.
+
+## Earlier v0.7 host benchmarks
+
+Run from the repository root with the locked dependencies in the Cargo cache. The harness uses Python 3, Rust, Clang, `nm` and `strip`. It builds the workloads in a temporary directory under `target` and checks each result.
+
+```sh
+cargo build --offline --locked --release -p silexc
+./target/release/silexc fmt --check benchmarks/systems benchmarks/wasi benchmarks/wasi_fs benchmarks/dynamo-confidential/silex crates/silexc/core
+./benchmarks/run_benchmarks.py
+```
+
+## Phase 7 measurements
+
+On Apple Silicon with macOS 27.3, Apple Clang 21.0.0, Rust 1.96.1 and silexc 0.7.0, each workload made zero heap allocations in 10,000 timed calls. The table gives nanoseconds per call for 1,000 batches of 64 calls. Single calls can finish within one timer tick.
+
+| Workload | Backend | Compile ms | Stripped bytes | Batch p50 | Batch p99 |
+|---|---|---:|---:|---:|---:|
+| Frame cursor | dev | 7.71 | 1,512 | 7.81 | 11.08 |
+| Frame cursor | release | 31.38 | 472 | 1.95 | 3.91 |
+| Host pipeline | dev | 8.21 | 1,120 | 5.86 | 7.81 |
+| Host pipeline | release | 30.98 | 552 | 1.95 | 2.61 |
+
+The [cursor](../benchmarks/systems/verified_frame_cursor.sx) skips a four-byte header and reads a big-endian word. The runner removes the contracts in a temporary copy. LLVM IR retains four unsigned pointer-width index guards in that copy and zero in the verified version. The [pipeline](../benchmarks/systems/spsc_host_pipeline.sx) passes one sample through split host endpoints and checks an aligned DMA status word. The benchmark uses local memory for the device window.
+
+Run `python3 benchmarks/run_benchmarks.py <native-triple>` to build both objects and archives with M26 verification and check three source mutations and reject WASI calls on the native target. Run `SILEX_REQUIRE_WASM_TOOLS=1 cargo test --offline --locked -p silexc --test m33` with Node, Clang and wasm-ld available. The [stream workload](../benchmarks/wasi_fs/wasi_stream_hash.sx) uses only Fs ReadWrite at root `/`. The Node host checks both imports, a SHA-256 reference digest, short transfers, invalid counts, zero progress and host errors. It measures correctness only.
+
+## Phase 6 measurements
+
+The 2026-12-21 run used an Apple Silicon host (arm64, macOS 27.3, Darwin 27.3.0), Apple Clang 21.0.0 (clang-2100.5.3.3), rustc 1.96.1 (31fca3adb) and silexc 0.6.0. Both Silex profiles use the same optimized compiler executable.
+
+| Workload | Backend | Compile ms | Stripped .o bytes | p50 ns | p99 ns | Heap allocations per call |
+|---|---|---:|---:|---:|---:|---:|
+| Ring and MMIO | Cranelift dev | 9.10 | 2,040 | 167 | 209 | 0 |
+| Ring and MMIO | LLVM -O3 | 36.46 | 824 | 42 | 84 | 0 |
+| Full WAL tree | Cranelift dev | 12.23 | 8,264 | 9,167 | 14,042 | 0 |
+| Full WAL tree | LLVM -O3 | 62.75 | 5,296 | 2,208 | 2,459 | 0 |
+| Framed codec | Cranelift dev | 12.71 | 8,352 | 2,000 | 2,459 | 0 |
+| Framed codec | LLVM -O3 | 63.10 | 4,488 | 500 | 667 | 0 |
+| Verified slice parser | Cranelift dev | 8.33 | 1,144 | 0 | 42 | 0 |
+| Verified slice parser | LLVM -O3 | 31.35 | 448 | 0 | 42 | 0 |
+| State root | Cranelift dev | 11.57 | 6,752 | 917 | 1,083 | 0 |
+| State root | LLVM -O3 | 59.41 | 3,616 | 167 | 209 | 0 |
+| Dynamo | Cranelift dev | 43.81 | 35,080 | 42 | 84 | 0 |
+| Dynamo | LLVM -O3 | 214.92 | 18,344 | 0 | 42 | 0 |
+| Dynamo | Rust -O | 155.02 | 16,232 | 42 | 84 | 1 |
+
+The host clock advanced in steps of about 42 ns. The harness also timed 1,000 batches of 64 calls per row and divided each duration by 64. The table below shows percentiles of those batch averages. They give more detail for fast operations. An individual call can take longer than the batch average.
+
+| Workload | Dev p50 / p99 (ns per call) | Release p50 / p99 | Rust p50 / p99 |
+|---|---:|---:|---:|
+| Ring and MMIO | 156.25 / 233.72 | 42.31 / 108.08 | — |
+| Full WAL tree | 9189.45 / 9779.94 | 1916.67 / 2272.14 | — |
+| Framed codec | 1990.23 / 2257.81 | 442.70 / 588.55 | — |
+| Verified slice parser | 3.27 / 5.22 | 1.30 / 1.31 | — |
+| State root | 928.39 / 1108.72 | 172.53 / 248.69 | — |
+| Dynamo | 61.84 / 74.22 | 14.98 / 54.69 | 38.42 / 50.12 |
+
+## Contract and WASI checks
+
+The [verified slice parser](../benchmarks/systems/verified_slice_parser.sx) reads a nonzero tag and a big-endian 16-bit length. The timed call starts at offset 1 and skips a 256-byte payload. It returns 260. The runner also checks an empty payload, a reserved tag, a truncated header, a truncated payload and the maximum offset. A zero time in the table means the call finished within one clock tick.
+
+The harness removes only the helper contract from a temporary copy and compares release LLVM IR before Clang optimization. Each of the three indexed reads has an unsigned `icmp uge i64` guard without contracts. With the contract, none remain (arithmetic overflow traps on `off + 1` and `off + 2` remain in the contracted IR). This gives **0 of 3 checks elided without contracts and 3 of 3 with contracts**. Both timed objects passed native verification. Each profile recorded zero allocations over 10,000 calls.
+
+The [WASI workload](../benchmarks/wasi/wasi_entropy.sx) has its own package with only Clock and Rng grants. It hashes an eight-byte little-endian timestamp followed by 32 random bytes. M29 checks the exact two function imports, `wasi_snapshot_preview1.clock_time_get` and `wasi_snapshot_preview1.random_get`. A deterministic Node host compares all 32 output bytes with Node SHA-256. Invalid clock IDs, short buffers and host errors leave the output unchanged. This is a correctness check with stub inputs. It does not measure host entropy quality or latency.
+
+```sh
+SILEX_REQUIRE_WASM_TOOLS=1 cargo test --offline --locked -p silexc --test m28 --test m29
+```
+
+## State root cross-target checks
+
+The Python harness builds release LLVM IR and checks the target, pointer layout and maximum call chain. These checks produce no latency measurements.
+
+| Target | Harness result | Pointer width | Maximum call chain |
+|---|---|---:|---:|
+| `riscv32imac-unknown-none-elf` | IR emission & 32-bit layout verified (ELF32 RISC-V object verified in Linux CI) | 32 bits | 3,680 bytes |
+| `wasm32-unknown-unknown` | IR emission & 32-bit layout verified | 32 bits | 3,680 bytes |
+| `wasm32-wasip1` | IR emission & 32-bit layout verified | 32 bits | 3,680 bytes |
+
+The RV32 build requires `--freestanding`. LLVM uses the triple `riscv32-unknown-none-elf`. Apple Clang on this host has no RV32 backend. The Linux CI entry above identifies where the object check runs. The workflow checks the ELF class, machine and object type with `readelf`. No RV32 board was used.
+
+On macOS, Apple Clang 21 and LLD 22.1.2 linked both WASM modules. Node confirmed zero imports and checked the state roots against SHA-256. The Linux workflow uses Clang 18 and LLD 18 for these checks (verified green on hosted Linux CI for `b94818b`; v0.6.0 five-profile hosted run pending integration).
+
+## What each row measures
+
+- [Ring and MMIO](../benchmarks/systems/ringbuf_mmio.sx) initializes a 16-slot ring and pushes 17 frames. The same sample includes a write, fence and read in an aligned host register window. This measures host code without physical sensor latency.
+- [WAL](../benchmarks/systems/wal_merkle.sx) checks a valid 40-byte header against four ordered eight-byte records. Each call to `verify_tree` computes four SHA-256 leaves and three parent hashes, then checks the root, marker and block number.
+- [Framed codec](../benchmarks/systems/framed_codec.sx) appends a length byte, payload bytes 0 through 31 and a SHA-256 tag to an arena-backed vector. The decoder checks the length and all 32 tag bytes. The decoder takes one complete frame. A zero length byte means an empty payload for a 33-byte frame and a 256-byte payload for a 289-byte frame. Outside the timed loop, the runner checks 0-, 255- and 256-byte payloads against Rust SHA-256. It checks rejection of 257-byte payloads, truncated frames, wrong lengths and changes to the payload or tag.
+- [State root](../benchmarks/systems/state_root.sx) hashes the little-endian 32-bit seed `0x12345678` and round `7`. The runner checks all four 64-bit words against `deff9848beb90f64e78eb4f324c6ed39dbe5227e36c520d79e87517661000080` before timing one full hash that returns word zero.
+- [Dynamo](../benchmarks/dynamo-confidential/) build times and sizes cover all four Silex modules or the Rust reference library. The Rust library also contains the callback, FFI and allocator support code. Sizes exclude the executable and system libraries. Latency covers one padding header parse of `req=1024;res=2048;jitter=50` with all three results checked. It does not measure an entire inference request.
+
+The harness times one object build per row with a monotonic clock. This includes compiler startup and excludes stripping and runner linking. The Dynamo Silex row sums four object sizes and times four sequential compiler processes. The Rust reference uses one `rustc -O -Ccodegen-units=1 --emit=obj` invocation. The harness runs `strip -x` on copies to remove local symbols and preserve external symbols.
+
+Each row uses 1,000 warm-up calls and 10,000 individually timed calls. The runner sorts the samples and reports the nearest-rank percentiles. Timer overhead is included. Short calls approach the timer resolution, so small differences have limited meaning. These measurements are a single host run.
+
+The Rust counting allocator covers the 10,000 individually timed calls. The harness also checks undefined symbols with `nm -u` on each timed Silex object. It rejects imports outside the memory copy, memory fill and stack probe routines. This checks for direct native allocation calls that the Rust allocator would miss.
+
+## Standalone parity checks
+
+```sh
+SILEX_PROFILE=dev cargo test --offline --locked --manifest-path benchmarks/dynamo-confidential/Cargo.toml
+SILEX_PROFILE=release cargo test --offline --locked --manifest-path benchmarks/dynamo-confidential/Cargo.toml
+```
+
+The standalone tests exercise padding, guardrail, receipts and peer attestation. Live Dynamo tests require the separate Dynamo checkout.

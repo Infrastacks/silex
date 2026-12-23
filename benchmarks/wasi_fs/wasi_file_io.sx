@@ -1,0 +1,75 @@
+module wasi_fs.wasi_file_io
+
+// The host confines intermediate directories to the preopen. Both open
+// operations set dirflags to zero to prevent following a final symlink.
+// On POSIX hosts a read-only open can also return a directory handle.
+pub fn read_file_into(
+    let fs: cap Fs[ReadOnly, Root("/")],
+    copy dir: u32,
+    let path: Slice[u8],
+    inout out: MutSlice[u8]
+) -> Result[usize, u32] {
+    let opened = wasi_path_open_ro(fs, dir, path);
+    var fd = match sink opened {
+        Ok(x) => sink x,
+        Err(e) => return Result::Err(e)
+    };
+    var off = 0usize;
+    var error = 0u32;
+    while off < out.len {
+        let tail: MutSlice[u8] = out[off..];
+        let n = match wasi_fd_read_handle(fs, inout fd, inout tail) {
+            Ok(n) => n,
+            Err(e) => {
+                error = e;
+                break;
+            }
+        };
+        if n == 0usize {
+            break;
+        }
+        off = off + n;
+    }
+    let closed = wasi_fd_close(fs, sink fd);
+    if error != 0u32 {
+        return Result::Err(error);
+    }
+    match closed {
+        Ok(_) => Result::Ok(off),
+        Err(e) => Result::Err(e)
+    }
+}
+
+pub fn write_file_all(
+    let fs: cap Fs[ReadWrite, Root("/")],
+    copy dir: u32,
+    let path: Slice[u8],
+    let data: Slice[u8]
+) -> Result[(), u32] {
+    let opened = wasi_path_open_create(fs, dir, path);
+    var fd = match sink opened {
+        Ok(x) => sink x,
+        Err(e) => return Result::Err(e)
+    };
+    var off = 0usize;
+    var error = 0u32;
+    while off < data.len {
+        let n = match wasi_fd_write_handle(fs, inout fd, data[off..]) {
+            Ok(n) => n,
+            Err(e) => {
+                error = e;
+                break;
+            }
+        };
+        if n == 0usize {
+            error = 61u32;
+            break;
+        }
+        off = off + n;
+    }
+    let closed = wasi_fd_close(fs, sink fd);
+    if error != 0u32 {
+        return Result::Err(error);
+    }
+    closed
+}

@@ -1,0 +1,7 @@
+[package]
+name = "canonical_json"
+version = "0.1.0"
+
+[policy]
+capabilities = []
+trusted_ffi_files = []

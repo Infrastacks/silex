@@ -1,0 +1,39 @@
+module wasi_fs.wasi_stream_hash
+import core.hash {
+    Hasher,
+    Sha256,
+    sha256_new
+};
+
+export "C" fn wasi_stream_hash(let fs: cap Fs[ReadWrite, Root("/")]) -> u32 {
+    var state: Sha256 = sha256_new();
+    var chunk = [0u8; 16];
+    let buf: MutSlice[u8] = chunk[..];
+    loop {
+        let n = match wasi_fd_read(fs, 0u32, inout buf) {
+            Ok(n) => n,
+            Err(e) => {
+                return e;
+            }
+        };
+        if n == 0usize {
+            break;
+        }
+        Sha256::update(inout state, buf[0..n]);
+    }
+    let digest = Sha256::finish(inout state);
+    var off = 0usize;
+    while off < 32usize {
+        let n = match wasi_fd_write(fs, 1u32, digest[off..]) {
+            Ok(n) => n,
+            Err(e) => {
+                return e;
+            }
+        };
+        if n == 0usize {
+            return 61u32;
+        }
+        off = off + n;
+    }
+    0u32
+}

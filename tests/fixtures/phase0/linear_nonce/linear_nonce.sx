@@ -1,0 +1,38 @@
+module phase0.linear_nonce
+
+// Single-use attestation nonce modeled as a linear resource.
+linear struct PeerNonce {
+    id: u64,
+}
+
+// Consumes `n` exactly once by exhaustive destructuring and returns its id.
+fn admit_nonce(sink n: PeerNonce) -> u64 {
+    let PeerNonce { id } = sink n;
+    id
+}
+
+// Valid admission flow: mints a nonce, optionally rejects invalid ids, and
+// consumes the nonce on every exit path.
+pub fn verify_and_admit(copy raw_id: u64, copy accept: bool) -> u64 {
+    let nonce = PeerNonce { id: raw_id };
+    if accept {
+        admit_nonce(sink nonce)
+    } else {
+        let PeerNonce { id } = sink nonce;
+        let _ignored = id;
+        0u64
+    }
+}
+
+// Valid Option[PeerNonce] consumption via `match sink`.
+pub fn admit_optional(sink opt: Option[PeerNonce]) -> u64 {
+    match sink opt {
+        Option::Some(n) => admit_nonce(sink n),
+        Option::None => 0u64,
+    }
+}
+
+// C-ABI entry point that exercises linear nonce admission internally.
+export "C" fn check_nonce_admission(let raw_id: u64, let accept: bool) -> u64 {
+    verify_and_admit(raw_id, accept)
+}

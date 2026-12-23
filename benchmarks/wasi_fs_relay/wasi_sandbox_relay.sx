@@ -1,0 +1,97 @@
+module wasi_fs_relay.wasi_sandbox_relay
+
+fn open_input(let fs: cap Fs[ReadOnly, Root("/in")]) -> Result[WasiFd[Root("/in")], u32] {
+    let path = [100u8, 97u8, 116u8, 97u8];
+    wasi_path_open_ro(fs, 3u32, path[..])
+}
+
+fn open_output(let fs: cap Fs[ReadWrite, Root("/out")]) -> Result[WasiFd[Root("/out")], u32] {
+    let path = [99u8, 111u8, 112u8, 121u8];
+    wasi_path_open_create(fs, 4u32, path[..])
+}
+
+// Each record contains three printable ASCII bytes and LF.
+// On error, keep only the data already written.
+fn relay(
+    let fs_in: cap Fs[ReadOnly, Root("/in")],
+    let fs_out: cap Fs[ReadWrite, Root("/out")],
+    inout src: WasiFd[Root("/in")],
+    inout dst: WasiFd[Root("/out")]
+) -> u32 {
+    var record = [0u8; 4];
+    loop {
+        var off = 0usize;
+        while off < 4usize {
+            let tail: MutSlice[u8] = record[off..];
+            let n = match wasi_fd_read_handle(fs_in, inout src, inout tail) {
+                Ok(n) => n,
+                Err(e) => return e
+            };
+            if n == 0usize {
+                if off == 0usize {
+                    return 0u32;
+                }
+                return 28u32;
+            }
+            off = off + n;
+        }
+        if record[3] != 10u8 {
+            return 28u32;
+        }
+        var i = 0usize;
+        while i < 3usize {
+            if record[i] < 32u8 || record[i] > 126u8 {
+                return 28u32;
+            }
+            i = i + 1usize;
+        }
+        off = 0usize;
+        while off < 4usize {
+            let n = match wasi_fd_write_handle(fs_out, inout dst, record[off..]) {
+                Ok(n) => n,
+                Err(e) => return e
+            };
+            if n == 0usize {
+                return 61u32;
+            }
+            off = off + n;
+        }
+    }
+}
+
+// The launcher supplies /in/data on preopen 3 and /out/copy on preopen 4.
+export "C" fn wasi_sandbox_relay(
+    let fs_in: cap Fs[ReadOnly, Root("/in")],
+    let fs_out: cap Fs[ReadWrite, Root("/out")]
+) -> u32 {
+    let input = open_input(fs_in);
+    var src = match sink input {
+        Ok(x) => sink x,
+        Err(e) => return e
+    };
+    let output = open_output(fs_out);
+    var dst = match sink output {
+        Ok(x) => sink x,
+        Err(e) => {
+            match wasi_fd_close(fs_in, sink src) {
+                Ok(_) => {},
+                Err(_) => {}
+            };
+            return e;
+        }
+    };
+    let status = relay(fs_in, fs_out, inout src, inout dst);
+    let a = wasi_fd_close(fs_in, sink src);
+    let b = wasi_fd_close(fs_out, sink dst);
+    if status != 0u32 {
+        return status;
+    }
+    match a {
+        Ok(_) => {},
+        Err(e) => return e
+    };
+    match b {
+        Ok(_) => 0u32,
+        Err(e) => e
+    }
+}

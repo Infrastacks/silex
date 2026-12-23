@@ -1,0 +1,220 @@
+module core.dma_mpsc
+
+// DmaMpscRing64 requires coherent, cacheable, shareable CPU-to-CPU memory
+// on x86_64 or aarch64. Across cores and processes, assign distinct ring_id
+// values to distinct buffers and keep exactly one consumer. Initialize idle.
+// Across cores, all producers and the consumer with the same ring_id MUST use
+// the same payload type T.
+// This ring is blocking, not lock-free. If a producer stalls or dies after
+// CAS and before publishing seq, pop returns Result::Ok(None) even if later slots
+// are ready.
+pub const DMA_RING_ERR_INVALID: u32 = 1u32;
+
+pub const DMA_RING_ERR_CORRUPT_PEER: u32 = 2u32;
+
+pub const DMA_RING_ERR_CONTENDED: u32 = 3u32;
+
+@repr(C) @align(64) struct DmaMpsc64Header {
+    pub ring_id: u64,
+    pub capacity: u64,
+    pub stride: u64,
+    pub padding: [u64; 5]
+}
+
+pub linear struct DmaMpsc64Consumer[T] {
+    head: u64,
+    ring_id: u64,
+    capacity: u64,
+    stride: u64
+}
+
+pub linear struct DmaMpsc64Producer[T] {
+    ring_id: u64,
+    capacity: u64,
+    stride: u64
+}
+
+impl[T] DmaMpsc64Consumer[T] {
+    pub fn close(sink self) {
+        let DmaMpsc64Consumer {
+            head,
+            ring_id,
+            capacity,
+            stride
+        }
+        = sink self;
+    }
+}
+
+impl[T] DmaMpsc64Producer[T] {
+    pub fn close(sink self) {
+        let DmaMpsc64Producer {
+            ring_id,
+            capacity,
+            stride
+        }
+        = sink self;
+    }
+}
+
+// Alignments are powers of two. The sequence occupies the first eight bytes.
+fn payload[T]() -> u64 {
+    let a = align_of[T]() as u64;
+    if a > 8u64 {
+        return a;
+    }
+    8u64
+}
+
+// Zero denotes an invalid layout. Bound each sum and product before use.
+fn layout[T](copy capacity: u64) -> u64 {
+    if capacity < 2u64 {
+        return 0u64;
+    }
+    if (capacity & (capacity - 1u64)) != 0u64 || align_of[T]() == 0 || align_of[T]() > 64 {
+        return 0u64;
+    }
+    let off = payload[T]();
+    let size = size_of[T]() as u64;
+    let limit = 18446744073709551615u64;
+    if size > limit - off - 63u64 {
+        return 0u64;
+    }
+    let stride = ((off + size + 63u64) / 64u64) * 64u64;
+    if capacity > (limit - 128u64) / stride {
+        return 0u64;
+    }
+    stride
+}
+
+fn valid[T](
+    let buf: Slice[u8]@dma_shared,
+    copy capacity: u64,
+    copy stride: u64,
+    copy ring_id: u64
+) -> bool {
+    if stride == 0u64 || stride != layout[T](capacity) {
+        return false;
+    }
+    if (buf.len as u64) < 128u64 + capacity * stride {
+        return false;
+    }
+    let hdr = dma_read_pod[DmaMpsc64Header](buf, 0);
+    hdr.ring_id == ring_id && hdr.capacity == capacity && hdr.stride == stride
+}
+
+pub fn consumer_init[T](copy capacity: u64, copy ring_id: u64, copy initial_cursor: u64) -> Result[DmaMpsc64Consumer[T], u32] {
+    let stride = layout[T](capacity);
+    if stride == 0u64 {
+        return Result::Err(DMA_RING_ERR_INVALID);
+    }
+    Result::Ok(DmaMpsc64Consumer[T] {
+        head: initial_cursor,
+        ring_id: ring_id,
+        capacity: capacity,
+        stride: stride
+    })
+}
+
+pub fn producer_init[T](copy capacity: u64, copy ring_id: u64) -> Result[DmaMpsc64Producer[T], u32] {
+    let stride = layout[T](capacity);
+    if stride == 0u64 {
+        return Result::Err(DMA_RING_ERR_INVALID);
+    }
+    Result::Ok(DmaMpsc64Producer[T] {
+        ring_id: ring_id,
+        capacity: capacity,
+        stride: stride
+    })
+}
+
+fn slot(copy pos: u64, copy capacity: u64, copy stride: u64) -> usize {
+    (128u64 + (pos & (capacity - 1u64)) * stride) as usize
+}
+
+pub fn init[T](
+    inout buf: MutSlice[u8]@dma_shared,
+    copy capacity: u64,
+    copy ring_id: u64,
+    copy initial_cursor: u64
+) -> Result[DmaMpsc64Consumer[T], u32] {
+    let stride = layout[T](capacity);
+    if stride == 0u64 {
+        return Result::Err(DMA_RING_ERR_INVALID);
+    }
+    if (buf.len as u64) < 128u64 + capacity * stride {
+        return Result::Err(DMA_RING_ERR_INVALID);
+    }
+    dma_read_pod[DmaMpsc64Header](buf, 0);
+    let hdr = DmaMpsc64Header {
+        ring_id: ring_id,
+        capacity: capacity,
+        stride: stride,
+        padding: [0u64; 5]
+    };
+    dma_write_pod[DmaMpsc64Header](inout buf, 0, hdr);
+    dma_atomic_store_u64(inout buf, 64, initial_cursor, Release);
+    var left = capacity;
+    while left > 0u64 decreases (left) {
+        let pos = wrapping_add_u64(initial_cursor, capacity - left);
+        dma_atomic_store_u64(inout buf, slot(pos, capacity, stride), pos, Release);
+        left = left - 1u64;
+    }
+    dma_fence();
+    consumer_init[T](capacity, ring_id, initial_cursor)
+}
+
+pub fn try_push[T](
+    inout prod: DmaMpsc64Producer[T],
+    inout buf: MutSlice[u8]@dma_shared,
+    copy item: T,
+    copy max_spins: u64
+) -> Result[bool, u32] {
+    if !valid[T](buf, prod.capacity, prod.stride, prod.ring_id) {
+        return Result::Err(DMA_RING_ERR_INVALID);
+    }
+    var left = max_spins;
+    while left > 0u64 decreases (left) {
+        let pos = dma_atomic_load_u64(buf, 64, Relaxed);
+        let off = slot(pos, prod.capacity, prod.stride);
+        let seq = dma_atomic_load_u64(buf, off, Acquire);
+        let diff = wrapping_cast_u64_to_i64(wrapping_sub_u64(seq, pos));
+        if diff < 0i64 {
+            return Result::Ok(false);
+        }
+        if diff == 0i64 {
+            let next = wrapping_add_u64(pos, 1u64);
+            let old = dma_atomic_cas_u64(inout buf, 64, pos, next, Relaxed, Relaxed);
+            if old == pos {
+                dma_write_pod[T](inout buf, off + (payload[T]() as usize), item);
+                dma_fence();
+                dma_atomic_store_u64(inout buf, off, next, Release);
+                return Result::Ok(true);
+            }
+        }
+        left = left - 1u64;
+    }
+    Result::Err(DMA_RING_ERR_CONTENDED)
+}
+
+pub fn try_pop[T](inout cons: DmaMpsc64Consumer[T], inout buf: MutSlice[u8]@dma_shared) -> Result[Option[T], u32] {
+    if !valid[T](buf, cons.capacity, cons.stride, cons.ring_id) {
+        return Result::Err(DMA_RING_ERR_INVALID);
+    }
+    let pos = cons.head;
+    let off = slot(pos, cons.capacity, cons.stride);
+    let seq = dma_atomic_load_u64(buf, off, Acquire);
+    let next = wrapping_add_u64(pos, 1u64);
+    let diff = wrapping_cast_u64_to_i64(wrapping_sub_u64(seq, next));
+    if diff == 0i64 {
+        let item = dma_read_pod[T](buf, off + (payload[T]() as usize));
+        dma_fence();
+        dma_atomic_store_u64(inout buf, off, wrapping_add_u64(pos, cons.capacity), Release);
+        cons.head = next;
+        return Result::Ok(Option::Some(item));
+    }
+    if diff < 0i64 && seq == pos {
+        return Result::Ok(Option::None);
+    }
+    Result::Err(DMA_RING_ERR_CORRUPT_PEER)
+}

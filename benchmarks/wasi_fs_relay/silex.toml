@@ -1,0 +1,6 @@
+[package]
+name = "wasi_fs_relay"
+version = "1.0.0"
+
+[policy]
+capabilities = ["Fs[ReadOnly, Root(\"/in\")]", "Fs[ReadWrite, Root(\"/out\")]"]
