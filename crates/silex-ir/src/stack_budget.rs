@@ -1,7 +1,8 @@
 //! Estimate IR storage before optimization. Final machine stack sizing, including
 //! runtime helpers and interrupts, remains the integrator's responsibility.
-use crate::{IrFunction, IrInst, IrProgram, Linkage};
+use crate::{IrFunction, IrInst, IrProgram, IrTerminator, Linkage, Value};
 use silex_diag::{DiagBag, Diagnostic, ErrorCode};
+use std::collections::{BTreeMap, BTreeSet};
 
 // Reserve one 256-byte helper frame (32 eight-byte slots). Helpers called
 // from the same function run sequentially. Check the linked runtime separately.
@@ -14,6 +15,77 @@ fn call(i: &IrInst) -> Option<(usize, usize)> {
         None
     }
 }
+// Live-in excludes block parameters. Edges use the corresponding source
+// values, including arguments for unused parameters. Incoming function
+// parameters already have dedicated eight-byte slots in the fixed frame.
+fn peak_ssa(f: &IrFunction, word: u64) -> Option<u64> {
+    let params: BTreeSet<_> = f.params.iter().map(|v| v.id).collect();
+    let mut predecessors = vec![vec![]; f.blocks.len()];
+    for (id, block) in f.blocks.iter().enumerate() {
+        for (to, _) in block.term.as_ref()?.edges() {
+            predecessors.get_mut(*to)?.push(id);
+        }
+    }
+    let mut entry = vec![BTreeMap::<usize, Value>::new(); f.blocks.len()];
+    let mut pending: Vec<_> = (0..f.blocks.len()).collect();
+    let mut queued = vec![true; f.blocks.len()];
+    let mut peak = 0;
+    while let Some(id) = pending.pop() {
+        queued[id] = false;
+        let block = &f.blocks[id];
+        let term = block.term.as_ref()?;
+        let mut live = BTreeMap::new();
+        let mut bytes = 0u64;
+        let size = |v: Value| u64::from(v.ty.bytes()).checked_next_multiple_of(word);
+        let add = |live: &mut BTreeMap<usize, Value>, bytes: &mut u64, v: Value| {
+            if !params.contains(&v.id) && live.insert(v.id, v).is_none() {
+                *bytes = bytes.checked_add(size(v)?)?;
+            }
+            Some(())
+        };
+        for (to, args) in term.edges() {
+            for &v in entry[*to].values().chain(args) {
+                add(&mut live, &mut bytes, v)?;
+            }
+        }
+        match term {
+            IrTerminator::Branch(v, ..) | IrTerminator::Return(Some(v)) => {
+                add(&mut live, &mut bytes, *v)?;
+            }
+            IrTerminator::Return(None) | IrTerminator::Jump(_) | IrTerminator::Trap => {}
+        }
+        // Reserve results alongside the last use of each operand, even for
+        // dead results and multi-output instructions. Kill definitions only
+        // after measuring the peak. Treat block entry as a parallel definition.
+        for (outputs, inputs) in block
+            .insts
+            .iter()
+            .rev()
+            .map(|i| (&i.outputs, i.kind.inputs()))
+            .chain(std::iter::once((&block.params, vec![])))
+        {
+            for v in inputs.into_iter().chain(outputs.iter().copied()) {
+                add(&mut live, &mut bytes, v)?;
+            }
+            peak = peak.max(bytes);
+            for &v in outputs {
+                live.remove(&v.id)?;
+                bytes = bytes.checked_sub(size(v)?)?;
+            }
+        }
+        if entry[id] != live {
+            entry[id] = live;
+            for &pred in &predecessors[id] {
+                if !queued[pred] {
+                    queued[pred] = true;
+                    pending.push(pred);
+                }
+            }
+        }
+    }
+    Some(peak)
+}
+
 fn frame(f: &IrFunction, word: u64) -> Option<u64> {
     // Reserve saved registers, incoming spills and the largest outgoing call.
     let outgoing = f
@@ -28,17 +100,11 @@ fn frame(f: &IrFunction, word: u64) -> Option<u64> {
         .checked_mul(8)?
         .max(64)
         .checked_add(args.checked_mul(8)?)?;
+    base = base.checked_add(peak_ssa(f, word)?)?;
     let mut helper = false;
     let mut stream_slots = false;
     let mut preopen = 0;
     for block in &f.blocks {
-        for v in block
-            .params
-            .iter()
-            .chain(block.insts.iter().flat_map(|i| &i.outputs))
-        {
-            base = base.checked_add(u64::from(v.ty.bytes()).checked_next_multiple_of(word)?)?;
-        }
         // Sequential checks share the largest frame. The name follows the
         // eight-byte, four-aligned prestat in a single aligned allocation.
         for inst in &block.insts {
@@ -329,6 +395,39 @@ mod tests {
             stack_probe: false,
             span: silex_diag::Span::dummy(),
         }
+    }
+
+    #[test]
+    fn loop_keeps_values_live_across_back_edges() {
+        let mut f = make(IrInst::Const(1));
+        let inst = |id, kind| Instruction {
+            span: silex_diag::Span::dummy(),
+            kind,
+            outputs: vec![v(id)],
+        };
+        f.blocks[0].term = Some(IrTerminator::Jump((1, vec![v(0)])));
+        f.blocks.push(IrBlock {
+            params: vec![v(5)],
+            insts: vec![inst(6, IrInst::Binary("add", v(4), v(5)))],
+            term: Some(IrTerminator::Branch(v(6), (2, vec![]), (3, vec![v(6)]))),
+            ..Default::default()
+        });
+        f.blocks.push(IrBlock {
+            insts: vec![
+                inst(7, IrInst::Const(1)),
+                inst(8, IrInst::Binary("add", v(6), v(7))),
+            ],
+            term: Some(IrTerminator::Jump((1, vec![v(8)]))),
+            ..Default::default()
+        });
+        f.blocks.push(IrBlock {
+            params: vec![v(9)],
+            term: Some(IrTerminator::Return(Some(v(9)))),
+            ..Default::default()
+        });
+        // v4 must survive the second add for the next iteration (v4, v6, v7, v8).
+        assert_eq!(peak_ssa(&f, 4), Some(16));
+        assert_eq!(peak_ssa(&f, 8), Some(32));
     }
 
     #[test]

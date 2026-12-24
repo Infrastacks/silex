@@ -2120,6 +2120,8 @@ fn check_c_params(params: &[ParamDef], resolved: &ResolvedModule<'_>, diags: &mu
             && matches!(param.ty.ty, Ty::Cap(_))
             && param.mode != ParamMode::Let)
             || matches!(param.ty.ty, Ty::Arena { .. })
+            // Mutable views already fail mode resolution before the ABI pass.
+            || (param.mode == ParamMode::Copy && param.ty.ty.has_mut_view(&resolved.type_env()))
             || param.refinement.is_some()
             || forbidden_c_component(&param.ty.ty, resolved, 0)
         {

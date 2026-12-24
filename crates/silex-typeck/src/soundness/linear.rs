@@ -19,6 +19,8 @@ use silex_diag::ErrorCode::{
 use silex_diag::Span;
 use std::collections::BTreeSet;
 
+const LINEAR_FIX: &str = "Destructure every named field with `let Name { field1, field2 } = sink value;` or pass `sink value` to a `sink` parameter.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Access {
     Invariant,
@@ -631,6 +633,7 @@ impl Graph<'_, '_> {
             self.cx,
             &self.loans,
             &accesses,
+            args,
             s,
             matches!(c, Callee::Intrinsic(IntrinsicKind::GpuLaunch(_))),
         );
@@ -776,10 +779,13 @@ impl Graph<'_, '_> {
                         && !matches!(e.kind,E::Local(id) if self.loans[id.0 as usize].borrows_arena(self.cx))))
                 && !matches!(e.kind, E::Sink(_) | E::Slice { .. })
             {
-                self.cx.err(
-                    silex_diag::ErrorCode::E0112_INVALID_CALL_ARG_MODE,
-                    s,
-                    "moving this place requires explicit sink",
+                self.cx.d.push(
+                    silex_diag::Diagnostic::error(
+                        silex_diag::ErrorCode::E0112_INVALID_CALL_ARG_MODE,
+                        s,
+                        "moving this place requires explicit sink",
+                    )
+                    .with_suggested_fix("Prefix the moved place with `sink`."),
                 );
             }
             let view = self.projection(e, false);
@@ -1022,11 +1028,15 @@ fn analyze(cx: &mut Context<'_>, nodes: &[Node]) {
                 state.consumed.remove(id);
                 state.move_only_live.remove(id);
                 if state.linear_live.remove(id) {
-                    cx.err(
+                    let mut d = silex_diag::Diagnostic::error(
                         E0301_LINEAR_NOT_CONSUMED,
                         span,
                         "linear local leaves scope alive",
                     );
+                    if matches!(cx.local(*id).ty.ty, Ty::Struct { .. }) {
+                        d = d.with_suggested_fix(LINEAR_FIX);
+                    }
+                    cx.d.push(d);
                 }
             }
             Op::Use(p, mode) => {
@@ -1112,11 +1122,19 @@ fn analyze(cx: &mut Context<'_>, nodes: &[Node]) {
                             }
                     })
                 {
-                    cx.err(
+                    let mut d = silex_diag::Diagnostic::error(
                         E0301_LINEAR_NOT_CONSUMED,
                         span,
                         "exit loses a linear value or leaves an inout parameter uninitialized",
                     );
+                    if state.linear_live.iter().any(|id| {
+                        let l = cx.local(*id);
+                        matches!(l.ty.ty, Ty::Struct { .. })
+                            && !matches!(l.param_mode, Some(ParamMode::Let | ParamMode::Inout))
+                    }) {
+                        d = d.with_suggested_fix(LINEAR_FIX);
+                    }
+                    cx.d.push(d);
                 }
             }
             Op::Nop => {}

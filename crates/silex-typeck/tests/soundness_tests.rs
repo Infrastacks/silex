@@ -31,14 +31,11 @@ fn ok(src: &str) {
 }
 #[test]
 fn aliases() {
-    for call in ["a(inout x,x)", "b(x,inout x)"] {
-        bad(
-            &format!(
-                "fn a(inout v:u8,let y:u8){{}} fn b(copy y:u8,inout v:u8){{}} fn f(inout x:u8){{{call};}}"
-            ),
-            E0203_ALIAS_CONFLICT,
-        );
-    }
+    bad(
+        "fn a(inout v:u8,let y:u8){} fn f(inout x:u8){a(inout x,x);}",
+        E0203_ALIAS_CONFLICT,
+    );
+    ok("fn b(copy y:u8,inout v:u8){} fn f(inout x:u8){b(x,inout x);}");
     ok(
         "struct S {a:u8,b:u8} fn g(inout x:u8,inout y:u8){} fn f(inout s:S){g(inout s.a,inout s.b);}",
     );

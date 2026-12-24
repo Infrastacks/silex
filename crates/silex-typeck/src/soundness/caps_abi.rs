@@ -255,7 +255,7 @@ pub(super) fn declarations(p: &TypedProgram, d: &mut DiagBag) {
                 p.policy.grant(p.policies.resolve(k), a.span, d);
             }
             validate(p, &a.ty, a.span, d);
-            param(p, &a.ty, a.mode, a.span, d);
+            param(p, &a.ty, a.mode, false, a.span, d);
         }
         validate(p, &f.ret, f.span, d);
         result(p, &f.ret, f.span, d);
@@ -281,7 +281,7 @@ pub(super) fn declarations(p: &TypedProgram, d: &mut DiagBag) {
         }
         for id in &f.params {
             let a = &f.locals[id.0 as usize];
-            param(p, &a.ty, a.param_mode.unwrap(), a.span, d);
+            param(p, &a.ty, a.param_mode.unwrap(), true, a.span, d);
         }
         result(p, &f.ret, f.span, d);
     }
@@ -471,7 +471,14 @@ fn result(p: &TypedProgram, t: &SpacedTy, s: Span, d: &mut DiagBag) {
         );
     }
 }
-fn param(p: &TypedProgram, param: &SpacedTy, mode: ParamMode, span: Span, diags: &mut DiagBag) {
+fn param(
+    p: &TypedProgram,
+    param: &SpacedTy,
+    mode: ParamMode,
+    export: bool,
+    span: Span,
+    diags: &mut DiagBag,
+) {
     use MemorySpace::{DmaShared, Enclave, Host};
     use ParamMode::{Inout, Let};
     let allowed = match (&param.ty, mode, param.space) {
@@ -479,6 +486,7 @@ fn param(p: &TypedProgram, param: &SpacedTy, mode: ParamMode, span: Span, diags:
         (Ty::Cap(_), Let, Host) => Ok(()),
         (Ty::Slice(e), Let, Host | Enclave | DmaShared)
         | (Ty::MutSlice(e), Inout, Host | DmaShared) => layout(p, e, 0).map(|_| ()),
+        (ty, ParamMode::Copy, Host | Enclave) if export && scalar(p, ty) => Ok(()),
         (ty, Let, Host | Enclave) | (ty, Inout, Host) if scalar(p, ty) => Ok(()),
         (ty, Let, Host | Enclave) | (ty, Inout, Host) => layout(p, ty, 0).map(|_| ()),
         _ => Err(E0601_ABI_FORBIDDEN_TYPE),

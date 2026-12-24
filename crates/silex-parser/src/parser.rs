@@ -2527,7 +2527,7 @@ impl Parser<'_> {
         match self.peek() {
             TokenKind::KwSink => {
                 let start = self.bump().span;
-                let place = self.parse_place_expr();
+                let place = self.parse_place_expr(false);
                 let span = start.merge(place.span);
                 Expr {
                     id: self.ids.next_id(),
@@ -2710,61 +2710,7 @@ impl Parser<'_> {
                 }
                 TokenKind::LBracket => {
                     self.bump();
-                    let (kind, end) = if self.eat(&TokenKind::DotDot).is_some() {
-                        let end_expr = if matches!(self.peek(), TokenKind::RBracket) {
-                            None
-                        } else {
-                            Some(Box::new(self.parse_expr()))
-                        };
-                        let close = self
-                            .expect(&TokenKind::RBracket, ErrorCode::E0102_UNEXPECTED_TOKEN)
-                            .map_or_else(|| self.current_span(), |t| t.span);
-                        (
-                            ExprKind::Slice {
-                                base: Box::new(expr.clone()),
-                                start: None,
-                                end: end_expr,
-                            },
-                            close,
-                        )
-                    } else {
-                        let first = self.parse_expr();
-                        if self.eat(&TokenKind::DotDot).is_some() {
-                            let end_expr = if matches!(self.peek(), TokenKind::RBracket) {
-                                None
-                            } else {
-                                Some(Box::new(self.parse_expr()))
-                            };
-                            let close = self
-                                .expect(&TokenKind::RBracket, ErrorCode::E0102_UNEXPECTED_TOKEN)
-                                .map_or_else(|| self.current_span(), |t| t.span);
-                            (
-                                ExprKind::Slice {
-                                    base: Box::new(expr.clone()),
-                                    start: Some(Box::new(first)),
-                                    end: end_expr,
-                                },
-                                close,
-                            )
-                        } else {
-                            let close = self
-                                .expect(&TokenKind::RBracket, ErrorCode::E0102_UNEXPECTED_TOKEN)
-                                .map_or_else(|| self.current_span(), |t| t.span);
-                            (
-                                ExprKind::Index {
-                                    base: Box::new(expr.clone()),
-                                    index: Box::new(first),
-                                },
-                                close,
-                            )
-                        }
-                    };
-                    let span = expr.span.merge(end);
-                    expr = Expr {
-                        id: self.ids.next_id(),
-                        kind,
-                        span,
-                    };
+                    expr = self.parse_subscript(expr, true);
                 }
                 TokenKind::Question => {
                     let q = self.bump();
@@ -2826,7 +2772,7 @@ impl Parser<'_> {
         match self.peek() {
             TokenKind::KwInout => {
                 self.bump();
-                let expr = self.parse_place_expr();
+                let expr = self.parse_place_expr(true);
                 let span = start.merge(expr.span);
                 CallArg {
                     is_inout: true,
@@ -2876,7 +2822,41 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_place_expr(&mut self) -> Expr {
+    // The opening bracket has already been consumed. Only ordinary expressions
+    // and inout call arguments permit ranges, never sink places.
+    fn parse_subscript(&mut self, base: Expr, allow_range: bool) -> Expr {
+        let start = base.span;
+        let base = Box::new(base);
+        let first = if allow_range && matches!(self.peek(), TokenKind::DotDot) {
+            None
+        } else {
+            Some(Box::new(self.parse_expr()))
+        };
+        let kind = if allow_range && self.eat(&TokenKind::DotDot).is_some() {
+            let end =
+                (!matches!(self.peek(), TokenKind::RBracket)).then(|| Box::new(self.parse_expr()));
+            ExprKind::Slice {
+                base,
+                start: first,
+                end,
+            }
+        } else {
+            ExprKind::Index {
+                base,
+                index: first.expect("index or range"),
+            }
+        };
+        let end = self
+            .expect(&TokenKind::RBracket, ErrorCode::E0102_UNEXPECTED_TOKEN)
+            .map_or_else(|| self.current_span(), |t| t.span);
+        Expr {
+            id: self.ids.next_id(),
+            kind,
+            span: start.merge(end),
+        }
+    }
+
+    fn parse_place_expr(&mut self, allow_range: bool) -> Expr {
         let Some(root) = self.expect_ident(ErrorCode::E0107_EXPECTED_EXPR, "place expression")
         else {
             return Expr {
@@ -2910,19 +2890,7 @@ impl Parser<'_> {
                 }
                 TokenKind::LBracket => {
                     self.bump();
-                    let index = self.parse_expr();
-                    let end = self
-                        .expect(&TokenKind::RBracket, ErrorCode::E0102_UNEXPECTED_TOKEN)
-                        .map_or(index.span, |t| t.span);
-                    let span = expr.span.merge(end);
-                    expr = Expr {
-                        id: self.ids.next_id(),
-                        kind: ExprKind::Index {
-                            base: Box::new(expr),
-                            index: Box::new(index),
-                        },
-                        span,
-                    };
+                    expr = self.parse_subscript(expr, allow_range);
                 }
                 _ => break,
             }
@@ -3059,7 +3027,7 @@ impl Parser<'_> {
                         },
                     }
                 } else if self.eat(&TokenKind::KwInout).is_some() {
-                    let base = Box::new(self.parse_place_expr());
+                    let base = Box::new(self.parse_place_expr(false));
                     self.expect(&TokenKind::RParen, ErrorCode::E0102_UNEXPECTED_TOKEN);
                     self.expect(&TokenKind::Dot, ErrorCode::E0112_INVALID_CALL_ARG_MODE);
                     let field = self

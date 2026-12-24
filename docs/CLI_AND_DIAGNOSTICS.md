@@ -12,8 +12,8 @@ silexc lock <dir|silex.toml> [--locked] [--diag=human|json|sarif]
 silexc fmt [--check] [--diag=human|json] <path...>
 silexc parse <file.sx> [--ast=json|--emit=ast-json] [--diag=human|json]
 silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]
-silexc build <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--require-gpu-tools] [--diag=human|json|sarif]
-silexc test <file.sx|dir|silex.toml> [--locked] [--release] [--gpu=sim] [--emit=mlir,ptx,spv] [--require-gpu-tools] [--diag=human|json]
+silexc build <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--require-gpu-tools] [--diag=human|json|sarif]
+silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=sim] [--emit=mlir,ptx,spv] [--require-gpu-tools] [--diag=human|json]
 ```
 
 ### Flag Summary
@@ -23,7 +23,7 @@ silexc test <file.sx|dir|silex.toml> [--locked] [--release] [--gpu=sim] [--emit=
 | `--version` | top-level | Print `silexc <version>` and exit `0` |
 | `--explain <CODE>` | top-level | Print explanation for a short (`E0412`) or full (`E0412_SPACE_LEAK`) error code |
 | `--cache-dir <path>` | `check`, `build` | Enable opt-in local verification or Clang object cache (`build --release` only) |
-| `--no-cache` | `check`, `build` | Disable cache reads and writes (required for CI, release, signing, and audit runs) |
+| `--no-cache` | `check`, `build`, `test` | Disable cache reads and writes (required for CI, release, signing, and audit runs) |
 | `--stats` | `check`, `build` | Print `cache: hit\|miss\|disabled\|bypassed` to stderr |
 | `--locked` | `check`, `build`, `test`, `inspect`, `lock` | Require up-to-date `silex.lock`; disables `SILEX_CACHE_DIR` and object cache |
 | `--target <triple>` | `check`, `build`, `inspect` | Target triple (default: host) |
@@ -32,7 +32,7 @@ silexc test <file.sx|dir|silex.toml> [--locked] [--release] [--gpu=sim] [--emit=
 | `--dev` / `--release` | `build` (`--release` on `test`) | Select Cranelift dev or LLVM/MLIR release backend (mutually exclusive) |
 | `-g` / `--debug-info` | `build` | Emit DWARF 4 line tables under `/silex` (native `--release` with `obj,lib,llvm-ir` only) |
 | `--out <dir>` | `build` | Output directory for generated artifacts |
-| `--name <pkg>` | `build` | Override package artifact stem |
+| `--name <pkg>` / `--pkg-name <pkg>` | `build` | Override package artifact stem |
 | `--emit=<list>` | `build`, `test` | Comma-separated outputs (`obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm`; `h` aliases `header`) |
 | `--gpu=sim` | `test` | Run kernels sequentially on CPU (does not detect inter-thread GPU write races) |
 | `--require-wasm-tools` | `build` | Fail if `clang` or `wasm-ld` is missing |
@@ -63,6 +63,7 @@ version = "1.0.0"
 capabilities = ["Fs[ReadOnly, Root(\"/in\")]", "Fs[ReadWrite, Root(\"/out\")]"]
 ```
 
+- Package builds use the local `[package]` name for archives, headers and capability manifests. If the name is absent or blank, the compiler uses the directory name. An explicit `--pkg-name` or `--name` takes priority. The compiler replaces each character outside `A-Z`, `a-z`, `0-9` and `_` with `_`.
 - Every capability used by a package or its vendored dependencies must be authorized in `[policy]`.
 - `silexc lock` writes `silex.lock` for offline flat vendored dependency graphs.
 - Pass `--locked` in CI and release builds to verify that `silex.lock` matches the sources on disk.
@@ -77,6 +78,8 @@ capabilities = ["Fs[ReadOnly, Root(\"/in\")]", "Fs[ReadWrite, Root(\"/out\")]"]
   - Test results & capability manifests — schema version `1`
 - **Error codes:** Numeric prefixes (`E0101`–`E0903`) and code identifiers are stable within `v1.x`. New checks add new codes rather than reusing retired numbers.
 - **Rust MSRV:** `1.96` (edition 2024). Bumping MSRV is treated as a minor-or-major release note item.
+
+Human diagnostics show a `help:` line when the JSON field `suggested_fix` has a value. A mutable slice binding (`E0201`) suggests `let`. An unconsumed linear struct (`E0301`) suggests destructuring or transfer to a sink parameter. A move without `sink` (`E0112`) suggests the missing prefix.
 
 ## Error Code Reference (`E01xx`–`E09xx`)
 

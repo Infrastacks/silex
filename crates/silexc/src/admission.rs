@@ -81,6 +81,7 @@ pub struct Checked {
     pub programs: Vec<TypedProgram>,
     pub info: InspectInfo,
     pub package: Option<PathBuf>,
+    pub manifest_name: Option<String>,
 }
 
 pub fn admit(
@@ -179,6 +180,7 @@ pub fn admit(
             programs: vec![],
             info: InspectInfo::default(),
             package: None,
+            manifest_name: None,
         });
     }
     let (packages, lock) = lockfile::verify(base, &policy, cache, d)?;
@@ -250,6 +252,7 @@ pub fn admit(
             programs: vec![],
             info: InspectInfo::default(),
             package: None,
+            manifest_name: None,
         });
     }
     if parsed.is_empty() {
@@ -257,8 +260,14 @@ pub fn admit(
             programs: vec![],
             info: InspectInfo::default(),
             package: None,
+            manifest_name: None,
         });
     }
+    // Only the local manifest names the output. A parent may supply policy.
+    let manifest_name = policy
+        .package_name
+        .clone()
+        .filter(|_| root.as_deref() == package);
     let (programs, info) = core_lib::check(
         &parsed,
         policy,
@@ -275,5 +284,6 @@ pub fn admit(
         programs,
         info,
         package: package.map(Path::to_owned),
+        manifest_name,
     })
 }

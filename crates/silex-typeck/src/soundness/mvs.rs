@@ -1,6 +1,6 @@
 use super::Context;
 use super::linear::{Node, Op};
-use crate::hir::{HirBlock, HirExpr, HirExprKind};
+use crate::hir::{HirBlock, HirCallArg, HirExpr, HirExprKind};
 use crate::types::{LocalId, Ty};
 use HirExprKind as E;
 use silex_diag::ErrorCode::{
@@ -206,16 +206,54 @@ impl Loan {
         loan
     }
 }
+// Only a plain primitive load ends before the call. Never discard the
+// accesses of nested calls, moves, index expressions or device arguments.
+fn scalar_snapshot(arg: &HirCallArg) -> bool {
+    let mut e = &arg.expr;
+    if arg.mode != silex_ast::ParamMode::Copy
+        || !matches!(e.ty.ty, Ty::Prim(_))
+        || e.ty.space == silex_ast::MemorySpace::Gpu
+    {
+        return false;
+    }
+    while let E::Field { base, .. } = &e.kind {
+        e = base;
+    }
+    matches!(e.kind, E::Local(_))
+}
+
+fn exclusive_arg(arg: &HirCallArg, access: &Place) -> bool {
+    arg.mode == silex_ast::ParamMode::Inout && place(&arg.expr).as_ref() == Some(access)
+}
+
 pub(super) fn aliases(
     cx: &mut Context<'_>,
     loans: &[Loan],
     args: &[Vec<(Place, bool)>],
+    params: &[HirCallArg],
     s: Span,
     launch: bool,
 ) {
     for (i, arg) in args.iter().enumerate() {
         for (a, x) in arg {
-            for (b, y) in args[..i].iter().flatten() {
+            for (j, (b, y)) in args[..i]
+                .iter()
+                .enumerate()
+                .flat_map(|(j, uses)| uses.iter().map(move |u| (j, u)))
+            {
+                if !launch
+                    && match (*x, *y) {
+                        (false, true) => {
+                            exclusive_arg(&params[j], b) && scalar_snapshot(&params[i])
+                        }
+                        (true, false) => {
+                            exclusive_arg(&params[i], a) && scalar_snapshot(&params[j])
+                        }
+                        _ => false,
+                    }
+                {
+                    continue;
+                }
                 if a.0 == b.0
                     && matches!(
                         cx.local(a.0).ty.ty,

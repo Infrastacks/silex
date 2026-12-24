@@ -464,6 +464,15 @@ impl ProgramChecker<'_> {
                     ));
                 }
                 if p.mode == ParamMode::Copy && !pty.ty.is_error() && !env.is_copy(&pty.ty) {
+                    // Keep the ownership diagnostic and report the ABI violation
+                    // here because type errors prevent the later ABI pass.
+                    if sig.is_export_c {
+                        diags.push(Diagnostic::error(
+                            ErrorCode::E0601_ABI_FORBIDDEN_TYPE,
+                            p.span,
+                            "unsupported C parameter type, space or mode",
+                        ));
+                    }
                     diags.push(Diagnostic::error(
                         ErrorCode::E0213_NOT_COPY,
                         p.span,
@@ -940,11 +949,16 @@ impl FnChecker<'_, '_> {
                         && !ann.ty.is_scoped(&self.type_env())
                         && !matches!(ann.ty, Ty::Arena { .. })
                     {
-                        diags.push(Diagnostic::error(
+                        let mut d = Diagnostic::error(
                             ErrorCode::E0201_SECOND_CLASS_FORBIDDEN,
                             name.span,
                             "only arenas and scoped structs may use mutable second-class storage",
-                        ));
+                        );
+                        if matches!(ann.ty, Ty::Slice(_) | Ty::MutSlice(_)) {
+                            d = d
+                                .with_suggested_fix("Use `let` instead of `var` for a slice view.");
+                        }
+                        diags.push(d);
                     }
                     Self::check_arena_init(&ann.ty, &init_hir, diags);
                     ann
@@ -952,11 +966,16 @@ impl FnChecker<'_, '_> {
                     if init_hir.ty.ty.is_second_class(&self.type_env())
                         && !init_hir.ty.ty.is_scoped(&self.type_env())
                     {
-                        diags.push(Diagnostic::error(
+                        let mut d = Diagnostic::error(
                             ErrorCode::E0201_SECOND_CLASS_FORBIDDEN,
                             name.span,
                             "this second-class type cannot use mutable local storage",
-                        ));
+                        );
+                        if matches!(init_hir.ty.ty, Ty::Slice(_) | Ty::MutSlice(_)) {
+                            d = d
+                                .with_suggested_fix("Use `let` instead of `var` for a slice view.");
+                        }
+                        diags.push(d);
                     }
                     init_hir.ty.clone()
                 };
@@ -3399,7 +3418,11 @@ impl FnChecker<'_, '_> {
                 .prog
                 .resolved
                 .substitute(&param.ty.ty, &current, span, diags);
-            let exp_opt = (!pty.contains_type_param()).then_some(&pty);
+            // A range needs the view mode before its element type is inferred.
+            let mutable_range = param.mode == ParamMode::Inout
+                && matches!(pty, Ty::MutSlice(_))
+                && matches!(expr.kind, ExprKind::Slice { .. });
+            let exp_opt = (mutable_range || !pty.contains_type_param()).then_some(&pty);
             let a_hir = checked.unwrap_or_else(|| self.check_expr(expr, exp_opt, diags));
             if matches!(a_hir.ty.ty, Ty::Arena { .. })
                 && !matches!(a_hir.kind, HirExprKind::Local(_))

@@ -86,7 +86,7 @@ Dot lookup prefers an accessible inherent method. In a default trait body, a cal
 
 ### Bare-metal targets (M17)
 
-Use `--release --freestanding` for bare-metal builds. All bare-metal targets and both 32-bit WASM targets require a static stack budget. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare metal. Use `--max-stack-bytes` to set a different limit. Recursion, unknown external stack use and estimates above the limit give `E0606`. Bare-metal code has no hosted stack probes. Check the final machine code and allow space for interrupts and runtime code when you size each stack.
+Use `--release --freestanding` for bare-metal builds. All bare-metal targets and both 32-bit WASM targets require a static stack budget. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare metal. Use `--max-stack-bytes` to set a different limit. The estimate adds the peak size of live SSA values to the fixed frame costs. It counts instruction inputs and outputs together and includes values live across branches and loop edges. Recursion, unknown external stack use and estimates above the limit give `E0606`. Bare-metal code has no hosted stack probes. Check the final machine code and allow space for interrupts and runtime code when you size each stack.
 
 - On `x86_64-unknown-none-elf`, every function definition, including compiler helpers, has the LLVM `noredzone` attribute. Interrupts can use the 128 bytes below `%rsp`. The compiler can use SSE registers (`%xmm`) even for integer copies. Enable SSE before calling this code and preserve SIMD state across interrupts and context switches.
 - On `aarch64-unknown-none-elf`, enable the MMU and map ordinary data and stacks as Normal memory before entry. Generated copies can use unaligned accesses. Permit these accesses to Normal memory and keep the stack pointer 16-byte aligned. Use aligned MMIO operations for Device memory.
@@ -238,6 +238,12 @@ Instead of Rust's lifetime-parameterized references (`&'a mut T`, `Pin<Box<T>>`)
   - `copy x: T` — explicit trivial copy (only for `Copy` POD types).
 - **Linear (`linear struct`) types:** Must be consumed **exactly once** on every control-flow path (including error paths). Cannot be silently dropped, ignored, or duplicated. This enforces **Higher RAII** (e.g., an unconsumed `Nonce` or `Transaction` or `EnclaveSession` is a compile error).
 - **Zero implicit heap allocation:** There is no global `malloc`. Any function that allocates must accept `inout a: Arena` or `cap alloc: Alloc`. Arenas can be stack-backed, bump-allocated, or fixed-capacity pools (ideal for KV-cache slabs and zero-OOM enclave request handling).
+
+A call can pass a mutable range directly to an `inout MutSlice[T]` parameter. For example, `fill(inout buf[..])` and `fill(inout buf[lo..hi])` use the same bounds, memory space and loan checks as a named mutable view. The backing storage must allow mutation. The loan ends when the call returns. The compiler treats ranges of the same array as overlapping.
+
+Calls evaluate arguments from left to right. An integer or Boolean local or field passed to a `copy` parameter keeps its value from before the call. Thus `read_tlv(c.end, inout c)` can read the old field value and then change `c`. This rule does not apply to GPU launches, borrowed arguments, aggregate copies or two exclusive accesses.
+
+An `export "C"` function can use `copy` for the same host and enclave scalars that it accepts by `let`. Both modes have the same C signature. A non-scalar `copy` parameter gives `E0601` at this boundary.
 
 ### 4.2 Typed Memory Spaces & Non-Leakage (TEE + GPU Native)
 Every pointer, slice, and buffer carries a **memory-space qualifier** `@space` checked statically at compile time:

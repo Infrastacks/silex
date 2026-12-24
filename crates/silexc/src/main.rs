@@ -149,12 +149,12 @@ fn main() -> ExitCode {
     let mut emit = None;
     let mut iter = args[1..].iter();
     while let Some(arg) = iter.next() {
+        if matches!(cmd, "check" | "build" | "test") && arg == "--no-cache" {
+            no_cache = true;
+            continue;
+        }
         if matches!(cmd, "check" | "build") {
             match arg.as_str() {
-                "--no-cache" => {
-                    no_cache = true;
-                    continue;
-                }
                 "--stats" => {
                     stats = true;
                     continue;
@@ -209,7 +209,10 @@ fn main() -> ExitCode {
             let (key, inline) = arg
                 .split_once('=')
                 .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
-            if matches!(key, "--out" | "--target" | "--emit" | "--name") {
+            if matches!(
+                key,
+                "--out" | "--target" | "--emit" | "--name" | "--pkg-name"
+            ) {
                 if key == "--target" {
                     let value = inline
                         .or_else(|| iter.next().map(String::as_str))
@@ -233,7 +236,7 @@ fn main() -> ExitCode {
                 };
                 match key {
                     "--out" => out = Some(PathBuf::from(value)),
-                    "--name" => {
+                    "--name" | "--pkg-name" => {
                         if !value
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -498,6 +501,7 @@ fn main() -> ExitCode {
         programs,
         info,
         package,
+        manifest_name,
     }) = checked
     else {
         emit_diagnostics(diag_fmt, &diags, &sources);
@@ -565,8 +569,8 @@ fn main() -> ExitCode {
                     ..mode
                 };
                 if let Some(root) = package.as_deref() {
-                    let package_name =
-                        pkg_name_override.unwrap_or_else(|| derive_package_name(root));
+                    let package_name = pkg_name_override
+                        .unwrap_or_else(|| derive_package_name(root, manifest_name.as_deref()));
                     if !build_package(
                         &proofs,
                         &package_name,
@@ -696,7 +700,10 @@ fn sanitize_package_name(raw: &str) -> String {
     }
 }
 
-fn derive_package_name(pkg_root: &Path) -> String {
+fn derive_package_name(pkg_root: &Path, manifest_name: Option<&str>) -> String {
+    if let Some(name) = manifest_name.filter(|n| !n.trim().is_empty()) {
+        return sanitize_package_name(name);
+    }
     let resolved = fs::canonicalize(pkg_root).unwrap_or_else(|_| pkg_root.to_path_buf());
     resolved.file_name().map_or_else(
         || "silex".to_owned(),
@@ -1378,10 +1385,10 @@ fn print_usage() {
         "  silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc build <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
+        "  silexc build <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc test <file.sx|dir|silex.toml> [--locked] [--release] [--gpu=sim] [--diag=human|json]"
+        "  silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=sim] [--diag=human|json]"
     );
     println!(
         "  build/test: --require-gpu-tools validates selected GPU outputs (default mlir,ptx,spv)"
