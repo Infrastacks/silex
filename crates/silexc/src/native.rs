@@ -14,6 +14,10 @@ use native_verify::RuntimeUnits;
 pub fn units<'a>(programs: impl IntoIterator<Item = &'a TypedProgram>) -> RuntimeUnits {
     let mut units = RuntimeUnits::default();
     for p in programs {
+        units.stdio |= p
+            .package_policies
+            .values()
+            .any(|m| m.capabilities.contains(&CapKind::Stdio));
         units.thread |= p
             .package_policies
             .values()
@@ -30,6 +34,7 @@ pub fn units<'a>(programs: impl IntoIterator<Item = &'a TypedProgram>) -> Runtim
                 } = e.kind
                 {
                     match k {
+                        IntrinsicKind::Proc(op) if op.stdio() => units.stdio = true,
                         IntrinsicKind::Proc(_) => units.proc = true,
                         IntrinsicKind::Fs(_) => units.fs = true,
                         IntrinsicKind::Net(op) if op.reactor() => units.reactor = true,
@@ -86,6 +91,12 @@ pub fn admit(
             "Proc, Thread and Sandbox require a hosted executable",
         );
     }
+    if units.stdio && !units.sandbox {
+        error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            "Stdio requires Sandbox",
+        );
+    }
     if (proc && rw) || (units.sandbox && (proc || net)) {
         error(
             ErrorCode::E0604_UNSUPPORTED_TARGET,
@@ -118,10 +129,16 @@ pub fn admit(
                 && ((units.fs && native_verify::fs_import(&f.name))
                     || (units.net && native_verify::net_import(&f.name))
                     || (units.reactor && native_verify::reactor_import(&f.name))
-                    || (units.proc && native_verify::proc_import(&f.name))
+                    || (units.proc && native_verify::proc_import(&f.name, p.target_layout.triple))
                     || (units.thread && native_verify::thread_import(&f.name))
-                    || (units.sandbox && native_verify::sandbox_import(&f.name))
-                    || (exe && matches!(f.name.as_str(), "main" | "silex_main")))
+                    || (units.sandbox
+                        && native_verify::sandbox_import(&f.name, p.target_layout.triple))
+                    || (units.stdio && native_verify::stdio_import(&f.name))
+                    || (exe
+                        && matches!(
+                            f.name.as_str(),
+                            "main" | "silex_main" | "silex_policy" | "silex_sandbox_policy"
+                        )))
             {
                 error(
                     ErrorCode::E0505_FFI_SYMBOL_COLLISION,
@@ -188,7 +205,11 @@ pub fn runtimes(cmd: &mut Command, dir: &Path, units: RuntimeUnits) -> io::Resul
     for (needed, name, source) in [
         (units.thread, "thread", THREAD_RUNTIME),
         (units.proc, "proc", PROC_RUNTIME),
-        (units.sandbox, "sandbox", SANDBOX_RUNTIME),
+        (
+            units.sandbox,
+            if units.stdio { "stdio" } else { "sandbox" },
+            SANDBOX_RUNTIME,
+        ),
         (units.fs, "fs", FS_RUNTIME),
         (units.net, "net", NET_RUNTIME),
         (units.reactor, "reactor", REACTOR_RUNTIME),
@@ -214,6 +235,9 @@ fn runtime(dir: &Path, name: &str, text: &str) -> io::Result<PathBuf> {
         "-Wextra",
         "-Werror",
     ]);
+    if name == "stdio" {
+        cmd.arg("-DSILEX_STDIO");
+    }
     if cfg!(target_os = "macos") {
         cmd.arg("-D_DARWIN_C_SOURCE");
     } else {
@@ -235,7 +259,7 @@ fn runtime(dir: &Path, name: &str, text: &str) -> io::Result<PathBuf> {
             .args(["-isystem", "/usr/include"]);
     }
     run(cmd.arg("-c").arg(source).arg("-o").arg(&object))?;
-    if matches!(name, "proc" | "sandbox" | "thread") {
+    if matches!(name, "proc" | "sandbox" | "stdio" | "thread") {
         native_verify::verify_runtime_imports(&fs::read(&object)?, silex_ir::HOST, name)
             .map_err(io::Error::other)?;
     }
@@ -247,12 +271,23 @@ fn link(
     units: RuntimeUnits,
     unit: bool,
     descriptor: &[u8],
+    policy: &[u8],
 ) -> io::Result<Vec<u8>> {
     let dir = TempDirGuard::create("silex-exe")?;
     let entry = dir.0.join("entry.c");
     let mut source = String::from(
         "#define _POSIX_C_SOURCE 200809L\n#include <stdint.h>\n#include <unistd.h>\n#include <signal.h>\n",
     );
+    let data = policy
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    writeln!(
+        source,
+        "__attribute__((used)) static const uint8_t silex_policy[] = {{{data}}};"
+    )
+    .unwrap();
     let mut init = "";
     if units.sandbox {
         let data = descriptor
@@ -260,7 +295,7 @@ fn link(
             .map(u8::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        writeln!(source,"extern int __silex_sandbox_init(const uint8_t*,size_t); static const uint8_t silex_sandbox_policy[] = {{{data}}};").unwrap();
+        writeln!(source,"extern int __silex_sandbox_init(const uint8_t*,size_t); __attribute__((used)) static const uint8_t silex_sandbox_policy[] = {{{data}}};").unwrap();
         init = "if (__silex_sandbox_init(silex_sandbox_policy, sizeof(silex_sandbox_policy)) != 0) _exit(126);";
     } else if units.proc && cfg!(target_os = "linux") {
         init = "struct sigaction a={0}; a.sa_handler=SIG_IGN; if(sigemptyset(&a.sa_mask)||sigaction(SIGPIPE,&a,0)) _exit(126);";
@@ -334,11 +369,29 @@ pub fn stage(
         ));
     })
     .ok()?;
-    let bytes = link(objects, units, unit, &descriptor)
+    let policy = native_verify::policy_descriptor_from_policies(
+        proofs.iter().flat_map(|p| &p.program().package_policies),
+    )
+    .map_err(|e| {
+        d.push(Diagnostic::error(
+            ErrorCode::E0607_BINARY_VERIFY_FAILED,
+            Span::dummy(),
+            e,
+        ));
+    })
+    .ok()?;
+    let bytes = link(objects, units, unit, &descriptor, &policy)
         .map_err(|e| d.push(fail(e)))
         .ok()?;
     verified(
-        native_verify::verify_linked_program(&bytes, silex_ir::HOST, units, &descriptor),
+        native_verify::verify_policy_image(&bytes, silex_ir::HOST, units, &policy, &descriptor)
+            .and_then(|(linked, _)| {
+                if linked == units {
+                    Ok(())
+                } else {
+                    Err("missing runtime unit".into())
+                }
+            }),
         d,
     )?;
     outputs

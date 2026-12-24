@@ -107,7 +107,7 @@ impl BuildPolicy {
         span: Span,
         d: &mut DiagBag,
     ) {
-        if *cap == CapKind::Sandbox
+        if matches!(cap, CapKind::Sandbox | CapKind::Stdio)
             || !self.dependencies.get(key).is_some_and(|spec| {
                 spec.capabilities
                     .iter()
@@ -125,7 +125,7 @@ impl BuildPolicy {
         }
     }
 
-    pub(crate) fn check_dependencies(&self, span: Span, d: &mut DiagBag) {
+    pub fn check_dependencies(&self, span: Span, d: &mut DiagBag) {
         let mut names = BTreeSet::new();
         let mut paths = BTreeSet::new();
         for (key, spec) in &self.dependencies {
@@ -427,12 +427,13 @@ impl BuildPolicy {
                         if let Some(items) = parse_toml_string_array(val, line_span, diags) {
                             for item in items {
                                 if let Some(cap) = parse_cap_kind(&item) {
-                                    if vendored && cap == CapKind::Sandbox {
+                                    if vendored && matches!(cap, CapKind::Sandbox | CapKind::Stdio)
+                                    {
                                         diags.push(
                                             Diagnostic::error(
                                                 ErrorCode::E0503_MANIFEST_CAP_DENIED,
                                                 line_span,
-                                                "Sandbox is restricted to the root manifest",
+                                                "Sandbox or Stdio is restricted to the root manifest",
                                             )
                                             .with_required_capability(cap.as_str()),
                                         );
@@ -543,11 +544,11 @@ impl BuildPolicy {
                         for item in parse_toml_string_array(value, span, diags).unwrap_or_default()
                         {
                             if let Some(k) = parse_cap_kind(&item) {
-                                if k == CapKind::Sandbox {
+                                if matches!(k, CapKind::Sandbox | CapKind::Stdio) {
                                     diags.push(Diagnostic::error(
                                         ErrorCode::E0503_MANIFEST_CAP_DENIED,
                                         span,
-                                        "Sandbox is allowed only in the root package",
+                                        "Sandbox or Stdio is allowed only in the root package",
                                     ));
                                 } else {
                                     spec.capabilities.insert(k);

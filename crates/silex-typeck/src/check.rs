@@ -3314,10 +3314,14 @@ impl FnChecker<'_, '_> {
                         span,
                         diags,
                     );
-                    if let HirExprKind::Call {
-                        callee: Callee::MonoFn(mid),
-                        mut args,
-                    } = call.kind
+                    if let HirExprKind::Call { callee, mut args } = call.kind
+                        && let Some(mid) = match callee {
+                            Callee::MonoFn(mid) => Some(mid),
+                            Callee::PolymorphicFn(_) if self.is_polymorphic_template => {
+                                Some(MonoFnId(u32::MAX))
+                            }
+                            _ => None,
+                        }
                     {
                         args.insert(
                             0,
@@ -4488,10 +4492,14 @@ impl FnChecker<'_, '_> {
                     _ => None,
                 };
                 if let Some(id) = brand
-                    && matches!(
-                        self.prog.resolved.policies.borrow().resolve(id),
-                        CapPolicy::ProcExec(_)
-                    )
+                    && (if op.stdio() {
+                        id == CapPolicyId::STDIO
+                    } else {
+                        matches!(
+                            self.prog.resolved.policies.borrow().resolve(id),
+                            CapPolicy::ProcExec(_)
+                        )
+                    })
                     && *proc_brand.get_or_insert(id) == id
                 {
                     if let Ty::Result { ok, .. } = &mut sig.ret.ty {
@@ -4506,7 +4514,13 @@ impl FnChecker<'_, '_> {
                             ProcOp::Spawn | ProcOp::SpawnIo => {
                                 **ok = Ty::ProcHandle(ProcHandle::ProcessHandle, id);
                             }
-                            ProcOp::Wait | ProcOp::Kill => {
+                            ProcOp::StdioTake => {
+                                **ok = Ty::Struct {
+                                    id: self.scope.struct_map["StdioPair"],
+                                    args: vec![],
+                                }
+                            }
+                            ProcOp::Wait | ProcOp::WaitTimeout | ProcOp::Kill => {
                                 **ok = Ty::Struct {
                                     id: self.scope.struct_map["ProcExit"],
                                     args: vec![],

@@ -10,19 +10,19 @@ static int scrub(void) {
     if (n < 0 || (!n && errno) || (size_t)n >= sizeof fds || n % sizeof fds[0]) return -1;
     for (size_t i = 0; i < (size_t)n / sizeof fds[0]; ++i)
         if (fds[i].proc_fd >= 3 && close(fds[i].proc_fd)) return -1;
-    return open("/dev/null", O_RDWR | O_CLOEXEC);
+    return 0;
 }
 #else
 static int scrub(void) {
     if (sx_close_range(3, ~0U, 0, 0)) return -1;
-    return checked_open(AT_FDCWD, "/dev/null", O_RDWR | O_CLOEXEC);
+    return 0;
 }
 #endif
 
 static unsigned le16(const uint8_t *p) { return p[0] | (unsigned)p[1] << 8; }
 
 static int validate(const uint8_t *p, size_t n) {
-    if (!p || n < 4 || p[0] != 1 || (p[1] & ~1U) || le16(p+2) > 64) return SX_EINVAL;
+    if (!p || n < 4 || p[0] != 1 || (p[1] & ~3U) || le16(p+2) > 64) return SX_EINVAL;
     unsigned count = le16(p+2);
     size_t pos = 4;
     for (unsigned i = 0; i < count; ++i) {
@@ -193,11 +193,64 @@ fail:
 }
 #endif
 
+#ifdef SILEX_STDIO
+#include <signal.h>
+#include <stdatomic.h>
+
+static atomic_flag taken = ATOMIC_FLAG_INIT;
+typedef struct { int input, output; } StdioPair;
+
+int __silex_stdio_take(StdioPair *out) {
+    if (atomic_flag_test_and_set(&taken)) return 16;
+    *out = (StdioPair){0, 1};
+    return 0;
+}
+
+static int stream_io(int fd, void *buf, uint64_t n, uint64_t *out, int writing) {
+    if (fd != writing) return SX_EINVAL;
+    if (n > 0x7ffff000) n = 0x7ffff000;
+    ssize_t rc;
+    do { rc = writing ? write(fd, buf, n) : read(fd, buf, n); }
+    while (rc < 0 && errno == EINTR);
+    if (rc < 0) return errno == EPIPE ? SX_EPIPE : errno == EAGAIN ? SX_EAGAIN : SX_EIO;
+    *out = (uint64_t)rc;
+    return 0;
+}
+int __silex_stdin_read(int fd, void *buf, uint64_t n, uint64_t *out) {
+    return stream_io(fd, buf, n, out, 0);
+}
+int __silex_stdout_write(int fd, void *buf, uint64_t n, uint64_t *out) {
+    return stream_io(fd, buf, n, out, 1);
+}
+int __silex_stdin_close(int fd) { return fd != 0 || close(fd) ? SX_EIO : 0; }
+int __silex_stdout_close(int fd) { return fd != 1 || close(fd) ? SX_EIO : 0; }
+#endif
+
 int __silex_sandbox_init(const uint8_t *p, size_t n) {
-    int fd = scrub();
-    if (fd < 0) return SX_EIO;
-    for (int i = 0; i < 3; ++i) if (dup2(fd, i) < 0) return SX_EIO;
-    if (fd > 2 && close(fd)) return SX_EIO;
     int e = validate(p, n);
-    return e ? e : confine(p);
+    if (e) return e;
+    int streams = p[1] & 2;
+#ifdef SILEX_STDIO
+    if (!streams) return SX_EINVAL;
+    struct stat input, output;
+    if (fstat(0, &input) || !S_ISFIFO(input.st_mode) ||
+        fstat(1, &output) || !S_ISFIFO(output.st_mode)) _exit(126);
+#else
+    if (streams) return SX_EINVAL;
+    if (scrub()) return SX_EIO;
+#endif
+#ifdef __APPLE__
+    int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+#else
+    int fd = checked_open(AT_FDCWD, "/dev/null", O_RDWR | O_CLOEXEC);
+#endif
+    if (fd < 0) return SX_EIO;
+    for (int i = streams ? 2 : 0; i < 3; ++i) if (dup2(fd, i) < 0) return SX_EIO;
+    if (fd > 2 && close(fd)) return SX_EIO;
+#ifdef SILEX_STDIO
+    if (scrub()) return SX_EIO;
+    struct sigaction action = { .sa_handler = SIG_IGN };
+    if (sigemptyset(&action.sa_mask) || sigaction(SIGPIPE, &action, NULL)) return SX_EIO;
+#endif
+    return confine(p);
 }

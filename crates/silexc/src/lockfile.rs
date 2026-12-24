@@ -163,12 +163,12 @@ fn parse_lock(text: &str, policy: &BuildPolicy) -> io::Result<BTreeMap<String, S
 fn snapshots(
     root: &Path,
     policy: &BuildPolicy,
-    write: bool,
+    create: Option<&mut DiagBag>,
 ) -> io::Result<(Vec<Snapshot>, Option<String>)> {
     let cwd = env::current_dir()?;
     let result = (|| {
         format::enter(root)?;
-        let lock = if write {
+        let lock = if create.is_some() {
             None
         } else {
             Some(read(Path::new("silex.lock"))?)
@@ -204,7 +204,34 @@ fn snapshots(
                 files,
             });
         }
-        if write {
+        if let Some(d) = create {
+            // Initial snapshots may precede semantic admission. Root-only
+            // grants must still be rejected before publishing a lockfile.
+            for package in &packages {
+                let mut checks = DiagBag::new();
+                BuildPolicy::parse_dependency(
+                    &package.files["silex.toml"],
+                    silex_diag::FileId(0),
+                    &mut checks,
+                );
+                for item in checks.items() {
+                    if let Some(cap @ ("Sandbox" | "Stdio")) =
+                        item.obligation.required_capability.as_deref()
+                    {
+                        d.push(
+                            Diagnostic::error(
+                                ErrorCode::E0503_MANIFEST_CAP_DENIED,
+                                Span::dummy(),
+                                format!("{} cannot declare a root-only capability", package.key),
+                            )
+                            .with_required_capability(cap),
+                        );
+                    }
+                }
+            }
+            if d.has_errors() {
+                return Ok((packages, lock));
+            }
             format::enter(root)?;
             write_lock(&text)?;
         }
@@ -221,7 +248,7 @@ fn invalid(d: &mut DiagBag, msg: impl Into<String>) {
     ));
 }
 pub fn lock(root: &Path, policy: &BuildPolicy, d: &mut DiagBag) {
-    if let Err(e) = snapshots(root, policy, true) {
+    if let Err(e) = snapshots(root, policy, Some(d)) {
         invalid(d, e.to_string());
     }
 }
@@ -251,7 +278,7 @@ pub fn verify(
         invalid(d, "dependencies require --locked");
         return None;
     }
-    snapshots(root, policy, false)
+    snapshots(root, policy, None)
         .map_err(|e| invalid(d, e.to_string()))
         .ok()
 }

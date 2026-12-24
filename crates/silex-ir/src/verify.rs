@@ -443,21 +443,28 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::Proc(op, policy, args) => {
             use crate::I32;
             use silex_typeck::intrinsics::ProcOp::{
-                Kill, Pipe, PipeRead, PipeReadClose, PipeWrite, PipeWriteClose, Spawn, SpawnIo,
-                Wait,
+                Kill, Pipe, PipeRead, PipeReadClose, PipeReadTimeout, PipeWrite, PipeWriteClose,
+                Spawn, SpawnIo, StdinClose, StdinRead, StdioTake, StdoutClose, StdoutWrite, Wait,
+                WaitTimeout,
             };
             let abi: &[_] = match op {
-                Pipe => &[I64],
+                Pipe | StdioTake => &[I64],
+                WaitTimeout => &[I64, I32, I64],
+                PipeReadTimeout => &[I32, I64, I64, I32, I64],
                 Spawn => &[I64, I64, I64, I64],
                 SpawnIo => &[I64, I64, I64, I32, I32, I32, I64],
                 Wait | Kill => &[I64, I64],
-                PipeRead | PipeWrite => &[I32, I64, I64, I64],
-                PipeReadClose | PipeWriteClose => &[I32],
+                StdinRead | StdoutWrite | PipeRead | PipeWrite => &[I32, I64, I64, I64],
+                StdinClose | StdoutClose | PipeReadClose | PipeWriteClose => &[I32],
             };
             crate::TARGETS.contains(&program.target_layout.triple)
                 && results == [I32]
                 && args.iter().map(|a| a.ty).eq(abi.iter().copied())
-                && matches!(policy,silex_ast::CapKind::ProcExec(path) if silex_ast::valid_exec_path(path))
+                && if op.stdio() {
+                    matches!(policy, silex_ast::CapKind::Stdio)
+                } else {
+                    matches!(policy,silex_ast::CapKind::ProcExec(path) if silex_ast::valid_exec_path(path))
+                }
         }
         IrInst::Net(op, policy, socket, args) => {
             use crate::I32;

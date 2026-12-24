@@ -53,6 +53,11 @@ impl Layout {
         self.size != 0 && self.scalar.is_none()
     }
 }
+pub const THREAD_MAX_TRANSFER: u64 = 65536;
+pub const THREAD_MAX_ALIGN: u64 = 4096;
+pub fn valid_transfer(size: u64, align: u64) -> bool {
+    size <= THREAD_MAX_TRANSFER && align.is_power_of_two() && align <= THREAD_MAX_ALIGN
+}
 pub fn thread_layout(p: &TypedProgram, worker: &crate::hir::MonoFn) -> Res<(Layout, Layout)> {
     let mut args = Layout::plain(0, 1);
     for id in &worker.params {

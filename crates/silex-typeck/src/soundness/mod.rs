@@ -104,8 +104,20 @@ pub(super) fn check_program(p: &TypedProgram, d: &mut DiagBag) {
                 callee: crate::hir::Callee::ThreadSpawn(id),
                 ..
             } = e.kind
+                && effects.workers.insert(id)
+                && !crate::layout::thread_layout(p, &p.mono_fns[id.0 as usize]).is_ok_and(
+                    |(a, r)| {
+                        [a, r]
+                            .iter()
+                            .all(|l| crate::layout::valid_transfer(l.size, l.align))
+                    },
+                )
             {
-                effects.workers.insert(id);
+                d.push(silex_diag::Diagnostic::error(
+                    silex_diag::ErrorCode::E0606_STACK_BUDGET_EXCEEDED,
+                    e.span,
+                    "thread transfer exceeds 65536 bytes or 4096-byte alignment",
+                ));
             }
         });
     }

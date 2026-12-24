@@ -69,6 +69,14 @@ impl FsOp {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProcOp {
+    WaitTimeout,
+    PipeReadTimeout,
+    StdioTake,
+    StdinRead,
+    StdoutWrite,
+    StdinClose,
+    StdoutClose,
+
     Pipe,
     Spawn,
     SpawnIo,
@@ -80,7 +88,19 @@ pub enum ProcOp {
     PipeWriteClose,
 }
 impl ProcOp {
-    pub const ALL: [Self; 9] = [
+    pub const STDIO: [Self; 5] = [
+        Self::StdioTake,
+        Self::StdinRead,
+        Self::StdoutWrite,
+        Self::StdinClose,
+        Self::StdoutClose,
+    ];
+    pub fn stdio(self) -> bool {
+        Self::STDIO.contains(&self)
+    }
+    pub const ALL: [Self; 11] = [
+        Self::WaitTimeout,
+        Self::PipeReadTimeout,
         Self::Pipe,
         Self::Spawn,
         Self::SpawnIo,
@@ -93,6 +113,13 @@ impl ProcOp {
     ];
     pub fn symbol(self) -> &'static str {
         match self {
+            Self::WaitTimeout => "__silex_proc_wait_timeout",
+            Self::PipeReadTimeout => "__silex_proc_pipe_read_timeout",
+            Self::StdioTake => "__silex_stdio_take",
+            Self::StdinRead => "__silex_stdin_read",
+            Self::StdoutWrite => "__silex_stdout_write",
+            Self::StdinClose => "__silex_stdin_close",
+            Self::StdoutClose => "__silex_stdout_close",
             Self::Pipe => "__silex_proc_pipe",
             Self::Spawn => "__silex_proc_spawn",
             Self::SpawnIo => "__silex_proc_spawn_io",
@@ -108,7 +135,10 @@ impl ProcOp {
         matches!(self, Self::Spawn | Self::SpawnIo)
     }
     pub fn closes(self) -> bool {
-        matches!(self, Self::PipeReadClose | Self::PipeWriteClose)
+        matches!(
+            self,
+            Self::PipeReadClose | Self::PipeWriteClose | Self::StdinClose | Self::StdoutClose
+        )
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -329,6 +359,7 @@ pub enum IntrinsicKind {
     CheckedMul(IntPrim),
     OverflowingSubU64,
     WrappingAdd(IntPrim),
+    WrappingMul(IntPrim),
     WrappingSub(IntPrim),
     WrappingCast { src: IntPrim, dst: IntPrim },
     BitcastU64ToI64,
@@ -452,6 +483,15 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "arena_reset" => return Some(IntrinsicKind::ArenaReset),
         "arena_used" => return Some(IntrinsicKind::ArenaUsed),
         "arena_remaining" => return Some(IntrinsicKind::ArenaRemaining),
+        "proc_wait_timeout" => return Some(IntrinsicKind::Proc(ProcOp::WaitTimeout)),
+        "pipe_read_timeout" => return Some(IntrinsicKind::Proc(ProcOp::PipeReadTimeout)),
+        "stdio_take" => return Some(IntrinsicKind::Proc(ProcOp::StdioTake)),
+        "stdin_read" => return Some(IntrinsicKind::Proc(ProcOp::StdinRead)),
+        "stdout_write" => return Some(IntrinsicKind::Proc(ProcOp::StdoutWrite)),
+        "stdin_close" => return Some(IntrinsicKind::Proc(ProcOp::StdinClose)),
+        "stdout_close" => return Some(IntrinsicKind::Proc(ProcOp::StdoutClose)),
+        "cap_stdio" => return Some(IntrinsicKind::CapExtract(CapPolicyId::STDIO)),
+        "wrapping_mul_u64" => return Some(IntrinsicKind::WrappingMul(IntPrim::U64)),
         "cap_thread" => return Some(IntrinsicKind::CapExtract(CapPolicyId::THREAD)),
         "cap_net" => return Some(IntrinsicKind::CapExtract(CapPolicyId::NET)),
         "attenuate" => return Some(IntrinsicKind::Attenuate),
@@ -603,8 +643,9 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
     match kind {
         K::Proc(op) => {
             use ProcOp::{
-                Kill, Pipe, PipeRead, PipeReadClose, PipeWrite, PipeWriteClose, Spawn, SpawnIo,
-                Wait,
+                Kill, Pipe, PipeRead, PipeReadClose, PipeReadTimeout, PipeWrite, PipeWriteClose,
+                Spawn, SpawnIo, StdinClose, StdinRead, StdioTake, StdoutClose, StdoutWrite, Wait,
+                WaitTimeout,
             };
             use silex_ast::ProcHandle as H;
             let handle = |k| Ty::ProcHandle(k, CapPolicyId::NET);
@@ -619,6 +660,38 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
             let cap = shared(Ty::Cap(CapPolicyId::NET));
             let bytes = shared(Ty::Slice(Box::new(u8_ty.clone())));
             let (params, ok) = match op {
+                StdioTake => (
+                    vec![IntrinsicParam {
+                        mode: ParamMode::Sink,
+                        ty: SpacedTy::host(Ty::Cap(CapPolicyId::STDIO)),
+                    }],
+                    Ty::TypeParam(0),
+                ),
+                StdinRead => (
+                    vec![
+                        exclusive(handle(H::Stdin)),
+                        exclusive(Ty::MutSlice(Box::new(u8_ty))),
+                    ],
+                    int_ty(IntPrim::Usize),
+                ),
+                StdoutWrite => (
+                    vec![exclusive(handle(H::Stdout)), bytes],
+                    int_ty(IntPrim::Usize),
+                ),
+                StdinClose => (vec![sink(H::Stdin)], Ty::Unit),
+                StdoutClose => (vec![sink(H::Stdout)], Ty::Unit),
+                WaitTimeout => (
+                    vec![sink(H::ProcessHandle), p_copy(int_ty(IntPrim::U32))],
+                    Ty::TypeParam(0),
+                ),
+                PipeReadTimeout => (
+                    vec![
+                        exclusive(handle(H::PipeRead)),
+                        exclusive(Ty::MutSlice(Box::new(u8_ty))),
+                        p_copy(int_ty(IntPrim::U32)),
+                    ],
+                    int_ty(IntPrim::Usize),
+                ),
                 Pipe => (vec![cap], Ty::TypeParam(0)),
                 Spawn => (vec![cap, bytes], handle(H::ProcessHandle)),
                 SpawnIo => (
@@ -1112,7 +1185,9 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
             ],
             ret: SpacedTy::host(int_ty(IntPrim::U64)),
         },
-        IntrinsicKind::WrappingAdd(i) | IntrinsicKind::WrappingSub(i) => IntrinsicSig {
+        IntrinsicKind::WrappingMul(i)
+        | IntrinsicKind::WrappingAdd(i)
+        | IntrinsicKind::WrappingSub(i) => IntrinsicSig {
             kind,
             is_generic_declassify: false,
             params: vec![p_copy(int_ty(i)), p_copy(int_ty(i))],

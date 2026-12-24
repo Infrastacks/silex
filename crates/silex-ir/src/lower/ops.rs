@@ -405,16 +405,23 @@ impl Cx<'_, '_> {
                             return Err("missing process policy".into());
                         };
                         let policy = self.p.policies.resolve(id);
-                        let silex_ast::CapKind::ProcExec(path) = policy else {
-                            return Err("invalid process policy".into());
-                        };
                         let mut values = input.to_vec();
                         if op.spawns() {
+                            let silex_ast::CapKind::ProcExec(path) = policy else {
+                                return Err("invalid process policy".into());
+                            };
                             self.budget.charge(path.len() as u64 + 1)?;
                             let index = self.data.blobs.len();
                             self.data.blobs.push(format!("{path}\0").into_bytes());
                             values.insert(0, self.b.one(I64, IrInst::Bytes(index)));
-                        } else if matches!(op, ProcOp::PipeRead | ProcOp::PipeWrite) {
+                        } else if matches!(
+                            op,
+                            ProcOp::PipeRead
+                                | ProcOp::PipeWrite
+                                | ProcOp::PipeReadTimeout
+                                | ProcOp::StdinRead
+                                | ProcOp::StdoutWrite
+                        ) {
                             values[0] = self.b.load(I32, values[0], 0);
                         }
                         if !op.closes() {
@@ -756,6 +763,7 @@ impl Cx<'_, '_> {
                 self.b.store(flag, input[2], 0);
                 value
             }
+            K::WrappingMul(_) => self.b.binary("mul", input[0], input[1]),
             K::WrappingAdd(_) => self.b.binary("add", input[0], input[1]),
             K::WrappingSub(_) => self.b.binary("sub", input[0], input[1]),
             K::WrappingCast { src, .. } => self.resize(

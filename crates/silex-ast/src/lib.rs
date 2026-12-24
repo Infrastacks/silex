@@ -416,6 +416,8 @@ mod policy;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProcHandle {
     ProcessHandle,
+    Stdin,
+    Stdout,
     PipeRead,
     PipeWrite,
     PipePair,

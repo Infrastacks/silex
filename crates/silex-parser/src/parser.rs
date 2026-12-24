@@ -2119,6 +2119,17 @@ impl Parser<'_> {
                             },
                         };
                     }
+                    if matches!(ident.name.as_str(), "Stdin" | "Stdout") {
+                        let kind = if ident.name == "Stdin" {
+                            silex_ast::ProcHandle::Stdin
+                        } else {
+                            silex_ast::ProcHandle::Stdout
+                        };
+                        return BaseType {
+                            kind: BaseTypeKind::ProcHandle(kind, CapKind::Stdio),
+                            span: ident.span,
+                        };
+                    }
                     let proc_handle = match ident.name.as_str() {
                         "ProcessHandle" => Some(ProcessHandle),
                         "PipeRead" => Some(PipeRead),

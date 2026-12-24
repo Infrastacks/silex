@@ -284,6 +284,7 @@ fn stage_inner(module: &Module, r: &mut ResolvedModule<'_>, build: &mut Build, d
                 } => matches!(
                     k,
                     K::WrappingAdd(_)
+                        | K::WrappingMul(..)
                         | K::WrappingSub(_)
                         | K::WrappingCast { .. }
                         | K::BitcastI64ToU64
@@ -920,6 +921,7 @@ impl Vm<'_> {
                             ty,
                             match k {
                                 K::WrappingAdd(_) => a + number(&values[1])?,
+                                K::WrappingMul(_) => a.wrapping_mul(number(&values[1])?),
                                 K::WrappingSub(_) => a - number(&values[1])?,
                                 K::WrappingCast { .. }
                                 | K::BitcastU64ToI64

@@ -4,7 +4,9 @@
 use silex_ir::{IrProgram, Linkage};
 use std::collections::{BTreeMap, BTreeSet};
 mod executable;
-pub use executable::{verify_executable_units, verify_linked_program, verify_native_executable};
+pub use executable::{
+    verify_executable_units, verify_linked_program, verify_native_executable, verify_policy_image,
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 #[expect(
@@ -18,6 +20,7 @@ pub struct RuntimeUnits {
     pub proc: bool,
     pub sandbox: bool,
     pub thread: bool,
+    pub stdio: bool,
 }
 
 fn common_import(name: &str) -> bool {
@@ -65,34 +68,20 @@ pub fn reactor_import(name: &str) -> bool {
         )
 }
 
-pub fn proc_import(name: &str) -> bool {
+pub fn proc_import(name: &str, target: &str) -> bool {
     common_import(name)
         || matches!(
             name,
-            "pipe"
-                | "pipe2"
+            "poll"
                 | "pread"
                 | "fstat"
                 | "read"
                 | "write"
                 | "dup2"
-                | "fork"
-                | "fexecve"
-                | "posix_spawn"
-                | "posix_spawn_file_actions_init"
-                | "posix_spawn_file_actions_destroy"
-                | "posix_spawn_file_actions_adddup2"
-                | "posix_spawnattr_init"
-                | "posix_spawnattr_destroy"
-                | "posix_spawnattr_setflags"
-                | "posix_spawnattr_setsigdefault"
-                | "posix_spawnattr_setsigmask"
                 | "waitpid"
                 | "kill"
                 | "sigaction"
                 | "sigemptyset"
-                | "sigprocmask"
-                | "prctl"
                 | "geteuid"
                 | "_exit"
                 | "memchr"
@@ -100,7 +89,24 @@ pub fn proc_import(name: &str) -> bool {
                 | "bcmp"
                 | "strlen"
         )
-        || cfg!(target_os = "macos") && name == "openat"
+        || if target.ends_with("darwin") {
+            matches!(
+                name,
+                "openat"
+                    | "pipe"
+                    | "posix_spawn"
+                    | "posix_spawn_file_actions_init"
+                    | "posix_spawn_file_actions_destroy"
+                    | "posix_spawn_file_actions_adddup2"
+                    | "posix_spawnattr_init"
+                    | "posix_spawnattr_destroy"
+                    | "posix_spawnattr_setflags"
+                    | "posix_spawnattr_setsigdefault"
+                    | "posix_spawnattr_setsigmask"
+            )
+        } else {
+            matches!(name, "pipe2" | "fork" | "fexecve" | "sigprocmask" | "prctl")
+        }
 }
 pub fn thread_import(name: &str) -> bool {
     common_import(name)
@@ -118,10 +124,14 @@ pub fn thread_import(name: &str) -> bool {
                 | "_exit"
         )
 }
-pub fn sandbox_import(name: &str) -> bool {
+pub fn stdio_import(name: &str) -> bool {
+    matches!(name, "read" | "write" | "sigaction" | "sigemptyset")
+}
+pub fn sandbox_import(name: &str, target: &str) -> bool {
     common_import(name)
-        || matches!(name, "prctl" | "fstat" | "dup2" | "_exit")
-        || cfg!(target_os = "macos")
+        || matches!(name, "fstat" | "dup2" | "_exit")
+        || target.ends_with("linux-gnu") && name == "prctl"
+        || target.ends_with("darwin")
             && matches!(
                 name,
                 "open" | "sandbox_init" | "sandbox_free_error" | "proc_pidinfo" | "getpid"
@@ -132,9 +142,10 @@ pub fn verify_runtime_imports(bytes: &[u8], target: &str, unit: &str) -> Check<(
     symbols.object(Reader(bytes), target, 0)?;
     for name in symbols.imports {
         if !match unit {
-            "proc" => proc_import(name),
+            "proc" => proc_import(name, target),
             "thread" => thread_import(name),
-            "sandbox" => sandbox_import(name),
+            "sandbox" => sandbox_import(name, target),
+            "stdio" => sandbox_import(name, target) || stdio_import(name),
             _ => false,
         } {
             return Err(format!("unauthorized {unit} import {name}"));
@@ -147,38 +158,100 @@ pub fn verify_runtime_imports(bytes: &[u8], target: &str, unit: &str) -> Check<(
 pub fn sandbox_descriptor<'a>(
     programs: impl IntoIterator<Item = &'a silex_typeck::TypedProgram>,
 ) -> Check<Vec<u8>> {
+    sandbox_from_policies(programs.into_iter().flat_map(|p| &p.package_policies))
+}
+
+type Grant<'a> = (&'a silex_typeck::PackageId, &'a silex_typeck::BuildPolicy);
+pub fn policy_descriptor_from_policies<'a>(
+    policies: impl IntoIterator<Item = Grant<'a>>,
+) -> Check<Vec<u8>> {
+    use silex_ast::CapKind as C;
+    use silex_typeck::PackageId;
+    let mut records = BTreeSet::new();
+    for (owner, m) in policies {
+        let (key, digest) = match owner {
+            PackageId::Root => ("$root", ""),
+            PackageId::Core => ("$core", ""),
+            PackageId::Dep { key, lock_digest } => (key.as_str(), lock_digest.as_str()),
+        };
+        for cap in &m.capabilities {
+            let name = match cap {
+                C::Fs { .. }
+                | C::Net
+                | C::NetListen(_)
+                | C::NetAllowHost(_)
+                | C::ProcExec(_)
+                | C::Sandbox
+                | C::Thread
+                | C::Stdio
+                | C::Declassify
+                | C::Clock
+                | C::Rng
+                | C::Crypto
+                | C::Gpu
+                | C::GpuConfidential
+                | C::Alloc
+                | C::Unsafe => cap.as_str(),
+            };
+            records.insert((key, digest, name));
+        }
+    }
+    let mut bytes = b"SILEX-POLICY\x01".to_vec();
+    bytes.extend(
+        u32::try_from(records.len())
+            .map_err(|_| "too many grants")?
+            .to_le_bytes(),
+    );
+    for (key, digest, name) in records {
+        for field in [key, digest, &name] {
+            bytes.extend(
+                u32::try_from(field.len())
+                    .map_err(|_| "oversized policy field")?
+                    .to_le_bytes(),
+            );
+            bytes.extend(field.as_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
+pub fn sandbox_from_policies<'a>(policies: impl IntoIterator<Item = Grant<'a>>) -> Check<Vec<u8>> {
     use silex_ast::{CapKind, FsMode};
     use silex_typeck::PackageId;
     let mut roots = BTreeSet::new();
     let mut sandbox = false;
     let mut thread = false;
     let mut incompatible = false;
-    for p in programs {
-        for (owner, m) in &p.package_policies {
-            for cap in &m.capabilities {
-                match cap {
-                    CapKind::Thread => thread = true,
-                    CapKind::Sandbox => {
-                        require(*owner == PackageId::Root, "dependency sandbox")?;
-                        sandbox = true;
-                    }
-                    CapKind::Fs { mode, root } => {
-                        roots.insert((*mode, root));
-                    }
-                    CapKind::ProcExec(_)
-                    | CapKind::Net
-                    | CapKind::NetListen(_)
-                    | CapKind::NetAllowHost(_) => incompatible = true,
-                    _ => {}
+    let mut stdio = false;
+    for (owner, m) in policies {
+        for cap in &m.capabilities {
+            match cap {
+                CapKind::Thread => thread = true,
+                CapKind::Stdio => {
+                    require(*owner == PackageId::Root, "dependency stdio")?;
+                    stdio = true;
                 }
+                CapKind::Sandbox => {
+                    require(*owner == PackageId::Root, "dependency sandbox")?;
+                    sandbox = true;
+                }
+                CapKind::Fs { mode, root } => {
+                    roots.insert((*mode, root));
+                }
+                CapKind::ProcExec(_)
+                | CapKind::Net
+                | CapKind::NetListen(_)
+                | CapKind::NetAllowHost(_) => incompatible = true,
+                _ => {}
             }
         }
     }
+    require(!stdio || sandbox, "Stdio requires Sandbox")?;
     if !sandbox {
         return Ok(vec![]);
     }
     require(!incompatible && roots.len() <= 64, "invalid sandbox grants")?;
-    let mut data = vec![1, u8::from(thread)];
+    let mut data = vec![1, u8::from(thread) | (u8::from(stdio) << 1)];
     data.extend(u16::try_from(roots.len()).unwrap().to_le_bytes());
     for (mode, root) in roots {
         require(silex_ast::valid_fs_root(root), "invalid sandbox root")?;
@@ -275,7 +348,12 @@ fn authorized_process<'a>(
     let policy = p.policies.resolve(id);
     let sig = intrinsic_sig(IntrinsicKind::Proc(op), p.target_layout);
     if !p.executable
-        || !matches!(policy,silex_ast::CapKind::ProcExec(path) if silex_ast::valid_exec_path(path))
+        || !(if op.stdio() {
+            *policy == silex_ast::CapKind::Stdio
+                && f.defining_package == silex_typeck::PackageId::Root
+        } else {
+            matches!(policy,silex_ast::CapKind::ProcExec(path) if silex_ast::valid_exec_path(path))
+        })
         || !policy_granted(p, f, policy)
         || args.len() != sig.params.len()
     {
@@ -303,13 +381,15 @@ fn authorized_process<'a>(
     };
     let valid = match op {
         ProcOp::Spawn | ProcOp::SpawnIo => **ok == Ty::ProcHandle(H::ProcessHandle, id),
-        ProcOp::Pipe | ProcOp::Wait | ProcOp::Kill => {
+        ProcOp::StdioTake | ProcOp::Pipe | ProcOp::Wait | ProcOp::WaitTimeout | ProcOp::Kill => {
             let Ty::Struct { id: sid, args } = ok.as_ref() else {
                 return None;
             };
             let s = p.structs.get(sid.0 as usize)?;
             s.module_path == ["$native"]
-                && if op == ProcOp::Pipe {
+                && if op == ProcOp::StdioTake {
+                    s.name == "StdioPair" && args.is_empty()
+                } else if op == ProcOp::Pipe {
                     s.name == "PipePair"
                         && args
                             == &[
@@ -521,6 +601,9 @@ pub fn authorized_expected(
                 require(
                     (*arg_size, *arg_align, *ret_size, *ret_align)
                         == (a.size, a.align, r.size, r.align)
+                        && [&a, &r]
+                            .iter()
+                            .all(|l| silex_typeck::layout::valid_transfer(l.size, l.align))
                         && transfer_slot(arg_ptr, a.size, a.align),
                     "thread layout mismatch",
                 )?;
@@ -553,6 +636,7 @@ pub fn authorized_expected(
             {
                 require(
                     joins.contains(&(inst.span, *ret_size, *ret_align))
+                        && silex_typeck::layout::valid_transfer(*ret_size, *ret_align)
                         && transfer_slot(ret_ptr, *ret_size, *ret_align),
                     "unauthorized thread join",
                 )?;

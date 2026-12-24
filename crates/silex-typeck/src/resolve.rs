@@ -1278,6 +1278,7 @@ fn native_structs(resolved: &mut ResolvedModule<'_>, diags: &mut DiagBag) {
             vec![("token", U64), ("readiness", U32), ("_pad", U32)],
         ),
         ("ProcExit", vec![("kind", U8), ("code", I32)]),
+        ("StdioPair", vec![("stdin", I32), ("stdout", I32)]),
         ("PipePair", vec![("reader", I32), ("writer", I32)]),
         ("NetAddrV4", vec![("ip", U32), ("port", U16), ("_pad", U16)]),
     ] {
@@ -1294,10 +1295,10 @@ fn native_structs(resolved: &mut ResolvedModule<'_>, diags: &mut DiagBag) {
                 name: name.into(),
                 module_path: vec!["$native".into()],
                 is_pub: true,
-                is_repr_c: name != "ProcExit",
+                is_repr_c: !matches!(name, "ProcExit" | "StdioPair"),
                 is_scoped: false,
                 alignment: None,
-                is_linear: name == "PipePair",
+                is_linear: matches!(name, "PipePair" | "StdioPair"),
                 type_params: if name == "PipePair" {
                     vec!["R".into(), "W".into()]
                 } else {
@@ -1310,7 +1311,16 @@ fn native_structs(resolved: &mut ResolvedModule<'_>, diags: &mut DiagBag) {
                     .map(|(index, (field, i))| FieldDef {
                         name: field.into(),
                         is_pub: true,
-                        ty: SpacedTy::host(if name == "PipePair" {
+                        ty: SpacedTy::host(if name == "StdioPair" {
+                            Ty::ProcHandle(
+                                if index == 0 {
+                                    silex_ast::ProcHandle::Stdin
+                                } else {
+                                    silex_ast::ProcHandle::Stdout
+                                },
+                                crate::types::CapPolicyId::STDIO,
+                            )
+                        } else if name == "PipePair" {
                             Ty::TypeParam(u32::try_from(index).unwrap())
                         } else {
                             Ty::Prim(PrimType::Int(i))

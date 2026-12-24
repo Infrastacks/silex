@@ -243,9 +243,13 @@ The table uses `P` for the exact process policy. Every operation returns `Result
 | `proc_spawn_io(c, argv, sink input, sink output, sink errors)` | A process with one read end for stdin and two write ends for stdout and stderr |
 | `proc_wait(sink h)`, `proc_kill(sink h)` | A copyable `ProcExit`. Kill sends SIGKILL before the wait. |
 | `pipe_read(inout p, inout buf)`, `pipe_write(inout p, data)` | A `u64` byte count. A zero read means EOF. A broken pipe returns 32. |
+| `pipe_read_timeout(inout p, inout buf, timeout_ms)` | A `usize` byte count or error 110 on timeout. The caller retains the reader. |
+| `proc_wait_timeout(sink h, timeout_ms)` | A `ProcExit` or error 110 after the runtime sends SIGKILL and reaps the child. The call consumes the handle. |
 | `pipe_read_close(sink p)`, `pipe_write_close(sink p)` | Unit |
 
-Use `let PipePair { reader, writer } = sink pair;` to obtain a `PipeRead[P]` and a `PipeWrite[P]`. Both are 32-bit descriptors. Close each end once or transfer it to `proc_spawn_io`. The call closes all three transferred ends in the parent, including on failure. Drain the output streams to prevent blocking on a full pipe. Use wait or kill exactly once for each process. The 64-bit handle identifies a generation and one of 64 slots. A stale handle returns 22. A failed reap invariant stops the program. No handle can cross the C ABI.
+Use `let PipePair { reader, writer } = sink pair;` to obtain a `PipeRead[P]` and a `PipeWrite[P]`. Both are 32-bit descriptors. Close each end once or transfer it to `proc_spawn_io`. The call closes all three transferred ends in the parent, including on failure. Drain the output streams to prevent blocking on a full pipe. Use wait, timed wait or kill exactly once for each process. The 64-bit handle identifies a generation and one of 64 slots. A stale handle returns 22. A failed reap invariant stops the program. No handle can cross the C ABI.
+
+Both timeout calls take a `u32` interval in milliseconds. They use a monotonic deadline. An interrupted system call does not renew the interval. Zero requests an immediate check.
 
 `ProcExit` has a `kind: u8`, three zero padding bytes and a `code: i32`. For kind 0 the code is the exit status (0 through 255). For kind 1 it is the signal number.
 
@@ -255,9 +259,31 @@ The runtime rejects symlinks, scripts and executables without native binary magi
 
 #### Sandbox startup
 
-Declare `capabilities = ["Sandbox"]` in the root manifest for computation without file access. Add explicit file grants for directories that the program needs. The compiler encodes the combined file grants in read-only memory. The descriptor starts with version 1, a flags byte (bit 0 grants thread creation, all other bits are zero) and a little-endian 16-bit count of at most 64. Each entry contains mode 1 (read) or 2 (read and write), a little-endian 16-bit byte length and the absolute root bytes. Use canonical roots without quotes or backslashes.
+Declare `capabilities = ["Sandbox"]` in the root manifest for computation without file access. Add explicit file grants for directories that the program needs. The compiler encodes the combined file grants in read-only memory. The descriptor starts with version 1, a flags byte (bit 0 grants thread creation, bit 1 grants FIFO input and output, and the other bits are zero) and a little-endian 16-bit count of at most 64. Each entry contains mode 1 (read) or 2 (read and write), a little-endian 16-bit byte length and the absolute root bytes. Use canonical roots without quotes or backslashes.
 
-Before calling Silex code, the entry point closes inherited descriptors above 2 and redirects standard input, output and error to `/dev/null`. Linux requires Landlock ABI 3 or later and a synchronized seccomp filter. File grants do not permit execution, links or special file creation. macOS uses a default-deny Seatbelt profile with the declared file subpaths, self process information and three system queries (`hw.ncpu`, `hw.pagesize`, `kern.osrelease`). Any startup failure exits with status 126 before `main` runs. This can occur inside an existing sandbox.
+Before calling Silex code, the entry point closes inherited descriptors above 2 and, by default, redirects standard input, output and error to `/dev/null`. Linux requires Landlock ABI 3 or later and a synchronized seccomp filter. File grants do not permit execution, links or special file creation. macOS uses a default-deny Seatbelt profile with the declared file subpaths, self process information and three system queries (`hw.ncpu`, `hw.pagesize`, `kern.osrelease`). Any startup failure exits with status 126 before `main` runs. This can occur inside an existing sandbox.
+
+#### Standard streams in a sandbox
+
+Only the root package can declare `Stdio`. It also needs `Sandbox` and a hosted executable. With both grants, startup checks that descriptors 0 and 1 are FIFOs. A regular file, terminal, socket or missing descriptor causes exit 126. The runtime redirects descriptor 2 to `/dev/null`, closes higher descriptors and ignores SIGPIPE before it installs confinement.
+
+Use `let c: Cap[Stdio] = cap_stdio(root);` and `stdio_take(sink c)`. The call returns `Result[StdioPair, i32]`. An atomic latch permits only one successful call per process. Later calls return `Err(16)`, even after both streams close. Use `let StdioPair { stdin, stdout } = sink pair;` to obtain the linear handles.
+
+| Operation | Result |
+|---|---|
+| `stdin_read(inout s, inout buf)` with `Stdin` and `MutSlice[u8]` | `Result[usize, i32]`. Zero indicates EOF for a nonempty buffer. |
+| `stdout_write(inout s, buf)` with `Stdout` and `Slice[u8]` | `Result[usize, i32]`. A closed reader gives `Err(32)`. |
+| `stdin_close(sink s)` or `stdout_close(sink s)` | `Result[(), i32]`. Close each handle once. |
+
+#### Executable policy
+
+Each hosted executable contains a read-only `silex_policy` descriptor. It starts with ASCII `SILEX-POLICY`, byte 1 and a little-endian 32-bit record count. Each record has three UTF-8 fields. Each field starts with a little-endian 32-bit byte length. The fields are the package key, lock digest and canonical capability spelling. The root uses `$root` and an empty digest. A dependency uses its manifest key and verified lock digest. The compiler sorts distinct records by the three fields. Each sandbox executable also contains the separate `silex_sandbox_policy` startup descriptor.
+
+The linker and [offline verifier](CLI_AND_DIAGNOSTICS.md#offline-executable-verification) check each descriptor byte in a single immutable file mapping. No writable segment can share a descriptor page. ELF relocations must target writable data outside executable segments. Mach-O chained fixups cannot target a policy segment.
+
+#### Wrapping multiplication
+
+`wrapping_mul_u64(copy a: u64, copy b: u64) -> u64` returns the low 64 bits of the product. It works in host and enclave memory. Neither backend inserts an overflow check.
 
 Silex v1.0 does not support self-hosting.
 
@@ -275,11 +301,11 @@ fn main(sink root: RootCap) -> i32 {
 }
 ```
 
-Use a direct name for a concrete top-level worker. A kernel, C export, generic function, function with a `requires` clause or function with a refined parameter or result cannot serve as a worker. Pass host primitives, unit, copyable aggregates and capabilities by `let`. Use `sink` for an owned aggregate or a producer or consumer endpoint. The compiler checks fields and array elements recursively. Views, atomics, arenas, device storage, OS handles and thread handles cannot cross this boundary. The result must be copyable host data without capabilities or endpoints.
+A generic caller can start a concrete worker. Use a direct name for a concrete top-level worker. A kernel, C export, generic function, function with a `requires` clause or function with a refined parameter or result cannot serve as a worker. Pass host primitives, unit, copyable aggregates and capabilities by `let`. Use `sink` for an owned aggregate or a producer or consumer endpoint. The compiler checks fields and array elements recursively. Views, atomics, arenas, device storage, OS handles and thread handles cannot cross this boundary. The result must be copyable host data without capabilities or endpoints.
 
 Join each handle exactly once. A handle is linear and scoped. It cannot leave the function, enter a result or enum, or cross the C ABI. A channel loan stays active until join, even on a path that loops forever. Enclave control flow cannot select a spawn or join. DMA data remains untrusted through worker calls, channels and joins.
 
-The runtime has 64 slots and a 2 MiB stack per worker. The argument block and result can each use up to 65,536 bytes with power-of-two alignment through 4,096 bytes. Zero-byte transfers need no allocation. Join checks the handle generation, result layout and completion flag, copies the result, then wipes and frees both buffers. An invalid transfer, exhausted table or thread failure terminates the process with status 125.
+The runtime has 64 slots and a 2 MiB stack per worker. The argument block and result can each use up to 65,536 bytes with power-of-two alignment through 4,096 bytes. The compiler checks both limits after monomorphization and reports `E0606` for an excessive transfer. Zero-byte transfers need no allocation. Join checks the handle generation, result layout and completion flag, copies the result, then wipes and frees both buffers. An invalid transfer, exhausted table or thread failure terminates the process with status 125.
 
 Use `atomic_u32_new` or `atomic_u64_new` to initialize an enclave cell, for example `let a: AtomicU64@enclave = atomic_u64_new(0u64);`. Load, store and fetch-add preserve the cell's space. Enclave compare-and-swap is forbidden. Storage that contains an atomic cell must keep the same space through a borrow, including through a slice, array, struct or enum.
 

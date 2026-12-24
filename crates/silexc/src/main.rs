@@ -11,6 +11,7 @@ mod native;
 mod sarif;
 mod sha256;
 mod validators;
+mod verify;
 use silex_codegen_cranelift::{
     CodegenOptions, bundle_archive, emit_all_with_proofs, merge_caps_json, merge_headers,
 };
@@ -75,6 +76,9 @@ fn main() -> ExitCode {
     }
 
     let cmd = args[0].as_str();
+    if cmd == "verify" {
+        return verify::command(&args[1..]);
+    }
     if cmd == "fmt" {
         return format::command(&args[1..]);
     }
@@ -1411,6 +1415,9 @@ fn print_usage() {
     );
     println!("Usage:");
     println!("  silexc --version");
+    println!(
+        "  silexc verify <executable> --manifest <silex.toml> [--target <triple>] [--expected-sha256 <hex>] [--json] [--diag=json]"
+    );
     println!("  silexc --explain <CODE>");
     println!(
         "  silexc inspect --json <file.sx|dir|silex.toml> [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"

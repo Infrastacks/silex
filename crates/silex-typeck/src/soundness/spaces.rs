@@ -616,6 +616,7 @@ impl Context<'_> {
                             | K::CheckedMul(..)
                             | K::OverflowingSubU64
                             | K::WrappingAdd(..)
+                            | K::WrappingMul(..)
                             | K::WrappingSub(..)
                             | K::WrappingCast { .. }
                             | K::BitcastU64ToI64

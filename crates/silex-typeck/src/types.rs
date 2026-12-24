@@ -1026,6 +1026,7 @@ impl CapPolicyId {
     pub const FS_READ: Self = Self(9);
     pub const FS_WRITE: Self = Self(10);
     pub const THREAD: Self = Self(11);
+    pub const STDIO: Self = Self(12);
 }
 
 #[derive(Debug, Clone)]
@@ -1059,6 +1060,7 @@ impl Default for CapPolicyInterner {
                 root: "/".into(),
             },
             CapKind::Thread,
+            CapKind::Stdio,
         ] {
             table.intern(&policy);
         }

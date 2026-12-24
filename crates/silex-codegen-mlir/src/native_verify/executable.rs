@@ -8,6 +8,8 @@ struct Mapping<'a> {
     memory_size: usize,
     data: Reader<'a>,
     readonly: bool,
+    writable_data: bool,
+    fixups: bool,
 }
 
 #[derive(Default)]
@@ -28,7 +30,7 @@ pub fn verify_native_executable(bytes: &[u8], target: &str, fs: bool) -> Check<(
     )
 }
 pub fn verify_executable_units(bytes: &[u8], target: &str, units: RuntimeUnits) -> Check<()> {
-    verify_image(bytes, target, units, None)
+    verify_image(bytes, target, units, None, None).map(|_| ())
 }
 
 pub fn verify_linked_program(
@@ -41,23 +43,43 @@ pub fn verify_linked_program(
         units.sandbox != descriptor.is_empty(),
         "sandbox descriptor mismatch",
     )?;
-    verify_image(bytes, target, units, units.sandbox.then_some(descriptor))
+    verify_image(
+        bytes,
+        target,
+        units,
+        None,
+        units.sandbox.then_some(descriptor),
+    )
+    .map(|_| ())
+}
+
+pub fn verify_policy_image(
+    bytes: &[u8],
+    target: &str,
+    authorized: RuntimeUnits,
+    policy: &[u8],
+    sandbox: &[u8],
+) -> Check<(RuntimeUnits, usize)> {
+    require(
+        !policy.is_empty() && authorized.sandbox != sandbox.is_empty(),
+        "invalid descriptors",
+    )?;
+    verify_image(
+        bytes,
+        target,
+        authorized,
+        Some(policy),
+        authorized.sandbox.then_some(sandbox),
+    )
 }
 
 fn verify_image(
     bytes: &[u8],
     target: &str,
-    units: RuntimeUnits,
+    authorized: RuntimeUnits,
+    policy: Option<&[u8]>,
     descriptor: Option<&[u8]>,
-) -> Check<()> {
-    let RuntimeUnits {
-        fs,
-        net,
-        reactor,
-        proc,
-        sandbox,
-        thread,
-    } = units;
+) -> Check<(RuntimeUnits, usize)> {
     let r = Reader(bytes);
     let image = match target {
         "aarch64-apple-darwin" => macho(r)?,
@@ -65,14 +87,24 @@ fn verify_image(
         "x86_64-unknown-linux-gnu" => elf(r, 62, "/lib64/ld-linux-x86-64.so.2")?,
         _ => return Err("unsupported executable target".into()),
     };
-    if let Some(expected) = descriptor {
+    require(
+        image.defined.contains_key("silex_sandbox_policy") == authorized.sandbox,
+        "unexpected or missing sandbox descriptor",
+    )?;
+    for (name, expected) in [
+        ("silex_policy", policy),
+        ("silex_sandbox_policy", descriptor),
+    ] {
+        let Some(expected) = expected else { continue };
         let addr = *image
             .defined
-            .get("silex_sandbox_policy")
-            .ok_or("missing sandbox descriptor")?;
+            .get(name)
+            .ok_or_else(|| format!("missing {name}"))?;
         // Every page touched by the descriptor must belong to one
         // file-backed, read-only mapping. Include zero-fill tails and
         // partial pages when checking for a second mapping.
+        // Each target page is a union of aligned 4096-byte pages.
+        // Testing this larger interval also rejects every 4 KiB alias.
         let page = match target {
             "aarch64-apple-darwin" => 16384,
             "aarch64-unknown-linux-gnu" => 65536,
@@ -97,15 +129,18 @@ fn verify_image(
             if last / page < addr / page || base / page > end / page {
                 continue;
             }
-            require(!found && mapping.readonly, "conflicting sandbox mapping")?;
+            require(
+                !found && mapping.readonly && !mapping.fixups,
+                "conflicting or relocated policy mapping",
+            )?;
             let offset = addr.checked_sub(base).ok_or("descriptor outside mapping")?;
             require(
                 mapping.data.slice(offset, expected.len())?.0 == expected,
-                "sandbox descriptor differs from manifest",
+                "policy descriptor differs from manifest",
             )?;
             found = true;
         }
-        require(found, "unmapped sandbox descriptor")?;
+        require(found, "unmapped policy descriptor")?;
     }
     for name in ["main", "silex_main"] {
         require(image.defined.contains_key(name), "missing entry symbol")?;
@@ -119,12 +154,48 @@ fn verify_image(
             "__silex_proc_",
             "__silex_thread_",
             "__silex_sandbox_",
+            "__silex_stdio_",
+            "__silex_stdin_",
+            "__silex_stdout_",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
         {
             shims.insert(*name);
         }
+    }
+    let has = |prefix: &str| shims.iter().any(|name| name.starts_with(prefix));
+    let linked = RuntimeUnits {
+        fs: has("__silex_fs_"),
+        net: has("__silex_net_"),
+        reactor: has("__silex_reactor_"),
+        proc: has("__silex_proc_"),
+        thread: has("__silex_thread_"),
+        sandbox: has("__silex_sandbox_"),
+        stdio: has("__silex_stdio_"),
+    };
+    let RuntimeUnits {
+        fs,
+        net,
+        reactor,
+        proc,
+        thread,
+        sandbox,
+        stdio,
+    } = linked;
+    require(
+        (!fs || authorized.fs)
+            && (!net || authorized.net)
+            && (!reactor || authorized.reactor)
+            && (!proc || authorized.proc)
+            && thread == authorized.thread
+            && sandbox == authorized.sandbox
+            && stdio == authorized.stdio
+            && (!stdio || sandbox),
+        "unauthorized or missing runtime unit",
+    )?;
+    if policy.is_none() {
+        require(linked == authorized, "incorrect linked units")?;
     }
     let mut expected = if fs {
         [Open, Read, Write, Pread, Pwrite, Sync, Close]
@@ -144,6 +215,11 @@ fn verify_image(
             silex_typeck::intrinsics::ProcOp::ALL.map(silex_typeck::intrinsics::ProcOp::symbol),
         );
     }
+    if stdio {
+        expected.extend(
+            silex_typeck::intrinsics::ProcOp::STDIO.map(silex_typeck::intrinsics::ProcOp::symbol),
+        );
+    }
     if thread {
         expected.extend(["__silex_thread_spawn", "__silex_thread_join"]);
     }
@@ -151,6 +227,7 @@ fn verify_image(
         expected.insert("__silex_sandbox_init");
     }
     require(shims == expected, "incorrect native runtime units")?;
+    let count = image.imports.len();
     for name in image.imports {
         let crt = if target.ends_with("darwin") {
             name == "dyld_stub_binder"
@@ -195,15 +272,16 @@ fn verify_image(
                 && (fs && fs_import(name)
                     || net && net_import(name)
                     || reactor && reactor_import(name)
-                    || proc && super::proc_import(name)
+                    || proc && super::proc_import(name, target)
                     || thread && super::thread_import(name)
-                    || sandbox && super::sandbox_import(name))
+                    || sandbox && super::sandbox_import(name, target)
+                    || stdio && super::stdio_import(name))
             || silex_ast::compiler_runtime_helpers(target).any(|s| s == name))
         {
             return Err(format!("unauthorized dynamic import {name}"));
         }
     }
-    Ok(())
+    Ok((linked, count))
 }
 
 fn macho(r: Reader<'_>) -> Check<Image<'_>> {
@@ -217,6 +295,7 @@ fn macho(r: Reader<'_>) -> Check<Image<'_>> {
     let mut image = Image::default();
     let mut commands = r.slice(32, r.uint(20)?)?;
     let mut counts = [0; 4];
+    let mut starts = None;
     for _ in 0..r.uint(16)? {
         let size = commands.uint(4)?;
         require(size >= 8 && size % 8 == 0, "invalid Mach-O command")?;
@@ -227,7 +306,9 @@ fn macho(r: Reader<'_>) -> Check<Image<'_>> {
                     base: c.word(24, true)?,
                     memory_size: c.word(32, true)?,
                     data: r.slice(c.word(40, true)?, c.word(48, true)?)?,
-                    readonly: c.uint(60)? & 3 == 1,
+                    readonly: c.uint(60)? & 3 == 1 && c.uint(56)? & 2 == 0,
+                    writable_data: false,
+                    fixups: false,
                 });
                 for s in c.table(72, c.uint(64)?, 80)? {
                     require(
@@ -247,7 +328,12 @@ fn macho(r: Reader<'_>) -> Check<Image<'_>> {
                             image.imports.insert(name);
                         }
                         14 => {
-                            image.defined.insert(name, sym.word(8, true)?);
+                            let old = image.defined.insert(name, sym.word(8, true)?);
+                            require(
+                                old.is_none()
+                                    || !matches!(name, "silex_policy" | "silex_sandbox_policy"),
+                                "duplicate policy symbol",
+                            )?;
                         }
                         _ => return Err("invalid Mach-O symbol".into()),
                     }
@@ -271,6 +357,14 @@ fn macho(r: Reader<'_>) -> Check<Image<'_>> {
                 require(
                     fix.uint(0)? == 0 && fix.uint(24)? == 0,
                     "unsupported chained fixups",
+                )?;
+                let at = fix.uint(4)?;
+                require(
+                    at >= 28
+                        && starts
+                            .replace(fix.slice(at, fix.0.len().saturating_sub(at))?)
+                            .is_none(),
+                    "duplicate or invalid chained fixups",
                 )?;
                 let stride = match fix.uint(20)? {
                     1 => 4,
@@ -297,6 +391,13 @@ fn macho(r: Reader<'_>) -> Check<Image<'_>> {
         commands.0.is_empty() && counts == [1; 4],
         "missing or duplicate Mach-O commands",
     )?;
+    if let Some(starts) = starts {
+        let count = starts.uint(0)?;
+        require(count <= image.mappings.len(), "bad chained segment count")?;
+        for (index, segment) in image.mappings.iter_mut().enumerate() {
+            segment.fixups = index >= count || starts.uint(4 + 4 * index)? != 0;
+        }
+    }
     Ok(image)
 }
 
@@ -318,15 +419,36 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
         match ph.uint(0)? {
             1 => {
                 let addr = ph.word(16, true)?;
+                let size = ph.word(40, true)?;
+                require(size >= data.0.len(), "invalid ELF load size")?;
+                if size != 0 {
+                    let start = addr & !4095;
+                    let end = addr
+                        .checked_add(size)
+                        .and_then(|end| end.checked_next_multiple_of(4096))
+                        .ok_or("ELF load overflow")?;
+                    // The new range is page-aligned, so compare it to prior byte ranges.
+                    require(
+                        image.mappings.iter().all(|m| {
+                            m.memory_size == 0 || end <= m.base || start >= m.base + m.memory_size
+                        }),
+                        "overlapping ELF load pages",
+                    )?;
+                }
                 loads.push((addr, data));
                 image.mappings.push(Mapping {
                     base: addr,
-                    memory_size: ph.word(40, true)?,
+                    memory_size: size,
                     data,
                     readonly: ph.uint(4)? & 6 == 4,
+                    writable_data: ph.uint(4)? & 3 == 2,
+                    fixups: false,
                 });
             }
-            2 => require(dynamic.replace(data).is_none(), "duplicate PT_DYNAMIC")?,
+            2 => require(
+                dynamic.replace((ph, data)).is_none(),
+                "duplicate PT_DYNAMIC",
+            )?,
             3 => {
                 require(
                     !loader && data.name(0)? == interp && data.0.len() == interp.len() + 1,
@@ -343,7 +465,12 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
             .find_map(|(start, data)| data.slice(addr.checked_sub(*start)?, size).ok())
             .ok_or("unmapped ELF address")
     };
-    let dynamic = dynamic.ok_or("missing PT_DYNAMIC")?;
+    let (ph, dynamic) = dynamic.ok_or("missing PT_DYNAMIC")?;
+    let mapped_dynamic = mapped(ph.word(16, true)?, ph.word(40, true)?)?;
+    require(
+        std::ptr::eq(mapped_dynamic.0, dynamic.0) && dynamic.0.len() % 16 == 0,
+        "PT_DYNAMIC mapping mismatch",
+    )?;
     let mut tags = BTreeMap::new();
     let mut needed = vec![];
     let mut terminated = false;
@@ -355,7 +482,8 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
                 break;
             }
             1 => needed.push(value),
-            15 | 17 | 18 | 19 | 29 | 32 | 33 | 35 | 36 | 37 | 0x6fff_fef5 | 0x6fff_fefb
+            30 if value & 4 != 0 => return Err("DF_TEXTREL".into()),
+            15 | 17 | 18 | 19 | 22 | 29 | 32 | 33 | 35 | 36 | 37 | 0x6fff_fef5 | 0x6fff_fefb
             | 0x6fff_fefc | 0x7fff_fffd | 0x7fff_ffff => {
                 return Err("forbidden dynamic loader directive".into());
             }
@@ -428,8 +556,14 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
                 if kind == 11 {
                     image.imports.insert(name);
                 }
-            } else if kind == 2 && (sym.0[4] & 15 == 2 || name == "silex_sandbox_policy") {
-                image.defined.insert(name, sym.word(8, true)?);
+            } else if kind == 2
+                && (sym.0[4] & 15 == 2 || matches!(name, "silex_policy" | "silex_sandbox_policy"))
+            {
+                let old = image.defined.insert(name, sym.word(8, true)?);
+                require(
+                    old.is_none() || !matches!(name, "silex_policy" | "silex_sandbox_policy"),
+                    "duplicate policy symbol",
+                )?;
             }
         }
     }
@@ -453,6 +587,13 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
             require(
                 destination % 8 == 0 && destinations.insert(destination),
                 "overlapping dynamic relocations",
+            )?;
+            let end = destination.checked_add(8).ok_or("relocation overflow")?;
+            require(
+                image.mappings.iter().any(|m| {
+                    m.writable_data && destination >= m.base && end <= m.base + m.memory_size
+                }),
+                "relocation outside writable data",
             )?;
             let kind = rel.uint(8)?;
             let symbol = rel.uint(12)?;

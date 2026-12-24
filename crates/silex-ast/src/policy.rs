@@ -10,6 +10,7 @@ pub enum FsMode {
 pub enum CapPolicy {
     ProcExec(String),
     Sandbox,
+    Stdio,
     Thread,
     Net,
     NetListen(String),
@@ -47,6 +48,7 @@ impl CapPolicy {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "Thread" => Self::Thread,
+            "Stdio" => Self::Stdio,
             "Sandbox" => Self::Sandbox,
             "Net" => Self::Net,
             "Clock" => Self::Clock,
@@ -114,8 +116,8 @@ impl CapPolicy {
     /// WASI guest preopen names have no parent-child authority relation.
     pub fn wasi_allows(&self, grant: &Self) -> bool {
         match (self, grant) {
-            (Self::ProcExec(_) | Self::Sandbox | Self::Thread, _)
-            | (_, Self::ProcExec(_) | Self::Sandbox | Self::Thread) => false,
+            (Self::ProcExec(_) | Self::Sandbox | Self::Stdio | Self::Thread, _)
+            | (_, Self::ProcExec(_) | Self::Sandbox | Self::Stdio | Self::Thread) => false,
             (Self::Fs { root: a, .. }, Self::Fs { root: b, .. }) => {
                 a == b && policy_subsumes(self, grant)
             }

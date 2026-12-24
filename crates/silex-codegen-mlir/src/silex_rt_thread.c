@@ -23,8 +23,9 @@ static void check(int error) {
     if (error) _exit(125);
 }
 
+enum { THREAD_MAX_TRANSFER = 65536, THREAD_MAX_ALIGN = 4096 };
 static void *allocate(size_t size, size_t align) {
-    check(size > 65536 || !align || align > 4096 || (align & (align - 1)));
+    check(size > THREAD_MAX_TRANSFER || !align || align > THREAD_MAX_ALIGN || (align & (align - 1)));
     if (!size) return NULL;
     void *p;
     check(posix_memalign(&p, align < sizeof(void *) ? sizeof(void *) : align, size));

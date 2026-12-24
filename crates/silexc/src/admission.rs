@@ -31,7 +31,7 @@ fn invalid(d: &mut DiagBag, msg: &str) {
     ));
 }
 
-fn confined(input: &Path) -> io::Result<PathBuf> {
+pub(super) fn confined(input: &Path) -> io::Result<PathBuf> {
     let path = std::path::absolute(input)?;
     for part in path.ancestors() {
         if fs::symlink_metadata(part)?.is_symlink()
@@ -57,7 +57,7 @@ fn confined(input: &Path) -> io::Result<PathBuf> {
     Ok(real)
 }
 
-fn validate_root(root: &Path, require_lock_target: bool) -> io::Result<()> {
+pub(super) fn validate_root(root: &Path, require_lock_target: bool) -> io::Result<()> {
     for (name, dir) in [
         ("vendor", true),
         ("silex.lock", false),

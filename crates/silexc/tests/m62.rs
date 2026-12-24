@@ -485,12 +485,18 @@ fn verifier() {
         "execve",
         "pthread_create",
     ] {
-        assert!(!proc_import(name) && !sandbox_import(name));
+        assert!(!proc_import(name, silex_ir::HOST) && !sandbox_import(name, silex_ir::HOST));
     }
-    assert!(!proc_import("open") && !sandbox_import("openat"));
-    assert!(proc_import("waitpid") && !sandbox_import("waitpid"));
-    assert_eq!(proc_import("openat"), cfg!(target_os = "macos"));
-    assert_eq!(sandbox_import("open"), cfg!(target_os = "macos"));
+    assert!(!proc_import("open", silex_ir::HOST) && !sandbox_import("openat", silex_ir::HOST));
+    assert!(proc_import("waitpid", silex_ir::HOST) && !sandbox_import("waitpid", silex_ir::HOST));
+    assert_eq!(
+        proc_import("openat", silex_ir::HOST),
+        cfg!(target_os = "macos")
+    );
+    assert_eq!(
+        sandbox_import("open", silex_ir::HOST),
+        cfg!(target_os = "macos")
+    );
     let mut d = DiagBag::new();
     let module=silex_parser::parse_module(FileId(0),r#"module m
  fn start(let c:cap Proc[Exec("/bin/a")],let argv:Slice[u8])->Result[ProcessHandle[Proc[Exec("/bin/a")]],i32]{proc_spawn(c,argv)}

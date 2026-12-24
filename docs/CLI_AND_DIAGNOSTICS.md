@@ -7,6 +7,7 @@ Complete reference for `silexc` subcommands, flags, exit codes, package manifest
 ```text
 silexc --version
 silexc --explain <CODE>
+silexc verify <executable> --manifest <silex.toml> [--target <triple>] [--expected-sha256 <hex>] [--json] [--diag=json]
 silexc inspect --json <file.sx|dir|silex.toml> [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]
 silexc lock <dir|silex.toml> [--locked] [--diag=human|json|sarif]
 silexc fmt [--check] [--diag=human|json] <path...>
@@ -37,10 +38,28 @@ silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=
 | `--gpu=sim` | `test` | Run kernels sequentially on CPU (does not detect inter-thread GPU write races) |
 | `--require-wasm-tools` | `build` | Fail if `clang` or `wasm-ld` is missing |
 | `--require-gpu-tools` | `build`, `test` | Fail if required GPU validators (`mlir-opt`, `ptxas`, `mlir-translate`, `spirv-val`) are missing |
-| `--json` | `inspect` | Print schema v1 JSON inspection report |
+| `--json` | `inspect`, `verify` | Print the inspection or verification report |
+| `--manifest <silex.toml>` | `verify` | Supply the root manifest explicitly |
+| `--expected-sha256 <hex>` | `verify` | Require the full executable digest to match 64 hexadecimal digits |
 | `--ast=json` / `--emit=ast-json` | `parse` | Print parsed AST as JSON |
 | `--check` | `fmt` | Check formatting without modifying files (exits `1` if changes are needed) |
 | `--diag=human\|json\|sarif` | most commands | Diagnostic format (`sarif` supported on `check`, `build`, `lock`, `inspect`) |
+
+## Offline executable verification
+
+Run `silexc verify out/m --manifest silex.toml --json`. The command reads the image once and never executes it. Supply the exact root manifest. A project with dependencies needs a matching `silex.lock` and vendor tree. The default target is the host. Use `--target` to check Linux x86-64 or AArch64 ELF, or macOS ARM64 Mach-O, from another supported host.
+
+The JSON success report includes `verified`, `assurance`, `executable`, `sha256`, `target`, `manifest`, `authorized_units`, `linked_units`, `policy_sha256`, `sandbox_policy_sha256` and `import_count`. Digests use lowercase hexadecimal. The sandbox digest is JSON `null` without a sandbox. A linked unit needs a complete shim set and a matching grant. Sandbox, Thread and Stdio must match exactly. Other authorized units can be absent.
+
+The default assurance is `structural_trusted_compiler`. This check assumes a trusted compiler. It cannot establish the origin of machine instructions. Supply a digest from a trusted source with `--expected-sha256` for `digest_pinned_structural` assurance.
+
+On failure, `--json` returns `verified: false`, a short `error_code` and a `message`. Use `--diag=json` alone for the corresponding full diagnostic. If both flags are present, the verification report takes precedence.
+
+| Code | Cause |
+|---|---|
+| `E0506_INVALID_MANIFEST` | Missing or invalid manifest, vendor graph, lock or dependency grant. The `lock` command retains `E0503` for root-only grants. |
+| `E0604_UNSUPPORTED_TARGET` | Unsupported target or incompatible grants, including Stdio without Sandbox. |
+| `E0607_BINARY_VERIFY_FAILED` | Invalid image, wrong architecture, unauthorized import or shim, missing or changed policy bytes, or digest mismatch. |
 
 ## Native executables
 
@@ -50,9 +69,9 @@ The compiler checks each native I/O operation and its policy against the source 
 
 The final check requires a dynamic PIE with the system loader, approved libraries, startup code and imports. It rejects runtime search paths. It verifies the linked runtime class and the exact bytes published with mode `0755`. It does not inspect machine instructions or recover root strings from the executable. Source and IR checks enforce the root, mode and network policy. The pinned C code enforces path confinement and checks [network endpoints](SPEC.md#native-networking-and-reactor). See [native file access](SPEC.md#native-file-access).
 
-Use `silexc check` to check [process and sandbox policies](SPEC.md#native-processes-and-startup-confinement). Use `silexc build --emit=exe` to run them. Freestanding builds, WASI, `silexc test` and separate object or library output give `E0604`. The same error applies to a process grant with writable file access or to a sandbox with process or network access anywhere in the package graph. Only the root manifest can declare `Sandbox` (`E0503`).
+Use `silexc check` to check [process and sandbox policies](SPEC.md#native-processes-and-startup-confinement). Use `silexc build --emit=exe` to run them. Freestanding builds, WASI, `silexc test` and separate object or library output give `E0604`. The same error applies to a process grant with writable file access or to a sandbox with process or network access anywhere in the package graph. Only the root manifest can declare `Sandbox` or `Stdio` (`E0503`). `Stdio` requires `Sandbox` (`E0604`).
 
-The compiler checks the process and sandbox objects against separate import lists. It checks the pinned executable path in IR and the sandbox descriptor in the linked image. A mismatch fails verification. On startup, a sandboxed program discards inherited descriptors and redirects standard streams to `/dev/null`. Exit status 126 indicates that startup confinement failed before the program could run.
+The compiler checks the process and sandbox objects against separate import lists. It checks the pinned executable path in IR and the sandbox descriptor in the linked image. A mismatch fails verification. By default, a sandboxed program redirects all standard streams to `/dev/null`. With `Stdio`, it retains FIFO input and output only. Exit status 126 indicates that startup confinement failed before the program could run.
 
 Use `silexc check` or `silexc inspect --json` to check [structured threads](SPEC.md#structured-threads-and-enclave-atomics). Build with `--emit=exe`. The compiler checks each worker, its private trampoline and the exact transfer layout. A binary verification failure gives `E0607`. The thread runtime exits with status 125 on a spawn or join failure.
 
@@ -182,9 +201,9 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (103 
 | `E0601_ABI_FORBIDDEN_TYPE` | `abi` | Use a type supported by the C ABI. |
 | `E0602_REPR_C_PADDING` | `abi` | Make C layout padding explicit. |
 | `E0603_CODEGEN_ERROR` | `abi` | Check the backend diagnostic and target configuration. |
-| `E0604_UNSUPPORTED_TARGET` | `abi` | Select a supported target and compatible grants. Proc, Sandbox and Thread require hosted executable output. |
+| `E0604_UNSUPPORTED_TARGET` | `abi` | Select a supported target and compatible grants. Proc, Sandbox, Stdio and Thread require hosted executable output. |
 | `E0605_CODEGEN_ERROR` | `abi` | Check GPU dispatch, target support and validator tools. |
-| `E0606_STACK_BUDGET_EXCEEDED` | `abi` | Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Freestanding ELF builds also check call chains with measured frames from `.stack_sizes` and stack realignment padding. Allow additional space for interrupts and runtime code. |
+| `E0606_STACK_BUDGET_EXCEEDED` | `abi` | The thread argument block and result each have limits of 65,536 bytes and 4,096-byte alignment. Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Freestanding ELF builds also check call chains with measured frames from `.stack_sizes` and stack realignment padding. Allow additional space for interrupts and runtime code. |
 | `E0607_BINARY_VERIFY_FAILED` | `abi` | Native verification failed. Check the target, capability grants, symbols, archive index and executable loader. Only standard startup code is allowed. No artifacts were published. |
 | `E0608_NATIVE_RT_LINK_FAILED` | `abi` | Check the native Clang toolchain, SDK and runtime link. |
 | `E0701_REFINEMENT_TIMEOUT` | `refinement` | Simplify the refinement to fit the proof budget. |

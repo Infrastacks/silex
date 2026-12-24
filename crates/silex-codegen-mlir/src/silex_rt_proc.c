@@ -1,5 +1,8 @@
 // All pointers denote checked host views or compiler-owned constants.
 #include <signal.h>
+#include <poll.h>
+#include <time.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -143,7 +146,53 @@ static int reap(pid_t pid, int terminate) {
     return status;
 }
 
-static int finish(uint64_t h, ProcExit *out, int terminate) {
+// Recompute the remaining interval after every wakeup, including EINTR.
+static int64_t now_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) _exit(127);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+static int remaining(int64_t deadline) {
+    int64_t ns = deadline - now_ns();
+    if (ns <= 0) return 0;
+    int64_t ms = (ns + 999999) / 1000000;
+    return ms > INT_MAX ? INT_MAX : (int)ms;
+}
+int __silex_proc_pipe_read_timeout(int fd, void *buf, uint64_t n, uint32_t ms, uint64_t *out) {
+    if (fd < 3) return SX_EINVAL;
+    if (!n) { *out = 0; return 0; }
+    int64_t deadline = now_ns() + (int64_t)ms * 1000000;
+    // Another reader can drain the pipe between poll and read.
+    int saved_flags = fcntl(fd, F_GETFL, 0);
+    if (saved_flags < 0) return portable(errno);
+    int changed = !(saved_flags & O_NONBLOCK);
+    if (changed && fcntl(fd, F_SETFL, saved_flags | O_NONBLOCK) < 0)
+        return portable(errno);
+    int result = 110;
+    struct pollfd p = {fd, POLLIN, 0};
+    for (;;) {
+        int rc = poll(&p, 1, remaining(deadline));
+        if (rc > 0) {
+            ssize_t count = read(fd, buf, n > 0x7ffff000 ? 0x7ffff000 : n);
+            if (count >= 0) { *out = (uint64_t)count; result = 0; break; }
+            if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                result = portable(errno);
+                break;
+            }
+        } else if (rc < 0 && errno != EINTR) {
+            result = portable(errno);
+            break;
+        }
+        if (!remaining(deadline)) break;
+    }
+    if (changed) {
+        while (fcntl(fd, F_SETFL, saved_flags) < 0)
+            if (errno != EINTR) return portable(errno);
+    }
+    return result;
+}
+
+static int finish(uint64_t h, ProcExit *out, int terminate, int64_t deadline) {
     uint32_t i = (uint32_t)h;
     if (i >= 64) return SX_EINVAL;
     acquire();
@@ -154,16 +203,32 @@ static int finish(uint64_t h, ProcExit *out, int terminate) {
     }
     slots[i].pid = -1;
     release();
-    int status = reap(pid, terminate);
+    int status, error = 0;
+    if (deadline < 0) status = reap(pid, terminate);
+    else for (;;) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid && (WIFEXITED(status) || WIFSIGNALED(status))) break;
+        if (r < 0 && errno != EINTR) _exit(127);
+        int left = remaining(deadline);
+        if (!left || (poll(NULL, 0, left > 5 ? 5 : left) < 0 && errno != EINTR)) {
+            error = left ? SX_EIO : 110;
+            status = reap(pid, 1);
+            break;
+        }
+    }
     acquire();
     slots[i].pid = 0;
     release();
+    if (error) return error;
     *out = (ProcExit){ WIFSIGNALED(status) ? 1 : 0, {0,0,0},
         WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status) };
     return 0;
 }
-int __silex_proc_wait(uint64_t h, ProcExit *out) { return finish(h, out, 0); }
-int __silex_proc_kill(uint64_t h, ProcExit *out) { return finish(h, out, 1); }
+int __silex_proc_wait(uint64_t h, ProcExit *out) { return finish(h, out, 0, -1); }
+int __silex_proc_kill(uint64_t h, ProcExit *out) { return finish(h, out, 1, -1); }
+int __silex_proc_wait_timeout(uint64_t h, uint32_t ms, ProcExit *out) {
+    return finish(h, out, 0, now_ns() + (int64_t)ms * 1000000);
+}
 
 #ifdef __linux__
 static _Noreturn void child_fail(int status_w) {
