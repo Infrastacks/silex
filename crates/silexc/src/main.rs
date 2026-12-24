@@ -7,6 +7,7 @@ mod core_lib;
 mod format;
 mod inspect;
 mod lockfile;
+mod native;
 mod sarif;
 mod sha256;
 mod validators;
@@ -247,6 +248,7 @@ fn main() -> ExitCode {
                             !matches!(
                                 v,
                                 "obj"
+                                    | "exe"
                                     | "lib"
                                     | "wasm"
                                     | "h"
@@ -383,7 +385,16 @@ fn main() -> ExitCode {
         emit_diagnostics(diag_fmt, &diags, &sources);
         return ExitCode::from(1);
     }
-    let wasm_error = if layout.is_wasm() && dev {
+    let exe = emit.split(',').any(|k| k == "exe");
+    let wasm_error = if exe && (layout.triple != silex_ir::HOST || mode.freestanding) {
+        Some("--emit=exe requires the hosted native target")
+    } else if exe
+        && emit
+            .split(',')
+            .any(|k| matches!(k, "obj" | "lib" | "header"))
+    {
+        Some("--emit=exe cannot be combined with obj, lib, or header")
+    } else if layout.is_wasm() && dev {
         Some("Cranelift does not support WASM targets")
     } else if layout.is_wasm()
         && emit
@@ -466,7 +477,7 @@ fn main() -> ExitCode {
     }
 
     let input_path = Path::new(&input_str);
-    let object_dir = if cmd == "build" && !no_cache && !locked && mode.release {
+    let object_dir = if cmd == "build" && !exe && !no_cache && !locked && mode.release {
         cache_dir.take()
     } else {
         None
@@ -492,7 +503,7 @@ fn main() -> ExitCode {
         eprintln!("cache: {}", cache.status);
     }
     let Some(admission::Checked {
-        programs,
+        mut programs,
         info,
         package,
         manifest_name,
@@ -506,6 +517,11 @@ fn main() -> ExitCode {
             emit_diagnostics(diag_fmt, &diags, &sources);
         }
         return ExitCode::SUCCESS;
+    }
+    native::admit(&mut programs, exe, mode, &mut diags);
+    if diags.has_errors() {
+        emit_diagnostics(diag_fmt, &diags, &sources);
+        return ExitCode::FAILURE;
     }
     let Some(proofs) = verify_all(&programs, mode.limit, &mut diags) else {
         emit_diagnostics(diag_fmt, &diags, &sources);
@@ -562,9 +578,16 @@ fn main() -> ExitCode {
                     sources: debug.then_some(&sources),
                     ..mode
                 };
-                if let Some(root) = package.as_deref() {
-                    let package_name = pkg_name_override
-                        .unwrap_or_else(|| derive_package_name(root, manifest_name.as_deref()));
+                if package.is_some() || exe {
+                    let package_name =
+                        pkg_name_override.unwrap_or_else(|| match package.as_deref() {
+                            Some(root) => derive_package_name(root, manifest_name.as_deref()),
+                            None => input_path
+                                .file_stem()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                        });
                     if !build_package(
                         &proofs,
                         &package_name,
@@ -744,8 +767,16 @@ impl<'a> StagedOutputs<'a> {
     }
 
     fn stage(&mut self, name: &str, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+        self.stage_mode(name, data, false)
+    }
+    fn stage_mode(
+        &mut self,
+        name: &str,
+        data: impl AsRef<[u8]>,
+        executable: bool,
+    ) -> std::io::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = self.dir;
@@ -781,6 +812,9 @@ impl<'a> StagedOutputs<'a> {
         };
         self.pending.push_back((tmp, dest));
         file.write_all(data.as_ref())?;
+        if executable {
+            file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
         file.sync_all()
     }
 
@@ -956,6 +990,11 @@ fn build_package(
     };
 
     let mut outputs = StagedOutputs::new(out_dir);
+    if emit.split(',').any(|k| k == "exe")
+        && native::stage(&mut outputs, package_name, &objects, proofs, diags).is_none()
+    {
+        return false;
+    }
     if emit.split(',').any(|k| k == "wasm")
         && !stage_wasm(
             &mut outputs,
@@ -970,7 +1009,7 @@ fn build_package(
         return false;
     }
     let staged = emit.split(',').try_for_each(|kind| match kind {
-        "wasm" => Ok(()),
+        "exe" | "wasm" => Ok(()),
         "ir" | "llvm-ir" | "mlir" | "ptx" | "spv" => texts.iter().try_for_each(|(stem, t)| {
             let (i, ext) = match kind {
                 "ir" => (0, "sx.ir"),
@@ -1144,30 +1183,16 @@ fn run_tests(
         if tests.is_empty() {
             continue;
         }
-        if release {
-            let Some(artifacts) = generate(
-                prog,
-                &proofs[idx],
-                &opts,
-                BuildMode {
-                    release: true,
-                    ..BuildMode::default()
-                },
-                "obj",
-                diags,
-                &mut budget,
-            ) else {
-                emit_diagnostics(diag_fmt, diags, sources);
-                return ExitCode::from(1);
-            };
-            objects.push((format!("{stem}.o"), artifacts.object));
-            continue;
-        }
-        let Some(artifacts) = silex_codegen_cranelift::emit_with_budget(
+        let Some(artifacts) = generate(
             prog,
+            &proofs[idx],
             &opts,
+            BuildMode {
+                release,
+                ..BuildMode::default()
+            },
+            "obj",
             diags,
-            Some(&proofs[idx]),
             &mut budget,
         ) else {
             emit_diagnostics(diag_fmt, diags, sources);
@@ -1222,7 +1247,16 @@ fn run_tests(
         return ExitCode::from(1);
     }
 
+    let needs_fs = programs.iter().any(native::uses_fs);
+    let link_error = if needs_fs {
+        ErrorCode::E0608_NATIVE_RT_LINK_FAILED
+    } else {
+        ErrorCode::E0603_CODEGEN_ERROR
+    };
     let compile_out = match silex_codegen_mlir::clang_driver(None).and_then(|mut cmd| {
+        if needs_fs {
+            cmd.arg(native::runtime(tmp_dir)?);
+        }
         cmd.args(["-std=c99", "-O0", "-o"])
             .arg(&runner_bin_path)
             .arg(&runner_c_path)
@@ -1232,7 +1266,7 @@ fn run_tests(
         Ok(o) => o,
         Err(err) => {
             diags.push(Diagnostic::error(
-                ErrorCode::E0603_CODEGEN_ERROR,
+                link_error,
                 Span::dummy(),
                 format!("failed to invoke clang: {err}"),
             ));
@@ -1244,7 +1278,7 @@ fn run_tests(
     if !compile_out.status.success() {
         let stderr = String::from_utf8_lossy(&compile_out.stderr);
         diags.push(Diagnostic::error(
-            ErrorCode::E0603_CODEGEN_ERROR,
+            link_error,
             Span::dummy(),
             format!("failed to link test runner:\n{}", stderr.trim()),
         ));
@@ -1384,7 +1418,7 @@ fn print_usage() {
         "  silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc build <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
+        "  silexc build <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
     println!(
         "  silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=sim] [--diag=human|json]"
@@ -1468,8 +1502,9 @@ fn generate(
         ));
         return None;
     }
-    let cpu = wants("obj") || wants("lib");
+    let cpu = wants("obj") || wants("lib") || wants("exe");
     let ir = silex_ir::lower_with_budget(p, Some(proofs), d, budget)?;
+    let expected = native_verify::checked_expected(p, &ir, d)?;
     if cpu || wants("llvm-ir") {
         ir.require_cpu_dispatch(d)?;
     }
@@ -1537,7 +1572,6 @@ fn generate(
         }
     };
     if cpu {
-        let expected = native_verify::expected_from_ir(&ir);
         let target = verification_target(ir.target_layout.triple);
         verified(
             native_verify::verify_native_object(&result.object, target, &expected),

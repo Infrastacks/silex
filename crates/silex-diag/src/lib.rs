@@ -295,13 +295,15 @@ error_codes! {
     E0505_FFI_SYMBOL_COLLISION => "Use distinct names for external symbols.",
     E0507_CAP_ESCALATION => "Attenuation must preserve or reduce authority.",
     E0509_INVALID_CAP_POLICY => "Check policy arguments, their canonical order and the package name.",
+    E0510_FS_CAP_MISMATCH => "Use the exact file handle root and mode. Writes require ReadWrite.",
     E0506_INVALID_MANIFEST => "Correct the package manifest at the indicated field.",
     E0601_ABI_FORBIDDEN_TYPE => "Use a type supported by the C ABI.",
     E0602_REPR_C_PADDING => "Make C layout padding explicit.",
     E0605_CODEGEN_ERROR => "Check GPU dispatch, target support and validator tools.",
     E0603_CODEGEN_ERROR => "Check the backend diagnostic and target configuration.",
     E0606_STACK_BUDGET_EXCEEDED => "Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Freestanding ELF builds also check each machine frame in .stack_sizes. Allow additional space for interrupts and runtime code.",
-    E0607_BINARY_VERIFY_FAILED => "Native object or archive verification failed. Check the target, declared C imports, public code exports and archive index. Constructors and linker directives are forbidden. No artifacts were published.",
+    E0607_BINARY_VERIFY_FAILED => "Native verification failed. Check the target, capability grants, symbols, archive index and executable loader. Only standard startup code is allowed. No artifacts were published.",
+    E0608_NATIVE_RT_LINK_FAILED => "Check the native Clang toolchain, SDK and runtime link.",
     E0604_UNSUPPORTED_TARGET => "Select a supported target triple.",
     E0901_FMT_INVALID_INPUT => "Correct the source syntax before formatting.",
     E0902_FMT_AST_MISMATCH => "Formatting did not preserve the syntax tree. Report this formatter bug.",
@@ -431,6 +433,7 @@ impl ErrorCode {
             | Self::E0505_FFI_SYMBOL_COLLISION
             | Self::E0507_CAP_ESCALATION
             | Self::E0509_INVALID_CAP_POLICY
+            | Self::E0510_FS_CAP_MISMATCH
             | Self::E0506_INVALID_MANIFEST => ObligationKind::Capability,
 
             Self::E0601_ABI_FORBIDDEN_TYPE
@@ -438,6 +441,7 @@ impl ErrorCode {
             | Self::E0605_CODEGEN_ERROR
             | Self::E0606_STACK_BUDGET_EXCEEDED
             | Self::E0607_BINARY_VERIFY_FAILED
+            | Self::E0608_NATIVE_RT_LINK_FAILED
             | Self::E0604_UNSUPPORTED_TARGET
             | Self::E0806_GENERIC_FFI_FORBIDDEN
             | Self::E0807_INVALID_LAYOUT_ATTR

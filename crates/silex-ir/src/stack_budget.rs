@@ -143,7 +143,7 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
         // New instructions must account for any helper frames they require.
         helper |= block.insts.iter().any(|i| match i.kind {
             // The helper frame covers the aligned clock slot and host call spills.
-            IrInst::WasiClockTimeGet(..)
+            IrInst::Fs(..) | IrInst::WasiClockTimeGet(..)
             | IrInst::WasiRandomGet(..)
             | IrInst::WasiFdRead(..)
             | IrInst::WasiFdWrite(..)
@@ -271,6 +271,14 @@ pub fn verify_measured_stack_budget(
         ));
         None
     };
+    if let Some(index) = fs.iter().position(|f| {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.kind, IrInst::Fs(..)))
+    }) {
+        return fail(index, "cannot bound external filesystem frames".into());
+    }
     let mut parents = vec![vec![]; fs.len()];
     let mut pending = vec![0usize; fs.len()];
     let mut ready = vec![];

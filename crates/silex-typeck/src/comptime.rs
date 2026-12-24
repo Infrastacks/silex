@@ -486,6 +486,35 @@ fn wrap(layout: silex_ast::TargetLayout, ty: IntPrim, x: i128) -> R<V> {
         },
     )
 }
+/// Evaluate literal flag expressions with the same arithmetic as initializers.
+/// A runtime value or a trapping expression has no static result.
+pub(crate) fn constant_flags(e: &HirExpr, r: &ResolvedModule<'_>) -> Option<u128> {
+    fn evaluate(e: &HirExpr, r: &ResolvedModule<'_>) -> Option<V> {
+        if e.ty.ty.as_int() != Some(IntPrim::U32) {
+            return None;
+        }
+        match &e.kind {
+            E::IntLit {
+                value,
+                ty,
+                negative,
+            } => Some(V::Int {
+                bits: *value,
+                ty: *ty,
+                negative: *negative,
+            }),
+            E::Const(id) => Some(r.consts.get(id.0 as usize)?.value.clone()),
+            E::Binary { op, lhs, rhs } => {
+                binary(r.target_layout, *op, &evaluate(lhs, r)?, &evaluate(rhs, r)?).ok()
+            }
+            _ => None,
+        }
+    }
+    match evaluate(e, r)? {
+        V::Int { bits, .. } => Some(bits),
+        _ => None,
+    }
+}
 fn binary(layout: silex_ast::TargetLayout, op: BinOp, l: &V, r: &V) -> R<V> {
     use BinOp::{
         Add, And, BitAnd, BitOr, BitXor, Div, Eq, Ge, Gt, Le, Lt, Mul, Ne, Or, Rem, Shl, Shr, Sub,

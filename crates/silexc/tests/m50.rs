@@ -114,9 +114,9 @@ fn tool_hash() {
     let clang = c.0.join("clang");
     let wrapper = |n: usize, ch: char| {
         fs::write(&clang,format!(r#"#!/bin/sh
-case " $* " in *" --version "*) PATH="$ORIGINAL_PATH" clang "$@" || exit 1; echo "version $VERSION"; exit 0;; esac
+case " $* " in *" --version "*) PATH="${{PATH#*:}}" clang "$@" || exit 1; echo "version $(cat version)"; exit 0;; esac
 case " $* " in *' -c '*) if test -f mutate; then echo '#' >> "$0"; fi;; esac
-PATH="$ORIGINAL_PATH" exec clang "$@"
+PATH="${{PATH#*:}}" exec clang "$@"
 #{}"#,ch.to_string().repeat(n))).unwrap();
         fs::set_permissions(&clang, fs::Permissions::from_mode(0o700)).unwrap();
     };
@@ -130,9 +130,8 @@ PATH="$ORIGINAL_PATH" exec clang "$@"
             }
         }
         let path = std::env::var_os("PATH").unwrap();
+        fs::write(c.0.join("version"), version).unwrap();
         let o = cmd
-            .env("ORIGINAL_PATH", &path)
-            .env("VERSION", version)
             .env(
                 "PATH",
                 std::env::join_paths(

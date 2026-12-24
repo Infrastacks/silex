@@ -299,13 +299,13 @@ pub(super) fn validate(p: &TypedProgram, t: &SpacedTy, s: Span, d: &mut DiagBag)
     }
     check_type(p, &t.ty, 0, s, d);
     if t.space != MemorySpace::Host
-        && (p.type_env().requires_host(&t.ty) || p.type_env().contains_wasi_fd(&t.ty))
+        && (p.type_env().requires_host(&t.ty) || p.type_env().contains_os_handle(&t.ty))
     {
         error(
             d,
             E0401_SPACE_MISMATCH,
             s,
-            "WasiFd, atomic, SPSC and MMIO storage requires host memory",
+            "OS handle, atomic, SPSC and MMIO storage requires host memory",
         );
     }
     let space = p.type_env().inherent_space(&t.ty);
@@ -385,13 +385,13 @@ fn check_type_once(
             for field in &def.fields {
                 let sub = field.ty.ty.substitute(args);
                 if field.ty.space != MemorySpace::Host
-                    && (env.requires_host(&sub) || env.contains_wasi_fd(&sub))
+                    && (env.requires_host(&sub) || env.contains_os_handle(&sub))
                 {
                     error(
                         diags,
                         E0401_SPACE_MISMATCH,
                         field.span,
-                        "WasiFd, atomic and MMIO fields require host memory",
+                        "OS handle, atomic and MMIO fields require host memory",
                     );
                 }
                 let fspace = env.inherent_space(&sub);
@@ -441,6 +441,7 @@ fn check_type_once(
         | Ty::Cap(_)
         | Ty::RootCap
         | Ty::Atomic(_)
+        | Ty::FileHandle(_)
         | Ty::WasiFd(_)
         | Ty::MmioRegion
         | Ty::Arena { .. }
@@ -486,7 +487,7 @@ fn param(
     use MemorySpace::{DmaShared, Enclave, Host};
     use ParamMode::{Inout, Let};
     let allowed = match (&param.ty, mode, param.space) {
-        (ty, _, _) if p.type_env().contains_wasi_fd(ty) => Err(E0601_ABI_FORBIDDEN_TYPE),
+        (ty, _, _) if p.type_env().contains_os_handle(ty) => Err(E0601_ABI_FORBIDDEN_TYPE),
         (Ty::Cap(_), Let, Host) => Ok(()),
         (Ty::Slice(e), Let, Host | Enclave | DmaShared)
         | (Ty::MutSlice(e), Inout, Host | DmaShared) => layout(p, e, 0).map(|_| ()),

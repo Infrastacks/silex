@@ -2,6 +2,7 @@
 //! Text backends for Silex SSA. Clang receives IR on stdin and returns an object on stdout.
 mod gpu;
 pub mod native_verify;
+pub const FS_RUNTIME: &str = include_str!("silex_rt_fs.c");
 pub mod sim;
 pub mod wasm_verify;
 pub use gpu::{emit_ptx, emit_spirv_mlir};
@@ -74,7 +75,12 @@ pub struct ReleaseArtifacts {
 }
 fn driver() -> Command {
     let mut cmd = Command::new("clang");
-    cmd.env_remove("CCC_OVERRIDE_OPTIONS");
+    cmd.env_clear();
+    for key in ["PATH", "TMPDIR", "HOME"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     cmd
 }
 
@@ -106,7 +112,20 @@ fn check_version(version: &str, arch: &str) -> std::io::Result<u32> {
 
 /// Use the same driver configuration for LLVM objects and the C test runner.
 pub fn clang_driver(target: Option<&str>) -> std::io::Result<Command> {
-    Ok(versioned_driver(target)?.0)
+    let mut cmd = versioned_driver(target)?.0;
+    if cfg!(target_os = "macos") {
+        let sdk = Command::new("/usr/bin/xcrun")
+            .env_clear()
+            .args(["--sdk", "macosx", "--show-sdk-path"])
+            .output()?;
+        let path = std::str::from_utf8(&sdk.stdout).unwrap_or("").trim();
+        if !sdk.status.success() || !std::path::Path::new(path).is_absolute() {
+            return Err(std::io::Error::other("missing macOS SDK"));
+        }
+        cmd.args(["-isysroot", path]);
+    }
+    cmd.args(["-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0"]);
+    Ok(cmd)
 }
 
 fn versioned_driver(target: Option<&str>) -> std::io::Result<(Command, Vec<u8>)> {

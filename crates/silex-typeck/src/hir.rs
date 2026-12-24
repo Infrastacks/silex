@@ -13,6 +13,7 @@ use crate::types::{
 /// Verified, monomorphized Silex v0.1 program.
 #[derive(Debug, Default)]
 pub struct TypedProgram {
+    pub executable: bool,
     pub target_layout: silex_ast::TargetLayout,
     pub(crate) checked_triple: Option<&'static str>,
     /// Initializers have a separate function ID space. They are checked for

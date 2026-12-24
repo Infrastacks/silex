@@ -59,7 +59,7 @@ impl IrInst {
             | Self::VolatileZeroize { ptr: v, .. }
             | Self::DeclassifyBarrier { value: v, .. }
             | Self::TrapIf { cond: v, .. } => vec![*v],
-            Self::Call(_, args) => args.clone(),
+            Self::Call(_, args) | Self::Fs(_, _, args) => args.clone(),
             Self::GpuCopyTo {
                 src_ptr,
                 src_len,
@@ -216,7 +216,8 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
         I::GpuThreadIdX | I::GpuBlockIdX | I::GpuBlockDimX | I::GpuGridDimX => {
             kernel && matches!(i.outputs.as_slice(),[v] if v.ty==p.word() && v.space==Gpu)
         }
-        I::WasiClockTimeGet(..)
+        I::Fs(..)
+        | I::WasiClockTimeGet(..)
         | I::WasiRandomGet(..)
         | I::WasiFdRead(..)
         | I::WasiFdWrite(..)
@@ -398,6 +399,20 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
                 } else {
                     a.ty.0 < results[0].0
                 }
+        }
+        IrInst::Fs(op, policy, args) => {
+            use crate::I32;
+            use silex_typeck::intrinsics::FsOp::{Close, Open, Pread, Pwrite, Read, Sync, Write};
+            let abi: &[_] = match op {
+                Open => &[I32, I64, I64, I64, I64, I64, I64, I32, I64],
+                Read | Write => &[I32, I64, I64, I64],
+                Pread | Pwrite => &[I32, I64, I64, I64, I64],
+                Sync | Close => &[I32],
+            };
+            crate::TARGETS.contains(&program.target_layout.triple)
+                && results == [I32]
+                && args.iter().map(|a| a.ty).eq(abi.iter().copied())
+                && matches!(policy,silex_ast::CapKind::Fs{mode,root} if silex_ast::valid_fs_root(root) && (!op.writes() || *mode==silex_ast::FsMode::ReadWrite))
         }
         IrInst::WasiFdClose(fd, root) => {
             silex_ast::valid_fs_root(root) && fd.ty == crate::I32 && results == [crate::I32]
@@ -886,6 +901,7 @@ fn check(
                 | IrInst::AtomicFetchAdd(..)
                 | IrInst::DmaAtomicCas(..)
                 | IrInst::AtomicCas(..)
+                | IrInst::Fs(..)
                 | IrInst::WasiClockTimeGet(..)
                 | IrInst::WasiRandomGet(..)
                 | IrInst::WasiFdRead(..)
@@ -992,6 +1008,7 @@ pub fn verify_ir(program: &IrProgram) -> Result<(), Vec<String>> {
                     | IrInst::CtEq(..)
                     | IrInst::CtSelect(..)
                     | IrInst::CtEqBytes(..)
+                    | IrInst::Fs(..)
                     | IrInst::WasiClockTimeGet(..)
                     | IrInst::WasiRandomGet(..)
                     | IrInst::WasiFdRead(..)
@@ -1097,6 +1114,7 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             Op::CtEq(..)
             | Op::CtSelect(..)
             | Op::CtEqBytes(..)
+            | Op::Fs(..)
             | Op::WasiClockTimeGet(..)
             | Op::WasiRandomGet(..)
             | Op::WasiFdRead(..)

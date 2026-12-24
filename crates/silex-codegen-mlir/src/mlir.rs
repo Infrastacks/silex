@@ -79,6 +79,7 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
     }
     let mut inside = gpu;
     let mut globals = String::new();
+    let mut shims = std::collections::BTreeSet::new();
     let mut functions: Vec<_> = ir.functions.iter().enumerate().collect();
     functions.sort_by_key(|(_, f)| f.linkage != Linkage::GpuKernel);
     for (index, bytes) in ir.rodata.iter().enumerate() {
@@ -108,7 +109,7 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                 "!llvm.ptr"
             }
         };
-        let visibility = if fun.linkage == Linkage::ExportC {
+        let visibility = if matches!(fun.linkage, Linkage::ExportC | Linkage::Entry) {
             ""
         } else {
             "private "
@@ -473,6 +474,18 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                         "cf.cond_br {}, ^trap, ^ok{key}\n  ^ok{key}:",
                         predicate(&mut text, &key, *cond)
                     ),
+                    Op::Fs(op, _, args) => {
+                        let name = op.symbol();
+                        let types = list(args, |v| v.ty.to_string());
+                        if shims.insert(name) {
+                            writeln!(globals, "  func.func private @{name}({types}) -> i32")
+                                .unwrap();
+                        }
+                        format!(
+                            "func.call @{name}({}) : ({types}) -> i32",
+                            list(args, ToString::to_string)
+                        )
+                    }
                     Op::Call(callee, args) => format!(
                         "func.call @{}({}) : ({}) -> {}",
                         ir.functions[*callee].name,

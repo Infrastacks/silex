@@ -378,7 +378,8 @@ impl Cx<'_, '_> {
             K::ArenaNew | K::ArenaAlloc | K::ArenaReset | K::ArenaUsed | K::ArenaRemaining => {
                 return Err("arena operation outside its storage context".into());
             }
-            K::WasiClockTimeGet
+            K::Fs(_)
+            | K::WasiClockTimeGet
             | K::WasiRandomGet
             | K::WasiFdRead
             | K::WasiFdWrite
@@ -396,6 +397,34 @@ impl Cx<'_, '_> {
                     Err("missing WASI filesystem policy".into())
                 };
                 let (op, length) = match (kind, input) {
+                    (K::Fs(op), input) => {
+                        use silex_typeck::intrinsics::FsOp;
+                        let (Ty::Cap(id) | Ty::FileHandle(id)) = args[0].expr.ty.ty else {
+                            return Err("missing filesystem policy".into());
+                        };
+                        let policy = self.p.policies.resolve(id);
+                        let mut values = input.to_vec();
+                        if op == FsOp::Open {
+                            let (tag, base, sub) = crate::fs_anchor(self.p, self.f, policy)
+                                .ok_or("missing filesystem grant")?;
+                            let mut prefix = vec![self.b.iconst(I32, tag)];
+                            for path in [base, sub] {
+                                self.budget.charge(path.len() as u64)?;
+                                let index = self.data.blobs.len();
+                                self.data.blobs.push(path.as_bytes().to_vec());
+                                prefix.push(self.b.one(I64, IrInst::Bytes(index)));
+                                prefix.push(self.b.iconst(I64, i64::try_from(path.len())?));
+                            }
+                            prefix.extend(values);
+                            values = prefix;
+                        } else if op != FsOp::Close {
+                            values[0] = self.b.load(I32, values[0], 0);
+                        }
+                        if !matches!(op, FsOp::Close | FsOp::Sync) {
+                            values.push(self.offset(out, repr.variants[0][0]));
+                        }
+                        (IrInst::Fs(op, policy.clone(), values), None)
+                    }
                     (K::WasiClockTimeGet, [id]) => (
                         IrInst::WasiClockTimeGet(*id, self.offset(out, repr.variants[0][0])),
                         None,

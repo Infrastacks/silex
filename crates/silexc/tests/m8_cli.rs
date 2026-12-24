@@ -137,26 +137,21 @@ fn hardened_clang_driver() {
 test -z "${CCC_OVERRIDE_OPTIONS+x}" || exit 70
 test "$1" = --no-default-config || exit 71
 if test "$2" = --version; then
-    echo "Apple clang version $MAJOR.0.0"
+    echo "Apple clang version $(cat major).0.0"
     exit 0
 fi
-exec "$REAL_CLANG" "$@"
+PATH="${PATH#*:}" exec clang "$@"
 "#,
     )
     .unwrap();
     fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::var("PATH").unwrap();
-    let real = std::env::split_paths(&path)
-        .map(|d| d.join("clang"))
-        .find(|p| p.is_file())
-        .unwrap();
     let run = |major: &str| {
+        fs::write(dir.join("major"), major).unwrap();
         Command::new(env!("CARGO_BIN_EXE_silexc"))
             .current_dir(&dir)
             .env("PATH", format!("{}:{path}", dir.display()))
-            .env("REAL_CLANG", &real)
             .env("CCC_OVERRIDE_OPTIONS", "+-O0")
-            .env("MAJOR", major)
             .args([
                 "build",
                 "sample.sx",

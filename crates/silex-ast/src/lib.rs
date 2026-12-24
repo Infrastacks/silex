@@ -332,6 +332,7 @@ pub enum BaseTypeKind {
     MutSlice(Box<BaseType>),
     Cap(CapKind),
     RootCap,
+    FileHandle(CapKind),
     WasiFd(String),
     Named {
         name: Ident,

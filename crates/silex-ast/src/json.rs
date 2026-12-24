@@ -456,6 +456,10 @@ fn write_base_type(w: &mut JsonWriter, ty: &BaseType) {
             w.field_str("kind", "Cap");
             w.field_str("cap", &cap.as_str());
         }
+        BaseTypeKind::FileHandle(policy) => {
+            w.field_str("kind", "FileHandle");
+            w.field_str("policy", &policy.as_str());
+        }
         BaseTypeKind::WasiFd(root) => {
             w.field_str("kind", "WasiFd");
             w.field_str("root", root);

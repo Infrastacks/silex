@@ -642,6 +642,18 @@ impl<'r> TypeLookup<'r, '_> {
             }
             BaseTypeKind::Cap(k) => Ty::Cap(self.resolved.policies.borrow_mut().intern(k)),
             BaseTypeKind::RootCap => Ty::RootCap,
+            BaseTypeKind::FileHandle(k) => {
+                if self.resolved.target_layout.is_bare_metal()
+                    || self.resolved.target_layout.is_wasm()
+                {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0604_UNSUPPORTED_TARGET,
+                        ast_ty.span,
+                        "FileHandle requires a hosted native target",
+                    ));
+                }
+                Ty::FileHandle(self.resolved.policies.borrow_mut().intern(k))
+            }
             BaseTypeKind::WasiFd(root) => self.wasi_fd(root, ast_ty.span, diags),
             BaseTypeKind::Named { name, args } => {
                 if in_type_arg && self.has_refinement(ast_ty, 0) {
@@ -1908,6 +1920,7 @@ fn finite_definitions(resolved: &ResolvedModule<'_>, diags: &mut DiagBag) -> boo
             | Ty::Cap(_)
             | Ty::RootCap
             | Ty::Atomic(_)
+            | Ty::FileHandle(_)
             | Ty::WasiFd(_)
             | Ty::MmioRegion
             | Ty::Arena { .. }

@@ -12,7 +12,7 @@ silexc lock <dir|silex.toml> [--locked] [--diag=human|json|sarif]
 silexc fmt [--check] [--diag=human|json] <path...>
 silexc parse <file.sx> [--ast=json|--emit=ast-json] [--diag=human|json]
 silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]
-silexc build <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--require-gpu-tools] [--diag=human|json|sarif]
+silexc build <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--require-gpu-tools] [--diag=human|json|sarif]
 silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=sim] [--emit=mlir,ptx,spv] [--require-gpu-tools] [--diag=human|json]
 ```
 
@@ -33,7 +33,7 @@ silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=
 | `-g` / `--debug-info` | `build` | Emit DWARF 4 lines, types, parameters and locals under `/silex` for native `obj,lib` builds. Add `--release` for `llvm-ir`. |
 | `--out <dir>` | `build` | Output directory for generated artifacts |
 | `--name <pkg>` / `--pkg-name <pkg>` | `build` | Override package artifact stem |
-| `--emit=<list>` | `build`, `test` | Comma-separated outputs (`obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm`; `h` aliases `header`) |
+| `--emit=<list>` | `build`, `test` | Comma-separated outputs (`exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm`; `h` aliases `header`) |
 | `--gpu=sim` | `test` | Run kernels sequentially on CPU (does not detect inter-thread GPU write races) |
 | `--require-wasm-tools` | `build` | Fail if `clang` or `wasm-ld` is missing |
 | `--require-gpu-tools` | `build`, `test` | Fail if required GPU validators (`mlir-opt`, `ptxas`, `mlir-translate`, `spirv-val`) are missing |
@@ -41,6 +41,14 @@ silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=
 | `--ast=json` / `--emit=ast-json` | `parse` | Print parsed AST as JSON |
 | `--check` | `fmt` | Check formatting without modifying files (exits `1` if changes are needed) |
 | `--diag=human\|json\|sarif` | most commands | Diagnostic format (`sarif` supported on `check`, `build`, `lock`, `inspect`) |
+
+## Native executables
+
+Run `silexc build --no-cache --emit=exe --out out m.sx` to create `out/m`. Add `--release` for LLVM. A package uses its package name. The target must match the host. Use one `fn main(sink root: RootCap)` with an `i32` or unit result. Unit returns exit status zero. The compiler supplies the root token and keeps other Silex functions local. User C imports are forbidden in executables.
+
+The compiler checks each filesystem operation and its policy against the source function, the package manifest and dependency grants before it combines modules. The executable link bypasses the object cache. The compiler links its embedded filesystem runtime only for programs with filesystem operations. For `obj` and `lib`, the host supplies the matching [runtime object](../crates/silex-codegen-mlir/src/silex_rt_fs.c). A user C export that replaces a runtime import gives `E0505`. Native filesystem operations require a hosted target (`E0604`). They cannot use `--max-stack-bytes` because the compiler cannot measure host library frames (`E0606`).
+
+The final check requires a dynamic PIE with the system loader, approved libraries, startup code and imports. It rejects runtime search paths. It verifies the linked runtime class and the exact bytes published with mode `0755`. It does not inspect machine instructions or recover root strings from the executable. Source and IR checks enforce the root and mode. The pinned C code enforces path confinement. See [native file access](SPEC.md#native-file-access).
 
 ## Exit Codes
 
@@ -161,13 +169,15 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (100 
 | `E0507_CAP_ESCALATION` | `capability` | Attenuation must preserve or reduce authority. |
 | `E0508_CAP_UNAUTHORIZED` | `capability` | The build policy does not authorize this capability. |
 | `E0509_INVALID_CAP_POLICY` | `capability` | Check policy arguments, their canonical order and the package name. |
+| `E0510_FS_CAP_MISMATCH` | `capability` | Use the exact file handle root and mode. Writes require ReadWrite. |
 | `E0601_ABI_FORBIDDEN_TYPE` | `abi` | Use a type supported by the C ABI. |
 | `E0602_REPR_C_PADDING` | `abi` | Make C layout padding explicit. |
 | `E0603_CODEGEN_ERROR` | `abi` | Check the backend diagnostic and target configuration. |
 | `E0604_UNSUPPORTED_TARGET` | `abi` | Select a supported target triple. |
 | `E0605_CODEGEN_ERROR` | `abi` | Check GPU dispatch, target support and validator tools. |
 | `E0606_STACK_BUDGET_EXCEEDED` | `abi` | Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Freestanding ELF builds also check call chains with measured frames from `.stack_sizes` and stack realignment padding. Allow additional space for interrupts and runtime code. |
-| `E0607_BINARY_VERIFY_FAILED` | `abi` | Native object or archive verification failed. Check the target, declared C imports, public code exports and archive index. Constructors and linker directives are forbidden. No artifacts were published. |
+| `E0607_BINARY_VERIFY_FAILED` | `abi` | Native verification failed. Check the target, capability grants, symbols, archive index and executable loader. Only standard startup code is allowed. No artifacts were published. |
+| `E0608_NATIVE_RT_LINK_FAILED` | `abi` | Check the native Clang toolchain, SDK and runtime link. |
 | `E0701_REFINEMENT_TIMEOUT` | `refinement` | Simplify the refinement to fit the proof budget. |
 | `E0702_REFINEMENT_UNPROVEN` | `refinement` | Establish the required predicate on every path. |
 | `E0703_REFINEMENT_INVALID_PREDICATE` | `refinement` | Use a supported refinement expression. |

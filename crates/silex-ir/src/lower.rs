@@ -145,7 +145,12 @@ pub fn compile(
             }
             names.insert(name.clone());
             (name, Linkage::GpuKernel)
-        } else if f.is_export_c {
+        } else if p.executable
+            && f.name == "main"
+            && f.defining_package == silex_typeck::PackageId::Root
+        {
+            ("silex_main".into(), Linkage::Entry)
+        } else if f.is_export_c && !p.executable {
             (f.name.clone(), Linkage::ExportC)
         } else {
             (format!("sx.{i}"), Linkage::InternalFast)

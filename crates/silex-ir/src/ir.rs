@@ -40,6 +40,7 @@ impl std::fmt::Display for Value {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Linkage {
+    Entry,
     ExportC,
     ExternC,
     InternalFast,
@@ -62,6 +63,11 @@ pub enum TrapReason {
 }
 #[derive(Debug, Clone)]
 pub enum IrInst {
+    Fs(
+        silex_typeck::intrinsics::FsOp,
+        silex_ast::CapKind,
+        Vec<Value>,
+    ),
     GpuThreadIdX,
     GpuBlockIdX,
     GpuBlockDimX,

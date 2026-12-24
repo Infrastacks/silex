@@ -24,7 +24,7 @@ impl Case {
             r#"#!/bin/sh
 # {n}
 case " $* " in *' -c '*) echo compile >> calls;; esac
-PATH="$ORIGINAL_PATH" exec clang "$@"
+PATH="${{PATH#*:}}" exec clang "$@"
 "#
         );
         self.write("clang", &script);
@@ -48,7 +48,6 @@ PATH="$ORIGINAL_PATH" exec clang "$@"
             }
         }
         cmd.current_dir(&self.0)
-            .env("ORIGINAL_PATH", &path)
             .env(
                 "PATH",
                 std::env::join_paths(
@@ -356,7 +355,7 @@ fn package_cache() {
         "clang",
         r#"#!/bin/sh
 case " $* " in *' -c '*) cat >/dev/null; printf invalid; exit 0;; esac
-PATH="$ORIGINAL_PATH" exec clang "$@"
+PATH="${PATH#*:}" exec clang "$@"
 "#,
     );
     let o = build();

@@ -50,6 +50,7 @@ impl SpscRole {
 pub enum Ty {
     Spsc(SpscRole, Box<Ty>, u64),
     Atomic(IntPrim),
+    FileHandle(CapPolicyId),
     WasiFd(String),
     MmioRegion,
     Arena {
@@ -210,6 +211,7 @@ impl Ty {
             | Self::Cap(_)
             | Self::RootCap
             | Self::Atomic(_)
+            | Self::FileHandle(_)
             | Self::WasiFd(_)
             | Self::MmioRegion
             | Self::Arena { .. }
@@ -272,6 +274,7 @@ impl Ty {
             | Self::Never
             | Self::Cap(_)
             | Self::Atomic(_)
+            | Self::FileHandle(_)
             | Self::WasiFd(_)
             | Self::MmioRegion
             | Self::Arena { .. }
@@ -368,6 +371,7 @@ impl Ty {
             | Self::Never
             | Self::Cap(_)
             | Self::Atomic(_)
+            | Self::FileHandle(_)
             | Self::WasiFd(_)
             | Self::MmioRegion
             | Self::Arena { .. }
@@ -389,6 +393,7 @@ impl Ty {
             }
             Self::Atomic(i) => format!("Atomic{i:?}"),
             Self::Spsc(r, t, n) => format!("Spsc{r:?}[{}, {n}]", t.display_name(structs, enums)),
+            Self::FileHandle(id) => format!("FileHandle #{}", id.0),
             Self::WasiFd(root) => format!("WasiFd[Root({root:?})]"),
             Self::MmioRegion => "MmioRegion".into(),
             Self::Arena { capacity } => format!("Arena[{capacity}]"),
@@ -672,7 +677,7 @@ impl<'a> TypeEnv<'a> {
             Ty::ProjectedArray { elem, .. } | Ty::Array { elem, .. } => {
                 self.is_linear_depth(elem, depth + 1)
             }
-            Ty::WasiFd(_) => true,
+            Ty::FileHandle(_) | Ty::WasiFd(_) => true,
             Ty::Prim(_)
             | Ty::Unit
             | Ty::Never
@@ -690,8 +695,18 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
-    pub fn contains_wasi_fd(&self, ty: &Ty) -> bool {
-        self.contains_storage(ty, 0, |t| matches!(t, Ty::WasiFd(_)))
+    pub(crate) fn file_brands(&self, ty: &Ty) -> std::collections::BTreeSet<CapPolicyId> {
+        let ids = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        self.contains_storage(ty, 0, |t| {
+            if let Ty::FileHandle(id) = t {
+                ids.borrow_mut().insert(*id);
+            }
+            false
+        });
+        ids.into_inner()
+    }
+    pub fn contains_os_handle(&self, ty: &Ty) -> bool {
+        self.contains_storage(ty, 0, |t| matches!(t, Ty::FileHandle(_) | Ty::WasiFd(_)))
     }
     pub fn requires_host(&self, ty: &Ty) -> bool {
         self.contains_storage(ty, 0, |t| {
@@ -714,7 +729,12 @@ impl<'a> TypeEnv<'a> {
         self.contains_storage(ty, 0, |t| matches!(t, Ty::Atomic(_)))
     }
 
-    fn contains_storage(&self, ty: &Ty, depth: usize, matches_storage: fn(&Ty) -> bool) -> bool {
+    fn contains_storage(
+        &self,
+        ty: &Ty,
+        depth: usize,
+        matches_storage: impl Fn(&Ty) -> bool + Copy,
+    ) -> bool {
         if depth > 64 {
             return true;
         }
@@ -808,6 +828,7 @@ impl<'a> TypeEnv<'a> {
             Ty::Slice(_)
             | Ty::Atomic(_)
             | Ty::Spsc(..)
+            | Ty::FileHandle(_)
             | Ty::WasiFd(_)
             | Ty::MmioRegion
             | Ty::Arena { .. }
@@ -865,6 +886,7 @@ impl<'a> TypeEnv<'a> {
             | Ty::TypeParam(_)
             | Ty::Atomic(_)
             | Ty::Spsc(..)
+            | Ty::FileHandle(_)
             | Ty::WasiFd(_)
             | Ty::MmioRegion
             | Ty::Arena { .. }

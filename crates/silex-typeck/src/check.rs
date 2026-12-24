@@ -162,6 +162,7 @@ pub(crate) fn check_with_tests(
     }
     (
         TypedProgram {
+            executable: false,
             policy: package_policies[&current].clone(),
             package_policies,
             target_layout: resolved.target_layout,
@@ -653,6 +654,16 @@ impl FnChecker<'_, '_> {
     }
 
     fn fmt_ty(&self, ty: &Ty) -> String {
+        if let Ty::FileHandle(id) = ty {
+            return self
+                .prog
+                .resolved
+                .policies
+                .borrow()
+                .resolve(*id)
+                .to_string()
+                .replacen("Fs", "FileHandle", 1);
+        }
         if let Ty::Cap(id) = ty {
             return format!("cap {}", self.prog.resolved.policies.borrow().resolve(*id));
         }
@@ -822,7 +833,9 @@ impl FnChecker<'_, '_> {
             return true;
         }
         diags.push(Diagnostic::error(
-            if matches!(expected, Ty::Cap(crate::types::CapPolicyId::ALLOC)) {
+            if matches!((expected, actual), (Ty::FileHandle(_), Ty::FileHandle(_))) {
+                ErrorCode::E0510_FS_CAP_MISMATCH
+            } else if matches!(expected, Ty::Cap(crate::types::CapPolicyId::ALLOC)) {
                 ErrorCode::E0501_CAP_FORGE
             } else {
                 ErrorCode::E0202_TYPE_MISMATCH
@@ -1292,6 +1305,28 @@ impl FnChecker<'_, '_> {
                         ty: SpacedTy::host(ty),
                         span: expr.span,
                     };
+                }
+                if let Some(bit) = [
+                    "FS_OPEN_READ",
+                    "FS_OPEN_WRITE",
+                    "FS_OPEN_CREATE",
+                    "FS_OPEN_EXCL",
+                    "FS_OPEN_TRUNC",
+                    "FS_OPEN_APPEND",
+                ]
+                .iter()
+                .position(|n| *n == ident.name)
+                {
+                    return self.check_literal(
+                        &Literal::Int {
+                            value: 1 << bit,
+                            negative: false,
+                            suffix: Some(IntPrim::U32),
+                        },
+                        expected,
+                        expr.span,
+                        diags,
+                    );
                 }
                 diags.push(Diagnostic::error(
                     ErrorCode::E0208_UNKNOWN_IDENT,
@@ -3987,6 +4022,16 @@ impl FnChecker<'_, '_> {
                 "AtomicU64 requires native 64-bit atomics",
             ));
         }
+        if matches!(kind, IntrinsicKind::Fs(_))
+            && (self.type_env().target_layout.is_wasm()
+                || self.type_env().target_layout.is_bare_metal())
+        {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0604_UNSUPPORTED_TARGET,
+                span,
+                "native filesystem requires a hosted target",
+            ));
+        }
         let mut sig = intrinsic_sig(kind, self.type_env().target_layout);
         if kind == IntrinsicKind::DmaReadPod {
             sig.ret.ty = expected.unwrap().clone();
@@ -4176,6 +4221,7 @@ impl FnChecker<'_, '_> {
         };
         let mut hir_args = Vec::with_capacity(args.len());
         let mut arg_space = MemorySpace::Host;
+        let mut read_only = false;
         let mut fd_root = None;
         for (arg, param) in args.iter().zip(sig.params.iter_mut()) {
             if let Ty::WasiFd(root) = &mut param.ty.ty
@@ -4227,7 +4273,40 @@ impl FnChecker<'_, '_> {
                     "capability extraction requires RootCap",
                 ));
             }
-            if kind.wasi()
+            if let IntrinsicKind::Fs(op) = kind
+                && hir_args.is_empty()
+            {
+                use crate::intrinsics::FsOp;
+                let id = match (&a_hir.ty.ty, op) {
+                    (Ty::Cap(id), FsOp::Open) => Some(*id),
+                    (Ty::FileHandle(id), op) if op != FsOp::Open => Some(*id),
+                    _ => None,
+                };
+                let policies = self.prog.resolved.policies.borrow();
+                if let Some(id) = id
+                    && let CapPolicy::Fs { mode, .. } = policies.resolve(id)
+                {
+                    read_only = *mode == silex_ast::FsMode::ReadOnly;
+                    if read_only && op.writes() {
+                        diags.push(Diagnostic::error(
+                            ErrorCode::E0510_FS_CAP_MISMATCH,
+                            arg.span,
+                            "operation requires ReadWrite",
+                        ));
+                    }
+                    if op == FsOp::Open
+                        && let Ty::Result { ok, .. } = &mut sig.ret.ty
+                    {
+                        **ok = Ty::FileHandle(id);
+                    }
+                } else {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0510_FS_CAP_MISMATCH,
+                        arg.span,
+                        "expected a matching filesystem capability or file handle",
+                    ));
+                }
+            } else if kind.wasi()
                 && let (Ty::Cap(required), Ty::Cap(actual)) = (&param.ty.ty, &a_hir.ty.ty)
             {
                 let policies = self.prog.resolved.policies.borrow();
@@ -4280,6 +4359,18 @@ impl FnChecker<'_, '_> {
             } else {
                 self.expect_type_eq(&param.ty.ty, &a_hir.ty.ty, arg.span, diags);
             }
+            if read_only
+                && kind == IntrinsicKind::Fs(crate::intrinsics::FsOp::Open)
+                && hir_args.len() == 2
+                && crate::comptime::constant_flags(&a_hir, self.prog.resolved)
+                    .is_some_and(|v| v & 0x3e != 0)
+            {
+                diags.push(Diagnostic::error(
+                    ErrorCode::E0510_FS_CAP_MISMATCH,
+                    arg.span,
+                    "write flags require ReadWrite",
+                ));
+            }
             arg_space = join_space(arg_space, a_hir.ty.space);
             hir_args.push(HirCallArg {
                 is_inout: arg.is_inout,
@@ -4291,7 +4382,7 @@ impl FnChecker<'_, '_> {
 
         // Preserve secrecy space for pure arithmetic/byte-order intrinsics.
         let out_space = match kind {
-            k if k.wasi() => MemorySpace::Host,
+            k if k.wasi() || matches!(k, IntrinsicKind::Fs(_)) => MemorySpace::Host,
             IntrinsicKind::DmaAtomicLoad(..)
             | IntrinsicKind::DmaAtomicStore(..)
             | IntrinsicKind::DmaAtomicFetchAdd(..)

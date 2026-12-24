@@ -30,6 +30,52 @@ impl DataBudget {
     }
 }
 
+/// Anchor attenuation at the widest applicable manifest root, including the dependency edge.
+pub fn fs_anchor<'a>(
+    p: &'a silex_typeck::TypedProgram,
+    f: &silex_typeck::hir::MonoFn,
+    policy: &'a silex_ast::CapKind,
+) -> Option<(i64, &'a str, &'a str)> {
+    use silex_ast::{CapKind::Fs, FsMode};
+    let Fs { mode, root } = policy else {
+        return None;
+    };
+    let mut base = root.as_str();
+    for owner in std::iter::once(&f.defining_package).chain(&f.impl_package) {
+        let mut check = |caps: &'a std::collections::BTreeSet<silex_ast::CapKind>| {
+            let candidate = caps
+                .iter()
+                .filter(|g| silex_ast::policy_subsumes(policy, g))
+                .filter_map(|g| match g {
+                    Fs { root, .. } => Some(root.as_str()),
+                    _ => None,
+                })
+                .min_by_key(|r| r.len())?;
+            if candidate.len() < base.len() {
+                base = candidate;
+            }
+            Some(())
+        };
+        check(&p.package_policies.get(owner)?.capabilities)?;
+        if let silex_typeck::PackageId::Dep { key, .. } = owner {
+            check(
+                &p.package_policies
+                    .get(&silex_typeck::PackageId::Root)?
+                    .dependencies
+                    .get(key)?
+                    .capabilities,
+            )?;
+        }
+    }
+    Some((
+        match mode {
+            FsMode::ReadOnly => 1,
+            FsMode::ReadWrite => 2,
+        },
+        base,
+        root.strip_prefix(base)?.trim_start_matches('/'),
+    ))
+}
 pub const HOST: &str = silex_ast::TargetLayout::HOST;
 /// Hosted triples supported by both backends.
 pub const TARGETS: [&str; 3] = {

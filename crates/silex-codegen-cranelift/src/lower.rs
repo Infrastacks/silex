@@ -104,7 +104,9 @@ pub fn compile(
         ids.push(Some(match fun.linkage {
             Abi::GpuKernel => unreachable!(),
             Abi::InternalFast => module.declare_anonymous_function(&sig)?,
-            Abi::ExportC => module.declare_function(&fun.name, Linkage::Export, &sig)?,
+            Abi::Entry | Abi::ExportC => {
+                module.declare_function(&fun.name, Linkage::Export, &sig)?
+            }
             Abi::ExternC => module.declare_function(&fun.name, Linkage::Import, &sig)?,
         }));
     }
@@ -227,6 +229,16 @@ pub fn compile(
                     ),
                     Op::DmaAtomicCas(..) | Op::AtomicCas(..) => {
                         b.ins().atomic_cas(flags, args[0], args[1], args[2])
+                    }
+                    Op::Fs(op, _, values) => {
+                        let mut sig = module.make_signature();
+                        sig.params
+                            .extend(values.iter().map(|v| AbiParam::new(ty(v.ty))));
+                        sig.returns.push(AbiParam::new(I32));
+                        let id = module.declare_function(op.symbol(), Linkage::Import, &sig)?;
+                        let function = module.declare_func_in_func(id, b.func);
+                        let call = b.ins().call(function, &args);
+                        b.inst_results(call)[0]
                     }
                     Op::WasiClockTimeGet(..)
                     | Op::WasiRandomGet(..)

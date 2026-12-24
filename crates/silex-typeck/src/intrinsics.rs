@@ -42,7 +42,34 @@ impl Ordering {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FsOp {
+    Open,
+    Read,
+    Write,
+    Pread,
+    Pwrite,
+    Sync,
+    Close,
+}
+impl FsOp {
+    pub fn writes(self) -> bool {
+        matches!(self, Self::Write | Self::Pwrite | Self::Sync)
+    }
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Open => "__silex_fs_open",
+            Self::Read => "__silex_fs_read",
+            Self::Write => "__silex_fs_write",
+            Self::Pread => "__silex_fs_pread",
+            Self::Pwrite => "__silex_fs_pwrite",
+            Self::Sync => "__silex_fs_sync",
+            Self::Close => "__silex_fs_close",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntrinsicKind {
+    Fs(FsOp),
     AtomicNew(IntPrim),
     AtomicLoad(IntPrim, Ordering),
     AtomicStore(IntPrim, Ordering),
@@ -193,6 +220,13 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "wasi_clock_time_get" => return Some(IntrinsicKind::WasiClockTimeGet),
         "wasi_path_open_ro" => return Some(IntrinsicKind::WasiPathOpenRo),
         "wasi_path_open_create" => return Some(IntrinsicKind::WasiPathOpenCreate),
+        "fs_open" => return Some(IntrinsicKind::Fs(FsOp::Open)),
+        "fs_read" => return Some(IntrinsicKind::Fs(FsOp::Read)),
+        "fs_write" => return Some(IntrinsicKind::Fs(FsOp::Write)),
+        "fs_pread" => return Some(IntrinsicKind::Fs(FsOp::Pread)),
+        "fs_pwrite" => return Some(IntrinsicKind::Fs(FsOp::Pwrite)),
+        "fs_sync" => return Some(IntrinsicKind::Fs(FsOp::Sync)),
+        "fs_close" => return Some(IntrinsicKind::Fs(FsOp::Close)),
         "wasi_fd_read_handle" => return Some(IntrinsicKind::WasiFdReadHandle),
         "wasi_fd_write_handle" => return Some(IntrinsicKind::WasiFdWriteHandle),
         "wasi_fd_close" => return Some(IntrinsicKind::WasiFdClose),
@@ -350,6 +384,45 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
     };
     let word = || p_copy(int_ty(IntPrim::U64));
     match kind {
+        K::Fs(op) => {
+            use FsOp::{Close, Open, Pread, Pwrite, Read, Sync, Write};
+            let exclusive = |ty| IntrinsicParam {
+                mode: ParamMode::Inout,
+                ty: SpacedTy::host(ty),
+            };
+            let handle = Ty::FileHandle(CapPolicyId::FS_READ);
+            let mut params = vec![match op {
+                Open => shared(Ty::Cap(CapPolicyId::FS_READ)),
+                Close => IntrinsicParam {
+                    mode: ParamMode::Sink,
+                    ty: SpacedTy::host(handle.clone()),
+                },
+                _ => exclusive(handle.clone()),
+            }];
+            if matches!(op, Pread | Pwrite) {
+                params.push(word());
+            }
+            match op {
+                Open | Write | Pwrite => params.push(shared(Ty::Slice(Box::new(u8_ty)))),
+                Read | Pread => params.push(exclusive(Ty::MutSlice(Box::new(u8_ty)))),
+                Sync | Close => {}
+            }
+            if op == Open {
+                params.push(p_copy(int_ty(IntPrim::U32)));
+            }
+            let ok = match op {
+                Open => handle,
+                Sync | Close => Ty::Unit,
+                _ => int_ty(IntPrim::Usize),
+            };
+            sig(
+                params,
+                Ty::Result {
+                    ok: Box::new(ok),
+                    err: Box::new(int_ty(IntPrim::I32)),
+                },
+            )
+        }
         K::WasiPathOpenRo | K::WasiPathOpenCreate => {
             let cap = if kind == K::WasiPathOpenRo {
                 CapPolicyId::FS_READ

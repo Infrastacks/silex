@@ -3,6 +3,155 @@
 //! inspect instructions or constrain a downstream linker or runtime.
 use silex_ir::{IrProgram, Linkage};
 use std::collections::{BTreeMap, BTreeSet};
+mod executable;
+pub use executable::verify_native_executable;
+
+/// All platform spellings used by the pinned Fs translation unit.
+pub fn fs_import(name: &str) -> bool {
+    matches!(
+        name,
+        "open"
+            | "openat"
+            | "read"
+            | "write"
+            | "pread"
+            | "pwrite"
+            | "close"
+            | "fcntl"
+            | "fsync"
+            | "ftruncate"
+            | "fstat"
+            | "fstatat"
+            | "__fxstat"
+            | "__fxstatat"
+            | "__error"
+            | "__errno_location"
+            | "__chkstk_darwin"
+            | "__stack_chk_fail"
+            | "__stack_chk_guard"
+            | "strchr"
+            | "strrchr"
+            | "memcpy"
+            | "memset"
+    )
+}
+
+pub fn checked_expected(
+    p: &silex_typeck::TypedProgram,
+    ir: &IrProgram,
+    d: &mut silex_diag::DiagBag,
+) -> Option<NativeExpected> {
+    authorized_expected(p, ir)
+        .map_err(|msg| {
+            d.push(silex_diag::Diagnostic::error(
+                silex_diag::ErrorCode::E0607_BINARY_VERIFY_FAILED,
+                silex_diag::Span::dummy(),
+                msg,
+            ));
+        })
+        .ok()
+}
+
+/// Match the lowered operations to their own source function before combining units.
+pub fn authorized_expected(
+    p: &silex_typeck::TypedProgram,
+    ir: &IrProgram,
+) -> Check<NativeExpected> {
+    use silex_ir::IrInst;
+    use silex_typeck::{
+        hir::{Callee, HirExprKind},
+        intrinsics::{FsOp, IntrinsicKind},
+        types::Ty,
+    };
+    require(p.target_layout == ir.target_layout, "wrong native target")?;
+    let mut expected = expected_from_ir(ir);
+    require(
+        !p.executable || (p.extern_fns.is_empty() && expected.externs.is_empty()),
+        "executable cannot import user C functions",
+    )?;
+    require(
+        !expected
+            .externs
+            .iter()
+            .any(|s| s == "syscall" || s.starts_with("__silex_")),
+        "forbidden native import",
+    )?;
+    for (index, function) in ir.functions.iter().enumerate() {
+        let insts = || function.blocks.iter().flat_map(|b| &b.insts);
+        if !insts().any(|i| matches!(i.kind, IrInst::Fs(..))) {
+            continue;
+        }
+        let f = index
+            .checked_sub(p.extern_fns.len())
+            .and_then(|i| p.mono_fns.get(i))
+            .ok_or("missing native function")?;
+        let mut admitted = std::collections::HashSet::new();
+        f.body.visit(&mut |e| {
+            let HirExprKind::Call {
+                callee: Callee::Intrinsic(IntrinsicKind::Fs(op)),
+                args,
+            } = &e.kind
+            else {
+                return;
+            };
+            if args
+                .iter()
+                .any(|a| a.expr.ty.space != silex_ast::MemorySpace::Host)
+            {
+                return;
+            }
+            let id = match (op, args.first().map(|a| &a.expr.ty.ty)) {
+                (FsOp::Open, Some(Ty::Cap(id)))
+                    if matches!(
+                        &e.ty.ty, Ty::Result { ok, .. } if **ok == Ty::FileHandle(*id)
+                    ) =>
+                {
+                    *id
+                }
+                (_, Some(Ty::FileHandle(id))) if *op != FsOp::Open => *id,
+                _ => return,
+            };
+            let policy = p.policies.resolve(id);
+            let silex_ast::CapKind::Fs { mode, .. } = policy else {
+                return;
+            };
+            if (!op.writes() || *mode == silex_ast::FsMode::ReadWrite)
+                && silex_ir::fs_anchor(p, f, policy).is_some()
+            {
+                admitted.insert((*op, policy));
+            }
+        });
+        let defs: BTreeMap<_, _> = insts()
+            .filter_map(|i| Some((i.outputs.first()?.id, &i.kind)))
+            .collect();
+        for inst in insts() {
+            let IrInst::Fs(op, policy, args) = &inst.kind else {
+                continue;
+            };
+            require(
+                admitted.contains(&(*op, policy)),
+                "unauthorized native filesystem operation",
+            )?;
+            if *op == FsOp::Open {
+                let (tag, base, sub) =
+                    silex_ir::fs_anchor(p, f, policy).ok_or("missing root grant")?;
+                let def = |n: usize| args.get(n).and_then(|v| defs.get(&v.id).copied());
+                let exact = |n, path: &str| {
+                    matches!(def(n),Some(IrInst::Bytes(id)) if ir.rodata.get(*id).is_some_and(|b|b==path.as_bytes()))
+                        && matches!(def(n+1),Some(IrInst::Const(len)) if usize::try_from(*len)==Ok(path.len()))
+                };
+                require(
+                    matches!(def(0),Some(IrInst::Const(value)) if *value==tag)
+                        && exact(1, base)
+                        && exact(3, sub),
+                    "invalid filesystem anchor or mode",
+                )?;
+            }
+            expected.externs.insert(op.symbol().into());
+        }
+    }
+    Ok(expected)
+}
 
 #[derive(Debug, Default)]
 pub struct NativeExpected {
@@ -21,7 +170,7 @@ pub fn expected_from_ir(ir: &IrProgram) -> NativeExpected {
     let mut expected = NativeExpected::default();
     for f in &ir.functions {
         match f.linkage {
-            Linkage::ExportC => {
+            Linkage::Entry | Linkage::ExportC => {
                 expected.exports.insert(f.name.clone());
             }
             Linkage::ExternC => {
@@ -122,6 +271,7 @@ impl<'a> Symbols<'a> {
             }
         }
         for &name in &self.imports {
+            require(name != "syscall", "forbidden syscall import")?;
             if !(expected.externs.contains(name)
                 || archive && self.definitions.contains_key(name)
                 || silex_ast::compiler_runtime_helpers(target).any(|s| s == name))

@@ -2107,6 +2107,23 @@ impl Parser<'_> {
                             },
                         };
                     }
+                    if ident.name == "FileHandle" {
+                        let Some(policy @ CapKind::Fs { .. }) = self.policy_args("Fs") else {
+                            self.error(
+                                ErrorCode::E0509_INVALID_CAP_POLICY,
+                                start,
+                                "expected FileHandle[Mode, Root(path)]",
+                            );
+                            return BaseType {
+                                kind: BaseTypeKind::Unit,
+                                span: start,
+                            };
+                        };
+                        return BaseType {
+                            kind: BaseTypeKind::FileHandle(policy),
+                            span: start.merge(self.tokens[self.pos - 1].span),
+                        };
+                    }
                     if ident.name == "WasiFd" {
                         if self.eat(&TokenKind::LBracket).is_some() {
                             let code = ErrorCode::E0509_INVALID_CAP_POLICY;
@@ -2208,20 +2225,23 @@ impl Parser<'_> {
     }
 
     fn policy_tokens(&mut self) -> Option<CapKind> {
-        use TokenKind::{Comma, Ident, LBracket, LParen, RBracket, RParen, StrLit};
-        use silex_ast::FsMode;
-        let Ident(name) = self.peek().clone() else {
+        let TokenKind::Ident(name) = self.peek().clone() else {
             return None;
         };
         self.bump();
+        self.policy_args(&name)
+    }
+    fn policy_args(&mut self, name: &str) -> Option<CapKind> {
+        use TokenKind::{Comma, Ident, LBracket, LParen, RBracket, RParen, StrLit};
+        use silex_ast::FsMode;
         if self.eat(&LBracket).is_none() {
-            return CapKind::parse(&name);
+            return CapKind::parse(name);
         }
         let Ident(first) = self.peek().clone() else {
             return None;
         };
         self.bump();
-        let mode = match (name.as_str(), first.as_str()) {
+        let mode = match (name, first.as_str()) {
             ("Gpu", "Confidential") => {
                 self.eat(&RBracket)?;
                 return Some(CapKind::GpuConfidential);

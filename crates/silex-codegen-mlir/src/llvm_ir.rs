@@ -261,6 +261,28 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
             writeln!(text, "declare {t} @llvm.bswap.{t}({t})").unwrap();
         }
     }
+    let mut declared = std::collections::BTreeSet::new();
+    for inst in ir
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+    {
+        if let Op::Fs(op, _, args) = &inst.kind
+            && declared.insert(op.symbol())
+        {
+            writeln!(
+                text,
+                "declare i32 @{}({})",
+                op.symbol(),
+                args.iter()
+                    .map(|v| v.ty.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+            .unwrap();
+        }
+    }
     for (index, bytes) in ir.rodata.iter().enumerate() {
         let g = format!("@sx.str.{index}");
         write!(text, "{g} = private constant [{} x i8] c\"", bytes.len()).unwrap();
@@ -274,7 +296,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
             Linkage::GpuKernel if sim.is_some() => "define internal",
             Linkage::GpuKernel => continue,
             Linkage::InternalFast => "define internal",
-            Linkage::ExportC => "define",
+            Linkage::Entry | Linkage::ExportC => "define",
             Linkage::ExternC => "declare",
         };
         let mut args = function
@@ -455,6 +477,14 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         .unwrap();
                         format!("extractvalue {{ {}, i1 }} {tmp}pair, 0", x.ty)
                     }
+                    Op::Fs(op, _, args) => format!(
+                        "call i32 @{}({})",
+                        op.symbol(),
+                        args.iter()
+                            .map(|v| format!("{} {v}", v.ty))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
                     Op::WasiClockTimeGet(id, out) => {
                         format!("call i32 @__silex_clock(i32 {id}, i32 {out})")
                     }

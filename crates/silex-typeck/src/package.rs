@@ -209,7 +209,7 @@ impl Restrictions<'_> {
         use silex_ast::BaseTypeKind as K;
         match &ty.kind {
             K::Cap(cap) if self.wasi && wasi_cap(cap) => None,
-            K::RootCap | K::Cap(_) => Some(ty.span),
+            K::RootCap | K::FileHandle(_) | K::Cap(_) => Some(ty.span),
             K::Named { name, .. }
                 if self.wasm_functions.is_some()
                     && crate::types::SpscRole::parse(&name.name).is_some() =>
@@ -404,13 +404,10 @@ impl Restrictions<'_> {
             TopItem::Fn(f) => function(f),
             TopItem::Trait(t) => bounds(&t.type_params)
                 .or_else(|| {
-                    t.assoc_types
-                        .iter()
-                        .flat_map(|a| &a.bounds)
-                        .find_map(|b| {
-                            ty(&b.reference)
-                                .or_else(|| b.equalities.iter().find_map(|e| ty(&e.ty.base)))
-                        })
+                    t.assoc_types.iter().flat_map(|a| &a.bounds).find_map(|b| {
+                        ty(&b.reference)
+                            .or_else(|| b.equalities.iter().find_map(|e| ty(&e.ty.base)))
+                    })
                 })
                 .or_else(|| t.consts.iter().find_map(|c| ty(&c.ty)))
                 .or_else(|| {
@@ -866,6 +863,7 @@ fn wasm_intrinsic(k: crate::intrinsics::IntrinsicKind) -> bool {
         | K::AtomicStore(..)
         | K::AtomicFetchAdd(..)
         | K::AtomicCas(..)
+        | K::Fs(_)
         | K::MmioRegion
         | K::MmioRead(..)
         | K::MmioWrite(..)
@@ -945,7 +943,7 @@ pub(crate) fn check_wasm_instances(p: &TypedProgram, d: &mut DiagBag) {
                 Ty::RootCap | Ty::Cap(_) => true,
                 _ => false,
             }
-            || (p.target_layout.triple != "wasm32-wasip1" && env.contains_wasi_fd(&t.ty))
+            || (p.target_layout.triple != "wasm32-wasip1" && env.contains_os_handle(&t.ty))
             || env.requires_host(&t.ty)
             || env.inherent_space(&t.ty) != silex_ast::MemorySpace::Host
     };

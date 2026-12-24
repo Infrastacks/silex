@@ -282,6 +282,7 @@ fn check_measured(src: &str, llvm: &str, expected: &str) {
     use std::os::unix::fs::PermissionsExt;
     let c = Case::new();
     fs::write(c.0.join("m.sx"), src).unwrap();
+    fs::write(c.0.join("fixture.ll"), llvm).unwrap();
     let driver = c.0.join("clang");
     fs::write(
         &driver,
@@ -290,7 +291,7 @@ PATH=${PATH#*:}
 case " $* " in
  *" -fstack-size-section "*)
  cat >/dev/null
- printf '%s\n' "$TEST_LLVM"  | clang "$@" -O0
+ clang "$@" -O0 < fixture.ll
  ;;
  *) exec clang "$@" ;;
 esac
@@ -300,7 +301,6 @@ esac
     fs::set_permissions(driver, fs::Permissions::from_mode(0o700)).unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_silexc"))
         .current_dir(&c.0)
-        .env("TEST_LLVM", llvm)
         .env(
             "PATH",
             format!("{}:{}", c.0.display(), std::env::var("PATH").unwrap()),

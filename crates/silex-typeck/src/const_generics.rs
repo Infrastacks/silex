@@ -1829,6 +1829,7 @@ fn infer_pair(
             infer_pair(p, a, params, bindings)
         }
         (BaseTypeKind::Prim(p), BaseTypeKind::Prim(a)) if p == a => Some(()),
+        (BaseTypeKind::FileHandle(p), BaseTypeKind::FileHandle(a)) if p == a => Some(()),
         (BaseTypeKind::WasiFd(p), BaseTypeKind::WasiFd(a)) if p == a => Some(()),
         _ => None,
     }

@@ -152,6 +152,27 @@ For `silexc` output, `wasm_verify` checks each function’s lowered operation an
 
 The result holds a linear, host-only `WasiFd` or an errno. The compiler closes any returned stdio descriptor and reports `Err(8)`. Pass the handle by `inout` to `wasi_fd_read_handle` or `wasi_fd_write_handle` with the corresponding Fs authority. Call `wasi_fd_close(fs, sink fd)` with at least read authority. Close consumes the handle even on error. Never copy, overwrite or discard an open handle. The host controls guest linear memory. The guest checks faulty counts. It trusts the host to preserve memory integrity.
 
+### Native file access
+
+Declare the widest permitted root in the package manifest. For example, use `capabilities = ["Fs[ReadWrite, Root(\"/data\")]"]` under `[policy]`. A dependency needs both a local grant and a grant on its dependency edge. Extract a capability with `let fs: cap Fs[ReadOnly, Root("/data/input")] = cap_fs(root);`. Use `attenuate` to remove write permission or select a descendant by complete path components.
+
+`FileHandle[ReadOnly, Root("/data/input")]` and its `ReadWrite` form are linear. Each uses one host `i32` descriptor. Mode and root must match exactly. Transfer a handle with `sink` and close it exactly once on each path. A failed close also consumes it. Handles cannot cross the C ABI or appear in arrays or non-linear fields. All operands must be in host memory. Declassify enclave data before use.
+
+| Operation | Success value |
+|---|---|
+| `fs_open(fs, path, flags)` | A handle with the capability's brand. The path is a relative byte slice. |
+| `fs_read(inout h, inout buf)`, `fs_write(inout h, data)` | Byte count as `usize`. Check for short transfers. |
+| `fs_pread(inout h, offset, inout buf)`, `fs_pwrite(inout h, offset, data)` | Byte count at a `u64` offset. The file position does not change. |
+| `fs_sync(inout h)`, `fs_close(sink h)` | Unit. Sync uses full sync on macOS. |
+
+Each operation returns `Result[T, i32]`. Use the `u32` flags `FS_OPEN_READ` (1), `FS_OPEN_WRITE` (2), `FS_OPEN_CREATE` (4), `FS_OPEN_EXCL` (8), `FS_OPEN_TRUNC` (16) and `FS_OPEN_APPEND` (32). Combine them with `|`. Select read or write or both. Creation, exclusive creation, truncation and append require write. Exclusive creation requires create. Append excludes truncation and positioned writes. Write flags, writes and sync require ReadWrite. New files use mode `0600`. A transfer is limited to `0x7fff_f000` bytes. The offset plus the original length must fit in a signed 64-bit integer.
+
+Portable errors are EPERM (1), ENOENT (2), EIO (5), EAGAIN (11), EACCES (13), EEXIST (17), EXDEV (18), ENOTDIR (20), EISDIR (21), EINVAL (22), EMFILE (24), ELOOP (40), EOVERFLOW (75), EMSGSIZE (90), ETIMEDOUT (110), ECONNREFUSED (111) and EOTHER (255).
+
+The runtime copies paths before use. Roots can contain up to 256 bytes and relative paths up to 4096 bytes. NUL, backslash, empty components, dot and double dot are invalid. Use canonical absolute roots without symlinks. Linux requires `openat2` (kernel 5.6 or later) and fails closed if unavailable. macOS uses `O_NOFOLLOW_ANY` for the base and checks each child directory and device. Use `/private/tmp` in place of its symlink. Only regular files are permitted. Writes require a single link. The runtime checks the opened descriptor before truncation.
+
+Protect the directory tree from concurrent changes by untrusted host processes. Use OS isolation and a mount that disallows devices. The runtime alone cannot prevent hostile same-filesystem directory renames, device swaps between checks, or new hard links after validation. Pure test blocks have no root authority. Run native I/O integration tests as [host executables](CLI_AND_DIAGNOSTICS.md#native-executables).
+
 Silex v1.0 does not support self-hosting.
 
 ### DMA word access and GPU transfers

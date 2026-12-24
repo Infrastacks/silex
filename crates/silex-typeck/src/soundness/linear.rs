@@ -482,6 +482,7 @@ impl Graph<'_, '_> {
                 | K::AtomicStore(..)
                 | K::AtomicFetchAdd(..)
                 | K::AtomicCas(..)
+                | K::Fs(_)
                 | K::MmioRegion
                 | K::WasiClockTimeGet
                 | K::WasiRandomGet
@@ -553,6 +554,21 @@ impl Graph<'_, '_> {
         let depth = self.pending;
         for (i, a) in args.iter().enumerate() {
             let e = &a.expr;
+            for k in self.cx.env.file_brands(&e.ty.ty) {
+                self.cx.grant(k, s);
+            }
+            if matches!(c, Callee::Intrinsic(K::Fs(_))) {
+                if let Ty::Cap(k) = e.ty.ty {
+                    self.cx.grant(k, s);
+                }
+                if e.ty.space != MemorySpace::Host {
+                    self.cx.err(
+                        silex_diag::ErrorCode::E0401_SPACE_MISMATCH,
+                        e.span,
+                        "native filesystem operands require host memory",
+                    );
+                }
+            }
             if a.is_inout {
                 self.control_flow(e.ty.space, s);
             }
