@@ -2,17 +2,22 @@ use super::{
     BuildMode, Command, DiagBag, Diagnostic, ErrorCode, Path, PathBuf, Span, StagedOutputs,
     TempDirGuard, TypedProgram, env, fs, native_verify, verified,
 };
+use silex_ast::{CapKind, FsMode};
 use silex_typeck::{
     hir::{Callee, HirExprKind},
     intrinsics::IntrinsicKind,
     types::Ty,
 };
-use std::io;
+use std::{fmt::Write as _, io};
 
 use native_verify::RuntimeUnits;
 pub fn units<'a>(programs: impl IntoIterator<Item = &'a TypedProgram>) -> RuntimeUnits {
     let mut units = RuntimeUnits::default();
     for p in programs {
+        units.sandbox |= p
+            .package_policies
+            .get(&silex_typeck::PackageId::Root)
+            .is_some_and(|m| m.capabilities.contains(&silex_ast::CapKind::Sandbox));
         for f in &p.mono_fns {
             f.body.visit(&mut |e| {
                 if let HirExprKind::Call {
@@ -21,6 +26,7 @@ pub fn units<'a>(programs: impl IntoIterator<Item = &'a TypedProgram>) -> Runtim
                 } = e.kind
                 {
                     match k {
+                        IntrinsicKind::Proc(_) => units.proc = true,
                         IntrinsicKind::Fs(_) => units.fs = true,
                         IntrinsicKind::Net(op) if op.reactor() => units.reactor = true,
                         IntrinsicKind::Net(_) => units.net = true,
@@ -33,10 +39,55 @@ pub fn units<'a>(programs: impl IntoIterator<Item = &'a TypedProgram>) -> Runtim
     units
 }
 
-pub fn admit(programs: &mut [TypedProgram], exe: bool, mode: BuildMode, d: &mut DiagBag) {
+pub fn admit(
+    programs: &mut [TypedProgram],
+    exe: bool,
+    check: bool,
+    mode: BuildMode,
+    d: &mut DiagBag,
+) {
     let units = units(programs.iter());
     let any = units != RuntimeUnits::default();
     let mut error = |code, msg| d.push(Diagnostic::error(code, Span::dummy(), msg));
+    let caps = programs
+        .iter()
+        .flat_map(|p| p.package_policies.values())
+        .flat_map(|m| &m.capabilities)
+        .collect::<std::collections::BTreeSet<_>>();
+    let proc = units.proc || caps.iter().any(|k| matches!(k, CapKind::ProcExec(_)));
+    let net = caps.iter().any(|k| {
+        matches!(
+            k,
+            CapKind::Net | CapKind::NetListen(_) | CapKind::NetAllowHost(_)
+        )
+    });
+    let rw = caps.iter().any(|k| {
+        matches!(
+            k,
+            CapKind::Fs {
+                mode: FsMode::ReadWrite,
+                ..
+            }
+        )
+    });
+    if (proc || units.sandbox)
+        && ((!exe && !check)
+            || mode.freestanding
+            || programs
+                .iter()
+                .any(|p| p.target_layout.is_wasm() || p.target_layout.is_bare_metal()))
+    {
+        error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            "Proc and Sandbox require a hosted executable",
+        );
+    }
+    if (proc && rw) || (units.sandbox && (proc || net)) {
+        error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            "incompatible process, filesystem, sandbox or network grants across packages",
+        );
+    }
     if any && mode.freestanding {
         error(
             ErrorCode::E0604_UNSUPPORTED_TARGET,
@@ -63,6 +114,8 @@ pub fn admit(programs: &mut [TypedProgram], exe: bool, mode: BuildMode, d: &mut 
                 && ((units.fs && native_verify::fs_import(&f.name))
                     || (units.net && native_verify::net_import(&f.name))
                     || (units.reactor && native_verify::reactor_import(&f.name))
+                    || (units.proc && native_verify::proc_import(&f.name))
+                    || (units.sandbox && native_verify::sandbox_import(&f.name))
                     || (exe && matches!(f.name.as_str(), "main" | "silex_main")))
             {
                 error(
@@ -121,8 +174,12 @@ fn run(cmd: &mut Command) -> io::Result<()> {
 }
 
 pub fn runtimes(cmd: &mut Command, dir: &Path, units: RuntimeUnits) -> io::Result<()> {
-    use silex_codegen_mlir::{FS_RUNTIME, NET_RUNTIME, REACTOR_RUNTIME};
+    use silex_codegen_mlir::{
+        FS_RUNTIME, NET_RUNTIME, PROC_RUNTIME, REACTOR_RUNTIME, SANDBOX_RUNTIME,
+    };
     for (needed, name, source) in [
+        (units.proc, "proc", PROC_RUNTIME),
+        (units.sandbox, "sandbox", SANDBOX_RUNTIME),
         (units.fs, "fs", FS_RUNTIME),
         (units.net, "net", NET_RUNTIME),
         (units.reactor, "reactor", REACTOR_RUNTIME),
@@ -151,6 +208,9 @@ fn runtime(dir: &Path, name: &str, text: &str) -> io::Result<PathBuf> {
     if cfg!(target_os = "macos") {
         cmd.arg("-D_DARWIN_C_SOURCE");
     } else {
+        if cfg!(target_arch = "aarch64") {
+            cmd.arg("-mno-outline-atomics");
+        }
         // Exclude the driver's default local include directory.
         let resource = silex_codegen_mlir::clang_driver(None)?
             .arg("-print-resource-dir")
@@ -166,20 +226,47 @@ fn runtime(dir: &Path, name: &str, text: &str) -> io::Result<PathBuf> {
             .args(["-isystem", "/usr/include"]);
     }
     run(cmd.arg("-c").arg(source).arg("-o").arg(&object))?;
+    if matches!(name, "proc" | "sandbox") {
+        native_verify::verify_runtime_imports(&fs::read(&object)?, silex_ir::HOST, name)
+            .map_err(io::Error::other)?;
+    }
     Ok(object)
 }
 
-fn link(objects: &[(String, Vec<u8>)], units: RuntimeUnits, unit: bool) -> io::Result<Vec<u8>> {
+fn link(
+    objects: &[(String, Vec<u8>)],
+    units: RuntimeUnits,
+    unit: bool,
+    descriptor: &[u8],
+) -> io::Result<Vec<u8>> {
     let dir = TempDirGuard::create("silex-exe")?;
     let entry = dir.0.join("entry.c");
-    fs::write(
-        &entry,
-        if unit {
-            "extern void silex_main(void); int main(void){silex_main();return 0;}"
-        } else {
-            "extern int silex_main(void); int main(void){return silex_main();}"
-        },
-    )?;
+    let mut source = String::from(
+        "#define _POSIX_C_SOURCE 200809L\n#include <stdint.h>\n#include <unistd.h>\n#include <signal.h>\n",
+    );
+    let mut init = "";
+    if units.sandbox {
+        let data = descriptor
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        writeln!(source,"extern int __silex_sandbox_init(const uint8_t*,size_t); static const uint8_t silex_sandbox_policy[] = {{{data}}};").unwrap();
+        init = "if (__silex_sandbox_init(silex_sandbox_policy, sizeof(silex_sandbox_policy)) != 0) _exit(126);";
+    } else if units.proc && cfg!(target_os = "linux") {
+        init = "struct sigaction a={0}; a.sa_handler=SIG_IGN; if(sigemptyset(&a.sa_mask)||sigaction(SIGPIPE,&a,0)) _exit(126);";
+    }
+    let (ret, call) = if unit {
+        ("void", "silex_main();return 0;")
+    } else {
+        ("int", "return silex_main();")
+    };
+    write!(
+        source,
+        "extern {ret} silex_main(void); int main(void){{{init}{call}}}"
+    )
+    .unwrap();
+    fs::write(&entry, source)?;
     let mut cmd = silex_codegen_mlir::clang_driver(None)?;
     cmd.args(["-std=c11", "-fPIE", "-O2"]).arg(entry);
     if cfg!(target_os = "macos") {
@@ -227,11 +314,22 @@ pub fn stage(
             e.to_string(),
         )
     };
-    let bytes = link(objects, units, unit)
+    let descriptor = native_verify::sandbox_descriptor(
+        proofs.iter().map(silex_refine::RefinementProofs::program),
+    )
+    .map_err(|e| {
+        d.push(Diagnostic::error(
+            ErrorCode::E0607_BINARY_VERIFY_FAILED,
+            Span::dummy(),
+            e,
+        ));
+    })
+    .ok()?;
+    let bytes = link(objects, units, unit, &descriptor)
         .map_err(|e| d.push(fail(e)))
         .ok()?;
     verified(
-        native_verify::verify_executable_units(&bytes, silex_ir::HOST, units),
+        native_verify::verify_linked_program(&bytes, silex_ir::HOST, units, &descriptor),
         d,
     )?;
     outputs

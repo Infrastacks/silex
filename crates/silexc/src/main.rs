@@ -518,7 +518,13 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    native::admit(&mut programs, exe, mode, &mut diags);
+    native::admit(
+        &mut programs,
+        exe && cmd == "build",
+        matches!(cmd, "check" | "inspect"),
+        mode,
+        &mut diags,
+    );
     if diags.has_errors() {
         emit_diagnostics(diag_fmt, &diags, &sources);
         return ExitCode::FAILURE;

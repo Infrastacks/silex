@@ -8,6 +8,8 @@ pub enum FsMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CapPolicy {
+    ProcExec(String),
+    Sandbox,
     Net,
     NetListen(String),
     NetAllowHost(String),
@@ -25,6 +27,7 @@ pub enum CapPolicy {
 impl fmt::Display for CapPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ProcExec(path) => write!(f, "Proc[Exec({path:?})]"),
             Self::NetListen(host) => write!(f, "Net[Listen({host:?})]"),
             Self::NetAllowHost(host) => write!(f, "Net[AllowHost({host:?})]"),
             Self::Fs { mode, root } => write!(f, "Fs[{mode:?}, Root({root:?})]"),
@@ -42,6 +45,7 @@ impl CapPolicy {
     /// Canonical manifest spelling. Source tokens use the same fixed mode, Root order.
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
+            "Sandbox" => Self::Sandbox,
             "Net" => Self::Net,
             "Clock" => Self::Clock,
             "Rng" => Self::Rng,
@@ -53,6 +57,9 @@ impl CapPolicy {
             "Declassify" => Self::Declassify,
             _ => {
                 let body = s.strip_suffix("\")]")?;
+                if let Some(path) = body.strip_prefix("Proc[Exec(\"") {
+                    return valid_exec_path(path).then(|| Self::ProcExec(path.into()));
+                }
                 if let Some(host) = body.strip_prefix("Net[Listen(\"") {
                     let policy = Self::NetListen(host.into());
                     policy.native_net()?;
@@ -105,6 +112,9 @@ impl CapPolicy {
     /// WASI guest preopen names have no parent-child authority relation.
     pub fn wasi_allows(&self, grant: &Self) -> bool {
         match (self, grant) {
+            (Self::ProcExec(_) | Self::Sandbox, _) | (_, Self::ProcExec(_) | Self::Sandbox) => {
+                false
+            }
             (Self::Fs { root: a, .. }, Self::Fs { root: b, .. }) => {
                 a == b && policy_subsumes(self, grant)
             }
@@ -115,6 +125,10 @@ impl CapPolicy {
     pub fn fs(mode: FsMode, root: String) -> Option<Self> {
         valid_fs_root(&root).then_some(Self::Fs { mode, root })
     }
+}
+
+pub fn valid_exec_path(path: &str) -> bool {
+    path.len() >= 2 && !path.contains('"') && valid_fs_root(path)
 }
 
 pub fn valid_fs_root(root: &str) -> bool {

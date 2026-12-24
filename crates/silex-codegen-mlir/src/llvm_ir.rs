@@ -477,7 +477,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         .unwrap();
                         format!("extractvalue {{ {}, i1 }} {tmp}pair, 0", x.ty)
                     }
-                    op @ (Op::Fs(..) | Op::Net(..)) => {
+                    op @ (Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
                         let (symbol, args) = op.native_call().unwrap();
                         format!(
                             "call i32 @{}({})",

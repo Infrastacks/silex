@@ -68,6 +68,50 @@ impl FsOp {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProcOp {
+    Pipe,
+    Spawn,
+    SpawnIo,
+    Wait,
+    Kill,
+    PipeRead,
+    PipeWrite,
+    PipeReadClose,
+    PipeWriteClose,
+}
+impl ProcOp {
+    pub const ALL: [Self; 9] = [
+        Self::Pipe,
+        Self::Spawn,
+        Self::SpawnIo,
+        Self::Wait,
+        Self::Kill,
+        Self::PipeRead,
+        Self::PipeWrite,
+        Self::PipeReadClose,
+        Self::PipeWriteClose,
+    ];
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Pipe => "__silex_proc_pipe",
+            Self::Spawn => "__silex_proc_spawn",
+            Self::SpawnIo => "__silex_proc_spawn_io",
+            Self::Wait => "__silex_proc_wait",
+            Self::Kill => "__silex_proc_kill",
+            Self::PipeRead => "__silex_proc_pipe_read",
+            Self::PipeWrite => "__silex_proc_pipe_write",
+            Self::PipeReadClose => "__silex_proc_pipe_read_close",
+            Self::PipeWriteClose => "__silex_proc_pipe_write_close",
+        }
+    }
+    pub fn spawns(self) -> bool {
+        matches!(self, Self::Spawn | Self::SpawnIo)
+    }
+    pub fn closes(self) -> bool {
+        matches!(self, Self::PipeReadClose | Self::PipeWriteClose)
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NetOp {
     TcpConnect,
     TcpBind,
@@ -208,6 +252,8 @@ impl NetOp {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntrinsicKind {
+    Proc(ProcOp),
+    ExtractProc,
     Net(NetOp),
     Fs(FsOp),
     AtomicNew(IntPrim),
@@ -395,6 +441,16 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "arena_remaining" => return Some(IntrinsicKind::ArenaRemaining),
         "cap_net" => return Some(IntrinsicKind::CapExtract(CapPolicyId::NET)),
         "attenuate" => return Some(IntrinsicKind::Attenuate),
+        "proc_pipe" => return Some(IntrinsicKind::Proc(ProcOp::Pipe)),
+        "proc_spawn" => return Some(IntrinsicKind::Proc(ProcOp::Spawn)),
+        "proc_spawn_io" => return Some(IntrinsicKind::Proc(ProcOp::SpawnIo)),
+        "proc_wait" => return Some(IntrinsicKind::Proc(ProcOp::Wait)),
+        "proc_kill" => return Some(IntrinsicKind::Proc(ProcOp::Kill)),
+        "pipe_read" => return Some(IntrinsicKind::Proc(ProcOp::PipeRead)),
+        "pipe_write" => return Some(IntrinsicKind::Proc(ProcOp::PipeWrite)),
+        "pipe_read_close" => return Some(IntrinsicKind::Proc(ProcOp::PipeReadClose)),
+        "pipe_write_close" => return Some(IntrinsicKind::Proc(ProcOp::PipeWriteClose)),
+        "cap_proc" => return Some(IntrinsicKind::ExtractProc),
         "cap_fs" => return Some(IntrinsicKind::ExtractFs),
         "cap_clock" => return Some(IntrinsicKind::CapExtract(CapPolicyId::CLOCK)),
         "cap_rng" => return Some(IntrinsicKind::CapExtract(CapPolicyId::RNG)),
@@ -531,6 +587,59 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
     };
     let word = || p_copy(int_ty(IntPrim::U64));
     match kind {
+        K::Proc(op) => {
+            use ProcOp::{
+                Kill, Pipe, PipeRead, PipeReadClose, PipeWrite, PipeWriteClose, Spawn, SpawnIo,
+                Wait,
+            };
+            use silex_ast::ProcHandle as H;
+            let handle = |k| Ty::ProcHandle(k, CapPolicyId::NET);
+            let sink = |k| IntrinsicParam {
+                mode: ParamMode::Sink,
+                ty: SpacedTy::host(handle(k)),
+            };
+            let exclusive = |ty| IntrinsicParam {
+                mode: ParamMode::Inout,
+                ty: SpacedTy::host(ty),
+            };
+            let cap = shared(Ty::Cap(CapPolicyId::NET));
+            let bytes = shared(Ty::Slice(Box::new(u8_ty.clone())));
+            let (params, ok) = match op {
+                Pipe => (vec![cap], Ty::TypeParam(0)),
+                Spawn => (vec![cap, bytes], handle(H::ProcessHandle)),
+                SpawnIo => (
+                    vec![
+                        cap,
+                        bytes,
+                        sink(H::PipeRead),
+                        sink(H::PipeWrite),
+                        sink(H::PipeWrite),
+                    ],
+                    handle(H::ProcessHandle),
+                ),
+                Wait | Kill => (vec![sink(H::ProcessHandle)], Ty::TypeParam(0)),
+                PipeRead => (
+                    vec![
+                        exclusive(handle(H::PipeRead)),
+                        exclusive(Ty::MutSlice(Box::new(u8_ty))),
+                    ],
+                    int_ty(IntPrim::U64),
+                ),
+                PipeWrite => (
+                    vec![exclusive(handle(H::PipeWrite)), bytes],
+                    int_ty(IntPrim::U64),
+                ),
+                PipeReadClose => (vec![sink(H::PipeRead)], Ty::Unit),
+                PipeWriteClose => (vec![sink(H::PipeWrite)], Ty::Unit),
+            };
+            sig(
+                params,
+                Ty::Result {
+                    ok: Box::new(ok),
+                    err: Box::new(int_ty(IntPrim::I32)),
+                },
+            )
+        }
         K::Net(op) => {
             use NetOp::{
                 ReactorPoll, ReactorRegisterTcpListener, ReactorRegisterTcpStream,
@@ -903,15 +1012,17 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
                 is_generic_declassify: false,
             }
         }
-        IntrinsicKind::Attenuate | IntrinsicKind::ExtractFs => IntrinsicSig {
-            kind,
-            is_generic_declassify: false,
-            params: vec![IntrinsicParam {
-                mode: ParamMode::Let,
-                ty: SpacedTy::error(),
-            }],
-            ret: SpacedTy::error(),
-        },
+        IntrinsicKind::Attenuate | IntrinsicKind::ExtractProc | IntrinsicKind::ExtractFs => {
+            IntrinsicSig {
+                kind,
+                is_generic_declassify: false,
+                params: vec![IntrinsicParam {
+                    mode: ParamMode::Let,
+                    ty: SpacedTy::error(),
+                }],
+                ret: SpacedTy::error(),
+            }
+        }
         IntrinsicKind::CapExtract(cap) => IntrinsicSig {
             kind,
             is_generic_declassify: false,

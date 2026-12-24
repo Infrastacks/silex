@@ -40,7 +40,7 @@ This roadmap charts two clear releases:
 - **M61 — Native `cap Net[AllowHost]` Runtime:** Wire `NetAllowHost(host)` to native POSIX sockets and `epoll`/`kqueue` event loops. Phase 16 adds TLS 1.3 as a separate layer over `TcpStream`, outside `silex_rt_net.c`.
 
 ### Phase 15 — Process Isolation & Structured Concurrency
-- **M62 — `cap Proc` & `cap Sandbox`:** Linear `ProcessHandle` (must be waited/reaped or killed), typed pipe descriptors, and declarative OS confinement (Linux namespaces + Landlock + seccomp-bpf; macOS Seatbelt) bound to `silex.toml`.
+- **M62 — [Native processes and startup confinement](SPEC.md#native-processes-and-startup-confinement)** provides pinned `Proc[Exec(...)]` grants, linear process and pipe handles, and root-only `Sandbox` startup. Linux uses Landlock and seccomp-bpf. macOS uses Seatbelt. Verify the Clang-built runtimes on Linux 6.2 or later before tagging v2.0.0.
 - **M63 — Structured Concurrency (`spawn` + Linear Channels):** Scoped OS threads/tasks built on MVS `sink` ownership transfer (zero lifetime syntax), cross-thread `SpscChannel` handoff, and `@enclave` atomics.
 
 ### Phase 16 — Standard Library, Verification & Flagship Standalone Runtime

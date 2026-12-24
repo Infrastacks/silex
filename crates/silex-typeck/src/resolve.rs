@@ -642,6 +642,19 @@ impl<'r> TypeLookup<'r, '_> {
             }
             BaseTypeKind::Cap(k) => Ty::Cap(self.resolved.policies.borrow_mut().intern(k)),
             BaseTypeKind::RootCap => Ty::RootCap,
+            BaseTypeKind::ProcHandle(kind, k) => {
+                if self.resolved.target_layout.is_bare_metal()
+                    || self.resolved.target_layout.is_wasm()
+                {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0604_UNSUPPORTED_TARGET,
+                        ast_ty.span,
+                        "process handles require a hosted target",
+                    ));
+                }
+                let id = self.resolved.policies.borrow_mut().intern(k);
+                proc_type(*kind, id, self.resolved.scope.struct_map["PipePair"])
+            }
             BaseTypeKind::NetHandle(kind, k) => {
                 if self.resolved.target_layout.is_bare_metal()
                     || self.resolved.target_layout.is_wasm()
@@ -1229,15 +1242,33 @@ impl Scope<'_> {
     }
 }
 
+pub(crate) fn proc_type(
+    kind: silex_ast::ProcHandle,
+    id: crate::types::CapPolicyId,
+    pair: StructId,
+) -> Ty {
+    use silex_ast::ProcHandle::{PipePair, PipeRead, PipeWrite};
+    if kind == PipePair {
+        Ty::Struct {
+            id: pair,
+            args: vec![Ty::ProcHandle(PipeRead, id), Ty::ProcHandle(PipeWrite, id)],
+        }
+    } else {
+        Ty::ProcHandle(kind, id)
+    }
+}
+
 fn native_structs(resolved: &mut ResolvedModule<'_>, diags: &mut DiagBag) {
     // One nominal definition per graph, shared by all module scopes.
-    use IntPrim::{U16, U32, U64};
+    use IntPrim::{I32, U8, U16, U32, U64};
     for (name, fields) in [
         (
             "NetEvent",
-            [("token", U64), ("readiness", U32), ("_pad", U32)],
+            vec![("token", U64), ("readiness", U32), ("_pad", U32)],
         ),
-        ("NetAddrV4", [("ip", U32), ("port", U16), ("_pad", U16)]),
+        ("ProcExit", vec![("kind", U8), ("code", I32)]),
+        ("PipePair", vec![("reader", I32), ("writer", I32)]),
+        ("NetAddrV4", vec![("ip", U32), ("port", U16), ("_pad", U16)]),
     ] {
         let id = if let Some(def) = resolved
             .structs
@@ -1252,18 +1283,27 @@ fn native_structs(resolved: &mut ResolvedModule<'_>, diags: &mut DiagBag) {
                 name: name.into(),
                 module_path: vec!["$native".into()],
                 is_pub: true,
-                is_repr_c: true,
+                is_repr_c: name != "ProcExit",
                 is_scoped: false,
                 alignment: None,
-                is_linear: false,
-                type_params: vec![],
+                is_linear: name == "PipePair",
+                type_params: if name == "PipePair" {
+                    vec!["R".into(), "W".into()]
+                } else {
+                    vec![]
+                },
                 span: Span::dummy(),
                 fields: fields
                     .into_iter()
-                    .map(|(name, i)| FieldDef {
-                        name: name.into(),
+                    .enumerate()
+                    .map(|(index, (field, i))| FieldDef {
+                        name: field.into(),
                         is_pub: true,
-                        ty: SpacedTy::host(Ty::Prim(PrimType::Int(i))),
+                        ty: SpacedTy::host(if name == "PipePair" {
+                            Ty::TypeParam(u32::try_from(index).unwrap())
+                        } else {
+                            Ty::Prim(PrimType::Int(i))
+                        }),
                         refinement: None,
                         span: Span::dummy(),
                     })
@@ -2005,6 +2045,7 @@ fn finite_definitions(resolved: &ResolvedModule<'_>, diags: &mut DiagBag) -> boo
             | Ty::Cap(_)
             | Ty::RootCap
             | Ty::Atomic(_)
+            | Ty::ProcHandle(..)
             | Ty::NetHandle(..)
             | Ty::FileHandle(_)
             | Ty::WasiFd(_)

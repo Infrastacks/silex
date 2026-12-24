@@ -332,6 +332,7 @@ pub enum BaseTypeKind {
     MutSlice(Box<BaseType>),
     Cap(CapKind),
     RootCap,
+    ProcHandle(ProcHandle, CapKind),
     NetHandle(NetHandle, CapKind),
     FileHandle(CapKind),
     WasiFd(String),
@@ -413,13 +414,22 @@ impl MemorySpace {
 
 mod policy;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProcHandle {
+    ProcessHandle,
+    PipeRead,
+    PipeWrite,
+    PipePair,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NetHandle {
     TcpStream,
     TcpListener,
     UdpSocket,
     Reactor,
 }
-pub use policy::{CapPolicy, CapPolicy as CapKind, FsMode, policy_subsumes, valid_fs_root};
+pub use policy::{
+    CapPolicy, CapPolicy as CapKind, FsMode, policy_subsumes, valid_exec_path, valid_fs_root,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {

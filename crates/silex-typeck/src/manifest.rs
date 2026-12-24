@@ -107,11 +107,13 @@ impl BuildPolicy {
         span: Span,
         d: &mut DiagBag,
     ) {
-        if !self.dependencies.get(key).is_some_and(|spec| {
-            spec.capabilities
-                .iter()
-                .any(|g| silex_ast::policy_subsumes(cap, g))
-        }) {
+        if *cap == CapKind::Sandbox
+            || !self.dependencies.get(key).is_some_and(|spec| {
+                spec.capabilities
+                    .iter()
+                    .any(|g| silex_ast::policy_subsumes(cap, g))
+            })
+        {
             d.push(
                 Diagnostic::error(
                     ErrorCode::E0503_MANIFEST_CAP_DENIED,
@@ -425,7 +427,18 @@ impl BuildPolicy {
                         if let Some(items) = parse_toml_string_array(val, line_span, diags) {
                             for item in items {
                                 if let Some(cap) = parse_cap_kind(&item) {
-                                    policy.capabilities.insert(cap);
+                                    if vendored && cap == CapKind::Sandbox {
+                                        diags.push(
+                                            Diagnostic::error(
+                                                ErrorCode::E0503_MANIFEST_CAP_DENIED,
+                                                line_span,
+                                                "Sandbox is restricted to the root manifest",
+                                            )
+                                            .with_required_capability(cap.as_str()),
+                                        );
+                                    } else {
+                                        policy.capabilities.insert(cap);
+                                    }
                                 } else {
                                     diags.push(Diagnostic::error(
                                         policy_error(&item),
@@ -530,7 +543,15 @@ impl BuildPolicy {
                         for item in parse_toml_string_array(value, span, diags).unwrap_or_default()
                         {
                             if let Some(k) = parse_cap_kind(&item) {
-                                spec.capabilities.insert(k);
+                                if k == CapKind::Sandbox {
+                                    diags.push(Diagnostic::error(
+                                        ErrorCode::E0503_MANIFEST_CAP_DENIED,
+                                        span,
+                                        "Sandbox is allowed only in the root package",
+                                    ));
+                                } else {
+                                    spec.capabilities.insert(k);
+                                }
                             } else {
                                 let code = if malformed_fs_root(&item) {
                                     ErrorCode::E0503_MANIFEST_CAP_DENIED
@@ -744,7 +765,7 @@ fn policy_error(item: &str) -> ErrorCode {
     if malformed_fs_root(item) {
         return ErrorCode::E0503_MANIFEST_CAP_DENIED;
     }
-    if item == "Fs" || item.contains(['[', ']']) || item.trim() != item {
+    if matches!(item, "Fs" | "Proc") || item.contains(['[', ']']) || item.trim() != item {
         ErrorCode::E0509_INVALID_CAP_POLICY
     } else {
         // Preserve the shipped diagnostic for an unknown capability name.

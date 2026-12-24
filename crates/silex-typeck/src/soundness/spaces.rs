@@ -559,6 +559,7 @@ impl Context<'_> {
                             | K::AtomicFetchAdd(..)
                             | K::AtomicCas(..)
                             | K::Fs(_)
+                            | K::Proc(_)
                             | K::Net(_)
                             | K::MmioRegion
                             | K::WasiClockTimeGet
@@ -588,6 +589,7 @@ impl Context<'_> {
                             | K::ArenaUsed
                             | K::ArenaRemaining
                             | K::CapExtract(..)
+                            | K::ExtractProc
                             | K::ExtractFs
                             | K::Attenuate
                             | K::DmaFence

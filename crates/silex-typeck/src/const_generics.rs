@@ -1829,6 +1829,9 @@ fn infer_pair(
             infer_pair(p, a, params, bindings)
         }
         (BaseTypeKind::Prim(p), BaseTypeKind::Prim(a)) if p == a => Some(()),
+        (BaseTypeKind::ProcHandle(k, p), BaseTypeKind::ProcHandle(l, a)) if k == l && p == a => {
+            Some(())
+        }
         (BaseTypeKind::NetHandle(k, p), BaseTypeKind::NetHandle(l, a)) if k == l && p == a => {
             Some(())
         }

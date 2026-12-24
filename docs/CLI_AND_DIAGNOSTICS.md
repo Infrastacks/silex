@@ -50,6 +50,10 @@ The compiler checks each native I/O operation and its policy against the source 
 
 The final check requires a dynamic PIE with the system loader, approved libraries, startup code and imports. It rejects runtime search paths. It verifies the linked runtime class and the exact bytes published with mode `0755`. It does not inspect machine instructions or recover root strings from the executable. Source and IR checks enforce the root, mode and network policy. The pinned C code enforces path confinement and checks [network endpoints](SPEC.md#native-networking-and-reactor). See [native file access](SPEC.md#native-file-access).
 
+Use `silexc check` to check [process and sandbox policies](SPEC.md#native-processes-and-startup-confinement). Use `silexc build --emit=exe` to run them. Freestanding builds, WASI, `silexc test` and separate object or library output give `E0604`. The same error applies to a process grant with writable file access or to a sandbox with process or network access anywhere in the package graph. Only the root manifest can declare `Sandbox` (`E0503`).
+
+The compiler checks the process and sandbox objects against separate import lists. It checks the pinned executable path in IR and the sandbox descriptor in the linked image. A mismatch fails verification. On startup, a sandboxed program discards inherited descriptors and redirects standard streams to `/dev/null`. Exit status 126 indicates that startup confinement failed before the program could run.
+
 ## Exit Codes
 
 | Code | Meaning |
@@ -164,7 +168,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (103 
 | `E0502_MISSING_CAP` | `capability` | Pass the required capability explicitly. |
 | `E0503_MANIFEST_CAP_DENIED` | `capability` | Check the capability grant in the package manifest. |
 | `E0504_UNTRUSTED_FFI` | `capability` | Bind the external function to a trusted FFI declaration. |
-| `E0505_FFI_SYMBOL_COLLISION` | `capability` | Use distinct names for external symbols. |
+| `E0505_FFI_SYMBOL_COLLISION` | `capability` | Use distinct names for external symbols. Do not replace an active runtime import. |
 | `E0506_INVALID_MANIFEST` | `capability` | Correct the package manifest at the indicated field. |
 | `E0507_CAP_ESCALATION` | `capability` | Attenuation must preserve or reduce authority. |
 | `E0508_CAP_UNAUTHORIZED` | `capability` | The build policy does not authorize this capability. |
@@ -174,7 +178,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (103 
 | `E0601_ABI_FORBIDDEN_TYPE` | `abi` | Use a type supported by the C ABI. |
 | `E0602_REPR_C_PADDING` | `abi` | Make C layout padding explicit. |
 | `E0603_CODEGEN_ERROR` | `abi` | Check the backend diagnostic and target configuration. |
-| `E0604_UNSUPPORTED_TARGET` | `abi` | Select a supported target triple. |
+| `E0604_UNSUPPORTED_TARGET` | `abi` | Select a supported target and compatible grants. Proc and Sandbox require hosted executable output. |
 | `E0605_CODEGEN_ERROR` | `abi` | Check GPU dispatch, target support and validator tools. |
 | `E0606_STACK_BUDGET_EXCEEDED` | `abi` | Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Freestanding ELF builds also check call chains with measured frames from `.stack_sizes` and stack realignment padding. Allow additional space for interrupts and runtime code. |
 | `E0607_BINARY_VERIFY_FAILED` | `abi` | Native verification failed. Check the target, capability grants, symbols, archive index and executable loader. Only standard startup code is allowed. No artifacts were published. |

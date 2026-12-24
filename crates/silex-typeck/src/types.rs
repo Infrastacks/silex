@@ -50,6 +50,7 @@ impl SpscRole {
 pub enum Ty {
     Spsc(SpscRole, Box<Ty>, u64),
     Atomic(IntPrim),
+    ProcHandle(silex_ast::ProcHandle, CapPolicyId),
     NetHandle(silex_ast::NetHandle, CapPolicyId),
     FileHandle(CapPolicyId),
     WasiFd(String),
@@ -212,6 +213,7 @@ impl Ty {
             | Self::Cap(_)
             | Self::RootCap
             | Self::Atomic(_)
+            | Self::ProcHandle(..)
             | Self::NetHandle(..)
             | Self::FileHandle(_)
             | Self::WasiFd(_)
@@ -276,6 +278,7 @@ impl Ty {
             | Self::Never
             | Self::Cap(_)
             | Self::Atomic(_)
+            | Self::ProcHandle(..)
             | Self::NetHandle(..)
             | Self::FileHandle(_)
             | Self::WasiFd(_)
@@ -374,6 +377,7 @@ impl Ty {
             | Self::Never
             | Self::Cap(_)
             | Self::Atomic(_)
+            | Self::ProcHandle(..)
             | Self::NetHandle(..)
             | Self::FileHandle(_)
             | Self::WasiFd(_)
@@ -397,6 +401,7 @@ impl Ty {
             }
             Self::Atomic(i) => format!("Atomic{i:?}"),
             Self::Spsc(r, t, n) => format!("Spsc{r:?}[{}, {n}]", t.display_name(structs, enums)),
+            Self::ProcHandle(kind, id) => format!("{kind:?} #{}", id.0),
             Self::NetHandle(kind, id) => format!("{kind:?} #{}", id.0),
             Self::FileHandle(id) => format!("FileHandle #{}", id.0),
             Self::WasiFd(root) => format!("WasiFd[Root({root:?})]"),
@@ -682,7 +687,7 @@ impl<'a> TypeEnv<'a> {
             Ty::ProjectedArray { elem, .. } | Ty::Array { elem, .. } => {
                 self.is_linear_depth(elem, depth + 1)
             }
-            Ty::NetHandle(..) | Ty::FileHandle(_) | Ty::WasiFd(_) => true,
+            Ty::ProcHandle(..) | Ty::NetHandle(..) | Ty::FileHandle(_) | Ty::WasiFd(_) => true,
             Ty::Prim(_)
             | Ty::Unit
             | Ty::Never
@@ -703,7 +708,7 @@ impl<'a> TypeEnv<'a> {
     pub(crate) fn os_handle_brands(&self, ty: &Ty) -> std::collections::BTreeSet<CapPolicyId> {
         let ids = std::cell::RefCell::new(std::collections::BTreeSet::new());
         self.contains_storage(ty, 0, |t| {
-            if let Ty::FileHandle(id) | Ty::NetHandle(_, id) = t {
+            if let Ty::ProcHandle(_, id) | Ty::FileHandle(id) | Ty::NetHandle(_, id) = t {
                 ids.borrow_mut().insert(*id);
             }
             false
@@ -712,12 +717,16 @@ impl<'a> TypeEnv<'a> {
     }
     pub fn contains_os_handle(&self, ty: &Ty) -> bool {
         self.contains_storage(ty, 0, |t| {
-            matches!(t, Ty::NetHandle(..) | Ty::FileHandle(_) | Ty::WasiFd(_))
+            matches!(
+                t,
+                Ty::ProcHandle(..) | Ty::NetHandle(..) | Ty::FileHandle(_) | Ty::WasiFd(_)
+            )
         })
     }
     pub fn requires_host(&self, ty: &Ty) -> bool {
         self.contains_storage(ty, 0, |t| {
             matches!(t, Ty::Spsc(..) | Ty::Atomic(_) | Ty::MmioRegion)
+                || matches!(t,Ty::Struct{id,..} if self.structs[id.0 as usize].name=="ProcExit")
         })
     }
     pub(crate) fn spsc_element(&self, t: &Ty) -> bool {
@@ -835,6 +844,7 @@ impl<'a> TypeEnv<'a> {
             Ty::Slice(_)
             | Ty::Atomic(_)
             | Ty::Spsc(..)
+            | Ty::ProcHandle(..)
             | Ty::NetHandle(..)
             | Ty::FileHandle(_)
             | Ty::WasiFd(_)
@@ -894,6 +904,7 @@ impl<'a> TypeEnv<'a> {
             | Ty::TypeParam(_)
             | Ty::Atomic(_)
             | Ty::Spsc(..)
+            | Ty::ProcHandle(..)
             | Ty::NetHandle(..)
             | Ty::FileHandle(_)
             | Ty::WasiFd(_)

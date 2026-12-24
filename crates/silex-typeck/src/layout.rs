@@ -150,7 +150,12 @@ fn compute(
             let width = u64::from(int_bit_width(*i, p.target_layout) / 8);
             return Ok(Layout::plain(width, width));
         }
-        Ty::NetHandle(..) | Ty::FileHandle(_) | Ty::WasiFd(_) => {
+        Ty::ProcHandle(silex_ast::ProcHandle::ProcessHandle, _) => {
+            let mut h = Layout::plain(8, 8);
+            h.scalar = Some(Type(64));
+            return Ok(h);
+        }
+        Ty::ProcHandle(..) | Ty::NetHandle(..) | Ty::FileHandle(_) | Ty::WasiFd(_) => {
             let mut fd = Layout::plain(4, 4);
             fd.scalar = Some(Type(32));
             return Ok(fd);

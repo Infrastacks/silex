@@ -378,7 +378,8 @@ impl Cx<'_, '_> {
             K::ArenaNew | K::ArenaAlloc | K::ArenaReset | K::ArenaUsed | K::ArenaRemaining => {
                 return Err("arena operation outside its storage context".into());
             }
-            K::Net(_)
+            K::Proc(_)
+            | K::Net(_)
             | K::Fs(_)
             | K::WasiClockTimeGet
             | K::WasiRandomGet
@@ -398,6 +399,29 @@ impl Cx<'_, '_> {
                     Err("missing WASI filesystem policy".into())
                 };
                 let (op, length) = match (kind, input) {
+                    (K::Proc(op), input) => {
+                        use silex_typeck::intrinsics::ProcOp;
+                        let (Ty::Cap(id) | Ty::ProcHandle(_, id)) = args[0].expr.ty.ty else {
+                            return Err("missing process policy".into());
+                        };
+                        let policy = self.p.policies.resolve(id);
+                        let silex_ast::CapKind::ProcExec(path) = policy else {
+                            return Err("invalid process policy".into());
+                        };
+                        let mut values = input.to_vec();
+                        if op.spawns() {
+                            self.budget.charge(path.len() as u64 + 1)?;
+                            let index = self.data.blobs.len();
+                            self.data.blobs.push(format!("{path}\0").into_bytes());
+                            values.insert(0, self.b.one(I64, IrInst::Bytes(index)));
+                        } else if matches!(op, ProcOp::PipeRead | ProcOp::PipeWrite) {
+                            values[0] = self.b.load(I32, values[0], 0);
+                        }
+                        if !op.closes() {
+                            values.push(self.offset(out, repr.variants[0][0]));
+                        }
+                        (IrInst::Proc(op, policy.clone(), values), None)
+                    }
                     (K::Net(op), input) => {
                         let (Ty::Cap(id) | Ty::NetHandle(_, id)) = args[0].expr.ty.ty else {
                             return Err("missing network policy".into());
@@ -680,7 +704,9 @@ impl Cx<'_, '_> {
                 out
             }
             K::CapExtract(_) | K::Attenuate => out,
-            K::ExtractFs => return Err("unresolved cap_fs during IR lowering".into()),
+            K::ExtractProc | K::ExtractFs => {
+                return Err("unresolved cap_fs during IR lowering".into());
+            }
             K::Declassify if repr.size == 0 => out,
             K::Declassify if repr.scalar.is_none() => {
                 let public = self.b.one(

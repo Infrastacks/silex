@@ -474,7 +474,7 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                         "cf.cond_br {}, ^trap, ^ok{key}\n  ^ok{key}:",
                         predicate(&mut text, &key, *cond)
                     ),
-                    op @ (Op::Fs(..) | Op::Net(..)) => {
+                    op @ (Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
                         let (symbol, args) = op.native_call().unwrap();
                         let name = symbol;
                         let types = list(args, |v| v.ty.to_string());

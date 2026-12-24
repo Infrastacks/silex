@@ -1,5 +1,6 @@
 //! LL(1) + Pratt canonical parser for Silex v0.1.
 
+use silex_ast::ProcHandle::{PipePair, PipeRead, PipeWrite, ProcessHandle};
 use silex_ast::{
     BaseType, BaseTypeKind, BinOp, Block, CallArg, CapKind, ConstDecl, ElseBranch, EnumDecl,
     EnumVariant, ExportFnDecl, Expr, ExprKind, ExternBlock, ExternFnDecl, FnDecl, Ident,
@@ -2107,6 +2108,29 @@ impl Parser<'_> {
                             },
                         };
                     }
+                    let proc_handle = match ident.name.as_str() {
+                        "ProcessHandle" => Some(ProcessHandle),
+                        "PipeRead" => Some(PipeRead),
+                        "PipeWrite" => Some(PipeWrite),
+                        "PipePair" => Some(PipePair),
+                        _ => None,
+                    };
+                    if let Some(handle) = proc_handle {
+                        let code = ErrorCode::E0509_INVALID_CAP_POLICY;
+                        self.expect(&TokenKind::LBracket, code);
+                        let policy = self
+                            .policy_tokens()
+                            .filter(|k| matches!(k, CapKind::ProcExec(_)))
+                            .unwrap_or_else(|| {
+                                self.error(code, start, "expected Proc[Exec(path)]");
+                                CapKind::ProcExec(String::new())
+                            });
+                        self.expect(&TokenKind::RBracket, code);
+                        return BaseType {
+                            kind: BaseTypeKind::ProcHandle(handle, policy),
+                            span: start.merge(self.tokens[self.pos - 1].span),
+                        };
+                    }
                     let handle = match ident.name.as_str() {
                         "TcpStream" => Some(silex_ast::NetHandle::TcpStream),
                         "TcpListener" => Some(silex_ast::NetHandle::TcpListener),
@@ -2266,7 +2290,7 @@ impl Parser<'_> {
                 self.eat(&RBracket)?;
                 return Some(CapKind::GpuConfidential);
             }
-            ("Net", "AllowHost" | "Listen") => None,
+            ("Proc", "Exec") | ("Net", "AllowHost" | "Listen") => None,
             ("Fs", "ReadOnly" | "ReadWrite") => {
                 self.eat(&Comma)?;
                 self.eat(&Ident("Root".into()))?;
@@ -2287,6 +2311,9 @@ impl Parser<'_> {
         self.eat(&RBracket)?;
         match mode {
             Some(mode) => CapKind::fs(mode, value),
+            None if first == "Exec" => {
+                silex_ast::valid_exec_path(&value).then_some(CapKind::ProcExec(value))
+            }
             None if first == "Listen" => {
                 let policy = CapKind::NetListen(value);
                 if policy.native_net().is_none() {

@@ -230,7 +230,7 @@ pub fn compile(
                     Op::DmaAtomicCas(..) | Op::AtomicCas(..) => {
                         b.ins().atomic_cas(flags, args[0], args[1], args[2])
                     }
-                    op @ (Op::Fs(..) | Op::Net(..)) => {
+                    op @ (Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
                         let (symbol, values) = op.native_call().unwrap();
                         let mut sig = module.make_signature();
                         sig.params

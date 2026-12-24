@@ -63,6 +63,11 @@ pub enum TrapReason {
 }
 #[derive(Debug, Clone)]
 pub enum IrInst {
+    Proc(
+        silex_typeck::intrinsics::ProcOp,
+        silex_ast::CapKind,
+        Vec<Value>,
+    ),
     Net(
         silex_typeck::intrinsics::NetOp,
         silex_ast::CapKind,
@@ -248,6 +253,7 @@ impl std::fmt::Debug for Value {
 impl IrInst {
     pub fn native_call(&self) -> Option<(&'static str, &[Value])> {
         match self {
+            Self::Proc(op, _, args) => Some((op.symbol(), args)),
             Self::Net(op, _, _, args) => Some((op.symbol(), args)),
             Self::Fs(op, _, args) => Some((op.symbol(), args)),
             _ => None,

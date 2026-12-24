@@ -483,6 +483,7 @@ impl Graph<'_, '_> {
                 | K::AtomicFetchAdd(..)
                 | K::AtomicCas(..)
                 | K::Fs(_)
+                | K::Proc(_)
                 | K::Net(_)
                 | K::MmioRegion
                 | K::WasiClockTimeGet
@@ -525,6 +526,7 @@ impl Graph<'_, '_> {
                 | K::ArenaUsed
                 | K::ArenaRemaining
                 | K::CapExtract(..)
+                | K::ExtractProc
                 | K::ExtractFs
                 | K::Attenuate
                 | K::Declassify
@@ -558,7 +560,7 @@ impl Graph<'_, '_> {
             for k in self.cx.env.os_handle_brands(&e.ty.ty) {
                 self.cx.grant(k, s);
             }
-            if matches!(c, Callee::Intrinsic(K::Fs(_) | K::Net(_))) {
+            if matches!(c, Callee::Intrinsic(K::Fs(_) | K::Proc(_) | K::Net(_))) {
                 if let Ty::Cap(k) = e.ty.ty {
                     self.cx.grant(k, s);
                 }

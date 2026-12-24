@@ -59,7 +59,10 @@ impl IrInst {
             | Self::VolatileZeroize { ptr: v, .. }
             | Self::DeclassifyBarrier { value: v, .. }
             | Self::TrapIf { cond: v, .. } => vec![*v],
-            Self::Call(_, args) | Self::Fs(_, _, args) | Self::Net(_, _, _, args) => args.clone(),
+            Self::Call(_, args)
+            | Self::Proc(_, _, args)
+            | Self::Fs(_, _, args)
+            | Self::Net(_, _, _, args) => args.clone(),
             Self::GpuCopyTo {
                 src_ptr,
                 src_len,
@@ -217,6 +220,7 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
             kernel && matches!(i.outputs.as_slice(),[v] if v.ty==p.word() && v.space==Gpu)
         }
         I::Fs(..)
+        | I::Proc(..)
         | I::Net(..)
         | I::WasiClockTimeGet(..)
         | I::WasiRandomGet(..)
@@ -400,6 +404,25 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
                 } else {
                     a.ty.0 < results[0].0
                 }
+        }
+        IrInst::Proc(op, policy, args) => {
+            use crate::I32;
+            use silex_typeck::intrinsics::ProcOp::{
+                Kill, Pipe, PipeRead, PipeReadClose, PipeWrite, PipeWriteClose, Spawn, SpawnIo,
+                Wait,
+            };
+            let abi: &[_] = match op {
+                Pipe => &[I64],
+                Spawn => &[I64, I64, I64, I64],
+                SpawnIo => &[I64, I64, I64, I32, I32, I32, I64],
+                Wait | Kill => &[I64, I64],
+                PipeRead | PipeWrite => &[I32, I64, I64, I64],
+                PipeReadClose | PipeWriteClose => &[I32],
+            };
+            crate::TARGETS.contains(&program.target_layout.triple)
+                && results == [I32]
+                && args.iter().map(|a| a.ty).eq(abi.iter().copied())
+                && matches!(policy,silex_ast::CapKind::ProcExec(path) if silex_ast::valid_exec_path(path))
         }
         IrInst::Net(op, policy, socket, args) => {
             use crate::I32;
@@ -935,6 +958,7 @@ fn check(
                 | IrInst::DmaAtomicCas(..)
                 | IrInst::AtomicCas(..)
                 | IrInst::Fs(..)
+                | IrInst::Proc(..)
                 | IrInst::Net(..)
                 | IrInst::WasiClockTimeGet(..)
                 | IrInst::WasiRandomGet(..)
@@ -1043,6 +1067,7 @@ pub fn verify_ir(program: &IrProgram) -> Result<(), Vec<String>> {
                     | IrInst::CtSelect(..)
                     | IrInst::CtEqBytes(..)
                     | IrInst::Fs(..)
+                    | IrInst::Proc(..)
                     | IrInst::Net(..)
                     | IrInst::WasiClockTimeGet(..)
                     | IrInst::WasiRandomGet(..)
@@ -1150,6 +1175,7 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::CtSelect(..)
             | Op::CtEqBytes(..)
             | Op::Fs(..)
+            | Op::Proc(..)
             | Op::Net(..)
             | Op::WasiClockTimeGet(..)
             | Op::WasiRandomGet(..)

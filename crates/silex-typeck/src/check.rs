@@ -654,6 +654,12 @@ impl FnChecker<'_, '_> {
     }
 
     fn fmt_ty(&self, ty: &Ty) -> String {
+        if let Ty::ProcHandle(k, id) = ty {
+            return format!(
+                "{k:?}[{}]",
+                self.prog.resolved.policies.borrow().resolve(*id)
+            );
+        }
         if let Ty::NetHandle(k, id) = ty {
             return format!(
                 "{k:?}[{}]",
@@ -2033,6 +2039,19 @@ impl FnChecker<'_, '_> {
             }
         }
 
+        // The internal pair uses two substitution slots for layout. They
+        // represent a single public brand, even in an inferred literal.
+        if sdef.name == "PipePair"
+            && !matches!(final_args.as_slice(),[
+            Ty::ProcHandle(silex_ast::ProcHandle::PipeRead,a),
+            Ty::ProcHandle(silex_ast::ProcHandle::PipeWrite,b)] if a==b)
+        {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0202_TYPE_MISMATCH,
+                span,
+                "PipePair requires read and write handles of the same process policy",
+            ));
+        }
         self.prog.resolved.nominal_bounds(
             &Ty::Struct {
                 id: sid,
@@ -3998,6 +4017,18 @@ impl FnChecker<'_, '_> {
             }
         };
         let kind = match kind {
+            IntrinsicKind::ExtractProc => {
+                let Some(id) = target else {
+                    return invalid(diags);
+                };
+                if !matches!(
+                    self.prog.resolved.policies.borrow().resolve(id),
+                    CapPolicy::ProcExec(_)
+                ) {
+                    return invalid(diags);
+                }
+                IntrinsicKind::CapExtract(id)
+            }
             IntrinsicKind::ExtractFs => {
                 let Some(id) = target else {
                     return invalid(diags);
@@ -4030,9 +4061,11 @@ impl FnChecker<'_, '_> {
                 "AtomicU64 requires native 64-bit atomics",
             ));
         }
-        if matches!(kind, IntrinsicKind::Fs(_) | IntrinsicKind::Net(_))
-            && (self.type_env().target_layout.is_wasm()
-                || self.type_env().target_layout.is_bare_metal())
+        if matches!(
+            kind,
+            IntrinsicKind::Proc(_) | IntrinsicKind::Fs(_) | IntrinsicKind::Net(_)
+        ) && (self.type_env().target_layout.is_wasm()
+            || self.type_env().target_layout.is_bare_metal())
         {
             diags.push(Diagnostic::error(
                 ErrorCode::E0604_UNSUPPORTED_TARGET,
@@ -4244,6 +4277,7 @@ impl FnChecker<'_, '_> {
         let mut hir_args = Vec::with_capacity(args.len());
         let mut arg_space = MemorySpace::Host;
         let mut read_only = false;
+        let mut proc_brand = None;
         let mut fd_root = None;
         for (arg, param) in args.iter().zip(sig.params.iter_mut()) {
             if let Ty::WasiFd(root) = &mut param.ty.ty
@@ -4295,7 +4329,52 @@ impl FnChecker<'_, '_> {
                     "capability extraction requires RootCap",
                 ));
             }
-            if let IntrinsicKind::Net(op) = kind
+            if let IntrinsicKind::Proc(op) = kind
+                && matches!(param.ty.ty, Ty::Cap(_) | Ty::ProcHandle(..))
+            {
+                use crate::intrinsics::ProcOp;
+                use silex_ast::ProcHandle;
+                let brand = match (&param.ty.ty, &a_hir.ty.ty) {
+                    (Ty::Cap(_), Ty::Cap(id)) => Some(*id),
+                    (Ty::ProcHandle(k, _), Ty::ProcHandle(actual, id)) if k == actual => Some(*id),
+                    _ => None,
+                };
+                if let Some(id) = brand
+                    && matches!(
+                        self.prog.resolved.policies.borrow().resolve(id),
+                        CapPolicy::ProcExec(_)
+                    )
+                    && *proc_brand.get_or_insert(id) == id
+                {
+                    if let Ty::Result { ok, .. } = &mut sig.ret.ty {
+                        match op {
+                            ProcOp::Pipe => {
+                                **ok = crate::resolve::proc_type(
+                                    ProcHandle::PipePair,
+                                    id,
+                                    self.scope.struct_map["PipePair"],
+                                );
+                            }
+                            ProcOp::Spawn | ProcOp::SpawnIo => {
+                                **ok = Ty::ProcHandle(ProcHandle::ProcessHandle, id);
+                            }
+                            ProcOp::Wait | ProcOp::Kill => {
+                                **ok = Ty::Struct {
+                                    id: self.scope.struct_map["ProcExit"],
+                                    args: vec![],
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0202_TYPE_MISMATCH,
+                        arg.span,
+                        "expected matching process policy and handle kind",
+                    ));
+                }
+            } else if let IntrinsicKind::Net(op) = kind
                 && matches!(param.ty.ty, Ty::Cap(_) | Ty::NetHandle(..))
             {
                 let id = match (&param.ty.ty, &a_hir.ty.ty) {
@@ -4427,7 +4506,12 @@ impl FnChecker<'_, '_> {
 
         // Preserve secrecy space for pure arithmetic/byte-order intrinsics.
         let out_space = match kind {
-            k if k.wasi() || matches!(k, IntrinsicKind::Fs(_) | IntrinsicKind::Net(_)) => {
+            k if k.wasi()
+                || matches!(
+                    k,
+                    IntrinsicKind::Proc(_) | IntrinsicKind::Fs(_) | IntrinsicKind::Net(_)
+                ) =>
+            {
                 MemorySpace::Host
             }
             IntrinsicKind::DmaAtomicLoad(..)

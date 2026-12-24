@@ -4,13 +4,19 @@
 use silex_ir::{IrProgram, Linkage};
 use std::collections::{BTreeMap, BTreeSet};
 mod executable;
-pub use executable::{verify_executable_units, verify_native_executable};
+pub use executable::{verify_executable_units, verify_linked_program, verify_native_executable};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one independent link flag per runtime translation unit"
+)]
 pub struct RuntimeUnits {
     pub fs: bool,
     pub net: bool,
     pub reactor: bool,
+    pub proc: bool,
+    pub sandbox: bool,
 }
 
 fn common_import(name: &str) -> bool {
@@ -58,7 +64,112 @@ pub fn reactor_import(name: &str) -> bool {
         )
 }
 
-fn net_granted(
+pub fn proc_import(name: &str) -> bool {
+    common_import(name)
+        || matches!(
+            name,
+            "pipe"
+                | "pipe2"
+                | "pread"
+                | "fstat"
+                | "read"
+                | "write"
+                | "dup2"
+                | "fork"
+                | "fexecve"
+                | "posix_spawn"
+                | "posix_spawn_file_actions_init"
+                | "posix_spawn_file_actions_destroy"
+                | "posix_spawn_file_actions_adddup2"
+                | "posix_spawnattr_init"
+                | "posix_spawnattr_destroy"
+                | "posix_spawnattr_setflags"
+                | "posix_spawnattr_setsigdefault"
+                | "posix_spawnattr_setsigmask"
+                | "waitpid"
+                | "kill"
+                | "sigaction"
+                | "sigemptyset"
+                | "sigprocmask"
+                | "prctl"
+                | "geteuid"
+                | "_exit"
+                | "memchr"
+                | "memcmp"
+                | "bcmp"
+                | "strlen"
+        )
+        || cfg!(target_os = "macos") && name == "openat"
+}
+pub fn sandbox_import(name: &str) -> bool {
+    common_import(name)
+        || matches!(name, "prctl" | "fstat" | "dup2" | "_exit")
+        || cfg!(target_os = "macos")
+            && matches!(
+                name,
+                "open" | "sandbox_init" | "sandbox_free_error" | "proc_pidinfo" | "getpid"
+            )
+}
+pub fn verify_runtime_imports(bytes: &[u8], target: &str, unit: &str) -> Check<()> {
+    let mut symbols = Symbols::default();
+    symbols.object(Reader(bytes), target, 0)?;
+    for name in symbols.imports {
+        if !match unit {
+            "proc" => proc_import(name),
+            "sandbox" => sandbox_import(name),
+            _ => false,
+        } {
+            return Err(format!("unauthorized {unit} import {name}"));
+        }
+    }
+    Ok(())
+}
+
+/// Encode only verified package grants, in deterministic policy order.
+pub fn sandbox_descriptor<'a>(
+    programs: impl IntoIterator<Item = &'a silex_typeck::TypedProgram>,
+) -> Check<Vec<u8>> {
+    use silex_ast::{CapKind, FsMode};
+    use silex_typeck::PackageId;
+    let mut roots = BTreeSet::new();
+    let mut sandbox = false;
+    let mut incompatible = false;
+    for p in programs {
+        for (owner, m) in &p.package_policies {
+            for cap in &m.capabilities {
+                match cap {
+                    CapKind::Sandbox => {
+                        require(*owner == PackageId::Root, "dependency sandbox")?;
+                        sandbox = true;
+                    }
+                    CapKind::Fs { mode, root } => {
+                        roots.insert((*mode, root));
+                    }
+                    CapKind::ProcExec(_)
+                    | CapKind::Net
+                    | CapKind::NetListen(_)
+                    | CapKind::NetAllowHost(_) => incompatible = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !sandbox {
+        return Ok(vec![]);
+    }
+    require(!incompatible && roots.len() <= 64, "invalid sandbox grants")?;
+    let mut data = vec![1, 0];
+    data.extend(u16::try_from(roots.len()).unwrap().to_le_bytes());
+    for (mode, root) in roots {
+        require(silex_ast::valid_fs_root(root), "invalid sandbox root")?;
+        data.push(if mode == FsMode::ReadOnly { 1 } else { 2 });
+        data.extend(u16::try_from(root.len()).unwrap().to_le_bytes());
+        data.extend(root.as_bytes());
+    }
+    Ok(data)
+}
+
+fn policy_granted(
     p: &silex_typeck::TypedProgram,
     f: &silex_typeck::hir::MonoFn,
     policy: &silex_ast::CapKind,
@@ -128,6 +239,72 @@ pub fn checked_expected(
         .ok()
 }
 
+fn authorized_process<'a>(
+    p: &'a silex_typeck::TypedProgram,
+    f: &silex_typeck::hir::MonoFn,
+    op: silex_typeck::intrinsics::ProcOp,
+    args: &[silex_typeck::hir::HirCallArg],
+    result: &silex_typeck::types::SpacedTy,
+) -> Option<&'a silex_ast::CapKind> {
+    use silex_ast::{MemorySpace::Host, ProcHandle as H};
+    use silex_typeck::intrinsics::{IntrinsicKind, ProcOp, intrinsic_sig};
+    use silex_typeck::types::Ty;
+    let (Ty::Cap(id) | Ty::ProcHandle(_, id)) = args.first()?.expr.ty.ty else {
+        return None;
+    };
+    let policy = p.policies.resolve(id);
+    let sig = intrinsic_sig(IntrinsicKind::Proc(op), p.target_layout);
+    if !p.executable
+        || !matches!(policy,silex_ast::CapKind::ProcExec(path) if silex_ast::valid_exec_path(path))
+        || !policy_granted(p, f, policy)
+        || args.len() != sig.params.len()
+    {
+        return None;
+    }
+    for (a, param) in args.iter().zip(sig.params) {
+        let expected = match param.ty.ty {
+            Ty::Cap(_) => Ty::Cap(id),
+            Ty::ProcHandle(k, _) => Ty::ProcHandle(k, id),
+            t => t,
+        };
+        if a.expr.ty.space != Host || a.mode != param.mode || a.expr.ty.ty != expected {
+            return None;
+        }
+    }
+    let Ty::Result { ok, err } = &result.ty else {
+        return None;
+    };
+    let Ty::Result {
+        ok: generic,
+        err: error,
+    } = sig.ret.ty
+    else {
+        return None;
+    };
+    let valid = match op {
+        ProcOp::Spawn | ProcOp::SpawnIo => **ok == Ty::ProcHandle(H::ProcessHandle, id),
+        ProcOp::Pipe | ProcOp::Wait | ProcOp::Kill => {
+            let Ty::Struct { id: sid, args } = ok.as_ref() else {
+                return None;
+            };
+            let s = p.structs.get(sid.0 as usize)?;
+            s.module_path == ["$native"]
+                && if op == ProcOp::Pipe {
+                    s.name == "PipePair"
+                        && args
+                            == &[
+                                Ty::ProcHandle(H::PipeRead, id),
+                                Ty::ProcHandle(H::PipeWrite, id),
+                            ]
+                } else {
+                    s.name == "ProcExit" && args.is_empty()
+                }
+        }
+        _ => *ok == generic,
+    };
+    (valid && *err == error && result.space == Host).then_some(policy)
+}
+
 /// Match the lowered operations to their own source function before combining units.
 pub fn authorized_expected(
     p: &silex_typeck::TypedProgram,
@@ -140,6 +317,9 @@ pub fn authorized_expected(
         types::Ty,
     };
     require(p.target_layout == ir.target_layout, "wrong native target")?;
+    if p.executable {
+        sandbox_descriptor([p])?;
+    }
     let mut expected = expected_from_ir(ir);
     require(
         !p.executable || (p.extern_fns.is_empty() && expected.externs.is_empty()),
@@ -165,9 +345,20 @@ pub fn authorized_expected(
             function.source_name == f.name && function.span == f.span,
             "native function mismatch",
         )?;
+        let mut process = std::collections::HashSet::new();
         let mut network = std::collections::HashSet::new();
         let mut admitted = std::collections::HashSet::new();
         f.body.visit(&mut |e| {
+            if let HirExprKind::Call {
+                callee: Callee::Intrinsic(IntrinsicKind::Proc(op)),
+                args,
+            } = &e.kind
+            {
+                if let Some(policy) = authorized_process(p, f, *op, args, &e.ty) {
+                    process.insert((*op, policy));
+                }
+                return;
+            }
             if let HirExprKind::Call {
                 callee: Callee::Intrinsic(IntrinsicKind::Net(op)),
                 args,
@@ -190,7 +381,7 @@ pub fn authorized_expected(
                     return;
                 }
                 let policy = p.policies.resolve(id);
-                if !op.accepts(policy) || !net_granted(p, f, policy) {
+                if !op.accepts(policy) || !policy_granted(p, f, policy) {
                     return;
                 }
                 let socket = if let Some(k) = op.socket() {
@@ -198,7 +389,7 @@ pub fn authorized_expected(
                         return;
                     };
                     let q = p.policies.resolve(*id);
-                    if k != *actual || q.native_net().is_none() || !net_granted(p, f, q) {
+                    if k != *actual || q.native_net().is_none() || !policy_granted(p, f, q) {
                         return;
                     }
                     Some(q)
@@ -246,6 +437,23 @@ pub fn authorized_expected(
             .filter_map(|i| Some((i.outputs.first()?.id, &i.kind)))
             .collect();
         for inst in insts() {
+            if let IrInst::Proc(op, policy, args) = &inst.kind {
+                require(
+                    process.contains(&(*op, policy)),
+                    "unauthorized process operation",
+                )?;
+                if op.spawns() {
+                    let silex_ast::CapKind::ProcExec(path) = policy else {
+                        return Err("invalid process grant".into());
+                    };
+                    require(
+                        matches!(args.first().and_then(|a|defs.get(&a.id)),Some(IrInst::Bytes(i)) if ir.rodata.get(*i).is_some_and(|b|b.strip_suffix(&[0])==Some(path.as_bytes()))),
+                        "invalid executable path",
+                    )?;
+                }
+                expected.externs.insert(op.symbol().into());
+                continue;
+            }
             if let IrInst::Net(op, policy, socket, args) = &inst.kind {
                 require(
                     network.contains(&(*op, policy, socket.as_ref())),

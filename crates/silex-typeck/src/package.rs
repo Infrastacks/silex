@@ -209,7 +209,9 @@ impl Restrictions<'_> {
         use silex_ast::BaseTypeKind as K;
         match &ty.kind {
             K::Cap(cap) if self.wasi && wasi_cap(cap) => None,
-            K::RootCap | K::NetHandle(..) | K::FileHandle(_) | K::Cap(_) => Some(ty.span),
+            K::RootCap | K::ProcHandle(..) | K::NetHandle(..) | K::FileHandle(_) | K::Cap(_) => {
+                Some(ty.span)
+            }
             K::Named { name, .. }
                 if self.wasm_functions.is_some()
                     && crate::types::SpscRole::parse(&name.name).is_some() =>
@@ -262,7 +264,7 @@ impl Restrictions<'_> {
         let Some(functions) = self.wasm_functions else {
             return matches!(
                 lookup_intrinsic(name),
-                Some(K::CapExtract(_) | K::ExtractFs)
+                Some(K::CapExtract(_) | K::ExtractProc | K::ExtractFs)
             )
             .then_some(n.span);
         };
@@ -864,12 +866,14 @@ fn wasm_intrinsic(k: crate::intrinsics::IntrinsicKind) -> bool {
         | K::AtomicFetchAdd(..)
         | K::AtomicCas(..)
         | K::Fs(_)
+        | K::Proc(_)
         | K::Net(_)
         | K::MmioRegion
         | K::MmioRead(..)
         | K::MmioWrite(..)
         | K::MmioFence
         | K::CapExtract(..)
+        | K::ExtractProc
         | K::ExtractFs
         | K::Attenuate
         | K::Declassify

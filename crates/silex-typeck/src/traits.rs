@@ -415,6 +415,7 @@ impl Source<'_> {
             | K::Unit
             | K::Cap(_)
             | K::RootCap
+            | K::ProcHandle(..)
             | K::NetHandle(..)
             | K::FileHandle(_)
             | K::WasiFd(_)

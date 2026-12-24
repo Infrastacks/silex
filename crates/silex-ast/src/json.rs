@@ -456,6 +456,10 @@ fn write_base_type(w: &mut JsonWriter, ty: &BaseType) {
             w.field_str("kind", "Cap");
             w.field_str("cap", &cap.as_str());
         }
+        BaseTypeKind::ProcHandle(kind, policy) => {
+            w.field_str("kind", &format!("{kind:?}"));
+            w.field_str("policy", &policy.as_str());
+        }
         BaseTypeKind::NetHandle(kind, policy) => {
             w.field_str("kind", &format!("{kind:?}"));
             w.field_str("policy", &policy.as_str());

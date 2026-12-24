@@ -167,7 +167,7 @@ Declare the widest permitted root in the package manifest. For example, use `cap
 
 Each operation returns `Result[T, i32]`. Use the `u32` flags `FS_OPEN_READ` (1), `FS_OPEN_WRITE` (2), `FS_OPEN_CREATE` (4), `FS_OPEN_EXCL` (8), `FS_OPEN_TRUNC` (16) and `FS_OPEN_APPEND` (32). Combine them with `|`. Select read or write or both. Creation, exclusive creation, truncation and append require write. Exclusive creation requires create. Append excludes truncation and positioned writes. Write flags, writes and sync require ReadWrite. New files use mode `0600`. A transfer is limited to `0x7fff_f000` bytes. The offset plus the original length must fit in a signed 64-bit integer.
 
-Portable errors are EPERM (1), ENOENT (2), EIO (5), EAGAIN (11), EACCES (13), EEXIST (17), EXDEV (18), ENOTDIR (20), EISDIR (21), EINVAL (22), EMFILE (24), ELOOP (40), EOVERFLOW (75), EMSGSIZE (90), ETIMEDOUT (110), ECONNREFUSED (111) and EOTHER (255).
+Portable errors are EPERM (1), ENOENT (2), EIO (5), E2BIG (7), EAGAIN (11), EACCES (13), EEXIST (17), EXDEV (18), ENOTDIR (20), EISDIR (21), EINVAL (22), EMFILE (24), EPIPE (32), ENOSYS (38), ELOOP (40), EOVERFLOW (75), EMSGSIZE (90), ETIMEDOUT (110), ECONNREFUSED (111) and EOTHER (255).
 
 The runtime copies paths before use. Roots can contain up to 256 bytes and relative paths up to 4096 bytes. NUL, backslash, empty components, dot and double dot are invalid. Use canonical absolute roots without symlinks. Linux requires `openat2` (kernel 5.6 or later) and fails closed if unavailable. macOS uses `O_NOFOLLOW_ANY` for the base and checks each child directory and device. Use `/private/tmp` in place of its symlink. Only regular files are permitted. Writes require a single link. The runtime checks the opened descriptor before truncation.
 
@@ -205,6 +205,39 @@ Register with `reactor_register_tcp_stream(inout r, stream, token, interest)`. T
 The two built-in value structs are copyable. `NetEvent` has a caller-supplied `token: u64`, `readiness: u32` (read 1, write 2, error or hangup 4) and `_pad: u32`. Equal tokens on different descriptors remain separate events. `NetAddrV4` has `ip: u32` in network byte order, `port: u16` in host byte order and `_pad: u16`. Peer data grants no authority. Both runtimes write zero to padding.
 
 For `--emit=exe`, the entry function cannot have a `requires` clause. Do not combine `exe` with `obj`, `lib` or `header`. See [native executables](CLI_AND_DIAGNOSTICS.md#native-executables) for linking and verification.
+
+### Native processes and startup confinement
+
+Use a hosted executable for these policies. The compiler checks the grants of all linked packages together. A process grant cannot coexist with any writable file grant. A sandbox grant cannot coexist with any process or network grant, including restricted endpoints. Both new policies permit only exact attenuation. Neither policy is available on WASI.
+
+#### Process ownership
+
+Pin each executable separately in the manifest. For example, set `capabilities = ["Proc[Exec(\"/opt/tools/filter\")]"]` under `[policy]`. Extract the token with `let c: cap Proc[Exec("/opt/tools/filter")] = cap_proc(root);`. The absolute path must contain 2 through 256 graphic ASCII bytes. Do not use quotes, backslashes, empty components, a trailing slash, `.` or `..`. There is no wildcard, shell or PATH search.
+
+The table uses `P` for the exact process policy. Every operation returns `Result[T, i32]` with a positive portable error on failure. Use host memory for all arguments and results.
+
+| Operation | Success value |
+|---|---|
+| `proc_pipe(c)` | A linear `PipePair[P]` |
+| `proc_spawn(c, argv)` | A linear `ProcessHandle[P]` with all three standard streams on `/dev/null` |
+| `proc_spawn_io(c, argv, sink input, sink output, sink errors)` | A process with one read end for stdin and two write ends for stdout and stderr |
+| `proc_wait(sink h)`, `proc_kill(sink h)` | A copyable `ProcExit`. Kill sends SIGKILL before the wait. |
+| `pipe_read(inout p, inout buf)`, `pipe_write(inout p, data)` | A `u64` byte count. A zero read means EOF. A broken pipe returns 32. |
+| `pipe_read_close(sink p)`, `pipe_write_close(sink p)` | Unit |
+
+Use `let PipePair { reader, writer } = sink pair;` to obtain a `PipeRead[P]` and a `PipeWrite[P]`. Both are 32-bit descriptors. Close each end once or transfer it to `proc_spawn_io`. The call closes all three transferred ends in the parent, including on failure. Drain the output streams to prevent blocking on a full pipe. Use wait or kill exactly once for each process. The 64-bit handle identifies a generation and one of 64 slots. A stale handle returns 22. A failed reap invariant stops the program. No handle can cross the C ABI.
+
+`ProcExit` has a `kind: u8`, three zero padding bytes and a `code: i32`. For kind 0 the code is the exit status (0 through 255). For kind 1 it is the signal number.
+
+Pass an empty byte slice or up to 64 extra NUL-terminated arguments in at most 8192 bytes. A missing terminator returns 22. Exceeding a limit returns 7. The runtime snapshots the bytes, uses the pinned path for argument zero and gives the child an empty environment.
+
+The runtime rejects symlinks, scripts and executables without native binary magic. The file and each ancestor must belong to root or the effective user. Group and other users must have no write permission. The file must be regular and executable without set-user-ID or set-group-ID bits. Linux executes the checked descriptor with no new privileges. macOS resolves the checked path again for `posix_spawn`. Concurrent replacement by the same user is outside this protection. Install trusted tools in root-owned directories and protect the tools themselves from replacement.
+
+#### Sandbox startup
+
+Declare `capabilities = ["Sandbox"]` in the root manifest for computation without file access. Add explicit file grants for directories that the program needs. The compiler encodes the combined file grants in read-only memory. The descriptor starts with version 1, flags 0 and a little-endian 16-bit count of at most 64. Each entry contains mode 1 (read) or 2 (read and write), a little-endian 16-bit byte length and the absolute root bytes. Use canonical roots without quotes or backslashes.
+
+Before calling Silex code, the entry point closes inherited descriptors above 2 and redirects standard input, output and error to `/dev/null`. Linux requires Landlock ABI 3 or later and a synchronized seccomp filter. File grants do not permit execution, links or special file creation. macOS uses a default-deny Seatbelt profile with the declared file subpaths, self process information and three system queries (`hw.ncpu`, `hw.pagesize`, `kern.osrelease`). Any startup failure exits with status 126 before `main` runs. This can occur inside an existing sandbox.
 
 Silex v1.0 does not support self-hosting.
 

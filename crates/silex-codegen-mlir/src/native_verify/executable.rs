@@ -3,9 +3,17 @@ use super::{Check, Reader, RuntimeUnits, fs_import, net_import, reactor_import, 
 use silex_typeck::intrinsics::FsOp::{Close, Open, Pread, Pwrite, Read, Sync, Write};
 use std::collections::{BTreeMap, BTreeSet};
 
+struct Mapping<'a> {
+    base: usize,
+    memory_size: usize,
+    data: Reader<'a>,
+    readonly: bool,
+}
+
 #[derive(Default)]
 struct Image<'a> {
     defined: BTreeMap<&'a str, usize>,
+    mappings: Vec<Mapping<'a>>,
     imports: BTreeSet<&'a str>,
 }
 
@@ -20,7 +28,35 @@ pub fn verify_native_executable(bytes: &[u8], target: &str, fs: bool) -> Check<(
     )
 }
 pub fn verify_executable_units(bytes: &[u8], target: &str, units: RuntimeUnits) -> Check<()> {
-    let RuntimeUnits { fs, net, reactor } = units;
+    verify_image(bytes, target, units, None)
+}
+
+pub fn verify_linked_program(
+    bytes: &[u8],
+    target: &str,
+    units: RuntimeUnits,
+    descriptor: &[u8],
+) -> Check<()> {
+    require(
+        units.sandbox != descriptor.is_empty(),
+        "sandbox descriptor mismatch",
+    )?;
+    verify_image(bytes, target, units, units.sandbox.then_some(descriptor))
+}
+
+fn verify_image(
+    bytes: &[u8],
+    target: &str,
+    units: RuntimeUnits,
+    descriptor: Option<&[u8]>,
+) -> Check<()> {
+    let RuntimeUnits {
+        fs,
+        net,
+        reactor,
+        proc,
+        sandbox,
+    } = units;
     let r = Reader(bytes);
     let image = match target {
         "aarch64-apple-darwin" => macho(r)?,
@@ -28,14 +64,62 @@ pub fn verify_executable_units(bytes: &[u8], target: &str, units: RuntimeUnits) 
         "x86_64-unknown-linux-gnu" => elf(r, 62, "/lib64/ld-linux-x86-64.so.2")?,
         _ => return Err("unsupported executable target".into()),
     };
+    if let Some(expected) = descriptor {
+        let addr = *image
+            .defined
+            .get("silex_sandbox_policy")
+            .ok_or("missing sandbox descriptor")?;
+        // Every page touched by the descriptor must belong to one
+        // file-backed, read-only mapping. Include zero-fill tails and
+        // partial pages when checking for a second mapping.
+        let page = match target {
+            "aarch64-apple-darwin" => 16384,
+            "aarch64-unknown-linux-gnu" => 65536,
+            _ => 4096,
+        };
+        let end = addr
+            .checked_add(expected.len() - 1)
+            .ok_or("descriptor overflow")?;
+        let mut found = false;
+        for mapping in &image.mappings {
+            let base = mapping.base;
+            require(
+                mapping.memory_size >= mapping.data.0.len(),
+                "invalid load size",
+            )?;
+            if mapping.memory_size == 0 {
+                continue;
+            }
+            let last = base
+                .checked_add(mapping.memory_size - 1)
+                .ok_or("load overflow")?;
+            if last / page < addr / page || base / page > end / page {
+                continue;
+            }
+            require(!found && mapping.readonly, "conflicting sandbox mapping")?;
+            let offset = addr.checked_sub(base).ok_or("descriptor outside mapping")?;
+            require(
+                mapping.data.slice(offset, expected.len())?.0 == expected,
+                "sandbox descriptor differs from manifest",
+            )?;
+            found = true;
+        }
+        require(found, "unmapped sandbox descriptor")?;
+    }
     for name in ["main", "silex_main"] {
         require(image.defined.contains_key(name), "missing entry symbol")?;
     }
     let mut shims = BTreeSet::new();
     for name in image.defined.keys() {
-        if ["__silex_fs_", "__silex_net_", "__silex_reactor_"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+        if [
+            "__silex_fs_",
+            "__silex_net_",
+            "__silex_reactor_",
+            "__silex_proc_",
+            "__silex_sandbox_",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
         {
             shims.insert(*name);
         }
@@ -52,6 +136,14 @@ pub fn verify_executable_units(bytes: &[u8], target: &str, units: RuntimeUnits) 
         if if op.reactor() { reactor } else { net } {
             expected.insert(op.symbol());
         }
+    }
+    if proc {
+        expected.extend(
+            silex_typeck::intrinsics::ProcOp::ALL.map(silex_typeck::intrinsics::ProcOp::symbol),
+        );
+    }
+    if sandbox {
+        expected.insert("__silex_sandbox_init");
     }
     require(shims == expected, "incorrect native runtime units")?;
     for name in image.imports {
@@ -97,7 +189,9 @@ pub fn verify_executable_units(bytes: &[u8], target: &str, units: RuntimeUnits) 
             || platform_import
                 && (fs && fs_import(name)
                     || net && net_import(name)
-                    || reactor && reactor_import(name))
+                    || reactor && reactor_import(name)
+                    || proc && super::proc_import(name)
+                    || sandbox && super::sandbox_import(name))
             || silex_ast::compiler_runtime_helpers(target).any(|s| s == name))
         {
             return Err(format!("unauthorized dynamic import {name}"));
@@ -123,6 +217,12 @@ fn macho(r: Reader<'_>) -> Check<Image<'_>> {
         let c = commands.take(size)?;
         match c.uint(0)? {
             0x19 => {
+                image.mappings.push(Mapping {
+                    base: c.word(24, true)?,
+                    memory_size: c.word(32, true)?,
+                    data: r.slice(c.word(40, true)?, c.word(48, true)?)?,
+                    readonly: c.uint(60)? & 3 == 1,
+                });
                 for s in c.table(72, c.uint(64)?, 80)? {
                     require(
                         !matches!(s.uint(64)? & 255, 9 | 10 | 0x15 | 0x16),
@@ -210,7 +310,16 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
     for ph in r.table(r.word(32, true)?, r.short(56)?, 56)? {
         let data = r.slice(ph.word(8, true)?, ph.word(32, true)?)?;
         match ph.uint(0)? {
-            1 => loads.push((ph.word(16, true)?, data)),
+            1 => {
+                let addr = ph.word(16, true)?;
+                loads.push((addr, data));
+                image.mappings.push(Mapping {
+                    base: addr,
+                    memory_size: ph.word(40, true)?,
+                    data,
+                    readonly: ph.uint(4)? & 6 == 4,
+                });
+            }
             2 => require(dynamic.replace(data).is_none(), "duplicate PT_DYNAMIC")?,
             3 => {
                 require(
@@ -313,7 +422,7 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
                 if kind == 11 {
                     image.imports.insert(name);
                 }
-            } else if kind == 2 && sym.0[4] & 15 == 2 {
+            } else if kind == 2 && (sym.0[4] & 15 == 2 || name == "silex_sandbox_policy") {
                 image.defined.insert(name, sym.word(8, true)?);
             }
         }

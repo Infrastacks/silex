@@ -70,7 +70,7 @@ variants!(TopItem{Trait(x)=>[x],Impl(x)=>[x],
 variants!(ArrayLen{Literal(_)=>[],Named(x)=>[x],Associated{base,member}=>[base,member]});
 variants!(BaseTypeKind{
  AssocProj{base,member,tail}=>[base,member,tail],
- ConstValue(_)|Arena{..}|Prim(_)|Never|Unit|Cap(_)|NetHandle(..)|FileHandle(_)|WasiFd(_)|RootCap=>[],
+ ConstValue(_)|Arena{..}|Prim(_)|Never|Unit|Cap(_)|ProcHandle(..)|NetHandle(..)|FileHandle(_)|WasiFd(_)|RootCap=>[],
  Array{elem,len}=>[elem,len],Slice(x)|MutSlice(x)=>[x],Named{name,args}=>[name,args],
 });
 variants!(StmtKind{
