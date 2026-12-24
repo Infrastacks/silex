@@ -101,6 +101,7 @@ pub(crate) fn emit(
     );
     verify_ir(ir).map_err(|e| e.join("\n"))?;
     let mut text = String::new();
+    let mut stores = std::collections::BTreeMap::new();
     let mut marks = std::collections::BTreeMap::new();
     if let Some(layout) = super::data_layout(triple) {
         writeln!(text, "target datalayout = \"{layout}\"").unwrap();
@@ -330,10 +331,16 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                 }
                 for l in &function.locals {
                     let v = l.ptr;
+                    // LLVM assignment tracking uses the allocated type's size.
+                    let storage = if sources.is_some() {
+                        format!("[{} x i8]", l.size)
+                    } else {
+                        format!("i8, {word} {}", l.size)
+                    };
                     writeln!(
                         text,
-                        "  {v}a = alloca i8, {word} {}, align {}\n  {v} = ptrtoint ptr {v}a to {word}",
-                        l.size, l.align
+                        "  {v}a = alloca {storage}, align {}\n  {v} = ptrtoint ptr {v}a to {word}",
+                        l.align
                     )
                     .unwrap();
                     if sim.is_some() {
@@ -345,6 +352,9 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         )
                         .unwrap();
                     }
+                }
+                if sources.is_some() {
+                    text.push_str("; debug locals\n");
                 }
             }
             for (n, v) in block.params.iter().enumerate() {
@@ -664,6 +674,11 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         )
                     }
                 };
+                if sources.is_some()
+                    && let Op::Store(value, address, 0) = inst.kind
+                {
+                    stores.insert(text.len(), (address.id, value));
+                }
                 writeln!(text, "  {out}{line}").unwrap();
             }
             if sources.is_some() {
@@ -704,7 +719,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
         writeln!(text, "trap:\n  call void @{trap}()\n  unreachable\n}}").unwrap();
     }
     let riscv = triple == "riscv32imac-unknown-none-elf";
-    text = super::debug::annotate(text, ir, sources, marks, riscv)?;
+    text = super::debug::annotate(text, ir, sources, marks, &stores, riscv)?;
     if riscv {
         text = text.replace(" nounwind", r#" nounwind "target-features"="+m,+a,+c""#);
     }

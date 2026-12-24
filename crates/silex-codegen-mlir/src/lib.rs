@@ -177,6 +177,10 @@ pub struct ClangInvocation<'a> {
 fn clang(ll: &str, o: &ReleaseCodegenOptions, debug: bool) -> std::io::Result<Vec<u8>> {
     clang_with_cache(ll, o, debug, |_, run| run())
 }
+fn measure_stack(o: &ReleaseCodegenOptions) -> bool {
+    silex_ast::TargetLayout::from_triple(o.target_triple.as_deref())
+        .is_ok_and(|t| t.is_bare_metal() || (o.freestanding && t.triple.ends_with("-linux-gnu")))
+}
 fn clang_with_cache(
     ll: &str,
     o: &ReleaseCodegenOptions,
@@ -197,6 +201,9 @@ fn clang_with_cache(
         "aarch64-unknown-linux-gnu" | "aarch64-unknown-none-elf"
     ) {
         cmd.arg("-mno-outline-atomics");
+    }
+    if measure_stack(o) {
+        cmd.arg("-fstack-size-section");
     }
     cmd.arg(if free { "-ffreestanding" } else { "-fPIC" });
     if silex_ast::TargetLayout::from_triple(o.target_triple.as_deref())
@@ -233,7 +240,7 @@ fn clang_with_cache(
             let writer = scope.spawn(move || input.write_all(ll.as_bytes()));
             let out = child.wait_with_output()?;
             let written = writer.join().unwrap();
-            if !out.status.success() || (debug && !out.stderr.is_empty()) {
+            if !out.status.success() || ((debug || measure_stack(o)) && !out.stderr.is_empty()) {
                 return Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr)));
             }
             written?;
@@ -357,7 +364,11 @@ pub fn emit_release_with_cache(
         return None;
     }
     let ir = silex_ir::lower_checked(p, proofs, d)?;
-    silex_ir::verify_stack_budget(&ir, o.max_stack_bytes, d)?;
+    let limit = o
+        .max_stack_bytes
+        .or_else(|| ir.target_layout.default_max_stack_bytes())
+        .or_else(|| measure_stack(o).then_some(16384));
+    silex_ir::verify_stack_budget(&ir, limit, d)?;
     ir.require_cpu_dispatch(d)?;
     let target = o.target_triple.as_deref();
     let mut fail = |e: String| {
@@ -376,6 +387,35 @@ pub fn emit_release_with_cache(
     let object = clang_with_cache(&llvm_ir, o, sources.is_some(), compile)
         .map_err(|e| fail(format!("clang: {e}")))
         .ok()?;
+    if measure_stack(o) {
+        let frames = native_verify::stack_sizes::parse(&object)
+            .map_err(|e| fail(format!("invalid .stack_sizes: {e}")))
+            .ok()?;
+        let budget = limit?;
+        for (name, size) in &frames {
+            if *size > budget {
+                let f = ir.functions.iter().find(|f| f.name == *name);
+                let display = f.map_or(*name, |f| &f.source_name);
+                d.push(Diagnostic::error(
+                    ErrorCode::E0606_STACK_BUDGET_EXCEEDED,
+                    f.map_or(Span::dummy(), |f| f.span),
+                    format!("{display}: measured post-codegen frame {size} bytes exceeds budget {budget} bytes"),
+                ));
+                return None;
+            }
+        }
+        for f in &ir.functions {
+            if f.linkage == silex_ir::Linkage::ExportC && !frames.contains_key(f.name.as_str()) {
+                fail(format!("missing .stack_sizes for {}", f.name));
+                return None;
+            }
+        }
+        let measured = frames
+            .into_iter()
+            .map(|(name, size)| (name.to_owned(), size))
+            .collect();
+        silex_ir::verify_measured_stack_budget(&ir, limit, &measured, d)?;
+    }
     let archive = silex_codegen_cranelift::bundle_archive(
         &[(o.module_name.clone(), object.clone())],
         target,

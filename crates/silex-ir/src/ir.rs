@@ -200,6 +200,7 @@ pub struct Slot {
 }
 #[derive(Clone, Debug)]
 pub struct IrFunction {
+    pub debug: crate::FunctionDebug,
     /// Source spelling for diagnostics, independent of ABI symbol mangling.
     pub source_name: String,
     pub name: String,

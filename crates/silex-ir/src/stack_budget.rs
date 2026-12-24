@@ -87,6 +87,11 @@ fn peak_ssa(f: &IrFunction, word: u64) -> Option<u64> {
 }
 
 fn frame(f: &IrFunction, word: u64) -> Option<u64> {
+    let (base, reserve) = frame_parts(f, word)?;
+    base.checked_add(reserve)
+}
+
+fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
     // Reserve saved registers, incoming spills and the largest outgoing call.
     let outgoing = f
         .blocks
@@ -198,11 +203,9 @@ fn frame(f: &IrFunction, word: u64) -> Option<u64> {
     if stream_slots {
         base = base.checked_add(16)?.checked_add(preopen)?;
     }
-    if helper {
-        base = base.checked_add(HELPER_BYTES)?;
-    }
     // Channel slots include the counters, alignment padding and all elements.
-    f.locals
+    let bytes = f
+        .locals
         .iter()
         .try_fold(base, |total, slot| {
             let align = slot.align.max(word);
@@ -211,12 +214,51 @@ fn frame(f: &IrFunction, word: u64) -> Option<u64> {
                 .checked_add(align.checked_sub(1)?)?
                 .checked_add(slot.size)
         })?
-        .checked_next_multiple_of(16)
+        .checked_next_multiple_of(16)?;
+    Some((bytes, if helper { HELPER_BYTES } else { 0 }))
+}
+
+// Generated helper calls have no IR call edge. Their stack is live in
+// addition to the caller frame, even when the machine frame dominates.
+fn measured_helper(f: &IrFunction, measured: &BTreeMap<String, u64>) -> u64 {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| {
+            let name = match i.kind {
+                IrInst::CtEq(..) => "__silex_ct_eq_u64",
+                IrInst::CtSelect(..) => "__silex_ct_select_u64",
+                IrInst::CtEqBytes(..) => "__silex_ct_eq_bytes",
+                IrInst::DmaCopyFrom { .. } | IrInst::DmaCopyTo { .. } => "sx.dma",
+                _ => return None,
+            };
+            measured.get(name).copied()
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// Reject unknown external calls and cycles, including in disconnected code.
 /// Process leaves first so deep user call graphs never recurse on the host.
 pub fn verify_stack_budget(ir: &IrProgram, limit: Option<u64>, d: &mut DiagBag) -> Option<()> {
+    verify_measured_stack_budget(ir, limit, &BTreeMap::new(), d)
+}
+
+/// Check every call chain using machine symbol names. Inlined functions may
+/// have no record. Keep their IR estimate, and never reduce a known frame.
+pub fn verify_measured_stack_budget(
+    ir: &IrProgram,
+    limit: Option<u64>,
+    measured: &BTreeMap<String, u64>,
+    d: &mut DiagBag,
+) -> Option<()> {
+    // AAPCS32 guarantees eight bytes at calls. Other supported ELF ABIs
+    // guarantee sixteen. A realigning prologue can consume the difference.
+    let stack_align = if ir.target_layout.triple == "thumbv7em-none-eabihf" {
+        8
+    } else {
+        16
+    };
     let Some(budget) = limit.or_else(|| ir.target_layout.default_max_stack_bytes()) else {
         return Some(());
     };
@@ -262,7 +304,18 @@ pub fn verify_stack_budget(ir: &IrProgram, limit: Option<u64>, d: &mut DiagBag) 
         if f.linkage == Linkage::ExternC {
             continue;
         }
-        let Some(total) = frame(f, u64::from(ir.target_layout.pointer_bytes))
+        let Some(total) = frame_parts(f, u64::from(ir.target_layout.pointer_bytes))
+            .and_then(|(estimate, reserve)| {
+                let size = measured.get(&f.name).copied().unwrap_or(0);
+                let align = f.locals.iter().map(|slot| slot.align).max().unwrap_or(0);
+                let padded = size.checked_add(align.saturating_sub(stack_align))?;
+                let helper = if measured.is_empty() || reserve == 0 {
+                    reserve
+                } else {
+                    reserve.max(measured_helper(f, measured))
+                };
+                estimate.max(padded).checked_add(helper)
+            })
             .and_then(|n| n.checked_add(bytes[id]))
         else {
             return fail(id, "stack size overflow".into());
@@ -371,6 +424,7 @@ mod tests {
     }
     fn make(inst: IrInst) -> IrFunction {
         IrFunction {
+            debug: crate::FunctionDebug::default(),
             source_name: "f".into(),
             name: "f".into(),
             linkage: Linkage::InternalFast,
@@ -394,6 +448,76 @@ mod tests {
             }],
             stack_probe: false,
             span: silex_diag::Span::dummy(),
+        }
+    }
+
+    fn program(triple: &'static str, functions: Vec<IrFunction>) -> IrProgram {
+        IrProgram {
+            target_layout: silex_ast::TargetLayout::from_triple(Some(triple)).unwrap(),
+            source_triple: triple,
+            functions,
+            rodata: vec![],
+            module_path: vec![],
+            source_file: None,
+        }
+    }
+
+    #[test]
+    fn measured_chain_keeps_larger_ir_frame() {
+        let mut caller = make(IrInst::Call(1, vec![]));
+        caller.name = "caller".into();
+        let ir = program(
+            "riscv32imac-unknown-none-elf",
+            vec![caller, make(IrInst::Const(1))],
+        );
+        let sizes = BTreeMap::from([("caller".into(), 1024), ("f".into(), 1)]);
+        let total = 1024 + frame(&ir.functions[1], 4).unwrap();
+        let check =
+            |limit| verify_measured_stack_budget(&ir, Some(limit), &sizes, &mut DiagBag::new());
+        assert!(check(total).is_some());
+        assert!(check(total - 1).is_none());
+    }
+
+    #[test]
+    fn measured_caller_keeps_separate_helper_space() {
+        let ir = program(
+            "thumbv7em-none-eabihf",
+            vec![make(IrInst::CtEq(v(0), v(1)))],
+        );
+        let check = |helper, limit| {
+            let sizes = BTreeMap::from([("f".into(), 3840), ("__silex_ct_eq_u64".into(), helper)]);
+            verify_measured_stack_budget(&ir, Some(limit), &sizes, &mut DiagBag::new())
+        };
+        assert!(check(32, 4096).is_some());
+        assert!(check(32, 4095).is_none());
+        assert!(check(272, 4096).is_none());
+    }
+
+    #[test]
+    fn measured_realignment_padding() {
+        for (triple, padding) in [
+            ("thumbv7em-none-eabihf", 56),
+            ("riscv32imac-unknown-none-elf", 48),
+        ] {
+            let mut f = make(IrInst::Const(1));
+            f.locals.push(crate::Slot {
+                ptr: v(5),
+                size: 64,
+                align: 64,
+                arena: false,
+            });
+            let ir = program(triple, vec![f]);
+            let check = |size, limit| {
+                verify_measured_stack_budget(
+                    &ir,
+                    Some(limit),
+                    &BTreeMap::from([("f".into(), size)]),
+                    &mut DiagBag::new(),
+                )
+            };
+            assert!(check(1024, 1024 + padding).is_some());
+            assert!(check(1024, 1023 + padding).is_none());
+            assert!(check(u64::MAX, u64::MAX).is_none());
         }
     }
 

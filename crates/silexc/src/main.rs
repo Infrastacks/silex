@@ -237,10 +237,7 @@ fn main() -> ExitCode {
                 match key {
                     "--out" => out = Some(PathBuf::from(value)),
                     "--name" | "--pkg-name" => {
-                        if !value
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                        {
+                        if !admission::valid_package_name(value) {
                             return usage_error(&format!("invalid package name: {value}"));
                         }
                         pkg_name_override = Some(sanitize_package_name(value));
@@ -348,8 +345,7 @@ fn main() -> ExitCode {
 
     if debug
         && (cmd != "build"
-            || !release
-            || dev
+            || (!release && emit.split(',').any(|k| k == "llvm-ir"))
             || layout.is_wasm()
             || sim
             || strict
@@ -357,9 +353,7 @@ fn main() -> ExitCode {
                 .split(',')
                 .any(|k| !matches!(k, "obj" | "lib" | "llvm-ir")))
     {
-        gpu_error = Some(
-            "-g/--debug-info requires a native build --release with obj, lib or llvm-ir output",
-        );
+        gpu_error = Some("-g/--debug-info requires native obj or lib output, or --release llvm-ir");
     }
     if let Some(e) = gpu_error {
         diags.push(Diagnostic::error(
@@ -592,6 +586,8 @@ fn main() -> ExitCode {
                         .map_or_else(|| "silex".to_owned(), |s| s.to_string_lossy().into_owned());
                     let artifact_stem = pkg_name_override.as_deref().unwrap_or(&stem);
                     let opts = CodegenOptions {
+                        debug_info: mode.sources.is_some(),
+                        sources: mode.sources,
                         module_name: stem.clone(),
                         target_triple: target,
                     };
@@ -701,8 +697,8 @@ fn sanitize_package_name(raw: &str) -> String {
 }
 
 fn derive_package_name(pkg_root: &Path, manifest_name: Option<&str>) -> String {
-    if let Some(name) = manifest_name.filter(|n| !n.trim().is_empty()) {
-        return sanitize_package_name(name);
+    if let Some(name) = manifest_name {
+        return name.replace('-', "_");
     }
     let resolved = fs::canonicalize(pkg_root).unwrap_or_else(|_| pkg_root.to_path_buf());
     resolved.file_name().map_or_else(
@@ -888,6 +884,8 @@ fn build_package(
         let prog = proof.program();
         let stem = module_stem(prog, idx);
         let opts = CodegenOptions {
+            debug_info: mode.sources.is_some(),
+            sources: mode.sources,
             module_name: stem.clone(),
             target_triple: target_triple.map(str::to_owned),
         };
@@ -1107,6 +1105,7 @@ fn run_tests(
         let opts = CodegenOptions {
             module_name: stem.clone(),
             target_triple: None,
+            ..Default::default()
         };
         let formats = if prog.mono_fns.iter().any(|f| f.is_kernel) {
             formats

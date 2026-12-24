@@ -1,6 +1,4 @@
 pub fn check(ci: &str) {
-    assert!(ci.contains("\npermissions:\n  contents: read\n\nenv:\n"));
-
     let env = ci
         .split_once("\nenv:\n")
         .unwrap()
@@ -28,6 +26,11 @@ pub fn check(ci: &str) {
             .1;
     }
     assert!(!ci.contains("node-version:") && !ci.contains("node-version-file:"));
+    check_security(ci, false);
+}
+
+pub fn check_security(ci: &str, release: bool) {
+    assert!(ci.contains("\npermissions:\n  contents: read\n\nenv:\n"));
     let mut checkouts = 0;
     let mut permissions = 0;
     let mut credentials = 0;
@@ -43,13 +46,16 @@ pub fn check(ci: &str) {
             assert!(!line.contains(escape), "{line}");
         }
         for expr in line.split("${{").skip(1) {
-            let field = expr
-                .split_once("}}")
-                .unwrap()
-                .0
-                .trim()
-                .strip_prefix("matrix.")
-                .unwrap();
+            let field = expr.split_once("}}").unwrap().0.trim();
+            if release
+                && matches!(
+                    field,
+                    "secrets.SILEX_ED25519_KEY" | "secrets.SILEX_ED25519_PUB"
+                )
+            {
+                continue;
+            }
+            let field = field.strip_prefix("matrix.").unwrap();
             assert!(
                 !field.is_empty()
                     && field
@@ -89,6 +95,8 @@ pub fn check(ci: &str) {
                 "permissions" => permissions += 1,
                 "persist-credentials" => credentials += 1,
                 "container" | "services" | "node-version" | "node-version-file" => panic!("{line}"),
+                "runs-on" if release && value == "${{ matrix.os }}" => (),
+                "os" if release => assert!(matches!(value, "ubuntu-24.04" | "macos-15"), "{line}"),
                 "runs-on" => assert!(matches!(value, "ubuntu-24.04" | "macos-15"), "{line}"),
                 "uses" => match value {
                     "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803" => {
@@ -96,7 +104,10 @@ pub fn check(ci: &str) {
                         assert_eq!(lines[index + 1], "        with:");
                         assert_eq!(lines[index + 2], "          persist-credentials: false");
                     }
-                    "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38" => (),
+                    "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
+                    | "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
+                        if release => {}
+                    "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38" if !release => (),
                     _ => panic!("{line}"),
                 },
                 _ => (),

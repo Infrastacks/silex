@@ -1195,6 +1195,7 @@ mod tests {
                 assert_eq!(valid(&program, &i), n == 5);
             }
             let make_fn = |params: Vec<Value>, inst: Instruction, out: Value| IrFunction {
+                debug: crate::FunctionDebug::default(),
                 source_name: "stream".into(),
                 name: "stream".into(),
                 linkage: Linkage::InternalFast,

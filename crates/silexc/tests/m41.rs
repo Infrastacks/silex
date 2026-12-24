@@ -205,7 +205,7 @@ fn debug_gate() {
     for args in [
         &["check", "-g"][..],
         &["test", "--release", "-g"],
-        &["build", "--dev", "--debug-info"],
+        &["build", "--dev", "--debug-info", "--emit=llvm-ir"],
         &[
             "build",
             "--release",
@@ -367,7 +367,7 @@ fn portable_debug() {
             }
             for marker in [
                 "!llvm.dbg.cu",
-                "LineTablesOnly",
+                "FullDebug",
                 "/silex",
                 "silexc 1.0.0",
                 "!DILocation(line: 3,",

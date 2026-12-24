@@ -31,7 +31,7 @@ Use [the MPSC ring](benchmarks/systems/dma_mpsc64.sx) for multiple CPU producers
 
 Run `silexc build app.sx --release --out out --cache-dir cache --stats` twice to reuse the Clang object. Build always verifies the program and output. It ignores `SILEX_CACHE_DIR`. Dev, WASM, `--locked` and `--no-cache` builds bypass this cache. SHA-256 detects corruption only. Processes on the same account can change cache objects and tool hash records. For release, CI, signing and oracle evidence, pass `--no-cache` to every build. For builds through `build.rs`, set `SILEX_CACHE_DIR=""` and verify that no command passes `--cache-dir`. Stop if cache reads are enabled. Run warm-cache measurements in a separate step.
 
-Use `silexc build app.sx --release -g --emit=obj,llvm-ir` for DWARF line tables under `/silex`. Bare-metal x86-64 and AArch64 accept `x86_64-unknown-none-elf` and `aarch64-unknown-none-elf` with `--freestanding`.
+Use `silexc build app.sx -g --emit=obj,lib` for DWARF 4 line tables, variables and types under `/silex`. Use `--release -g --emit=obj,llvm-ir` to inspect the LLVM metadata. Bare-metal x86-64 and AArch64 accept `x86_64-unknown-none-elf` and `aarch64-unknown-none-elf` with `--freestanding`.
 
 Run `silexc check app.sx --cache-dir "$HOME/.cache/silex" --stats` twice. A clean first run reports `cache: miss`. An unchanged second run reports `cache: hit`. An unavailable cache reports `cache: disabled`. Status goes to stderr. Use `--no-cache` for a cold check. The compiler ignores `SILEX_CACHE_DIR` under `--locked`. An explicit directory still works.
 

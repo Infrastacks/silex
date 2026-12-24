@@ -391,7 +391,15 @@ impl BuildPolicy {
                 Section::Package => match key {
                     "name" => {
                         if let Some(s) = parse_toml_string(val, line_span, diags) {
-                            policy.package_name = Some(s);
+                            if valid_package_name(&s) {
+                                policy.package_name = Some(s);
+                            } else {
+                                diags.push(Diagnostic::error(
+                                    ErrorCode::E0509_INVALID_CAP_POLICY,
+                                    line_span,
+                                    "invalid package name: expected ASCII letters, digits, underscores or hyphens",
+                                ));
+                            }
                         }
                     }
                     "version" => {
@@ -637,6 +645,13 @@ fn strip_comment(line: &str) -> &str {
         }
     }
     line
+}
+
+pub fn valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn parse_toml_string(raw: &str, span: Span, diags: &mut DiagBag) -> Option<String> {

@@ -27,7 +27,12 @@ fn param(t: IrType, signed: bool) -> AbiParam {
         a.uext()
     }
 }
-pub fn compile(program: &IrProgram, module: &mut ObjectModule) -> Res<()> {
+pub fn compile(
+    program: &IrProgram,
+    module: &mut ObjectModule,
+    debug: bool,
+) -> Res<Vec<crate::dwarf::Code>> {
+    let mut code = vec![];
     assert!(
         program
             .functions
@@ -103,7 +108,7 @@ pub fn compile(program: &IrProgram, module: &mut ObjectModule) -> Res<()> {
             Abi::ExternC => module.declare_function(&fun.name, Linkage::Import, &sig)?,
         }));
     }
-    for (fun, &id) in program.functions.iter().zip(&ids) {
+    for (index, (fun, &id)) in program.functions.iter().zip(&ids).enumerate() {
         let Some(id) = id else { continue };
         if fun.linkage == Abi::ExternC {
             continue;
@@ -116,6 +121,18 @@ pub fn compile(program: &IrProgram, module: &mut ObjectModule) -> Res<()> {
             .clone();
         let mut fb = FunctionBuilderContext::new();
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb);
+        let mut spans = vec![];
+        let mut mark = |b: &mut FunctionBuilder<'_>, span| -> Res<()> {
+            if debug {
+                let n = u32::try_from(spans.len())?
+                    .checked_add(1)
+                    .ok_or("too many debug spans")?;
+                spans.push(span);
+                b.set_srcloc(cranelift_codegen::ir::SourceLoc::new(n));
+            }
+            Ok(())
+        };
+        let mut slots = vec![];
         let mut values = HashMap::new();
         let blocks: Vec<_> = fun
             .blocks
@@ -133,6 +150,22 @@ pub fn compile(program: &IrProgram, module: &mut ObjectModule) -> Res<()> {
             values.insert(arg.id, v);
         }
         b.switch_to_block(blocks[0]);
+        mark(&mut b, fun.span)?;
+        // An indirect parameter has no local slot. Save its address before
+        // register allocation can reuse the incoming argument register.
+        if debug {
+            for var in &fun.debug.variables {
+                if fun.pointers.get(var.address.id) == Some(&true) {
+                    let ss = b.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        8,
+                        3,
+                    ));
+                    b.ins().stack_store(values[&var.address.id], ss, 0);
+                    slots.push((var.address.id, 8, ss));
+                }
+            }
+        }
         for slot in &fun.locals {
             let ss = b.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
@@ -142,6 +175,9 @@ pub fn compile(program: &IrProgram, module: &mut ObjectModule) -> Res<()> {
                     .try_into()?,
                 slot.align.min(16).trailing_zeros().try_into()?,
             ));
+            if debug {
+                slots.push((slot.ptr.id, slot.align, ss));
+            }
             let base = b.ins().stack_addr(I64, ss, 0);
             let ptr = if slot.align > 16 {
                 let rounded = b.ins().iadd_imm(base, i64::try_from(slot.align - 1)?);
@@ -163,6 +199,7 @@ pub fn compile(program: &IrProgram, module: &mut ObjectModule) -> Res<()> {
             }
             let block = &fun.blocks[index];
             for inst in &block.insts {
+                mark(&mut b, inst.span)?;
                 let args: Vec<_> = inst.kind.inputs().iter().map(|v| values[&v.id]).collect();
                 let dst = || ty(inst.outputs[0].ty);
                 let flags = MemFlags::new();
@@ -302,6 +339,7 @@ pub fn compile(program: &IrProgram, module: &mut ObjectModule) -> Res<()> {
                     values.insert(v.id, out);
                 }
             }
+            mark(&mut b, block.term_span.unwrap_or(fun.span))?;
             let term = block.term.as_ref().unwrap();
             todo.extend(term.edges().iter().map(|edge| edge.0));
             let args = |a: &[silex_ir::Value]| a.iter().map(|v| values[&v.id]).collect::<Vec<_>>();
@@ -326,8 +364,41 @@ pub fn compile(program: &IrProgram, module: &mut ObjectModule) -> Res<()> {
         module
             .define_function(id, &mut ctx)
             .map_err(|e| format!("{}: {e:?}", fun.name))?;
+        if debug {
+            let c = ctx.compiled_code().ok_or("missing compiled function")?;
+            let mut lines = vec![(0, fun.span)];
+            for r in c.buffer.get_srclocs_sorted() {
+                if let Some(span) = r
+                    .loc
+                    .bits()
+                    .checked_sub(1)
+                    .and_then(|i| spans.get(i as usize))
+                {
+                    lines.push((r.start, *span));
+                }
+            }
+            let offsets = slots
+                .into_iter()
+                .map(|(v, a, ss)| {
+                    (
+                        v,
+                        (
+                            i64::from(c.sized_stackslot_offsets[ss]) - i64::from(c.frame_size),
+                            a,
+                        ),
+                    )
+                })
+                .collect();
+            code.push(crate::dwarf::Code {
+                index,
+                id,
+                lines,
+                offsets,
+                size: u32::try_from(c.code_buffer().len())?,
+            });
+        }
     }
-    Ok(())
+    Ok(code)
 }
 fn binary(b: &mut FunctionBuilder<'_>, op: &str, x: Value, y: Value) -> Value {
     match op {

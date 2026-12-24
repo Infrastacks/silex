@@ -948,3 +948,5 @@ mod tests {
         verify(&long).unwrap();
     }
 }
+
+pub(crate) mod stack_sizes;

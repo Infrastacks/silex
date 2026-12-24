@@ -2,6 +2,7 @@
 //! Silex object, static library and C interface generation.
 mod caps;
 pub use caps::validate_caps_json;
+mod dwarf;
 mod header;
 mod lower;
 
@@ -31,14 +32,18 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Target and archive member name. A missing triple selects the build host.
 #[derive(Debug, Clone)]
-pub struct CodegenOptions {
+pub struct CodegenOptions<'a> {
+    pub debug_info: bool,
+    pub sources: Option<&'a silex_diag::SourceMap>,
     pub target_triple: Option<String>,
     pub module_name: String,
 }
-impl Default for CodegenOptions {
+impl Default for CodegenOptions<'_> {
     fn default() -> Self {
         Self {
             target_triple: None,
+            debug_info: false,
+            sources: None,
             module_name: "silex".into(),
         }
     }
@@ -192,6 +197,9 @@ fn generate(
     ] {
         flags.set(key, value)?;
     }
+    if opts.debug_info {
+        flags.set("preserve_frame_pointers", "true")?;
+    }
     let isa = isa::lookup(triple)?.finish(settings::Flags::new(flags))?;
     let name = &opts.module_name;
     let mut module = ObjectModule::new(ObjectBuilder::new(
@@ -199,7 +207,7 @@ fn generate(
         name.clone(),
         default_libcall_names(),
     )?);
-    lower::compile(ir, &mut module)?;
+    let code = lower::compile(ir, &mut module, opts.debug_info)?;
     let mut product = module.finish();
     if binary_format == BinaryFormat::Macho {
         let mut build_version = MachOBuildVersion::default();
@@ -207,6 +215,14 @@ fn generate(
         build_version.minos = MACOS_MIN_VERSION;
         build_version.sdk = MACOS_MIN_VERSION;
         product.object.set_macho_build_version(build_version);
+    }
+    if opts.debug_info {
+        dwarf::emit(
+            &mut product,
+            ir,
+            opts.sources.ok_or("missing source map")?,
+            code,
+        )?;
     }
     let object = product.emit()?;
     let archive = write_archive(&[(name.clone(), object.clone())], kind)?;

@@ -39,6 +39,7 @@ fn signature<'a>(
     };
     let l = layout(p, &ret.ty)?;
     let mut f = IrFunction {
+        debug: crate::FunctionDebug::default(),
         source_name: name.clone(),
         name,
         linkage,
@@ -184,6 +185,9 @@ pub fn compile(
             frame: 0,
         };
         cx.entry()?;
+        if !f.is_kernel {
+            cx.b.fun.debug = crate::debug::describe(p, f, &cx.locals)?;
+        }
         let value = cx.lower_block(&f.body, true)?;
         if f.body.ty.ty.is_never() {
             cx.b.trap();

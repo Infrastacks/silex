@@ -49,6 +49,7 @@ fn program() -> IrProgram {
         ..Default::default()
     };
     let f = IrFunction {
+        debug: silex_ir::FunctionDebug::default(),
         source_name: "kernel".into(),
         name: "swap_loop".into(),
         linkage: Linkage::GpuKernel,

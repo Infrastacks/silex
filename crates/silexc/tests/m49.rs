@@ -261,11 +261,41 @@ mod ci;
 
 #[test]
 fn ci_contract() {
-    let workflows = fs::read_dir(root().join(".github/workflows"))
+    let mut workflows = fs::read_dir(root().join(".github/workflows"))
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect::<Vec<_>>();
-    assert_eq!(workflows, ["ci.yml"]);
+    workflows.sort();
+    assert_eq!(workflows, ["ci.yml", "release.yml"]);
+    let release = include_str!("../../../.github/workflows/release.yml");
+    assert_eq!(
+        release
+            .split_once("\non:\n")
+            .unwrap()
+            .1
+            .split_once("\npermissions:")
+            .unwrap()
+            .0
+            .trim(),
+        "push:\n    tags:\n      - 'v*.*.*'\n  workflow_dispatch:"
+    );
+    assert_eq!(release.matches("\non:").count(), 1);
+    ci::check_security(release, true);
+    let (build, sign) = release.split_once("\n  sign:\n").unwrap();
+    assert!(build.contains("\n  build:\n") && !build.contains("secrets"));
+    assert!(build.contains("scripts/package-release.sh"));
+    assert!(build.contains("refs/tags/v$version"));
+    assert!(sign.starts_with("    needs: build\n    if: startsWith(github.ref, 'refs/tags/v')\n    environment: release\n"));
+    assert!(!sign.contains("cargo ") && !sign.contains("actions/checkout"));
+    for required in [
+        "actions/download-artifact@",
+        "SILEX_ED25519_KEY:?",
+        "SILEX_ED25519_PUB:?",
+        "ssh-keygen -Y sign",
+        "ssh-keygen -Y verify",
+    ] {
+        assert!(sign.contains(required), "{required}");
+    }
     let ci = include_str!("../../../.github/workflows/ci.yml");
     let triggers = ci
         .lines()

@@ -1,0 +1,96 @@
+name: Release binaries
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SILEX_CACHE_DIR: ""
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF" == "refs/tags/v$version" ]]
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      # Only the dependent sign job can complete a tagged release.
+      - name: Stage unsigned compiler
+        run: env -u GITHUB_REF scripts/package-release.sh --target "${{ matrix.target }}"
+      - name: Check version and compile smoke module
+        run: |
+          (cd dist && shasum -a 256 -c ./*.sha256)
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP"
+          binary="$RUNNER_TEMP/silexc"
+          "$binary" --version | grep '^silexc [0-9]'
+          echo 'module smoke export "C" fn smoke(let x:u32)->u32{x}' > smoke.sx
+          "$binary" build --no-cache smoke.sx --emit=obj
+          test -s smoke.o
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: release
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-gnu, aarch64-apple-darwin]
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: unsigned
+      - name: Check archive and sign checksum
+        env:
+          TARGET: ${{ matrix.target }}
+          SILEX_ED25519_KEY: ${{ secrets.SILEX_ED25519_KEY }}
+          SILEX_ED25519_PUB: ${{ secrets.SILEX_ED25519_PUB }}
+        run: |
+          set -euo pipefail
+          : "${SILEX_ED25519_KEY:?missing signing key}" "${SILEX_ED25519_PUB:?missing verification key}"
+          umask 077
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          printf '%s\n' "$SILEX_ED25519_KEY" > "$keys/key"
+          printf 'release %s\n' "$SILEX_ED25519_PUB" > "$keys/allowed_signers"
+          unset SILEX_ED25519_KEY SILEX_ED25519_PUB
+          archive="silexc-${GITHUB_REF#refs/tags/v}-$TARGET.tar.gz"
+          mkdir signed
+          cp "unsigned/$archive" signed/
+          cd signed
+          sha256sum "$archive" > "$archive.sha256"
+          cmp "$archive.sha256" "../unsigned/$archive.sha256"
+          ssh-keygen -Y sign -f "$keys/key" -n silex-release < "$archive.sha256" > "$archive.sig"
+          ssh-keygen -Y verify -f "$keys/allowed_signers" -I release -n silex-release -s "$archive.sig" < "$archive.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: silexc-${{ matrix.target }}
+          path: signed/*
+          if-no-files-found: error

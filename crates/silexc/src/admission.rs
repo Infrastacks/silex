@@ -4,6 +4,8 @@ use super::{
 };
 use std::{io, os::unix::fs::MetadataExt};
 
+pub use silex_typeck::manifest::valid_package_name;
+
 pub fn normalize(file: &Path, root: Option<&Path>) -> String {
     if let Some(core) = file
         .to_str()

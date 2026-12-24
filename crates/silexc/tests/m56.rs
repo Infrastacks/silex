@@ -57,9 +57,9 @@ fn package_names() {
     c.run(
         src,
         "build --no-cache silex.toml --emit=header --out blank",
-        "",
+        "E0509_INVALID_CAP_POLICY",
     );
-    assert!(c.0.join(format!("blank/{fallback}.h")).exists());
+    assert!(!c.0.join(format!("blank/{fallback}.h")).exists());
     fs::write(c.0.join("silex.toml"), "[package]\nname = \"der-kit\"\n").unwrap();
     for (extra, name) in [
         ("", "der_kit"),

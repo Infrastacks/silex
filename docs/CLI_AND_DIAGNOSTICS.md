@@ -30,7 +30,7 @@ silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=
 | `--freestanding` | `check`, `build`, `inspect` | Freestanding mode (required for bare-metal; requires `--release` for `build`) |
 | `--max-stack-bytes <N>` | `check`, `build`, `inspect` | Positive static stack limit (default: 4096 on 32-bit, 16384 on 64-bit bare metal) |
 | `--dev` / `--release` | `build` (`--release` on `test`) | Select Cranelift dev or LLVM/MLIR release backend (mutually exclusive) |
-| `-g` / `--debug-info` | `build` | Emit DWARF 4 line tables under `/silex` (native `--release` with `obj,lib,llvm-ir` only) |
+| `-g` / `--debug-info` | `build` | Emit DWARF 4 lines, types, parameters and locals under `/silex` for native `obj,lib` builds. Add `--release` for `llvm-ir`. |
 | `--out <dir>` | `build` | Output directory for generated artifacts |
 | `--name <pkg>` / `--pkg-name <pkg>` | `build` | Override package artifact stem |
 | `--emit=<list>` | `build`, `test` | Comma-separated outputs (`obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm`; `h` aliases `header`) |
@@ -63,7 +63,7 @@ version = "1.0.0"
 capabilities = ["Fs[ReadOnly, Root(\"/in\")]", "Fs[ReadWrite, Root(\"/out\")]"]
 ```
 
-- Package builds use the local `[package]` name for archives, headers and capability manifests. If the name is absent or blank, the compiler uses the directory name. An explicit `--pkg-name` or `--name` takes priority. The compiler replaces each character outside `A-Z`, `a-z`, `0-9` and `_` with `_`.
+- Package builds use the local `[package]` name for archives, headers and capability manifests. Use one or more ASCII letters, digits, underscores or hyphens. An invalid or empty name gives `E0509`. If the name is absent, the compiler uses the directory name. An explicit `--pkg-name` or `--name` takes priority. The compiler replaces each character outside `A-Z`, `a-z`, `0-9` and `_` with `_`.
 - Every capability used by a package or its vendored dependencies must be authorized in `[policy]`.
 - `silexc lock` writes `silex.lock` for offline flat vendored dependency graphs.
 - Pass `--locked` in CI and release builds to verify that `silex.lock` matches the sources on disk.
@@ -160,13 +160,13 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (100 
 | `E0506_INVALID_MANIFEST` | `capability` | Correct the package manifest at the indicated field. |
 | `E0507_CAP_ESCALATION` | `capability` | Attenuation must preserve or reduce authority. |
 | `E0508_CAP_UNAUTHORIZED` | `capability` | The build policy does not authorize this capability. |
-| `E0509_INVALID_CAP_POLICY` | `capability` | Check policy arguments and their canonical order. |
+| `E0509_INVALID_CAP_POLICY` | `capability` | Check policy arguments, their canonical order and the package name. |
 | `E0601_ABI_FORBIDDEN_TYPE` | `abi` | Use a type supported by the C ABI. |
 | `E0602_REPR_C_PADDING` | `abi` | Make C layout padding explicit. |
 | `E0603_CODEGEN_ERROR` | `abi` | Check the backend diagnostic and target configuration. |
 | `E0604_UNSUPPORTED_TARGET` | `abi` | Select a supported target triple. |
 | `E0605_CODEGEN_ERROR` | `abi` | Check GPU dispatch, target support and validator tools. |
-| `E0606_STACK_BUDGET_EXCEEDED` | `abi` | Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Verify final machine and runtime stack usage separately. |
+| `E0606_STACK_BUDGET_EXCEEDED` | `abi` | Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Freestanding ELF builds also check call chains with measured frames from `.stack_sizes` and stack realignment padding. Allow additional space for interrupts and runtime code. |
 | `E0607_BINARY_VERIFY_FAILED` | `abi` | Native object or archive verification failed. Check the target, declared C imports, public code exports and archive index. Constructors and linker directives are forbidden. No artifacts were published. |
 | `E0701_REFINEMENT_TIMEOUT` | `refinement` | Simplify the refinement to fit the proof budget. |
 | `E0702_REFINEMENT_UNPROVEN` | `refinement` | Establish the required predicate on every path. |
