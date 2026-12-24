@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `silexc` — Silex v1.0 bootstrap compiler CLI.
+//! `silexc` — Silex v1.1 bootstrap compiler CLI.
 
 mod admission;
 mod cache;
@@ -1368,7 +1368,7 @@ fn generate_test_runner_c(tests: &[(String, String)], sim: bool) -> String {
 
 fn print_usage() {
     println!(
-        "silexc {} — Silex v1.0 bootstrap compiler",
+        "silexc {} — Silex v1.1 bootstrap compiler",
         silex_diag::COMPILER_VERSION
     );
     println!("Usage:");

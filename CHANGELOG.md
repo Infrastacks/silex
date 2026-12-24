@@ -2,6 +2,16 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [1.1.0]
+
+### Phase 13 — Embedded Scale, Ergonomics & Tooling (M56–M59)
+- **Package-name artifact emission & fail-closed manifest validation (M56, M58):** Package builds now derive emitted `.a`, `.h`, `.wasm`, and `.caps.json` basenames from `[package] name` in `silex.toml` (falling back to the directory name when absent, with `--pkg-name` / `--name` taking priority). **Note for existing package builds:** host link scripts (e.g. `build.rs`) that previously linked the directory basename should link the sanitized `[package] name` instead. Invalid or empty `[package] name` values now fail closed with `E0509_INVALID_CAP_POLICY`.
+- **Liveness-aware stack coalescing & bare-metal `.stack_sizes` verification (M56, M58):** Coalesces non-overlapping local/temporary stack slots in the static stack budget estimator so multi-stage parsers fit inside the default `4,096 B` 32-bit budget, and adds post-codegen `.stack_sizes` call-graph + alignment-padding verification on bare-metal release builds (`E0606_STACK_BUDGET_EXCEEDED`).
+- **MVS & C ABI ergonomics and diagnostic fix-its (M56):** Added scoped inline mutable slice views (`inout arr[..]`), two-phase scalar `copy` evaluation alongside `inout` borrows, `copy` mode on scalar `export "C"` parameters, and actionable `--diag=json` / `help:` fix-it hints for `E0201`, `E0301`, and `E0112`.
+- **Large-codebase type-system ergonomics (M57):** Added chained associated-type projections (`T::A::B`, depth cap `16` via `E0113`) and direct method calls on `T::X`, built-in compiler-enforced structural `Copy` trait bound (`E0235_BUILTIN_TRAIT_FORBIDDEN` anti-forgery), and bounded zero-heap `dyn Trait[T1, T2, ...]` (`1..=64` concrete members, `E0236_INVALID_DYN_TRAIT`) lowered to inline stack tagged unions and exhaustive static `match` dispatch while preserving linearity, `@enclave` memory-space joins, capability unions, contracts, and stack budgets.
+- **Full DWARF 4 debugging on both backends (M58):** Emits full DWARF 4 local variable and type metadata (`!DIBasicType`, `!DICompositeType`, `!DIDerivedType`, `!DILocalVariable`, `llvm.dbg.declare`/`llvm.dbg.value`) on LLVM/MLIR (`--release -g`) and pure safe-Rust ELF/Mach-O DWARF 4 sections on Cranelift (`-g`), normalized under `/silex` with zero new `Cargo.lock` dependencies.
+- **Reproducible signed release packaging (M58, M59):** Added deterministic `scripts/package-release.sh` (with `--remap-path-prefix`, SHA-256 checksums, and OpenSSH Ed25519 `ssh-keygen -Y sign`/`verify`) and a tag-gated `.github/workflows/release.yml` separating zero-secret builds from `environment: release` signing.
+
 ## [1.0.0]
 
 ### Phase 12 — General Availability (M50–M52)

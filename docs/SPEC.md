@@ -1,8 +1,8 @@
-# Silex language specification v1.0.0
+# Silex language specification v1.1.0
 
-## v1.0 Implementation Parity Matrix
+## v1.1 Implementation Parity Matrix
 
-The compiler and all ten Cargo workspace packages share version `1.0.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
+The compiler and all ten Cargo workspace packages share version `1.1.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
 
 | Area | Implemented in silexc | Deferred or limited |
 |---|---|---|

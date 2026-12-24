@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-We provide security fixes for v1.0.x. Use the latest patch in this line.
+We provide security fixes for v1.1.x and v1.0.x. Use the latest patch for your release line.
 Earlier versions are unsupported. See the [security architecture](docs/SECURITY_ARCHITECTURE.md)
 for compiler guarantees and host responsibilities.
 

@@ -159,7 +159,11 @@ fn debug() {
                 .windows(obj.len())
                 .any(|w| w == obj)
         );
-        assert!(!obj.windows(7).any(|b| b == b"/Users/"));
+        let host_home = ["/", "Users", "/"].concat();
+        assert!(
+            !obj.windows(host_home.len())
+                .any(|b| b == host_home.as_bytes())
+        );
         if mode.contains("release") {
             let ir = fs::read_to_string(c.0.join("m.ll")).unwrap();
             for tag in [
@@ -176,7 +180,7 @@ fn debug() {
             ] {
                 assert!(ir.contains(tag), "{tag}");
             }
-            assert!(!ir.contains("/Users/"));
+            assert!(!ir.contains(&host_home));
             let clang = Command::new("clang")
                 .current_dir(&c.0)
                 .args(["-Wno-override-module", "-c", "m.ll", "-o", "recompiled.o"])

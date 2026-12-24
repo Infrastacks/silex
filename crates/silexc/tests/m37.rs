@@ -65,7 +65,7 @@ fn parity() {
         assert!(warm.stderr.is_empty());
         assert_eq!(cold, warm.stdout);
         if i == 2 {
-            assert!(String::from_utf8(cold).unwrap().contains("1.0.0"));
+            assert!(String::from_utf8(cold).unwrap().contains("1.1.0"));
         }
         c.status("hit", &["--diag=json"]);
     }

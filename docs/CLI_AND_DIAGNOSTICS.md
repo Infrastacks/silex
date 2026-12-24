@@ -68,7 +68,7 @@ capabilities = ["Fs[ReadOnly, Root(\"/in\")]", "Fs[ReadWrite, Root(\"/out\")]"]
 - `silexc lock` writes `silex.lock` for offline flat vendored dependency graphs.
 - Pass `--locked` in CI and release builds to verify that `silex.lock` matches the sources on disk.
 
-## Stability Policy (`v1.0.0`)
+## Stability Policy (`v1.x`)
 
 - **Language syntax:** Core syntax for modules, MVS modes, linear types, memory spaces, capabilities, traits/associated types, refinements, `forall` range contracts, and `decreases` is stable across `v1.x`.
 - **Machine-readable schemas (`schema_version: 1`):**

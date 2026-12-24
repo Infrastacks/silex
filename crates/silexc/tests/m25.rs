@@ -16,14 +16,14 @@ const CODEC: &str = "benchmarks/systems/framed_codec.sx";
 
 #[test]
 fn version_and_reports() {
-    assert_eq!(run(&["--version"]).trim(), "silexc 1.0.0");
+    assert_eq!(run(&["--version"]).trim(), "silexc 1.1.0");
     for source in [CODEC, ROOT] {
         run(&["fmt", "--check", source]);
         let snapshot = run(&["inspect", "--json", source]);
         assert!(snapshot.contains(r#""schema_version":1"#));
-        assert!(snapshot.contains(r#""compiler_version":"1.0.0""#));
+        assert!(snapshot.contains(r#""compiler_version":"1.1.0""#));
         let sarif = run(&["check", "--diag=sarif", source]);
-        assert!(sarif.contains(r#""driver":{"name":"silexc","version":"1.0.0""#));
+        assert!(sarif.contains(r#""driver":{"name":"silexc","version":"1.1.0""#));
     }
 }
 

@@ -39,7 +39,7 @@ if [[ -z "$target" ]]; then
     target=$(rustc -vV | sed -n 's/^host: //p')
 fi
 target_dir=${CARGO_TARGET_DIR:-target}
-export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home/builder --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/silex"
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/builder --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/silex"
 # Cranelift embeds generated ISLE paths as string literals, outside rustc's remapping.
 tmp=$(mktemp -d /tmp/silex-release.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT

@@ -352,14 +352,14 @@ dependencies = [
 
 [[package]]
 name = "silex-ast"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "silex-diag",
 ]
 
 [[package]]
 name = "silex-codegen-cranelift"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ar_archive_writer",
  "cranelift-codegen",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "silex-codegen-mlir"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "silex-ast",
  "silex-codegen-cranelift",
@@ -389,11 +389,11 @@ dependencies = [
 
 [[package]]
 name = "silex-diag"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "silex-fmt"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "silex-ast",
  "silex-diag",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "silex-ir"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "silex-ast",
  "silex-diag",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "silex-parser"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "silex-ast",
  "silex-diag",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "silex-refine"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "silex-ast",
  "silex-diag",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "silex-typeck"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "silex-ast",
  "silex-diag",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "silexc"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "silex-ast",
  "silex-codegen-cranelift",
