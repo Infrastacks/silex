@@ -17,6 +17,7 @@ pub struct RuntimeUnits {
     pub reactor: bool,
     pub proc: bool,
     pub sandbox: bool,
+    pub thread: bool,
 }
 
 fn common_import(name: &str) -> bool {
@@ -101,6 +102,22 @@ pub fn proc_import(name: &str) -> bool {
         )
         || cfg!(target_os = "macos") && name == "openat"
 }
+pub fn thread_import(name: &str) -> bool {
+    common_import(name)
+        || matches!(
+            name,
+            "pthread_create"
+                | "pthread_join"
+                | "pthread_attr_init"
+                | "pthread_attr_setstacksize"
+                | "pthread_attr_destroy"
+                | "pthread_mutex_lock"
+                | "pthread_mutex_unlock"
+                | "posix_memalign"
+                | "free"
+                | "_exit"
+        )
+}
 pub fn sandbox_import(name: &str) -> bool {
     common_import(name)
         || matches!(name, "prctl" | "fstat" | "dup2" | "_exit")
@@ -116,6 +133,7 @@ pub fn verify_runtime_imports(bytes: &[u8], target: &str, unit: &str) -> Check<(
     for name in symbols.imports {
         if !match unit {
             "proc" => proc_import(name),
+            "thread" => thread_import(name),
             "sandbox" => sandbox_import(name),
             _ => false,
         } {
@@ -133,11 +151,13 @@ pub fn sandbox_descriptor<'a>(
     use silex_typeck::PackageId;
     let mut roots = BTreeSet::new();
     let mut sandbox = false;
+    let mut thread = false;
     let mut incompatible = false;
     for p in programs {
         for (owner, m) in &p.package_policies {
             for cap in &m.capabilities {
                 match cap {
+                    CapKind::Thread => thread = true,
                     CapKind::Sandbox => {
                         require(*owner == PackageId::Root, "dependency sandbox")?;
                         sandbox = true;
@@ -158,7 +178,7 @@ pub fn sandbox_descriptor<'a>(
         return Ok(vec![]);
     }
     require(!incompatible && roots.len() <= 64, "invalid sandbox grants")?;
-    let mut data = vec![1, 0];
+    let mut data = vec![1, u8::from(thread)];
     data.extend(u16::try_from(roots.len()).unwrap().to_le_bytes());
     for (mode, root) in roots {
         require(silex_ast::valid_fs_root(root), "invalid sandbox root")?;
@@ -334,7 +354,13 @@ pub fn authorized_expected(
     )?;
     for (index, function) in ir.functions.iter().enumerate() {
         let insts = || function.blocks.iter().flat_map(|b| &b.insts);
-        if !insts().any(|i| i.kind.native_call().is_some()) {
+        if !insts().any(|i| {
+            i.kind.native_call().is_some()
+                || matches!(
+                    i.kind,
+                    IrInst::ThreadSpawn { .. } | IrInst::ThreadJoin { .. }
+                )
+        }) {
             continue;
         }
         let f = index
@@ -345,10 +371,32 @@ pub fn authorized_expected(
             function.source_name == f.name && function.span == f.span,
             "native function mismatch",
         )?;
+        let mut workers = std::collections::HashSet::new();
+        let mut joins = std::collections::HashSet::new();
         let mut process = std::collections::HashSet::new();
         let mut network = std::collections::HashSet::new();
         let mut admitted = std::collections::HashSet::new();
         f.body.visit(&mut |e| {
+            if let HirExprKind::Call { callee, args } = &e.kind
+                && policy_granted(p, f, &silex_ast::CapKind::Thread)
+            {
+                match callee {
+                    Callee::ThreadSpawn(id)
+                        if args.first().is_some_and(|a| {
+                            a.expr.ty
+                                == silex_typeck::types::SpacedTy::host(Ty::Cap(
+                                    silex_typeck::types::CapPolicyId::THREAD,
+                                ))
+                        }) =>
+                    {
+                        workers.insert((e.span, p.extern_fns.len() + id.0 as usize));
+                    }
+                    Callee::ThreadJoin if let Ok(l) = silex_ir::layout(p, &e.ty.ty) => {
+                        joins.insert((e.span, l.size, l.align));
+                    }
+                    _ => {}
+                }
+            }
             if let HirExprKind::Call {
                 callee: Callee::Intrinsic(IntrinsicKind::Proc(op)),
                 args,
@@ -436,7 +484,81 @@ pub fn authorized_expected(
         let defs: BTreeMap<_, _> = insts()
             .filter_map(|i| Some((i.outputs.first()?.id, &i.kind)))
             .collect();
+        let transfer_slot = |ptr: &silex_ir::Value, size: u64, align: u64| {
+            ptr.space == silex_ir::MemorySpace::Host
+                && if size == 0 {
+                    matches!(defs.get(&ptr.id), Some(IrInst::Const(0)))
+                } else {
+                    function
+                        .locals
+                        .iter()
+                        .any(|slot| slot.ptr == *ptr && slot.size == size && slot.align == align)
+                }
+        };
         for inst in insts() {
+            if let IrInst::ThreadSpawn {
+                arg_ptr,
+                trampoline_idx,
+                worker_idx,
+                arg_size,
+                arg_align,
+                ret_size,
+                ret_align,
+                ..
+            } = &inst.kind
+            {
+                require(
+                    workers.contains(&(inst.span, *worker_idx))
+                        && *trampoline_idx >= p.extern_fns.len() + p.mono_fns.len(),
+                    "unauthorized worker",
+                )?;
+                let worker = p
+                    .mono_fns
+                    .get(*worker_idx - p.extern_fns.len())
+                    .ok_or("missing worker")?;
+                let (a, r) =
+                    silex_typeck::layout::thread_layout(p, worker).map_err(|e| e.to_string())?;
+                require(
+                    (*arg_size, *arg_align, *ret_size, *ret_align)
+                        == (a.size, a.align, r.size, r.align)
+                        && transfer_slot(arg_ptr, a.size, a.align),
+                    "thread layout mismatch",
+                )?;
+                let tr = ir
+                    .functions
+                    .get(*trampoline_idx)
+                    .ok_or("missing trampoline")?;
+                let canonical =
+                    silex_ir::thread_trampoline(p, *worker_idx).map_err(|e| e.to_string())?;
+                require(
+                    tr.linkage == Linkage::InternalC
+                        && tr.name == canonical.name
+                        && tr.params == canonical.params
+                        && tr.pointers == canonical.pointers
+                        && tr.ret.is_none()
+                        && tr.sret.is_none()
+                        && tr.locals.is_empty()
+                        && tr.blocks == canonical.blocks,
+                    "invalid trampoline",
+                )?;
+                expected.externs.insert("__silex_thread_spawn".into());
+                continue;
+            }
+            if let IrInst::ThreadJoin {
+                ret_ptr,
+                ret_size,
+                ret_align,
+                ..
+            } = &inst.kind
+            {
+                require(
+                    joins.contains(&(inst.span, *ret_size, *ret_align))
+                        && transfer_slot(ret_ptr, *ret_size, *ret_align),
+                    "unauthorized thread join",
+                )?;
+                expected.externs.insert("__silex_thread_join".into());
+                continue;
+            }
             if let IrInst::Proc(op, policy, args) = &inst.kind {
                 require(
                     process.contains(&(*op, policy)),

@@ -90,6 +90,16 @@ impl Loan {
         }
         match &e.kind {
             E::Call {
+                callee: crate::hir::Callee::ThreadSpawn(_),
+                args,
+            } => {
+                for a in &args[1..] {
+                    if a.expr.ty.ty.has_view(&cx.env) {
+                        self.add(&a.expr, loans, cx);
+                    }
+                }
+            }
+            E::Call {
                 callee: crate::hir::Callee::Intrinsic(crate::intrinsics::IntrinsicKind::SpscSplit),
                 args,
             } => {
@@ -287,6 +297,28 @@ pub(super) fn aliases(
                 }
             }
         }
+    }
+}
+// Use forward ownership even on paths with no future syntactic join.
+pub(super) fn check_owned_threads(
+    cx: &mut Context<'_>,
+    loans: &[Loan],
+    owned: &BTreeSet<LocalId>,
+    place: &Place,
+    span: Span,
+) {
+    if owned.iter().any(|id| {
+        matches!(cx.local(*id).ty.ty, Ty::ThreadHandle(_))
+            && loans[id.0 as usize]
+                .parents
+                .keys()
+                .any(|q| q.overlaps(place))
+    }) {
+        cx.err(
+            E0204_BORROWED_MUTATION,
+            span,
+            "channel borrowed by an unjoined worker",
+        );
     }
 }
 // Backward may-liveness. Definitions kill a loan, including on loop back-edges.

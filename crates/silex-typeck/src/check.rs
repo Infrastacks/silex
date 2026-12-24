@@ -501,7 +501,8 @@ impl ProgramChecker<'_> {
                     ));
                 }
             }
-            let is_mut = p.mode == ParamMode::Inout;
+            let is_mut =
+                p.mode == ParamMode::Inout || (p.mode == ParamMode::Sink && pty.ty.is_endpoint());
             let lid = fn_cx.add_local(p.name.clone(), pty, is_mut, Some(p.mode), p.span);
             let local = &mut fn_cx.locals[lid.0 as usize];
             if let Some(f) = declaration
@@ -928,16 +929,39 @@ impl FnChecker<'_, '_> {
             ));
         }
     }
+    fn check_initializer(
+        &mut self,
+        init: &Expr,
+        annotated: Option<&SpacedTy>,
+        diags: &mut DiagBag,
+    ) -> HirExpr {
+        let previous = self.ascription;
+        self.ascription = annotated.map(|_| init.span);
+        let mut init_hir = self.check_expr(init, annotated.map(|t| &t.ty), diags);
+        // Construct a new cell directly in the declared space.
+        if annotated.is_some_and(|t| t.space == MemorySpace::Enclave)
+            && init_hir.ty.space == MemorySpace::Host
+            && matches!(
+                init_hir.kind,
+                HirExprKind::Call {
+                    callee: Callee::Intrinsic(IntrinsicKind::AtomicNew(_)),
+                    ..
+                }
+            )
+        {
+            init_hir.ty.space = MemorySpace::Enclave;
+        }
+        self.ascription = previous;
+        init_hir
+    }
+
     fn check_stmt(&mut self, stmt: &Stmt, diags: &mut DiagBag) -> HirStmt {
         let kind = match &stmt.kind {
             StmtKind::Let { pattern, ty, init } => {
                 let annotated = ty
                     .as_ref()
                     .map(|t| self.resolve_local_type(t, true, "`let` bindings", diags));
-                let previous = self.ascription;
-                self.ascription = annotated.as_ref().map(|_| init.span);
-                let init_hir = self.check_expr(init, annotated.as_ref().map(|t| &t.ty), diags);
-                self.ascription = previous;
+                let init_hir = self.check_initializer(init, annotated.as_ref(), diags);
                 let bind_ty = if let Some(ann) = annotated {
                     self.expect_type_eq(&ann.ty, &init_hir.ty.ty, init.span, diags);
                     ann
@@ -979,10 +1003,7 @@ impl FnChecker<'_, '_> {
                 let annotated = ty
                     .as_ref()
                     .map(|t| self.resolve_local_type(t, true, "`var` locals", diags));
-                let previous = self.ascription;
-                self.ascription = annotated.as_ref().map(|_| init.span);
-                let init_hir = self.check_expr(init, annotated.as_ref().map(|t| &t.ty), diags);
-                self.ascription = previous;
+                let init_hir = self.check_initializer(init, annotated.as_ref(), diags);
                 let bind_ty = if let Some(ann) = annotated {
                     self.expect_type_eq(&ann.ty, &init_hir.ty.ty, init.span, diags);
                     if ann.ty.is_second_class(&self.type_env())
@@ -3237,6 +3258,125 @@ impl FnChecker<'_, '_> {
             };
         };
 
+        if matches!(ident.name.as_str(), "thread_spawn" | "thread_join") {
+            use crate::types::{CapPolicyId, SpscRole};
+            if ident.name == "thread_spawn"
+                && type_args.is_empty()
+                && let [cap, target, rest @ ..] = args
+                && !target.is_inout
+                && !cap.is_inout
+                && let ExprKind::Ident(name) = &target.expr.kind
+                && self.lookup_local(&name.name).is_none()
+                && let Some(&id) = self.scope.fn_map.get(&name.name)
+            {
+                let sig = &self.prog.resolved.fn_sigs[id.0 as usize];
+                let env = self.type_env();
+                if !sig.is_kernel
+                    && !sig.is_export_c
+                    && sig.type_params.is_empty()
+                    && sig.requires.is_empty()
+                    && sig.return_refinement.is_none()
+                    && sig.refinement.is_none()
+                    && sig.ret.space == MemorySpace::Host
+                    && env.worker_data(&sig.ret.ty, false)
+                    && sig.params.iter().all(|p| {
+                        p.refinement.is_none()
+                            && p.ty.space == MemorySpace::Host
+                            && env.worker_data(&p.ty.ty, true)
+                            && match p.mode {
+                                ParamMode::Let => {
+                                    env.is_copy(&p.ty.ty) || matches!(p.ty.ty, Ty::Cap(_))
+                                }
+                                ParamMode::Sink => matches!(
+                                    p.ty.ty,
+                                    Ty::Spsc(SpscRole::Producer | SpscRole::Consumer, ..)
+                                        | Ty::Struct { .. }
+                                        | Ty::Enum { .. }
+                                        | Ty::Array { .. }
+                                        | Ty::Option(_)
+                                        | Ty::Result { .. }
+                                ),
+                                _ => false,
+                            }
+                    })
+                {
+                    let cap_ty = Ty::Cap(CapPolicyId::THREAD);
+                    let expr = self.check_expr(&cap.expr, Some(&cap_ty), diags);
+                    self.expect_type_eq(&cap_ty, &expr.ty.ty, cap.span, diags);
+                    let call = self.check_fn_call_inner(
+                        id,
+                        rest,
+                        None,
+                        &[],
+                        &[],
+                        None,
+                        false,
+                        span,
+                        diags,
+                    );
+                    if let HirExprKind::Call {
+                        callee: Callee::MonoFn(mid),
+                        mut args,
+                    } = call.kind
+                    {
+                        args.insert(
+                            0,
+                            HirCallArg {
+                                mode: ParamMode::Let,
+                                is_inout: false,
+                                expr,
+                                span: cap.span,
+                            },
+                        );
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: Callee::ThreadSpawn(mid),
+                                args,
+                            },
+                            ty: SpacedTy::host(Ty::ThreadHandle(Box::new(call.ty.ty))),
+                            span,
+                        };
+                    }
+                }
+            }
+            if ident.name == "thread_join"
+                && type_args.is_empty()
+                && let [a] = args
+                && !a.is_inout
+            {
+                let expr = self.check_expr(&a.expr, None, diags);
+                if let Ty::ThreadHandle(r) = expr.ty.ty.clone() {
+                    return HirExpr {
+                        kind: HirExprKind::Call {
+                            callee: Callee::ThreadJoin,
+                            args: vec![HirCallArg {
+                                mode: ParamMode::Sink,
+                                is_inout: false,
+                                expr,
+                                span: a.span,
+                            }],
+                        },
+                        ty: SpacedTy::host(*r),
+                        span,
+                    };
+                }
+            }
+            let message = if ident.name == "thread_spawn" {
+                "thread_spawn requires a Thread capability and a concrete, unrefined host worker with transferable arguments"
+            } else {
+                "thread_join requires one thread handle"
+            };
+            diags.push(Diagnostic::error(
+                ErrorCode::E0202_TYPE_MISMATCH,
+                span,
+                message,
+            ));
+            return HirExpr {
+                kind: HirExprKind::Error,
+                ty: SpacedTy::error(),
+                span,
+            };
+        }
         if builtin(&ident.name) == Some(Builtin::Gpu) {
             if let [target, grid, block, cap, rest @ ..] = args
                 && !target.is_inout
@@ -3923,11 +4063,13 @@ impl FnChecker<'_, '_> {
             return self.check_intrinsic_call(k, &args[..values], None, span, diags);
         }
         let cell = self.check_expr(&args[0].expr, None, diags);
-        if cell.ty.space != MemorySpace::Host {
+        if cell.ty.space != MemorySpace::Host
+            && (cell.ty.space != MemorySpace::Enclave || name == "atomic_cas")
+        {
             return fail(
                 diags,
                 ErrorCode::E0401_SPACE_MISMATCH,
-                "atomic access requires host storage",
+                "atomic access requires host or enclave storage, and CAS requires host storage",
             );
         }
         let Ty::Atomic(i) = cell.ty.ty else {
@@ -3955,6 +4097,7 @@ impl FnChecker<'_, '_> {
         };
         let sig = intrinsic_sig(kind, self.type_env().target_layout);
         Self::check_call_arg_mode(&args[0], ParamMode::Let, diags);
+        let space = cell.ty.space;
         let mut checked = vec![HirCallArg {
             mode: ParamMode::Let,
             is_inout: false,
@@ -3973,12 +4116,17 @@ impl FnChecker<'_, '_> {
                 span: a.span,
             });
         }
+        let ret_space = if sig.ret.ty == Ty::Unit {
+            MemorySpace::Host
+        } else {
+            space
+        };
         HirExpr {
             kind: HirExprKind::Call {
                 callee: Callee::Intrinsic(kind),
                 args: checked,
             },
-            ty: sig.ret,
+            ty: SpacedTy::new(sig.ret.ty, ret_space),
             span,
         }
     }
@@ -5418,6 +5566,55 @@ impl FnChecker<'_, '_> {
         span: Span,
         diags: &mut DiagBag,
     ) -> HirPattern {
+        if let Ty::Spsc(crate::types::SpscRole::Split, t, n) = &expected.ty
+            && name.name == "SpscSplit"
+        {
+            use crate::types::SpscRole::{Consumer, Producer};
+            let mut parts = vec![];
+            for fp in fields {
+                let (idx, role) = match fp.name.name.as_str() {
+                    "producer" => (0, Producer),
+                    "consumer" => (1, Consumer),
+                    _ => {
+                        diags.push(Diagnostic::error(
+                            ErrorCode::E0208_UNKNOWN_IDENT,
+                            fp.name.span,
+                            "unknown SPSC endpoint",
+                        ));
+                        continue;
+                    }
+                };
+                if parts.iter().any(|(i, _)| *i == idx) {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0202_TYPE_MISMATCH,
+                        fp.name.span,
+                        "duplicate endpoint",
+                    ));
+                    continue;
+                }
+                let ty = SpacedTy::host(Ty::Spsc(role, t.clone(), *n));
+                let pat = if let Some(inner) = &fp.pattern {
+                    self.check_pattern(inner, &ty, diags)
+                } else {
+                    let id =
+                        self.add_local(fp.name.name.clone(), ty.clone(), true, None, fp.name.span);
+                    HirPattern {
+                        kind: HirPatternKind::Binding(id),
+                        ty,
+                        span: fp.name.span,
+                    }
+                };
+                if let HirPatternKind::Binding(id) = pat.kind {
+                    self.locals[id.0 as usize].is_mut = true;
+                }
+                parts.push((idx, pat));
+            }
+            return HirPattern {
+                kind: HirPatternKind::Struct { fields: parts },
+                ty: expected.clone(),
+                span,
+            };
+        }
         let mut lookup = &name.name;
         if let Ty::Struct { id, .. } = &expected.ty {
             let concrete = &self.prog.resolved.structs[id.0 as usize].name;
@@ -5531,10 +5728,7 @@ impl FnChecker<'_, '_> {
         }
 
         HirPattern {
-            kind: HirPatternKind::Struct {
-                id: sid,
-                fields: hir_fields,
-            },
+            kind: HirPatternKind::Struct { fields: hir_fields },
             ty: expected.clone(),
             span,
         }

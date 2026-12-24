@@ -53,6 +53,20 @@ impl Layout {
         self.size != 0 && self.scalar.is_none()
     }
 }
+pub fn thread_layout(p: &TypedProgram, worker: &crate::hir::MonoFn) -> Res<(Layout, Layout)> {
+    let mut args = Layout::plain(0, 1);
+    for id in &worker.params {
+        let field = layout(p, &worker.locals[id.0 as usize].ty.ty)?;
+        args.align = args.align.max(field.align);
+        let off = round(args.size, field.align)?;
+        args.fields.push(off);
+        args.size = off
+            .checked_add(field.size)
+            .ok_or("thread argument overflow")?;
+    }
+    args.size = round(args.size, args.align)?;
+    Ok((args, layout(p, &worker.ret.ty)?))
+}
 fn round(size: u64, a: u64) -> Res<u64> {
     Ok(size.checked_add(a - 1).ok_or("layout overflow")? & !(a - 1))
 }
@@ -150,7 +164,7 @@ fn compute(
             let width = u64::from(int_bit_width(*i, p.target_layout) / 8);
             return Ok(Layout::plain(width, width));
         }
-        Ty::ProcHandle(silex_ast::ProcHandle::ProcessHandle, _) => {
+        Ty::ThreadHandle(_) | Ty::ProcHandle(silex_ast::ProcHandle::ProcessHandle, _) => {
             let mut h = Layout::plain(8, 8);
             h.scalar = Some(Type(64));
             return Ok(h);

@@ -94,7 +94,7 @@ pub(super) fn check(cx: &mut Context<'_>) {
     g.block(&f.body, Access::Move);
     g.emit(Op::Exit, f.span);
     mvs::check(g.cx, &g.nodes, &g.loans);
-    analyze(g.cx, &g.nodes);
+    analyze(g.cx, &g.nodes, &g.loans);
 }
 fn public_input_metadata(e: &HirExpr, cx: &Context<'_>) -> bool {
     if e.ty.space == MemorySpace::Host {
@@ -276,8 +276,11 @@ impl Graph<'_, '_> {
                 }
                 self.bind(*id, init);
             }
-            P::Struct { id, fields } => {
-                if linear && fields.len() != self.cx.p.structs[id.0 as usize].fields.len() {
+            P::Struct { fields } => {
+                if linear
+                    && let Ty::Struct { id, .. } = &p.ty.ty
+                    && fields.len() != self.cx.p.structs[id.0 as usize].fields.len()
+                {
                     self.cx.err(
                         E0301_LINEAR_NOT_CONSUMED,
                         p.span,
@@ -463,7 +466,7 @@ impl Graph<'_, '_> {
     }
     fn call(&mut self, c: &Callee, args: &[HirCallArg], s: Span) {
         use IntrinsicKind as K;
-        if let Callee::MonoFn(id) = c {
+        if let Callee::MonoFn(id) | Callee::ThreadSpawn(id) = c {
             self.cx
                 .effects
                 .callers
@@ -475,7 +478,7 @@ impl Graph<'_, '_> {
             }
         }
         if match c {
-            Callee::ExternFn(_) => true,
+            Callee::ThreadSpawn(_) | Callee::ThreadJoin | Callee::ExternFn(_) => true,
             Callee::MonoFn(_) | Callee::PolymorphicFn(_) => false,
             Callee::Intrinsic(k) => match k {
                 K::AtomicLoad(..)
@@ -1009,7 +1012,7 @@ fn move_only(cx: &Context<'_>, ty: &Ty) -> bool {
         || ty.has_mut_view(&cx.env)
         || matches!(ty, Ty::Cap(_) | Ty::RootCap)
 }
-fn analyze(cx: &mut Context<'_>, nodes: &[Node]) {
+fn analyze(cx: &mut Context<'_>, nodes: &[Node], loans: &[Loan]) {
     let mut incoming = vec![None; nodes.len()];
     incoming[0] = Some(State::default());
     let mut work = vec![0];
@@ -1059,6 +1062,7 @@ fn analyze(cx: &mut Context<'_>, nodes: &[Node]) {
                 }
             }
             Op::Use(p, mode) => {
+                mvs::check_owned_threads(cx, loans, &state.linear_live, p, span);
                 let id = p.0;
                 let local = cx.local(id);
                 let linear = cx.env.is_linear(&local.ty.ty);

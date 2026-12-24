@@ -85,7 +85,8 @@ impl<'a> ResolvedModule<'a> {
         let pending = |t: &Ty| self.provisional_type(t);
         match ty {
             Ty::AssocProj { .. } => true,
-            Ty::Spsc(_, elem, _)
+            Ty::ThreadHandle(elem)
+            | Ty::Spsc(_, elem, _)
             | Ty::ProjectedArray { elem, .. }
             | Ty::Array { elem, .. }
             | Ty::Option(elem) => pending(elem),
@@ -768,6 +769,16 @@ impl<'r> TypeLookup<'r, '_> {
             return Ty::TypeParam(u32::try_from(idx).unwrap_or(u32::MAX));
         }
 
+        if name.name == "ThreadHandle"
+            && let [r] = args
+        {
+            return Ty::ThreadHandle(Box::new(self.container_payload(
+                r,
+                type_params,
+                alias_depth,
+                diags,
+            )));
+        }
         if let Some(role) = crate::types::SpscRole::parse(&name.name) {
             if let [
                 t,
@@ -2034,6 +2045,7 @@ fn finite_definitions(resolved: &ResolvedModule<'_>, diags: &mut DiagBag) -> boo
             | Ty::Array { elem, .. }
             | Ty::Option(elem)
             | Ty::Slice(elem)
+            | Ty::ThreadHandle(elem)
             | Ty::Spsc(_, elem, _)
             | Ty::MutSlice(elem) => next(elem),
             Ty::Result { ok, err } => next(ok) && next(err),
@@ -2154,6 +2166,8 @@ fn resolve_params(
         let env = lookup.resolved.type_env();
         if matches!(p.mode, ParamMode::Let | ParamMode::Sink | ParamMode::Copy)
             && ty.ty.has_mut_view(&env)
+            && !(p.mode == ParamMode::Sink && ty.ty.is_endpoint())
+            && !matches!(ty.ty, Ty::ThreadHandle(_))
         {
             diags.push(Diagnostic::error(
                 ErrorCode::E0112_INVALID_CALL_ARG_MODE,

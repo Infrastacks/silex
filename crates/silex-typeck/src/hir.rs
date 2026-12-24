@@ -253,6 +253,8 @@ pub enum EnumCtorKind {
 
 #[derive(Debug, Clone)]
 pub enum Callee {
+    ThreadSpawn(MonoFnId),
+    ThreadJoin,
     MonoFn(MonoFnId),
     ExternFn(ExternFnId),
     Intrinsic(IntrinsicKind),
@@ -298,7 +300,6 @@ pub enum HirPatternKind {
         args: Vec<HirPattern>,
     },
     Struct {
-        id: StructId,
         /// `(field_idx, pattern)` pairs.
         fields: Vec<(usize, HirPattern)>,
     },

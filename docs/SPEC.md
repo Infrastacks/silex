@@ -12,7 +12,7 @@ The compiler and all ten Cargo workspace packages share version `1.1.0`. The CLI
 | Targets (M17) | Target-sized integers and pointers, static stack budgets, hosted Cranelift dev and LLVM/MLIR release builds for Apple Arm64, Linux Arm64 and Linux x86-64 | Release-only bare metal includes RV32IMAC, Thumb v7EM hard-float, `x86_64-unknown-none-elf` and `aarch64-unknown-none-elf`. Static stack defaults are 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare metal. No board execution. |
 | Embedded core (M18) | Capability-free `FixedVec`, `SpscRing`, endian codecs, `core.codec`, `core.ring`, `core.dma_ring`, `Hasher` and SHA-256 with NIST test vectors | Cross-context endpoint transfer |
 | Packages and tools (M19) | Offline flat vendor graph, explicit `silexc lock`, required `--locked` for dependencies, transitive capability checks, standalone `silex-fmt` crate and JSON formatter errors | Remote registries and downloads |
-| Memory and devices (M20) | Host, enclave, DMA and GPU flow checks, ordered host atomics, MMIO, explicit DMA copies, checked volatile DMA words and fences | No enclave atomic operations, hardware isolation or board support |
+| Memory and devices (M20) | Host, enclave, DMA and GPU flow checks, ordered host atomics, MMIO, explicit DMA copies, checked volatile DMA words and fences | No hardware isolation or board support |
 | GPU (M20) | Kernel checks, PTX and SPIR-V emission, optional strict validation, sequential simulation and provisional [host ABI v1](../include/silex_gpu_rt.h) | No GPU race detection, hardware driver or confidential device attestation |
 | Static traits (M21) | Struct and enum bounds, associated constants such as `H::DIGEST_LEN` and default trait methods | No vtables or implicit receivers |
 | Scoped storage (M22) | `@scoped` structs, typed `arena_alloc_slice` and arena-backed `SliceVec` | Views cannot outlive their storage |
@@ -23,7 +23,7 @@ The compiler and all ten Cargo workspace packages share version `1.1.0`. The CLI
 | Function contracts (M27) | Call-site proofs, return proofs and slice bounds check elimination | No general theorem proving |
 | Workloads (M29) | Contracted TLV parser and WASI entropy digest. CI covers five native profiles and two WebAssembly targets | Host timings only. Hosted results pending |
 | Contracts (M30) | Scalar fields, entry values and proofs on early exits | See M47 for range contracts |
-| Channels and DMA (M31) | Host channel endpoints and volatile atomic status words | Single execution context |
+| Channels and DMA (M31) | Host channel endpoints and volatile atomic status words | Use structured threads for endpoint transfer |
 | WASI streams (M32) | Bounded descriptor reads and writes | Raw descriptors are limited to stdio |
 | Methods (M33) | Inherent methods with type and const parameters, explicit receivers and static dispatch | No vtables |
 | Loop proofs (M34) | Entry and preservation checks for `while` and `for` | No function termination proof |
@@ -44,6 +44,7 @@ The compiler and all ten Cargo workspace packages share version `1.1.0`. The CLI
 | Candidate checks (M49) | Offline dependency digest, tracked file checks and schema tests | Local checks only |
 | Hardening and assoc-type bounds (M50) | Linux CI disassembler fix, tool-hash sidecar fast-path, `type Item: Bound;` declaration bounds | See M57 for marker bounds and method calls |
 | Large-codebase types (M57) | Projection chains, direct calls, `Copy` and closed `dyn` dispatch | Up to 16 projections and 64 members |
+| Structured concurrency (M63) | Scoped threads, host SPSC transfer and enclave atomics | Hosted executables for threads |
 
 ### Loop proofs
 
@@ -235,11 +236,33 @@ The runtime rejects symlinks, scripts and executables without native binary magi
 
 #### Sandbox startup
 
-Declare `capabilities = ["Sandbox"]` in the root manifest for computation without file access. Add explicit file grants for directories that the program needs. The compiler encodes the combined file grants in read-only memory. The descriptor starts with version 1, flags 0 and a little-endian 16-bit count of at most 64. Each entry contains mode 1 (read) or 2 (read and write), a little-endian 16-bit byte length and the absolute root bytes. Use canonical roots without quotes or backslashes.
+Declare `capabilities = ["Sandbox"]` in the root manifest for computation without file access. Add explicit file grants for directories that the program needs. The compiler encodes the combined file grants in read-only memory. The descriptor starts with version 1, a flags byte (bit 0 grants thread creation, all other bits are zero) and a little-endian 16-bit count of at most 64. Each entry contains mode 1 (read) or 2 (read and write), a little-endian 16-bit byte length and the absolute root bytes. Use canonical roots without quotes or backslashes.
 
 Before calling Silex code, the entry point closes inherited descriptors above 2 and redirects standard input, output and error to `/dev/null`. Linux requires Landlock ABI 3 or later and a synchronized seccomp filter. File grants do not permit execution, links or special file creation. macOS uses a default-deny Seatbelt profile with the declared file subpaths, self process information and three system queries (`hw.ncpu`, `hw.pagesize`, `kern.osrelease`). Any startup failure exits with status 126 before `main` runs. This can occur inside an existing sandbox.
 
 Silex v1.0 does not support self-hosting.
+
+### Structured threads and enclave atomics
+
+Declare `capabilities = ["Thread"]` under `[policy]`. Use the exact grant in each package and on each dependency edge that needs it. Use a hosted executable. A root `Sandbox` confines the program before the first worker starts. On Linux, the filter permits thread creation only with this grant. It forces `clone3` to fall back to `clone` and requires `CLONE_THREAD` without namespace flags.
+
+```silex
+fn twice(let n: u32) -> u32 { n + n }
+fn main(sink root: RootCap) -> i32 {
+    let t: Cap[Thread] = cap_thread(root);
+    let h: ThreadHandle[u32] = thread_spawn(t, twice, 21u32);
+    let answer = thread_join(sink h);
+    if answer == 42u32 { 0i32 } else { 1i32 }
+}
+```
+
+Use a direct name for a concrete top-level worker. A kernel, C export, generic function, function with a `requires` clause or function with a refined parameter or result cannot serve as a worker. Pass host primitives, unit, copyable aggregates and capabilities by `let`. Use `sink` for an owned aggregate or a producer or consumer endpoint. The compiler checks fields and array elements recursively. Views, atomics, arenas, device storage, OS handles and thread handles cannot cross this boundary. The result must be copyable host data without capabilities or endpoints.
+
+Join each handle exactly once. A handle is linear and scoped. It cannot leave the function, enter a result or enum, or cross the C ABI. A channel loan stays active until join, even on a path that loops forever. Enclave control flow cannot select a spawn or join. DMA data remains untrusted through worker calls, channels and joins.
+
+The runtime has 64 slots and a 2 MiB stack per worker. The argument block and result can each use up to 65,536 bytes with power-of-two alignment through 4,096 bytes. Zero-byte transfers need no allocation. Join checks the handle generation, result layout and completion flag, copies the result, then wipes and frees both buffers. An invalid transfer, exhausted table or thread failure terminates the process with status 125.
+
+Use `atomic_u32_new` or `atomic_u64_new` to initialize an enclave cell, for example `let a: AtomicU64@enclave = atomic_u64_new(0u64);`. Load, store and fetch-add preserve the cell's space. Enclave compare-and-swap is forbidden. Storage that contains an atomic cell must keep the same space through a borrow, including through a slice, array, struct or enum.
 
 ### DMA word access and GPU transfers
 
@@ -251,7 +274,7 @@ The caller supplies a live byte window. Each access traps on a null base, a wrap
 
 `core.dma_ring` requires coherent or uncached DMA RAM with atomic 32-bit header access. Use one producer and one consumer, the same window on every call, and a power-of-two capacity from 2 through 65536. Initialize the header and both endpoints with the same cursor while both peers are idle. Initialization reads the first slot to check alignment. Both peers must acquire the other cursor, fence before and after slot access, then release their own updated cursor.
 
-Use `spsc_channel_new[T, N]` with plain copyable host data and a power-of-two capacity from 2 through 2³¹. Use `spsc_split(inout q)` once per active loan. Pass the producer and consumer fields separately by `inout`. They cannot escape the frame or cross threads or interrupt contexts. Keep the queue in host memory.
+Use `spsc_channel_new[T, N]` with plain copyable host data and a power-of-two capacity from 2 through 2³¹. Use `spsc_split(inout q)` once per active loan. Pass each field by `inout` locally. To transfer an endpoint, use `let SpscSplit { producer, consumer } = spsc_split(inout q);` and pass `sink producer` or `sink consumer` to a worker. Keep the queue in its host frame. Never transfer an endpoint to an interrupt handler. The producer checks the unsigned wrapping difference `head - tail < N`. The consumer checks `head != tail`. Each side acquires the peer cursor before slot access and releases its own cursor after slot access.
 
 Use `dma_atomic_load_u32` or `dma_atomic_store_u32` for aligned volatile atomic status access. Both accept Relaxed and SeqCst. Loads also accept Acquire and stores accept Release. The u64 forms require a 64-bit target. These operations use the same window checks as DMA word access. Treat loaded data as untrusted.
 

@@ -54,6 +54,10 @@ Use `silexc check` to check [process and sandbox policies](SPEC.md#native-proces
 
 The compiler checks the process and sandbox objects against separate import lists. It checks the pinned executable path in IR and the sandbox descriptor in the linked image. A mismatch fails verification. On startup, a sandboxed program discards inherited descriptors and redirects standard streams to `/dev/null`. Exit status 126 indicates that startup confinement failed before the program could run.
 
+Use `silexc check` or `silexc inspect --json` to check [structured threads](SPEC.md#structured-threads-and-enclave-atomics). Build with `--emit=exe`. The compiler checks each worker, its private trampoline and the exact transfer layout. A binary verification failure gives `E0607`. The thread runtime exits with status 125 on a spawn or join failure.
+
+A missing `Thread` grant gives `E0503`. An invalid worker signature gives `E0202`. A handle escape gives `E0201`. Join each handle once on each returning path (`E0301` through `E0304`). Access to a borrowed channel before join gives `E0204`. C exports cannot use handles (`E0601`) or replace thread runtime imports (`E0505`). Atomic storage must keep its memory space. A space mismatch, enclave CAS or DMA transfer into enclave data gives `E0401`. A secret flow to host data or a secret decision to spawn or join gives `E0412`. Use `--diag=json` for structured diagnostics.
+
 ## Exit Codes
 
 | Code | Meaning |
@@ -178,7 +182,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (103 
 | `E0601_ABI_FORBIDDEN_TYPE` | `abi` | Use a type supported by the C ABI. |
 | `E0602_REPR_C_PADDING` | `abi` | Make C layout padding explicit. |
 | `E0603_CODEGEN_ERROR` | `abi` | Check the backend diagnostic and target configuration. |
-| `E0604_UNSUPPORTED_TARGET` | `abi` | Select a supported target and compatible grants. Proc and Sandbox require hosted executable output. |
+| `E0604_UNSUPPORTED_TARGET` | `abi` | Select a supported target and compatible grants. Proc, Sandbox and Thread require hosted executable output. |
 | `E0605_CODEGEN_ERROR` | `abi` | Check GPU dispatch, target support and validator tools. |
 | `E0606_STACK_BUDGET_EXCEEDED` | `abi` | Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Freestanding ELF builds also check call chains with measured frames from `.stack_sizes` and stack realignment padding. Allow additional space for interrupts and runtime code. |
 | `E0607_BINARY_VERIFY_FAILED` | `abi` | Native verification failed. Check the target, capability grants, symbols, archive index and executable loader. Only standard startup code is allowed. No artifacts were published. |

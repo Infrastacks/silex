@@ -44,9 +44,10 @@ pub enum Linkage {
     ExportC,
     ExternC,
     InternalFast,
+    InternalC,
     GpuKernel,
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrapReason {
     Alignment,
     Length,
@@ -61,8 +62,23 @@ pub enum TrapReason {
     DmaLength,
     LaunchDimension,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum IrInst {
+    ThreadSpawn {
+        trampoline_idx: usize,
+        worker_idx: usize,
+        arg_ptr: Value,
+        arg_size: u64,
+        arg_align: u64,
+        ret_size: u64,
+        ret_align: u64,
+    },
+    ThreadJoin {
+        handle: Value,
+        ret_ptr: Value,
+        ret_size: u64,
+        ret_align: u64,
+    },
     Proc(
         silex_typeck::intrinsics::ProcOp,
         silex_ast::CapKind,
@@ -177,7 +193,7 @@ pub enum IrInst {
         reason: TrapReason,
     },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Instruction {
     pub span: silex_diag::Span,
     pub outputs: Vec<Value>,
@@ -185,7 +201,7 @@ pub struct Instruction {
 }
 pub type Block = usize;
 pub type Edge = (Block, Vec<Value>);
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum IrTerminator {
     Jump(Edge),
     Branch(Value, Edge, Edge),
@@ -201,14 +217,14 @@ impl IrTerminator {
         }
     }
 }
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct IrBlock {
     pub term_span: Option<silex_diag::Span>,
     pub params: Vec<Value>,
     pub insts: Vec<Instruction>,
     pub term: Option<IrTerminator>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Slot {
     pub ptr: Value,
     pub size: u64,

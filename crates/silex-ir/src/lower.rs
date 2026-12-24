@@ -202,6 +202,30 @@ pub fn compile(
         secure_exits(&mut fun);
         functions.push(fun);
     }
+    let mut trampolines = std::collections::BTreeMap::new();
+    let base = functions.len();
+    let mut extra = vec![];
+    for inst in functions
+        .iter_mut()
+        .flat_map(|f| &mut f.blocks)
+        .flat_map(|b| &mut b.insts)
+    {
+        if let IrInst::ThreadSpawn {
+            worker_idx,
+            trampoline_idx,
+            ..
+        } = &mut inst.kind
+        {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                trampolines.entry(*worker_idx)
+            {
+                entry.insert(base + extra.len());
+                extra.push(thread_trampoline(p, *worker_idx)?);
+            }
+            *trampoline_idx = trampolines[worker_idx];
+        }
+    }
+    functions.extend(extra);
     Ok(IrProgram {
         target_layout: p.target_layout,
         source_triple: p.target_layout.triple,
@@ -210,6 +234,62 @@ pub fn compile(
         module_path: p.module_path.clone(),
         source_file: p.source_file.clone(),
     })
+}
+pub fn thread_trampoline(p: &TypedProgram, index: usize) -> Res<IrFunction> {
+    let worker = index
+        .checked_sub(p.extern_fns.len())
+        .and_then(|n| p.mono_fns.get(n))
+        .ok_or("invalid worker")?;
+    let (packed, r) = silex_typeck::layout::thread_layout(p, worker)?;
+    let mut fun = signature(
+        p,
+        format!("sx.thread.{index}"),
+        Linkage::InternalC,
+        &SpacedTy::unit(),
+        std::iter::empty(),
+    )?;
+    fun.span = worker.span;
+    let ptr = |id| Value {
+        id,
+        ty: I64,
+        space: MemorySpace::Host,
+    };
+    let (input, out) = (ptr(0), ptr(1));
+    fun.params = vec![input, out];
+    fun.pointers = vec![true, true];
+    fun.param_signed = vec![false, false];
+    fun.blocks.push(IrBlock::default());
+    let mut b = Builder {
+        fun: &mut fun,
+        space: MemorySpace::Host,
+        current: 0,
+        next: 2,
+        span: worker.span,
+    };
+    let mut args = vec![];
+    if r.indirect() {
+        args.push(out);
+    }
+    for (id, off) in worker.params.iter().zip(packed.fields) {
+        let l = layout(p, &worker.locals[id.0 as usize].ty.ty)?;
+        if l.size != 0 {
+            let addr = b.imm("add", input, i64::try_from(off)?);
+            args.push(if let Some(t) = l.scalar {
+                b.load(t, addr, 0)
+            } else {
+                addr
+            });
+        }
+    }
+    let call = IrInst::Call(index, args);
+    if let Some(t) = r.scalar {
+        let v = b.one(t, call);
+        b.store(v, out, 0);
+    } else {
+        b.effect(call);
+    }
+    b.end(IrTerminator::Return(None));
+    Ok(fun)
 }
 struct Builder<'a> {
     span: silex_diag::Span,

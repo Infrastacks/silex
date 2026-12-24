@@ -262,7 +262,11 @@ fn forbidden_effects() {
         ] {
             reject(
                 &format!("fn f(let a:AtomicU32@{space})->u32{{{op}}}"),
-                "E0401_SPACE_MISMATCH",
+                if space == "enclave" && op.starts_with("atomic_fetch_add") {
+                    "E0412_SPACE_LEAK"
+                } else {
+                    "E0401_SPACE_MISMATCH"
+                },
                 false,
             );
         }

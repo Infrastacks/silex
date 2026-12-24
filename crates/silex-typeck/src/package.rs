@@ -214,7 +214,8 @@ impl Restrictions<'_> {
             }
             K::Named { name, .. }
                 if self.wasm_functions.is_some()
-                    && crate::types::SpscRole::parse(&name.name).is_some() =>
+                    && (name.name == "ThreadHandle"
+                        || crate::types::SpscRole::parse(&name.name).is_some()) =>
             {
                 Some(name.span)
             }
@@ -285,6 +286,8 @@ impl Restrictions<'_> {
                 | "dma_atomic_fetch_add_u64"
                 | "dma_atomic_cas_u32"
                 | "dma_atomic_cas_u64"
+                | "thread_spawn"
+                | "thread_join"
                 | "gpu_launch"
                 | "atomic_load"
                 | "atomic_store"

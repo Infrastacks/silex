@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 impl IrInst {
     pub fn inputs(&self) -> Vec<Value> {
         match self {
+            Self::ThreadSpawn { arg_ptr, .. } => vec![*arg_ptr],
+            Self::ThreadJoin {
+                handle, ret_ptr, ..
+            } => vec![*handle, *ret_ptr],
             Self::GpuLaunch {
                 grid_x,
                 block_x,
@@ -219,7 +223,15 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
         I::GpuThreadIdX | I::GpuBlockIdX | I::GpuBlockDimX | I::GpuGridDimX => {
             kernel && matches!(i.outputs.as_slice(),[v] if v.ty==p.word() && v.space==Gpu)
         }
-        I::Fs(..)
+        I::AtomicLoad(a, _) | I::AtomicFetchAdd(a, ..) | I::AtomicStore(a, ..) => {
+            !kernel
+                && matches!(a.space, Host | Enclave)
+                && i.kind.inputs().iter().all(|v| cpu(*v, a.space == Enclave))
+                && i.outputs.iter().all(|v| v.space == a.space)
+        }
+        I::ThreadSpawn { .. }
+        | I::ThreadJoin { .. }
+        | I::Fs(..)
         | I::Proc(..)
         | I::Net(..)
         | I::WasiClockTimeGet(..)
@@ -232,11 +244,8 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
         | I::WasiFdWriteHandle(..)
         | I::WasiFdClose(..)
         | I::DmaAtomicLoad(..)
-        | I::AtomicLoad(..)
         | I::DmaAtomicStore(..)
-        | I::AtomicStore(..)
         | I::DmaAtomicFetchAdd(..)
-        | I::AtomicFetchAdd(..)
         | I::DmaAtomicCas(..)
         | I::AtomicCas(..)
         | I::MmioRead(..)
@@ -404,6 +413,32 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
                 } else {
                     a.ty.0 < results[0].0
                 }
+        }
+        IrInst::ThreadSpawn {
+            arg_ptr,
+            trampoline_idx,
+            worker_idx,
+            ..
+        } => {
+            crate::TARGETS.contains(&program.target_layout.triple)
+                && results == [I64]
+                && arg_ptr.ty == I64
+                && program
+                    .functions
+                    .get(*trampoline_idx)
+                    .is_some_and(|f| f.linkage == Linkage::InternalC)
+                && program
+                    .functions
+                    .get(*worker_idx)
+                    .is_some_and(|f| f.linkage == Linkage::InternalFast)
+        }
+        IrInst::ThreadJoin {
+            handle, ret_ptr, ..
+        } => {
+            crate::TARGETS.contains(&program.target_layout.triple)
+                && results.is_empty()
+                && handle.ty == I64
+                && ret_ptr.ty == I64
         }
         IrInst::Proc(op, policy, args) => {
             use crate::I32;
@@ -898,6 +933,9 @@ fn check(
             // A write through an alias or a call may repopulate a wiped slot.
             match i.kind {
                 IrInst::Store(..)
+                | IrInst::AtomicStore(..)
+                | IrInst::AtomicFetchAdd(..)
+                | IrInst::ThreadJoin { .. }
                 | IrInst::Move(..)
                 | IrInst::Call(..)
                 | IrInst::GpuCopyFrom { .. }
@@ -958,6 +996,8 @@ fn check(
                 | IrInst::DmaAtomicCas(..)
                 | IrInst::AtomicCas(..)
                 | IrInst::Fs(..)
+                | IrInst::ThreadSpawn { .. }
+                | IrInst::ThreadJoin { .. }
                 | IrInst::Proc(..)
                 | IrInst::Net(..)
                 | IrInst::WasiClockTimeGet(..)
@@ -1067,6 +1107,8 @@ pub fn verify_ir(program: &IrProgram) -> Result<(), Vec<String>> {
                     | IrInst::CtSelect(..)
                     | IrInst::CtEqBytes(..)
                     | IrInst::Fs(..)
+                    | IrInst::ThreadSpawn { .. }
+                    | IrInst::ThreadJoin { .. }
                     | IrInst::Proc(..)
                     | IrInst::Net(..)
                     | IrInst::WasiClockTimeGet(..)
@@ -1175,6 +1217,8 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::CtSelect(..)
             | Op::CtEqBytes(..)
             | Op::Fs(..)
+            | Op::ThreadSpawn { .. }
+            | Op::ThreadJoin { .. }
             | Op::Proc(..)
             | Op::Net(..)
             | Op::WasiClockTimeGet(..)
@@ -1433,5 +1477,104 @@ mod tests {
         assert!(!store(bad_ptr, I32, Release));
         assert!(!load(address, I8, Acquire));
         assert!(!store(address, I8, Release));
+    }
+
+    #[test]
+    fn enclave_atomic_dirties_wiped_slot() {
+        let target_layout = silex_ast::TargetLayout::host();
+        let word = if target_layout.pointer_bytes == 4 {
+            I32
+        } else {
+            I64
+        };
+        let slot = Value {
+            id: 0,
+            ty: word,
+            space: MemorySpace::Enclave,
+        };
+        let val = Value {
+            id: 1,
+            ty: I64,
+            space: MemorySpace::Enclave,
+        };
+        let cond = Value {
+            id: 2,
+            ty: I8,
+            space: MemorySpace::Host,
+        };
+        let out = Value {
+            id: 3,
+            ty: I64,
+            space: MemorySpace::Enclave,
+        };
+        let dummy = silex_diag::Span::dummy();
+        for dirty_inst in [
+            Instruction {
+                span: dummy,
+                outputs: vec![],
+                kind: IrInst::AtomicStore(slot, val, Release),
+            },
+            Instruction {
+                span: dummy,
+                outputs: vec![out],
+                kind: IrInst::AtomicFetchAdd(slot, val, Relaxed),
+            },
+        ] {
+            let program = IrProgram {
+                target_layout,
+                source_triple: crate::HOST,
+                rodata: vec![],
+                functions: vec![IrFunction {
+                    debug: crate::FunctionDebug::default(),
+                    source_name: "f".into(),
+                    name: "f".into(),
+                    linkage: Linkage::InternalFast,
+                    params: vec![val, cond],
+                    param_signed: vec![false, false],
+                    ret_signed: false,
+                    pointers: vec![false, false],
+                    ret: None,
+                    ret_space: MemorySpace::Host,
+                    sret: None,
+                    locals: vec![crate::Slot {
+                        ptr: slot,
+                        size: 8,
+                        align: 8,
+                        arena: false,
+                    }],
+                    blocks: vec![crate::IrBlock {
+                        term_span: None,
+                        params: vec![],
+                        insts: vec![
+                            Instruction {
+                                span: dummy,
+                                outputs: vec![],
+                                kind: IrInst::VolatileZeroize { ptr: slot, len: 8 },
+                            },
+                            dirty_inst,
+                            Instruction {
+                                span: dummy,
+                                outputs: vec![],
+                                kind: IrInst::TrapIf {
+                                    cond,
+                                    reason: crate::TrapReason::Bounds,
+                                },
+                            },
+                        ],
+                        term: Some(IrTerminator::Return(None)),
+                    }],
+                    stack_probe: true,
+                    span: dummy,
+                }],
+                module_path: vec![],
+                source_file: None,
+            };
+            let errs = verify_ir(&program).unwrap_err();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("unwiped enclave slot at conditional trap")),
+                "expected unwiped enclave slot error, got {errs:?}"
+            );
+        }
     }
 }

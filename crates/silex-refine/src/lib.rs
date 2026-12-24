@@ -173,13 +173,15 @@ fn check_recursion_edges(p: &TypedProgram, d: &mut DiagBag) {
             f.body.visit(&mut |e| {
                 if let E::Call { callee, .. } = &e.kind {
                     match callee {
+                        Callee::ThreadSpawn(id) if *id == f.id => calls.push(None),
                         Callee::MonoFn(id)
+                        | Callee::ThreadSpawn(id)
                         | Callee::Intrinsic(silex_typeck::intrinsics::IntrinsicKind::GpuLaunch(
                             id,
                         )) => calls.push(Some(*id)),
                         // External code can call back through an exported entry point.
                         Callee::PolymorphicFn(_) | Callee::ExternFn(_) => calls.push(None),
-                        Callee::Intrinsic(_) => (),
+                        Callee::ThreadJoin | Callee::Intrinsic(_) => (),
                     }
                 }
             });

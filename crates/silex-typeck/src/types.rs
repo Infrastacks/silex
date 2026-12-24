@@ -49,6 +49,7 @@ impl SpscRole {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
     Spsc(SpscRole, Box<Ty>, u64),
+    ThreadHandle(Box<Ty>),
     Atomic(IntPrim),
     ProcHandle(silex_ast::ProcHandle, CapPolicyId),
     NetHandle(silex_ast::NetHandle, CapPolicyId),
@@ -151,7 +152,8 @@ impl Ty {
             Self::Struct { args, .. } | Self::Enum { args, .. } => {
                 args.iter().any(Self::unresolved)
             }
-            Self::Spsc(_, elem, _)
+            Self::ThreadHandle(elem)
+            | Self::Spsc(_, elem, _)
             | Self::Array { elem, .. }
             | Self::Slice(elem)
             | Self::MutSlice(elem)
@@ -161,8 +163,15 @@ impl Ty {
         }
     }
 
+    pub(crate) fn is_endpoint(&self) -> bool {
+        matches!(
+            self,
+            Self::Spsc(SpscRole::Producer | SpscRole::Consumer, ..)
+        )
+    }
     pub fn is_scoped(&self, env: &TypeEnv<'_>) -> bool {
-        matches!(self,Self::Spsc(role,..) if *role!=SpscRole::Channel)
+        matches!(self, Self::ThreadHandle(_))
+            || matches!(self,Self::Spsc(role,..) if *role!=SpscRole::Channel)
             || matches!(self,Self::Struct{id,..} if env.structs[id.0 as usize].is_scoped)
     }
     pub fn is_second_class(&self, env: &TypeEnv<'_>) -> bool {
@@ -196,7 +205,7 @@ impl Ty {
         match self {
             Self::Spsc(role, ..) => *role != SpscRole::Channel,
             Self::Slice(_) => !exclusive,
-            Self::MutSlice(_) => true,
+            Self::ThreadHandle(_) | Self::MutSlice(_) => true,
             Self::Option(x)
             | Self::Array { elem: x, .. }
             | Self::ProjectedArray { elem: x, .. } => child(x),
@@ -263,7 +272,7 @@ impl Ty {
 
     pub fn contains_type_param(&self) -> bool {
         match self {
-            Self::Spsc(_, t, _) => t.contains_type_param(),
+            Self::ThreadHandle(t) | Self::Spsc(_, t, _) => t.contains_type_param(),
             Self::TypeParam(_) | Self::AssocProj { .. } | Self::ProjectedArray { .. } => true,
             Self::Array { elem, .. }
             | Self::Slice(elem)
@@ -357,6 +366,7 @@ impl Ty {
                 ok: Box::new(ok.try_substitute(args)?),
                 err: Box::new(err.try_substitute(args)?),
             },
+            Self::ThreadHandle(t) => Self::ThreadHandle(Box::new(t.try_substitute(args)?)),
             Self::Spsc(r, t, n) => Self::Spsc(*r, Box::new(t.try_substitute(args)?), *n),
             Self::Struct { id, args: sargs } => Self::Struct {
                 id: *id,
@@ -399,6 +409,7 @@ impl Ty {
             Self::Array { elem, len } => {
                 format!("[{}; {len}]", elem.display_name(structs, enums))
             }
+            Self::ThreadHandle(t) => format!("ThreadHandle[{}]", t.display_name(structs, enums)),
             Self::Atomic(i) => format!("Atomic{i:?}"),
             Self::Spsc(r, t, n) => format!("Spsc{r:?}[{}, {n}]", t.display_name(structs, enums)),
             Self::ProcHandle(kind, id) => format!("{kind:?} #{}", id.0),
@@ -687,7 +698,11 @@ impl<'a> TypeEnv<'a> {
             Ty::ProjectedArray { elem, .. } | Ty::Array { elem, .. } => {
                 self.is_linear_depth(elem, depth + 1)
             }
-            Ty::ProcHandle(..) | Ty::NetHandle(..) | Ty::FileHandle(_) | Ty::WasiFd(_) => true,
+            Ty::ThreadHandle(_)
+            | Ty::ProcHandle(..)
+            | Ty::NetHandle(..)
+            | Ty::FileHandle(_)
+            | Ty::WasiFd(_) => true,
             Ty::Prim(_)
             | Ty::Unit
             | Ty::Never
@@ -719,13 +734,17 @@ impl<'a> TypeEnv<'a> {
         self.contains_storage(ty, 0, |t| {
             matches!(
                 t,
-                Ty::ProcHandle(..) | Ty::NetHandle(..) | Ty::FileHandle(_) | Ty::WasiFd(_)
+                Ty::ThreadHandle(_)
+                    | Ty::ProcHandle(..)
+                    | Ty::NetHandle(..)
+                    | Ty::FileHandle(_)
+                    | Ty::WasiFd(_)
             )
         })
     }
     pub fn requires_host(&self, ty: &Ty) -> bool {
         self.contains_storage(ty, 0, |t| {
-            matches!(t, Ty::Spsc(..) | Ty::Atomic(_) | Ty::MmioRegion)
+            matches!(t, Ty::Spsc(..) | Ty::MmioRegion)
                 || matches!(t,Ty::Struct{id,..} if self.structs[id.0 as usize].name=="ProcExit")
         })
     }
@@ -734,6 +753,28 @@ impl<'a> TypeEnv<'a> {
             && !t.is_second_class(self)
             && !self.requires_host(t)
             && self.inherent_space(t) == MemorySpace::Host
+    }
+    pub(crate) fn worker_data(&self, t: &Ty, argument: bool) -> bool {
+        !self.contains_storage(t, 0, |x| match x {
+            Ty::Prim(_)
+            | Ty::Unit
+            | Ty::Array { .. }
+            | Ty::Enum { .. }
+            | Ty::Option(_)
+            | Ty::Result { .. } => false,
+            Ty::Struct { id, .. } => {
+                let d = &self.structs[id.0 as usize];
+                d.is_scoped
+                    || d.fields
+                        .iter()
+                        .any(|f| f.ty.space != MemorySpace::Host || f.refinement.is_some())
+            }
+            Ty::Cap(_) => !argument,
+            Ty::Spsc(SpscRole::Producer | SpscRole::Consumer, elem, _) => {
+                !argument || !self.spsc_element(elem)
+            }
+            _ => true,
+        }) && (argument || self.is_copy(t))
     }
     pub fn contains_spsc(&self, ty: &Ty) -> bool {
         self.contains_storage(ty, 0, |t| matches!(t, Ty::Spsc(..)))
@@ -844,6 +885,7 @@ impl<'a> TypeEnv<'a> {
             Ty::Slice(_)
             | Ty::Atomic(_)
             | Ty::Spsc(..)
+            | Ty::ThreadHandle(_)
             | Ty::ProcHandle(..)
             | Ty::NetHandle(..)
             | Ty::FileHandle(_)
@@ -904,6 +946,7 @@ impl<'a> TypeEnv<'a> {
             | Ty::TypeParam(_)
             | Ty::Atomic(_)
             | Ty::Spsc(..)
+            | Ty::ThreadHandle(_)
             | Ty::ProcHandle(..)
             | Ty::NetHandle(..)
             | Ty::FileHandle(_)
@@ -982,6 +1025,7 @@ impl CapPolicyId {
     pub const DECLASSIFY: Self = Self(8);
     pub const FS_READ: Self = Self(9);
     pub const FS_WRITE: Self = Self(10);
+    pub const THREAD: Self = Self(11);
 }
 
 #[derive(Debug, Clone)]
@@ -1014,6 +1058,7 @@ impl Default for CapPolicyInterner {
                 mode: silex_ast::FsMode::ReadWrite,
                 root: "/".into(),
             },
+            CapKind::Thread,
         ] {
             table.intern(&policy);
         }

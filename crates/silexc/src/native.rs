@@ -14,6 +14,10 @@ use native_verify::RuntimeUnits;
 pub fn units<'a>(programs: impl IntoIterator<Item = &'a TypedProgram>) -> RuntimeUnits {
     let mut units = RuntimeUnits::default();
     for p in programs {
+        units.thread |= p
+            .package_policies
+            .values()
+            .any(|m| m.capabilities.contains(&CapKind::Thread));
         units.sandbox |= p
             .package_policies
             .get(&silex_typeck::PackageId::Root)
@@ -70,7 +74,7 @@ pub fn admit(
             }
         )
     });
-    if (proc || units.sandbox)
+    if (proc || units.sandbox || units.thread)
         && ((!exe && !check)
             || mode.freestanding
             || programs
@@ -79,7 +83,7 @@ pub fn admit(
     {
         error(
             ErrorCode::E0604_UNSUPPORTED_TARGET,
-            "Proc and Sandbox require a hosted executable",
+            "Proc, Thread and Sandbox require a hosted executable",
         );
     }
     if (proc && rw) || (units.sandbox && (proc || net)) {
@@ -115,6 +119,7 @@ pub fn admit(
                     || (units.net && native_verify::net_import(&f.name))
                     || (units.reactor && native_verify::reactor_import(&f.name))
                     || (units.proc && native_verify::proc_import(&f.name))
+                    || (units.thread && native_verify::thread_import(&f.name))
                     || (units.sandbox && native_verify::sandbox_import(&f.name))
                     || (exe && matches!(f.name.as_str(), "main" | "silex_main")))
             {
@@ -175,9 +180,13 @@ fn run(cmd: &mut Command) -> io::Result<()> {
 
 pub fn runtimes(cmd: &mut Command, dir: &Path, units: RuntimeUnits) -> io::Result<()> {
     use silex_codegen_mlir::{
-        FS_RUNTIME, NET_RUNTIME, PROC_RUNTIME, REACTOR_RUNTIME, SANDBOX_RUNTIME,
+        FS_RUNTIME, NET_RUNTIME, PROC_RUNTIME, REACTOR_RUNTIME, SANDBOX_RUNTIME, THREAD_RUNTIME,
     };
+    if units.thread && cfg!(target_os = "linux") {
+        cmd.arg("-pthread");
+    }
     for (needed, name, source) in [
+        (units.thread, "thread", THREAD_RUNTIME),
         (units.proc, "proc", PROC_RUNTIME),
         (units.sandbox, "sandbox", SANDBOX_RUNTIME),
         (units.fs, "fs", FS_RUNTIME),
@@ -226,7 +235,7 @@ fn runtime(dir: &Path, name: &str, text: &str) -> io::Result<PathBuf> {
             .args(["-isystem", "/usr/include"]);
     }
     run(cmd.arg("-c").arg(source).arg("-o").arg(&object))?;
-    if matches!(name, "proc" | "sandbox") {
+    if matches!(name, "proc" | "sandbox" | "thread") {
         native_verify::verify_runtime_imports(&fs::read(&object)?, silex_ir::HOST, name)
             .map_err(io::Error::other)?;
     }

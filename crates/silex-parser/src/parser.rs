@@ -2040,7 +2040,18 @@ impl Parser<'_> {
                 }
             }
             TokenKind::Ident(name) => {
-                if name == "Arena" {
+                if name == "Cap" {
+                    self.bump();
+                    self.expect(&TokenKind::LBracket, ErrorCode::E0108_EXPECTED_TYPE);
+                    let cap = self.parse_cap_kind().unwrap_or(CapKind::Unsafe);
+                    let end = self
+                        .expect(&TokenKind::RBracket, ErrorCode::E0102_UNEXPECTED_TOKEN)
+                        .map_or(start, |t| t.span);
+                    BaseType {
+                        kind: BaseTypeKind::Cap(cap),
+                        span: start.merge(end),
+                    }
+                } else if name == "Arena" {
                     self.bump();
                     self.expect(&TokenKind::LBracket, ErrorCode::E0108_EXPECTED_TYPE);
                     let capacity = if matches!(self.peek(), TokenKind::Ident(_)) {

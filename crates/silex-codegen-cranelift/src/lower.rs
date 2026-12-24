@@ -103,7 +103,7 @@ pub fn compile(
         }
         ids.push(Some(match fun.linkage {
             Abi::GpuKernel => unreachable!(),
-            Abi::InternalFast => module.declare_anonymous_function(&sig)?,
+            Abi::InternalC | Abi::InternalFast => module.declare_anonymous_function(&sig)?,
             Abi::Entry | Abi::ExportC => {
                 module.declare_function(&fun.name, Linkage::Export, &sig)?
             }
@@ -229,6 +229,48 @@ pub fn compile(
                     ),
                     Op::DmaAtomicCas(..) | Op::AtomicCas(..) => {
                         b.ins().atomic_cas(flags, args[0], args[1], args[2])
+                    }
+                    Op::ThreadSpawn { .. } | Op::ThreadJoin { .. } => {
+                        use silex_typeck::intrinsics::ThreadOp;
+                        let mut sig = module.make_signature();
+                        let (op, mut inputs, sizes) = match &inst.kind {
+                            Op::ThreadSpawn {
+                                trampoline_idx,
+                                arg_size,
+                                arg_align,
+                                ret_size,
+                                ret_align,
+                                ..
+                            } => {
+                                let target = module.declare_func_in_func(
+                                    ids[*trampoline_idx].ok_or("missing trampoline")?,
+                                    b.func,
+                                );
+                                sig.returns.push(AbiParam::new(I64));
+                                (
+                                    ThreadOp::Spawn,
+                                    vec![b.ins().func_addr(I64, target), args[0]],
+                                    vec![arg_size, arg_align, ret_size, ret_align],
+                                )
+                            }
+                            Op::ThreadJoin {
+                                ret_size,
+                                ret_align,
+                                ..
+                            } => (ThreadOp::Join, args, vec![ret_size, ret_align]),
+                            _ => unreachable!(),
+                        };
+                        for n in sizes {
+                            inputs.push(b.ins().iconst(I64, i64::try_from(*n)?));
+                        }
+                        sig.params.resize(inputs.len(), AbiParam::new(I64));
+                        let id = module.declare_function(op.symbol(), Linkage::Import, &sig)?;
+                        let function = module.declare_func_in_func(id, b.func);
+                        let call = b.ins().call(function, &inputs);
+                        if inst.outputs.is_empty() {
+                            continue;
+                        }
+                        b.inst_results(call)[0]
                     }
                     op @ (Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
                         let (symbol, values) = op.native_call().unwrap();

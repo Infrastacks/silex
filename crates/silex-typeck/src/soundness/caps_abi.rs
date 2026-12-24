@@ -33,6 +33,9 @@ pub(crate) fn check_block(p: &TypedProgram, caps: &[CapKind], s: Span, d: &mut D
 }
 impl Context<'_> {
     pub(super) fn authority(&mut self, c: &Callee, args: &[HirCallArg], s: Span) {
+        if matches!(c, Callee::ThreadSpawn(_) | Callee::ThreadJoin) {
+            self.grant(crate::types::CapPolicyId::THREAD, s);
+        }
         if self.program_uses_confidential_gpu {
             match c {
                 Callee::Intrinsic(IntrinsicKind::CopyFromGpu)
@@ -299,7 +302,9 @@ pub(super) fn validate(p: &TypedProgram, t: &SpacedTy, s: Span, d: &mut DiagBag)
     }
     check_type(p, &t.ty, 0, s, d);
     if t.space != MemorySpace::Host
-        && (p.type_env().requires_host(&t.ty) || p.type_env().contains_os_handle(&t.ty))
+        && (p.type_env().requires_host(&t.ty)
+            || (t.space != MemorySpace::Enclave && p.type_env().contains_atomic(&t.ty))
+            || p.type_env().contains_os_handle(&t.ty))
     {
         error(
             d,
@@ -364,12 +369,13 @@ fn check_type_once(
                 "linear field in non-linear type",
             );
         }
-        if ty.is_second_class(&env)
-            && !(t.is_scoped(&env)
-                && (ty.is_scoped(&env) || matches!(ty, Ty::Slice(_) | Ty::MutSlice(_))))
-            && !(matches!(t, Ty::Result { .. } | Ty::Option(_))
-                && ty.has_view(&env)
-                && !ty.is_scoped(&env))
+        if matches!(ty, Ty::ThreadHandle(_))
+            || ty.is_second_class(&env)
+                && !(t.is_scoped(&env)
+                    && (ty.is_scoped(&env) || matches!(ty, Ty::Slice(_) | Ty::MutSlice(_))))
+                && !(matches!(t, Ty::Result { .. } | Ty::Option(_))
+                    && ty.has_view(&env)
+                    && !ty.is_scoped(&env))
         {
             error(
                 diags,
@@ -385,7 +391,9 @@ fn check_type_once(
             for field in &def.fields {
                 let sub = field.ty.ty.substitute(args);
                 if field.ty.space != MemorySpace::Host
-                    && (env.requires_host(&sub) || env.contains_os_handle(&sub))
+                    && (env.requires_host(&sub)
+                        || (field.ty.space != MemorySpace::Enclave && env.contains_atomic(&sub))
+                        || env.contains_os_handle(&sub))
                 {
                     error(
                         diags,
@@ -440,6 +448,7 @@ fn check_type_once(
         | Ty::Prim(_)
         | Ty::Cap(_)
         | Ty::RootCap
+        | Ty::ThreadHandle(_)
         | Ty::Atomic(_)
         | Ty::ProcHandle(..)
         | Ty::NetHandle(..)

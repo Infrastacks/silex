@@ -56,6 +56,7 @@ fn verify_image(
         reactor,
         proc,
         sandbox,
+        thread,
     } = units;
     let r = Reader(bytes);
     let image = match target {
@@ -116,6 +117,7 @@ fn verify_image(
             "__silex_net_",
             "__silex_reactor_",
             "__silex_proc_",
+            "__silex_thread_",
             "__silex_sandbox_",
         ]
         .iter()
@@ -141,6 +143,9 @@ fn verify_image(
         expected.extend(
             silex_typeck::intrinsics::ProcOp::ALL.map(silex_typeck::intrinsics::ProcOp::symbol),
         );
+    }
+    if thread {
+        expected.extend(["__silex_thread_spawn", "__silex_thread_join"]);
     }
     if sandbox {
         expected.insert("__silex_sandbox_init");
@@ -191,6 +196,7 @@ fn verify_image(
                     || net && net_import(name)
                     || reactor && reactor_import(name)
                     || proc && super::proc_import(name)
+                    || thread && super::thread_import(name)
                     || sandbox && super::sandbox_import(name))
             || silex_ast::compiler_runtime_helpers(target).any(|s| s == name))
         {

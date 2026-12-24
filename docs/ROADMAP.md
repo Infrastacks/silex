@@ -41,7 +41,7 @@ This roadmap charts two clear releases:
 
 ### Phase 15 — Process Isolation & Structured Concurrency
 - **M62 — [Native processes and startup confinement](SPEC.md#native-processes-and-startup-confinement)** provides pinned `Proc[Exec(...)]` grants, linear process and pipe handles, and root-only `Sandbox` startup. Linux uses Landlock and seccomp-bpf. macOS uses Seatbelt. Verify the Clang-built runtimes on Linux 6.2 or later before tagging v2.0.0.
-- **M63 — Structured Concurrency (`spawn` + Linear Channels):** Scoped OS threads/tasks built on MVS `sink` ownership transfer (zero lifetime syntax), cross-thread `SpscChannel` handoff, and `@enclave` atomics.
+- **M63 — [Structured threads and enclave atomics](SPEC.md#structured-threads-and-enclave-atomics)** adds the `Thread` grant, scoped `ThreadHandle[R]`, cross-thread SPSC endpoints and enclave load, store and fetch-add. Verify both backends and the Clang-built M62 and M63 runtimes on Linux 6.2 or later before tagging v2.0.0.
 
 ### Phase 16 — Standard Library, Verification & Flagship Standalone Runtime
 - **M64 — Zero-Ambient-Authority Standard Library:** Arena-backed, bounds-proved `std.io`, `std.json`, `std.cbor`, `std.http`, and `std.collections`.

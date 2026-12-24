@@ -242,7 +242,7 @@ fn restrictions() {
         ("export \"C\" fn f(inout x:SpscConsumer[u32,2]){}", "E0601"),
         ("fn f(inout x:SpscChannel[u32,2]@dma_shared){}", "E0401"),
         ("fn f(inout x:SpscChannel[u32,2]@enclave){}", "E0401"),
-        ("fn f(inout x:AtomicU32@enclave){}", "E0401"),
+        ("fn f(inout x:AtomicU32@dma_shared){}", "E0401"),
         ("fn f(inout x:SpscChannel[AtomicU32,2]){}", "E0807"),
         ("fn f(inout x:SpscChannel[MmioRegion,2]){}", "E0807"),
         (

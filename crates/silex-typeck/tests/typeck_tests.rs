@@ -802,7 +802,7 @@ fn atomic_storage_is_borrowed_only() {
             ErrorCode::E0202_TYPE_MISMATCH,
         );
     }
-    for space in ["gpu", "dma_shared", "enclave"] {
+    for space in ["gpu", "dma_shared"] {
         for ty in ["AtomicU64", "[AtomicU32;4]", "Cell[AtomicU64]"] {
             check_err(
                 &format!("module sample struct Cell[T]{{v:T}} fn f(let x:{ty}@{space}){{}}"),

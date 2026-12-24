@@ -360,7 +360,7 @@ The following features are intentionally out of scope for `v1.0.0` and deferred 
 
 - **Dynamic dispatch (`dyn Trait` / vtables):** All trait dispatch is static via monomorphization.
 - **Existential quantifiers (`exists`):** Only single-view `@host` universal range contracts `(forall i in lo..hi: P)` are supported (no nested `forall`, no multi-array relational quantifiers, no non-`@host` quantifiers).
-- **OS threads & cross-thread channels:** No built-in `spawn` runtime, cross-thread/ISR `SpscChannel` handoff, or `@enclave` atomics.
+- **ISR channels & `@enclave` CAS:** Standalone `--emit=exe` binaries support `cap Thread` (`thread_spawn`/`thread_join` with scoped `ThreadHandle[R]`), cross-thread `SpscChannel` handoff, and `@enclave` `AtomicU32`/`AtomicU64` (`new`/`load`/`store`/`fetch_add`); ISR `SpscChannel` handoff and `@enclave atomic_cas` remain out of scope.
 - **WASI preview2 / Component Model (`wit`):** WebAssembly support targets `wasm32-unknown-unknown` and `wasm32-wasip1` (`Clock`, `Rng`, `Fs` only; no WASI `cap Net`).
 - **Direct method calls on `T::X` values:** Pass `T::X` to a generic parameter bounded by `B` instead of invoking methods directly on `T::X`.
 - **Structural `Copy` trait bounds:** Silex has no built-in `Copy` trait; declaration bounds accept user-declared traits only.

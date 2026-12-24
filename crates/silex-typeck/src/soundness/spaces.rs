@@ -82,21 +82,30 @@ impl DmaFlow {
         }
     }
     fn record(&mut self, f: MonoFnId, e: &HirExpr, to: Destination) {
+        self.record_value(f, e, to, e.ty.ty.is_endpoint());
+    }
+
+    // A transferred endpoint aliases the channel in both directions. Follow
+    // the same value paths for writeback, including block tails and branches.
+    fn record_value(&mut self, f: MonoFnId, e: &HirExpr, to: Destination, endpoint: bool) {
         if !self.enabled {
             return;
         }
-        let mut add = |x: &HirExpr| self.record(f, x, to);
+        let mut add = |x: &HirExpr| self.record_value(f, x, to, endpoint);
         match &e.kind {
             E::Local(id) => {
                 let src = Destination::Local(f, *id);
                 self.edges.entry(src).or_default().push(to);
+                if endpoint && matches!(to, Destination::Local(..)) {
+                    self.edges.entry(to).or_default().push(src);
+                }
             }
             E::Call {
                 callee: Callee::Intrinsic(k),
                 ..
             } if is_dma_source(*k) => self.edges.entry(Destination::Device).or_default().push(to),
             E::Call {
-                callee: Callee::MonoFn(id),
+                callee: Callee::MonoFn(id) | Callee::ThreadSpawn(id),
                 ..
             } => self
                 .edges
@@ -213,7 +222,7 @@ impl Context<'_> {
                 .dma
                 .record(self.f.id, e, Destination::Enclave(e.span));
         }
-        if invariant && e.ty.space != to {
+        if (invariant || self.env.contains_atomic(&e.ty.ty)) && e.ty.space != to {
             self.err(
                 E0401_SPACE_MISMATCH,
                 e.span,
@@ -337,7 +346,7 @@ impl Context<'_> {
         }
         // The join of two read spaces is not a valid write space. Check
         // every branch before the merged view can select a destination.
-        if e.ty.ty.has_mut_view(&self.env) {
+        if e.ty.ty.has_mut_view(&self.env) || self.env.contains_atomic(&e.ty.ty) {
             let mut arm = |value: &HirExpr| {
                 if !value.ty.ty.is_never() {
                     self.flow(value, e.ty.space, true);
@@ -432,7 +441,9 @@ impl Context<'_> {
                         self.storage(v);
                     }
                     let to = match callee {
-                        Callee::MonoFn(id) => {
+                        Callee::ThreadSpawn(_) if i == 0 => Host,
+                        Callee::MonoFn(id) | Callee::ThreadSpawn(id) => {
+                            let i = i - usize::from(matches!(callee, Callee::ThreadSpawn(_)));
                             let f = &self.p.mono_fns[id.0 as usize];
                             let param = Destination::Local(*id, f.params[i]);
                             self.effects.dma.record(self.f.id, v, param);
@@ -552,13 +563,16 @@ impl Context<'_> {
                             }
                             continue;
                         }
+                        Callee::Intrinsic(K::AtomicNew(..)) => e.ty.space,
                         Callee::Intrinsic(
-                            K::AtomicNew(..)
-                            | K::AtomicLoad(..)
+                            K::AtomicLoad(..)
                             | K::AtomicStore(..)
                             | K::AtomicFetchAdd(..)
-                            | K::AtomicCas(..)
-                            | K::Fs(_)
+                            | K::AtomicCas(..),
+                        ) => args[0].expr.ty.space,
+                        Callee::ThreadJoin
+                        | Callee::Intrinsic(
+                            K::Fs(_)
                             | K::Proc(_)
                             | K::Net(_)
                             | K::MmioRegion

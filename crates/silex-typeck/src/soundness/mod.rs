@@ -22,6 +22,7 @@ fn error(d: &mut DiagBag, c: ErrorCode, s: Span, msg: &str) {
 
 #[derive(Default)]
 struct Effects {
+    workers: BTreeSet<MonoFnId>,
     dma: spaces::DmaFlow,
     callers: BTreeMap<MonoFnId, Vec<(MonoFnId, Span)>>,
     grants: BTreeSet<(MonoFnId, crate::types::CapPolicyId)>,
@@ -97,6 +98,17 @@ pub(super) fn check_program(p: &TypedProgram, d: &mut DiagBag) {
         dma: spaces::DmaFlow::for_program(p),
         ..Effects::default()
     };
+    for f in &p.mono_fns {
+        f.body.visit(&mut |e| {
+            if let crate::hir::HirExprKind::Call {
+                callee: crate::hir::Callee::ThreadSpawn(id),
+                ..
+            } = e.kind
+            {
+                effects.workers.insert(id);
+            }
+        });
+    }
     for f in &p.mono_fns {
         let mut diagnostics = DiagBag::new();
         let mut cx = Context {
@@ -195,6 +207,9 @@ impl Context<'_> {
                 l.param_mode,
                 Some(ParamMode::Let | ParamMode::Sink | ParamMode::Copy)
             ) && l.ty.ty.has_mut_view(&self.env)
+                && !(l.param_mode == Some(ParamMode::Sink)
+                    && l.ty.ty.is_endpoint()
+                    && self.effects.workers.contains(&self.f.id))
             {
                 self.err(
                     E0112_INVALID_CALL_ARG_MODE,

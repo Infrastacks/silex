@@ -251,6 +251,19 @@ impl NetOp {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThreadOp {
+    Spawn,
+    Join,
+}
+impl ThreadOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Spawn => "__silex_thread_spawn",
+            Self::Join => "__silex_thread_join",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntrinsicKind {
     Proc(ProcOp),
     ExtractProc,
@@ -439,6 +452,7 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "arena_reset" => return Some(IntrinsicKind::ArenaReset),
         "arena_used" => return Some(IntrinsicKind::ArenaUsed),
         "arena_remaining" => return Some(IntrinsicKind::ArenaRemaining),
+        "cap_thread" => return Some(IntrinsicKind::CapExtract(CapPolicyId::THREAD)),
         "cap_net" => return Some(IntrinsicKind::CapExtract(CapPolicyId::NET)),
         "attenuate" => return Some(IntrinsicKind::Attenuate),
         "proc_pipe" => return Some(IntrinsicKind::Proc(ProcOp::Pipe)),

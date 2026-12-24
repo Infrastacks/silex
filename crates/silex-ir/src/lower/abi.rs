@@ -198,7 +198,7 @@ impl Cx<'_, '_> {
         } else {
             self.zero()
         };
-        if repr.indirect() && !matches!(callee, Callee::Intrinsic(_)) {
+        if repr.indirect() && matches!(callee, Callee::MonoFn(_) | Callee::ExternFn(_)) {
             values.push(result);
         }
         for (index, a) in args.iter().enumerate() {
@@ -266,6 +266,45 @@ impl Cx<'_, '_> {
             }
         }
         let id = match callee {
+            Callee::ThreadSpawn(id) => {
+                let worker = &self.p.mono_fns[id.0 as usize];
+                let (packed, r) = silex_typeck::layout::thread_layout(self.p, worker)?;
+                let arg_ptr = self.slot(&packed)?;
+                let mut inputs = values.into_iter();
+                for (param, off) in worker.params.iter().zip(&packed.fields) {
+                    let field = layout(self.p, &worker.locals[param.0 as usize].ty.ty)?;
+                    if field.size != 0 {
+                        let dst = self.offset(arg_ptr, *off);
+                        self.put(dst, inputs.next().ok_or("missing thread argument")?, &field);
+                    }
+                }
+                return Ok(self.b.one(
+                    super::I64,
+                    IrInst::ThreadSpawn {
+                        trampoline_idx: usize::MAX,
+                        worker_idx: self.p.extern_fns.len() + id.0 as usize,
+                        arg_ptr,
+                        arg_size: packed.size,
+                        arg_align: packed.align,
+                        ret_size: r.size,
+                        ret_align: r.align,
+                    },
+                ));
+            }
+            Callee::ThreadJoin => {
+                let ret_ptr = if repr.indirect() {
+                    result
+                } else {
+                    self.slot(repr)?
+                };
+                self.b.effect(IrInst::ThreadJoin {
+                    handle: values[0],
+                    ret_ptr,
+                    ret_size: repr.size,
+                    ret_align: repr.align,
+                });
+                return Ok(self.load(ret_ptr, repr));
+            }
             Callee::MonoFn(i) => self.p.extern_fns.len() + i.0 as usize,
             Callee::ExternFn(i) => i.0 as usize,
             Callee::Intrinsic(super::K::CopyFromGpu | super::K::CopyToGpu) => {

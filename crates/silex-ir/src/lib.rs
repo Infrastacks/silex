@@ -6,6 +6,7 @@ mod fmt;
 mod ir;
 mod layout;
 mod lower;
+pub use lower::thread_trampoline;
 mod stack_budget;
 mod verify;
 pub use ir::*;

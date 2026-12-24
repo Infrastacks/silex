@@ -474,6 +474,52 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                         "cf.cond_br {}, ^trap, ^ok{key}\n  ^ok{key}:",
                         predicate(&mut text, &key, *cond)
                     ),
+                    Op::ThreadSpawn {
+                        trampoline_idx,
+                        arg_ptr,
+                        arg_size,
+                        arg_align,
+                        ret_size,
+                        ret_align,
+                        ..
+                    } => {
+                        if shims.insert("__silex_thread_spawn") {
+                            writeln!(globals,"  func.func private @__silex_thread_spawn((i64, i64) -> (), i64, i64, i64, i64, i64) -> i64").unwrap();
+                        }
+                        writeln!(
+                            text,
+                            "    {tmp}fn = func.constant @{} : (i64, i64) -> ()",
+                            ir.functions[*trampoline_idx].name
+                        )
+                        .unwrap();
+                        for (j, n) in [arg_size, arg_align, ret_size, ret_align]
+                            .iter()
+                            .enumerate()
+                        {
+                            writeln!(text, "    {tmp}s{j} = arith.constant {n} : i64").unwrap();
+                        }
+                        format!(
+                            "func.call @__silex_thread_spawn({tmp}fn, {arg_ptr}, {tmp}s0, {tmp}s1, {tmp}s2, {tmp}s3) : ((i64, i64) -> (), i64, i64, i64, i64, i64) -> i64"
+                        )
+                    }
+                    Op::ThreadJoin {
+                        handle,
+                        ret_ptr,
+                        ret_size,
+                        ret_align,
+                    } => {
+                        if shims.insert("__silex_thread_join") {
+                            writeln!(
+                                globals,
+                                "  func.func private @__silex_thread_join(i64,i64,i64,i64)"
+                            )
+                            .unwrap();
+                        }
+                        writeln!(text,"    {tmp}s = arith.constant {ret_size} : i64\n    {tmp}a = arith.constant {ret_align} : i64").unwrap();
+                        format!(
+                            "func.call @__silex_thread_join({handle}, {ret_ptr}, {tmp}s, {tmp}a) : (i64,i64,i64,i64) -> ()"
+                        )
+                    }
                     op @ (Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
                         let (symbol, args) = op.native_call().unwrap();
                         let name = symbol;

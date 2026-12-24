@@ -2,6 +2,7 @@
 //! Text backends for Silex SSA. Clang receives IR on stdin and returns an object on stdout.
 mod gpu;
 pub mod native_verify;
+pub const THREAD_RUNTIME: &str = include_str!("silex_rt_thread.c");
 pub const PROC_RUNTIME: &str = concat!(
     include_str!("silex_rt_os.h"),
     include_str!("silex_rt_proc.c")

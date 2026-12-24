@@ -22,7 +22,7 @@ static int scrub(void) {
 static unsigned le16(const uint8_t *p) { return p[0] | (unsigned)p[1] << 8; }
 
 static int validate(const uint8_t *p, size_t n) {
-    if (!p || n < 4 || p[0] != 1 || p[1] || le16(p+2) > 64) return SX_EINVAL;
+    if (!p || n < 4 || p[0] != 1 || (p[1] & ~1U) || le16(p+2) > 64) return SX_EINVAL;
     unsigned count = le16(p+2);
     size_t pos = 4;
     for (unsigned i = 0; i < count; ++i) {
@@ -105,9 +105,9 @@ static const unsigned core[] = {63,64,67,68,57,80,79,25,82,46,437,
     214,222,215,226,134,135,139,113,93,94,172,178,98,124,293,128};
 #endif
 
-static int filter(void) {
+static int filter(int allow_thread) {
     enum { N = sizeof core / sizeof core[0] };
-    struct sock_filter code[2*N+7];
+    struct sock_filter code[2*N+20];
     unsigned k = 0;
 #define EMIT(insn) code[k++] = (struct sock_filter)insn
 #define DENY BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
@@ -119,6 +119,27 @@ static int filter(void) {
     EMIT(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x40000000, 0, 1));
     EMIT(DENY);
 #endif
+    if (allow_thread) {
+#ifdef __x86_64__
+        enum { Clone = 56, Robust = 273, Advise = 28 };
+#else
+        enum { Clone = 220, Robust = 99, Advise = 233 };
+#endif
+        // Force clone3 callers to fall back to clone with visible flags.
+        EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 435, 0, 1));
+        EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS));
+        EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, Robust, 0, 1));
+        EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, Advise, 0, 1));
+        EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, Clone, 0, 5));
+        EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])));
+        // Require CLONE_THREAD and reject all namespace flags, including NEWTIME.
+        EMIT(BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x7e030080U));
+        EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x10000, 0, 1));
+        EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        EMIT(DENY);
+    }
     for (unsigned i = 0; i < N; ++i) {
         EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, core[i], 0, 1));
         EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
@@ -144,6 +165,7 @@ static int confine(const uint8_t *p) {
         MAKE_SYM | REFER | TRUNCATE;
     int rules = (int)create_ruleset((long)&handled_access_fs, sizeof handled_access_fs, 0, 0);
     if (rules < 0) return SX_EPERM;
+    int allow_thread = p[1] & 1;
     unsigned count = le16(p+2);
     p += 4;
     for (unsigned i = 0; i < count; ++i) {
@@ -164,7 +186,7 @@ static int confine(const uint8_t *p) {
     }
     if (restrict_self(rules, 0, 0, 0)) goto fail;
     if (close(rules)) return SX_EIO;
-    return filter();
+    return filter(allow_thread);
 fail:
     close(rules);
     return SX_EPERM;

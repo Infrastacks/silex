@@ -268,6 +268,20 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.insts)
     {
+        if matches!(inst.kind, Op::ThreadSpawn { .. }) && declared.insert("__silex_thread_spawn") {
+            writeln!(
+                text,
+                "declare i64 @__silex_thread_spawn(ptr, i64, i64, i64, i64, i64)"
+            )
+            .unwrap();
+        }
+        if matches!(inst.kind, Op::ThreadJoin { .. }) && declared.insert("__silex_thread_join") {
+            writeln!(
+                text,
+                "declare void @__silex_thread_join(i64, i64, i64, i64)"
+            )
+            .unwrap();
+        }
         if let Some((symbol, args)) = inst.kind.native_call()
             && declared.insert(symbol)
         {
@@ -295,7 +309,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
         let prefix = match function.linkage {
             Linkage::GpuKernel if sim.is_some() => "define internal",
             Linkage::GpuKernel => continue,
-            Linkage::InternalFast => "define internal",
+            Linkage::InternalC | Linkage::InternalFast => "define internal",
             Linkage::Entry | Linkage::ExportC => "define",
             Linkage::ExternC => "declare",
         };
@@ -477,6 +491,26 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         .unwrap();
                         format!("extractvalue {{ {}, i1 }} {tmp}pair, 0", x.ty)
                     }
+                    Op::ThreadSpawn {
+                        trampoline_idx,
+                        arg_ptr,
+                        arg_size,
+                        arg_align,
+                        ret_size,
+                        ret_align,
+                        ..
+                    } => format!(
+                        "call i64 @__silex_thread_spawn(ptr @{}, i64 {arg_ptr}, i64 {arg_size}, i64 {arg_align}, i64 {ret_size}, i64 {ret_align})",
+                        ir.functions[*trampoline_idx].name
+                    ),
+                    Op::ThreadJoin {
+                        handle,
+                        ret_ptr,
+                        ret_size,
+                        ret_align,
+                    } => format!(
+                        "call void @__silex_thread_join(i64 {handle}, i64 {ret_ptr}, i64 {ret_size}, i64 {ret_align})"
+                    ),
                     op @ (Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
                         let (symbol, args) = op.native_call().unwrap();
                         format!(
