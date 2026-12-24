@@ -181,10 +181,10 @@ pub fn check_package_with_core(
     check_graph(&inputs, core, policy, include_tests, target_layout, diags)
 }
 
-fn reserved_core(name: &str) -> bool {
+fn reserved_embedded(name: &str) -> bool {
     name.split('.')
         .next()
-        .is_some_and(|first| first.eq_ignore_ascii_case("core"))
+        .is_some_and(silex_ast::is_embedded_root)
 }
 
 fn wasi_cap(cap: &silex_ast::CapKind) -> bool {
@@ -208,14 +208,16 @@ impl Restrictions<'_> {
     fn ty(&self, ty: &silex_ast::BaseType) -> Option<Span> {
         use silex_ast::BaseTypeKind as K;
         match &ty.kind {
+            K::WasiFd(_) if self.wasm_functions.is_none() => Some(ty.span),
             K::Cap(cap) if self.wasi && wasi_cap(cap) => None,
             K::RootCap | K::ProcHandle(..) | K::NetHandle(..) | K::FileHandle(_) | K::Cap(_) => {
                 Some(ty.span)
             }
             K::Named { name, .. }
-                if self.wasm_functions.is_some()
-                    && (name.name == "ThreadHandle"
-                        || crate::types::SpscRole::parse(&name.name).is_some()) =>
+                if name.name == "ThreadHandle"
+                    || (self.wasm_functions.is_none() && name.name == "MmioRegion")
+                    || (self.wasm_functions.is_some()
+                        && crate::types::SpscRole::parse(&name.name).is_some()) =>
             {
                 Some(name.span)
             }
@@ -263,10 +265,22 @@ impl Restrictions<'_> {
         };
         let name = n.name.as_str();
         let Some(functions) = self.wasm_functions else {
-            return matches!(
-                lookup_intrinsic(name),
-                Some(K::CapExtract(_) | K::ExtractProc | K::ExtractFs)
-            )
+            return (matches!(name, "thread_spawn" | "thread_join" | "gpu_launch")
+                || name.starts_with("mmio_")
+                || lookup_intrinsic(name).is_some_and(|k| {
+                    k.wasi()
+                        || matches!(
+                            k,
+                            K::CapExtract(_)
+                                | K::ExtractProc
+                                | K::ExtractFs
+                                | K::Attenuate
+                                | K::Proc(_)
+                                | K::Net(_)
+                                | K::Fs(_)
+                                | K::Declassify
+                        )
+                }))
             .then_some(n.span);
         };
         // These special forms are dispatched before ordinary calls.
@@ -395,11 +409,22 @@ impl Restrictions<'_> {
                 .flat_map(|p| &p.bounds)
                 .find_map(|b| ty(b).or_else(|| b.equalities.iter().find_map(|e| ty(&e.ty.base))))
         };
+        let contracts = |requires: &[silex_ast::Expr],
+                         ensures: &[silex_ast::Expr],
+                         refinement: Option<&silex_ast::Expr>| {
+            requires
+                .iter()
+                .chain(ensures)
+                .chain(refinement)
+                .find_map(|e| self.expr(e))
+        };
         let function = |f: &silex_ast::FnDecl| {
             f.is_kernel
                 .then_some(f.span)
                 .or_else(|| bounds(&f.type_params))
                 .or_else(|| signature(&f.params, &f.ret))
+                .or_else(|| contracts(&f.requires, &f.ensures, f.return_refinement.as_deref()))
+                .or_else(|| f.decreases.as_deref().and_then(|e| self.expr(e)))
                 .or_else(|| self.block(&f.body))
         };
         let constant = |c: &silex_ast::ConstDecl| ty(&c.ty).or_else(|| self.expr(&c.value));
@@ -417,13 +442,18 @@ impl Restrictions<'_> {
                 .or_else(|| t.consts.iter().find_map(|c| ty(&c.ty)))
                 .or_else(|| {
                     t.methods.iter().find_map(|f| {
-                        signature(&f.params, &f.ret)
+                        bounds(&f.type_params)
+                            .or_else(|| signature(&f.params, &f.ret))
+                            .or_else(|| {
+                                contracts(&f.requires, &f.ensures, f.return_refinement.as_deref())
+                            })
                             .or_else(|| f.body.as_ref().and_then(|b| self.block(b)))
                     })
                 }),
             TopItem::Impl(t) => bounds(&t.type_params)
                 .or_else(|| ty(&t.target))
                 .or_else(|| t.trait_ref.as_ref().and_then(ty))
+                .or_else(|| t.assoc_types.iter().find_map(|a| self.spaced(&a.ty)))
                 .or_else(|| t.methods.iter().find_map(function))
                 .or_else(|| t.consts.iter().find_map(constant)),
             TopItem::TypeAlias(a) => bounds(&a.type_params)
@@ -475,29 +505,27 @@ fn forbidden_wasm_span(
     m.items.iter().find_map(|item| restrictions.item(item))
 }
 
-fn forbidden_core_item(item: &TopItem) -> bool {
-    use silex_ast::{Param, SpacedType};
-    let core = Restrictions {
+fn forbidden_core_item(item: &TopItem) -> Option<Diagnostic> {
+    let restrictions = Restrictions {
         wasi: false,
         wasm_functions: None,
     };
-    let cap = |t: &silex_ast::BaseType| core.ty(t).is_some();
-    let signature = |params: &[Param], ret: &Option<SpacedType>| {
-        params.iter().any(|p| cap(&p.ty.base)) || ret.as_ref().is_some_and(|ty| cap(&ty.base))
+    let span = match item {
+        TopItem::ExportFn(f) => f.span,
+        _ => restrictions.item(item)?,
     };
-    match item {
-        TopItem::ExternBlock(_) | TopItem::ExportFn(_) => true,
-        TopItem::Fn(f) => signature(&f.params, &f.ret),
-        TopItem::Trait(t) => t.methods.iter().any(|f| {
-            signature(&f.params, &f.ret) || f.body.as_ref().is_some_and(|b| core.block(b).is_some())
-        }),
-        TopItem::Impl(t) => t.methods.iter().any(|f| signature(&f.params, &f.ret)),
-        TopItem::TypeAlias(a) => cap(&a.target),
-        TopItem::Struct(s) => s.fields.iter().any(|f| cap(&f.ty.base)),
-        TopItem::Enum(e) => e.variants.iter().flat_map(|v| &v.fields).any(cap),
-        TopItem::Const(c) => cap(&c.ty),
-        TopItem::Test(_) => false,
-    }
+    let (code, message) = if matches!(item, TopItem::ExternBlock(_) | TopItem::ExportFn(_)) {
+        (
+            ErrorCode::E0222_UNKNOWN_MODULE,
+            "embedded modules cannot declare C interfaces",
+        )
+    } else {
+        (
+            ErrorCode::E0503_MANIFEST_CAP_DENIED,
+            "embedded modules cannot use capabilities or OS handles",
+        )
+    };
+    Some(Diagnostic::error(code, span, message))
 }
 
 fn check_graph(
@@ -550,7 +578,9 @@ fn check_graph(
                 || m.imports.iter().any(|i| {
                     i.path.len() < 2 || {
                         let target = &i.path[0].name;
-                        target != "core" && target != key && !dep.dependencies.contains_key(target)
+                        !silex_ast::is_embedded_root(target)
+                            && target != key
+                            && !dep.dependencies.contains_key(target)
                     }
                 })
             {
@@ -597,18 +627,21 @@ fn check_graph(
     for m in core {
         let name = path(&m.path);
         if !folded.insert(name.to_ascii_lowercase())
-            || !name.starts_with("core.")
+            || !silex_ast::is_embedded_module(&name)
             || files.insert(name, (None, m)).is_some()
-            || m.imports
-                .iter()
-                .any(|i| !path(&i.path).starts_with("core."))
-            || m.items.iter().any(forbidden_core_item)
+            || m.imports.iter().any(|i| {
+                !silex_ast::is_embedded_module(&path(&i.path))
+                    || (m.path[0].name.eq_ignore_ascii_case("core")
+                        && !i.path[0].name.eq_ignore_ascii_case("core"))
+            })
         {
             diags.push(Diagnostic::error(
                 ErrorCode::E0222_UNKNOWN_MODULE,
                 m.span,
-                "embedded core modules must be unique and free of capabilities and C interfaces",
+                "invalid embedded module namespace or import",
             ));
+        } else if let Some(error) = m.items.iter().find_map(forbidden_core_item) {
+            diags.push(error);
         }
     }
     for &(source, module) in modules {
@@ -623,11 +656,14 @@ fn check_graph(
             ));
         }
         let name = path(&file.1.path);
-        if reserved_core(&name) {
+        if reserved_embedded(&name) {
             diags.push(Diagnostic::error(
                 ErrorCode::E0506_INVALID_MANIFEST,
                 file.1.span,
-                "reserved core module namespace",
+                format!(
+                    "reserved {} module namespace",
+                    file.1.path[0].name.to_ascii_lowercase()
+                ),
             ));
             continue;
         }
@@ -794,7 +830,7 @@ fn check_graph(
             }
             let mut offset = 0;
             for ((file, module), policy) in sorted.iter().zip(policies.by_ref()) {
-                let embedded = reserved_core(&path(&module.path));
+                let embedded = reserved_embedded(&path(&module.path));
                 let dependencies: Vec<_> = closures[&path(&module.path)]
                     .iter()
                     .map(|&i| &expanded[i])

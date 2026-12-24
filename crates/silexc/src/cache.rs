@@ -112,7 +112,7 @@ impl Cache {
             );
         }
         for (name, src) in core_lib::LIBRARY {
-            field(&mut key, "core", name.as_bytes());
+            field(&mut key, "embedded-module", name.as_bytes());
             field(&mut key, "embedded", src.as_bytes());
         }
         let Some((hit, pending)) = storage::lookup(dir, &digest(key))? else {

@@ -40,11 +40,7 @@ fn location(s: &SourceMap, span: Span, label: Option<&str>) -> Option<Writer> {
     w.begin_object();
     w.key("artifactLocation");
     w.begin_object();
-    let path = if f.path.starts_with("<core.") {
-        super::admission::normalize(std::path::Path::new(&f.path), None)
-    } else {
-        f.path.clone()
-    };
+    let path = silex_ast::embedded_source_path(&f.path).unwrap_or_else(|| f.path.clone());
     w.field_str("uri", &uri(&path));
     w.end_object();
     w.key("region");

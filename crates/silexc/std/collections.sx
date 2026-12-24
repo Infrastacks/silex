@@ -1,0 +1,314 @@
+module std.collections
+
+type ByteOffset[const N: usize] = usize where self <= N;
+
+pub struct ByteArena[const N: usize] {
+    buf: [u8; N],
+    offset: ByteOffset[N],
+    gen: u64,
+    arena_id: u64
+}
+
+pub struct ArenaMark {
+    offset: usize,
+    gen: u64,
+    arena_id: u64
+}
+
+pub struct ArenaSlice {
+    offset: usize,
+    len: usize,
+    gen: u64,
+    arena_id: u64
+}
+
+pub fn byte_arena_offset[const N: usize](let a: ByteArena[N]) -> usize {
+    a.offset
+}
+
+pub fn byte_arena_gen[const N: usize](let a: ByteArena[N]) -> u64 {
+    a.gen
+}
+
+pub fn byte_arena_id[const N: usize](let a: ByteArena[N]) -> u64 {
+    a.arena_id
+}
+
+pub fn arena_mark_offset(let a: ArenaMark) -> usize {
+    a.offset
+}
+
+pub fn arena_mark_gen(let a: ArenaMark) -> u64 {
+    a.gen
+}
+
+pub fn arena_mark_id(let a: ArenaMark) -> u64 {
+    a.arena_id
+}
+
+pub fn arena_slice_offset(let a: ArenaSlice) -> usize {
+    a.offset
+}
+
+pub fn arena_slice_len(let a: ArenaSlice) -> usize {
+    a.len
+}
+
+pub fn arena_slice_gen(let a: ArenaSlice) -> u64 {
+    a.gen
+}
+
+pub fn arena_slice_id(let a: ArenaSlice) -> u64 {
+    a.arena_id
+}
+
+pub fn byte_arena_new[const N: usize](copy arena_id: u64) -> ByteArena[N] {
+    ByteArena[N] {
+        buf: [0u8; N],
+        offset: 0usize,
+        gen: 1u64,
+        arena_id: arena_id
+    }
+}
+
+pub fn byte_arena_mark[const N: usize](let a: ByteArena[N]) -> ArenaMark {
+    ArenaMark {
+        offset: a.offset,
+        gen: a.gen,
+        arena_id: a.arena_id
+    }
+}
+
+pub fn byte_arena_remaining[const N: usize](let a: ByteArena[N]) -> usize {
+    N - a.offset
+}
+
+pub fn byte_arena_alloc[const N: usize](inout a: ByteArena[N], copy len: usize, copy align: usize) -> Option[ArenaSlice] {
+    if align == 0 || (align & (align - 1)) != 0 {
+        return Option::None;
+    }
+    let pad = (align - (a.offset % align)) % align;
+    if pad > N - a.offset {
+        return Option::None;
+    }
+    let start = a.offset + pad;
+    if start > N || len > N - start {
+        return Option::None;
+    }
+    a.offset = start + len;
+    Option::Some(ArenaSlice {
+        offset: start,
+        len: len,
+        gen: a.gen,
+        arena_id: a.arena_id
+    })
+}
+
+pub fn byte_arena_reset[const N: usize](inout a: ByteArena[N], copy mark: ArenaMark) -> bool {
+    if mark.arena_id != a.arena_id || mark.gen != a.gen || mark.offset > a.offset || a.gen == 18446744073709551615u64 {
+        return false;
+    }
+    let off = mark.offset;
+    if off > N {
+        return false;
+    }
+    a.offset = off;
+    a.gen = a.gen + 1u64;
+    true
+}
+
+fn valid[const N: usize](let a: ByteArena[N], copy s: ArenaSlice) -> bool {
+    s.arena_id == a.arena_id && s.gen == a.gen && s.offset <= a.offset && s.len <= a.offset - s.offset
+}
+
+pub fn byte_arena_get_u8[const N: usize](let a: ByteArena[N], copy s: ArenaSlice, copy i: usize) -> Option[u8] {
+    if !valid[N](a, s) || i >= s.len {
+        return Option::None;
+    }
+    Option::Some(a.buf[s.offset + i])
+}
+
+pub fn byte_arena_set_u8[const N: usize](inout a: ByteArena[N], copy s: ArenaSlice, copy i: usize, copy v: u8) -> bool {
+    if !valid[N](a, s) || i >= s.len {
+        return false;
+    }
+    a.buf[s.offset + i] = v;
+    true
+}
+
+pub fn byte_arena_copy_in[const N: usize](inout a: ByteArena[N], copy s: ArenaSlice, let src: Slice[u8]) -> bool {
+    if !valid[N](a, s) || src.len != s.len {
+        return false;
+    }
+    for i in 0..s.len {
+        a.buf[s.offset + i] = src[i];
+    }
+    true
+}
+
+pub fn byte_arena_copy_out[const N: usize](let a: ByteArena[N], copy s: ArenaSlice, inout dst: MutSlice[u8]) -> Option[usize] {
+    if !valid[N](a, s) || dst.len < s.len {
+        return Option::None;
+    }
+    for i in 0..s.len {
+        dst[i] = a.buf[s.offset + i];
+    }
+    Option::Some(s.len)
+}
+
+pub struct FixedDeque[T, const N: usize] {
+    slots: [T; N],
+    head: usize,
+    tail: usize,
+    count: usize
+}
+
+pub fn fixed_deque_new[T, const N: usize](copy fill: T) -> FixedDeque[T, N] {
+    FixedDeque[T, N] {
+        slots: [fill; N],
+        head: 0usize,
+        tail: 0usize,
+        count: 0usize
+    }
+}
+
+fn next_index(copy i: usize, copy n: usize) -> usize {
+    if i == n - 1 {
+        0usize
+    } else {
+        i + 1
+    }
+}
+
+fn prev_index(copy i: usize, copy n: usize) -> usize {
+    if i == 0 {
+        n - 1
+    } else {
+        i - 1
+    }
+}
+
+impl[T, const N: usize] FixedDeque[T, N] {
+    pub fn len(let self) -> usize {
+        self.count
+    }
+    pub fn is_empty(let self) -> bool {
+        self.count == 0
+    }
+    pub fn is_full(let self) -> bool {
+        self.count == N
+    }
+    pub fn clear(inout self) {
+        self.head = 0usize;
+        self.tail = 0usize;
+        self.count = 0usize;
+    }
+    pub fn push_front(inout self, copy x: T) -> bool {
+        if self.count >= N {
+            return false;
+        }
+        self.head = prev_index(self.head, N);
+        self.slots[self.head] = x;
+        self.count = self.count + 1;
+        true
+    }
+    pub fn push_back(inout self, copy x: T) -> bool {
+        if self.count >= N {
+            return false;
+        }
+        self.slots[self.tail] = x;
+        self.tail = next_index(self.tail, N);
+        self.count = self.count + 1;
+        true
+    }
+    pub fn peek_front(let self) -> Option[T] {
+        if self.count == 0 {
+            return Option::None;
+        }
+        Option::Some(self.slots[self.head])
+    }
+    pub fn pop_front(inout self) -> Option[T] {
+        if self.count == 0 {
+            return Option::None;
+        }
+        let x = self.slots[self.head];
+        self.head = next_index(self.head, N);
+        self.count = self.count - 1;
+        Option::Some(x)
+    }
+    pub fn pop_back(inout self) -> Option[T] {
+        if self.count == 0 {
+            return Option::None;
+        }
+        self.tail = prev_index(self.tail, N);
+        self.count = self.count - 1;
+        Option::Some(self.slots[self.tail])
+    }
+}
+
+pub trait KeyEq {
+    fn key_eq(let self, let other: Self) -> bool;
+}
+
+pub struct FixedMap[K: KeyEq, V, const N: usize] {
+    keys: [K; N],
+    values: [V; N],
+    count: usize
+}
+
+pub fn fixed_map_new[K: KeyEq, V, const N: usize](copy k: K, copy v: V) -> FixedMap[K, V, N] {
+    FixedMap[K, V, N] {
+        keys: [k; N],
+        values: [v; N],
+        count: 0usize
+    }
+}
+
+impl[K: KeyEq, V, const N: usize] FixedMap[K, V, N] {
+    pub fn len(let self) -> usize {
+        self.count
+    }
+    pub fn clear(inout self) {
+        self.count = 0usize;
+    }
+    fn find(let self, let k: K) -> usize {
+        for i in 0..self.count {
+            if K::key_eq(self.keys[i], k) {
+                return i;
+            }
+        }
+        self.count
+    }
+    pub fn insert(inout self, copy k: K, copy v: V) -> bool {
+        let i = self.find(k);
+        if i >= N {
+            return false;
+        }
+        if i == self.count {
+            self.count = i + 1;
+        }
+        self.keys[i] = k;
+        self.values[i] = v;
+        true
+    }
+    pub fn get(let self, let k: K) -> Option[V] {
+        let i = self.find(k);
+        if i >= self.count {
+            return Option::None;
+        }
+        Option::Some(self.values[i])
+    }
+    pub fn remove(inout self, let k: K) -> Option[V] {
+        let i = self.find(k);
+        if i >= self.count {
+            return Option::None;
+        }
+        let v = self.values[i];
+        self.count = self.count - 1;
+        for j in i..self.count {
+            self.keys[j] = self.keys[j + 1];
+            self.values[j] = self.values[j + 1];
+        }
+        Option::Some(v)
+    }
+}

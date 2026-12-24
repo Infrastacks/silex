@@ -60,7 +60,7 @@ pub struct BuildPolicy {
 
 fn valid_dependency(name: &str, spec: &DependencySpec) -> bool {
     !name.is_empty()
-        && !name.eq_ignore_ascii_case("core")
+        && !silex_ast::is_embedded_root(name)
         && name
             .bytes()
             .enumerate()

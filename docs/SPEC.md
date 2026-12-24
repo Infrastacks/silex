@@ -45,6 +45,25 @@ The compiler and all ten Cargo workspace packages share version `1.1.0`. The CLI
 | Hardening and assoc-type bounds (M50) | Linux CI disassembler fix, tool-hash sidecar fast-path, `type Item: Bound;` declaration bounds | See M57 for marker bounds and method calls |
 | Large-codebase types (M57) | Projection chains, direct calls, `Copy` and closed `dyn` dispatch | Up to 16 projections and 64 members |
 | Structured concurrency (M63) | Scoped threads, host SPSC transfer and enclave atomics | Hosted executables for threads |
+| Embedded standard library (M64) | Fixed collections, byte streams, JSON, deterministic CBOR and HTTP/1.1 | Caller storage and no ambient authority |
+
+### Embedded modules (M64)
+
+The compiler reserves `core` and `std` without regard to case. Both use the core package policy. Application and dependency modules can import either library. Core modules can import only core modules. Standard modules can import both. Import cycles are invalid. Embedded declarations, contracts and bodies cannot use capabilities, OS handles, C interfaces, `MmioRegion`, `mmio_*` calls or `gpu_launch`.
+
+- `std.collections` provides a byte arena, a circular deque and a fixed map. Assign a distinct ID to each arena. Arena, mark and slice fields are private. Use read-only functions such as `byte_arena_offset`, `byte_arena_gen` and `arena_slice_len` to inspect them. A successful reset invalidates **all** earlier marks and slices from that arena, including those before the reset offset. A failed reset preserves the generation and offset.
+- `std.io` uses caller buffers. Frame lengths are unsigned 32-bit big-endian values. An incomplete frame reports the additional bytes needed for its prefix or payload.
+- `std.json` accepts at most 65,536 bytes and 32 nested containers. It checks UTF-8, escapes, numbers and decoded key uniqueness before returning a lookup result.
+- `std.cbor` accepts at most 32 nested containers. It requires shortest encodings, definite lengths and strictly increasing encoded keys in bytewise lexicographic order. Tags, floats and simple values other than false, true and null are invalid.
+- `std.http` accepts up to 32 headers and 4,096 bytes per line before CRLF. Requests require one nonempty `Host`. After optional leading spaces, its value cannot contain whitespace or commas. Request targets cannot contain a literal `#`. The profile forbids `Transfer-Encoding` and duplicate `Content-Length` fields.
+
+#### HTTP framing and parsing
+
+A request without `Content-Length` has no body. Responses with status 1xx, 204 or 304 must have no body and no `Content-Length`. All other responses require a decimal `Content-Length`, including zero for an empty body. The parser rejects close-delimited responses. The response writer checks any supplied length against the body and emits one length where required. The generated field counts toward the 32-header limit.
+
+`http_parse_request`, `http_parse_response` and `http_parse_head_response` return `HttpResult`. Retry `Incomplete` with the original bytes and more input. Reject `Invalid`. For `Complete(HttpMessage)`, advance by `consumed` bytes and keep any subsequent bytes. The HEAD parser checks the declared length against the same limit and records it in `content_length`, but consumes only the headers.
+
+The request `method` and `target` are byte ranges in the original buffer. Both ranges are empty for responses. Only the first `header_count` entries of `headers` are valid. Each entry gives the start, colon and exclusive end offsets of a header. Use `http_find_header(buffer, message, name)` with the unchanged buffer to get the first ASCII case-insensitive match. Check for duplicates separately when a field must be unique.
 
 ### Loop proofs
 
@@ -131,7 +150,7 @@ Use `--release --freestanding` for bare-metal builds. All bare-metal targets and
 
 Place `requires` and `ensures` after the return type. For example, the [parser](../benchmarks/systems/verified_slice_parser.sx) uses `requires off <= buf.len && HEADER <= buf.len - off ensures result <= buf.len`. Predicates can use scalar parameters, accessible scalar struct fields, slice and array lengths, and in-scope constants. In `ensures`, an `inout` place denotes its exit value. Use `old(self.off)` for the entry value of a scalar or scalar field. The caller saves entry values and invalidates mutable facts before applying the postcondition. The compiler checks each exit, including the error path of `?` after operand effects. The name `result` denotes a scalar return value. A sink parameter cannot appear in a postcondition. The caller must prove the precondition before the call. The compiler checks the postcondition on each normal return. A failed proof gives `E0702_REFINEMENT_UNPROVEN`. An `export "C"` entry point must check its inputs before calling a contracted helper. Declaring a precondition on that boundary gives `E0704_CONTRACT_BOUNDARY_FORBIDDEN`.
 
-Use `silexc build app.sx -g --emit=obj,lib` for DWARF 4 line tables, types, parameters and locals. Release builds also support `--release -g --emit=llvm-ir`. The alias is `--debug-info`. Logical paths start at `/silex` and include embedded core and vendor sources. Map that directory to the source tree in the debugger. Optimized code can omit source lines. Any Clang diagnostic during object generation fails the build. Tests, checks, WASM and GPU output reject this option. For `x86_64-unknown-none-elf` and `aarch64-unknown-none-elf`, add `--freestanding`.
+Use `silexc build app.sx -g --emit=obj,lib` for DWARF 4 line tables, types, parameters and locals. Release builds also support `--release -g --emit=llvm-ir`. The alias is `--debug-info`. Logical paths start at `/silex` and include embedded core, standard library and vendor sources. Map that directory to the source tree in the debugger. Optimized code can omit source lines. Any Clang diagnostic during object generation fails the build. Tests, checks, WASM and GPU output reject this option. For `x86_64-unknown-none-elf` and `aarch64-unknown-none-elf`, add `--freestanding`.
 
 Both native backends verify the target format, section restrictions, exports and permitted undefined symbols before publishing output. The verifier checks archive members as well as standalone objects. A failed check gives `E0607_BINARY_VERIFY_FAILED` and prevents publication.
 
@@ -292,7 +311,7 @@ Call `silex_gpu_rt_init(SILEX_GPU_RT_ABI_VERSION)` before opening a session. Ser
 
 `silexc check` accepts `--cache-dir PATH`, `--cache-dir=PATH`, `--no-cache` and `--stats`. The explicit path takes precedence over `SILEX_CACHE_DIR`. Under `--locked` only an explicit path enables caching. With no active path or with `--no-cache`, the compiler verifies cold. With `--stats`, stderr contains one status line, `cache: disabled`, `cache: miss` or `cache: hit`. Diagnostic formats share a key.
 
-Admission reads the manifest, lock and module closure before lookup. The SHA-256 key includes their bytes, relative source paths, embedded core, compiler build fingerprint, target layout, package mode, lock mode, freestanding mode and stack limit. A miss verifies the same parsed snapshot. Only a clean pass can publish a record. The compiler creates private directories (0700) and files (0600). A directory that fails validation disables caching. An invalid entry forces verification and stays in place. Remove that entry manually to permit a new record.
+Admission reads the manifest, lock and module closure before lookup. The SHA-256 key includes their bytes, relative source paths, both embedded libraries, compiler build fingerprint, target layout, package mode, lock mode, freestanding mode and stack limit. A miss verifies the same parsed snapshot. Only a clean pass can publish a record. The compiler creates private directories (0700) and files (0600). A directory that fails validation disables caching. An invalid entry forces verification and stays in place. Remove that entry manually to permit a new record.
 
 Use only a local directory under your control. A process with the same credentials can forge a pass. Never use a hit as release, CI or audit evidence. Use `--no-cache` for those checks. Build, test and inspect always run full verification and never use these records.
 

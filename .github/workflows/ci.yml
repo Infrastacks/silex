@@ -46,7 +46,7 @@ jobs:
         run: cargo build --offline --locked --release -p silexc
 
       - name: Formatter check on benchmarks and embedded core
-        run: ./target/release/silexc fmt --check benchmarks/systems benchmarks/wasi benchmarks/wasi_fs benchmarks/wasi_fs_relay benchmarks/dynamo-confidential/silex crates/silexc/core
+        run: ./target/release/silexc fmt --check benchmarks/systems benchmarks/wasi benchmarks/wasi_fs benchmarks/wasi_fs_relay benchmarks/dynamo-confidential/silex crates/silexc/core crates/silexc/std
 
       - name: Check codec, ring and DMA core imports and frame round trip
         run: |
@@ -207,7 +207,8 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = arm64
           cargo fetch --locked
-          cargo test --offline --locked -p silexc --test m26 --test m29 --test m30 --test m31 --test m33 --test m37 --test m38 --test m39 --test m40 --test m41 --test m42 --test m43 --test m44 --test m45 --test m46 --test m47 --test m48 --test m49 --test m50 --test m51 --test m52 --test m56 --test m57 --test m58 --test m60 --test m61 --test m62 --test m63
+          cargo test --offline --locked -p silexc --test m26 --test m29 --test m30 --test m31 --test m33 --test m37 --test m38 --test m39 --test m40 --test m41 --test m42 --test m43 --test m44 --test m45 --test m46 --test m47 --test m48 --test m49 --test m50 --test m51 --test m52 --test m56 --test m57 --test m58 --test m60 --test m61 --test m62 --test m63 --test m64
+          cargo test --offline --locked --release -p silexc --test m64
           cargo build --offline --locked --release -p silexc
           python3 benchmarks/run_benchmarks.py aarch64-apple-darwin
           for profile in dev release; do

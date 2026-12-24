@@ -320,7 +320,9 @@ pub fn load(
                 || m.path[0].name != key
                 || m.imports.iter().any(|i| {
                     let target = &i.path[0].name;
-                    target != "core" && target != &key && !dep.dependencies.contains_key(target)
+                    !silex_ast::is_embedded_root(target)
+                        && target != &key
+                        && !dep.dependencies.contains_key(target)
                 })
             {
                 invalid(

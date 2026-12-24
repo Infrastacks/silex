@@ -94,7 +94,12 @@ fn check_ordered(
     }
     let (mut program, production_fns, production_externs) =
         check::check_with_tests(&resolved, source_file, policy.clone(), diags);
-    if program.target_layout.is_wasm() && program.module_path.first().is_none_or(|n| n != "core") {
+    if program.target_layout.is_wasm()
+        && program
+            .module_path
+            .first()
+            .is_none_or(|n| !silex_ast::is_embedded_root(n))
+    {
         package::check_wasm_instances(&program, diags);
     }
     if !diags.has_errors() {

@@ -44,7 +44,7 @@ This roadmap charts two clear releases:
 - **M63 — [Structured threads and enclave atomics](SPEC.md#structured-threads-and-enclave-atomics)** adds the `Thread` grant, scoped `ThreadHandle[R]`, cross-thread SPSC endpoints and enclave load, store and fetch-add. Verify both backends and the Clang-built M62 and M63 runtimes on Linux 6.2 or later before tagging v2.0.0.
 
 ### Phase 16 — Standard Library, Verification & Flagship Standalone Runtime
-- **M64 — Zero-Ambient-Authority Standard Library:** Arena-backed, bounds-proved `std.io`, `std.json`, `std.cbor`, `std.http`, and `std.collections`.
+- **M64 — Zero-Ambient-Authority Standard Library:** Implemented fixed collections, byte cursors, JSON, deterministic CBOR and HTTP/1.1 in five embedded `std.*` modules. All use caller storage and the core package policy.
 - **M65 — Standalone `native_verify` Syscall / Import Gate:** Extend post-link binary verification to standalone executables, proving offline that only OS runtime shims authorized by `silex.toml` are linked.
 - **M66 — Flagship Standalone Proof (`silex-shell`):** An OpenShell-class agent sandbox and credential-isolating proxy written end-to-end in pure Silex (`silex.toml` manifest, linear `ApprovalTicket` + `ProcessHandle`, `@enclave` secret isolation, offline Ed25519 receipts).
 - **M67 — `v2.0.0` General Availability:** Dual cross-family adversarial soundness audits (`0 Critical / 0 High`), signed `v2.0.0` release, and public documentation launch.

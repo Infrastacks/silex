@@ -1,0 +1,478 @@
+module std.http
+import std.io {
+    ByteRange,
+    ByteWriter
+};
+
+pub const HTTP_MAX_HEADERS: usize = 32usize;
+
+pub const HTTP_MAX_LINE: usize = 4096usize;
+
+pub enum HttpResult {
+    Complete(HttpMessage),
+    Incomplete,
+    Invalid
+}
+
+pub struct HttpMessage {
+    pub method: ByteRange,
+    pub target: ByteRange,
+    pub headers: [Header; 32],
+    pub header_end: usize,
+    pub content_length: usize,
+    pub consumed: usize,
+    pub header_count: usize,
+    pub status: usize
+}
+
+// Each range selects a single name:value pair from caller storage, without CRLF.
+pub struct Header {
+    pub start: usize,
+    pub colon: usize,
+    pub end: usize
+}
+
+struct Framing {
+    host: bool,
+    length: bool,
+    size: usize
+}
+
+fn decimal(copy c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn lower(copy c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+fn same(let b: Slice[u8], let name: Slice[u8]) -> bool {
+    if b.len != name.len {
+        return false;
+    }
+    for i in 0..b.len {
+        if lower(b[i]) != lower(name[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn token(let b: Slice[u8]) -> bool {
+    if b.len == 0 {
+        return false;
+    }
+    for i in 0..b.len {
+        let c = b[i];
+        let x = lower(c);
+        if !decimal(c) && !(x >= 97u8 && x <= 122u8) && c != 33u8 && c != 35u8 && c != 36u8 && c != 37u8 && c != 38u8 && c != 39u8 && c != 42u8 && c != 43u8 && c != 45u8 && c != 46u8 && c != 94u8 && c != 95u8 && c != 96u8 && c != 124u8 && c != 126u8 {
+            return false;
+        }
+    }
+    true
+}
+
+fn visible(let b: Slice[u8]) -> bool {
+    for i in 0..b.len {
+        if b[i] < 32u8 || b[i] == 127u8 {
+            return false;
+        }
+    }
+    true
+}
+
+fn hex(copy c: u8) -> bool {
+    decimal(c) || (lower(c) >= 97u8 && lower(c) <= 102u8)
+}
+
+fn target_ok(let b: Slice[u8]) -> bool {
+    if b.len == 0 || b[0] != 47u8 {
+        return false;
+    }
+    for i in 0..b.len {
+        let c = b[i];
+        if c <= 32u8 || c >= 127u8 || c == 35u8 || c == 92u8 || (c == 46u8 && i + 1 < b.len && b[i + 1] == 46u8) {
+            return false;
+        }
+        if c == 37u8 {
+            if b.len - i < 3 {
+                return false;
+            }
+            let a = b[i + 1];
+            let d = lower(b[i + 2]);
+            if !hex(a) || !hex(d) || (a == 50u8 && (d == 101u8 || d == 102u8)) || (a == 53u8 && d == 99u8) || (a == 48u8 && d == 48u8) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn field(
+    inout f: Framing,
+    let name: Slice[u8],
+    let value: Slice[u8],
+    copy limit: usize
+) -> bool {
+    if !token(name) || !visible(value) {
+        return false;
+    }
+    let transfer = b"transfer-encoding";
+    let host = b"host";
+    let length = b"content-length";
+    if same(name, transfer[..]) {
+        return false;
+    }
+    var p = 0usize;
+    while p < value.len && value[p] == 32u8 {
+        p = p + 1;
+    }
+    if same(name, host[..]) {
+        if f.host || p == value.len {
+            return false;
+        }
+        while p < value.len {
+            if value[p] == 32u8 || value[p] == 44u8 {
+                return false;
+            }
+            p = p + 1;
+        }
+        f.host = true;
+    }
+    if same(name, length[..]) {
+        if f.length || p == value.len {
+            return false;
+        }
+        var n = 0usize;
+        while p < value.len {
+            let c = value[p];
+            if !decimal(c) {
+                return false;
+            }
+            let d = (c - 48u8) as usize;
+            if d > limit || n > (limit - d) / 10 {
+                return false;
+            }
+            n = n * 10 + d;
+            p = p + 1;
+        }
+        f.length = true;
+        f.size = n;
+    }
+    true
+}
+
+enum Line {
+    End(usize),
+    Incomplete,
+    Invalid
+}
+
+fn line_end(let b: Slice[u8], copy start: usize) -> Line {
+    var i = start;
+    while i < b.len {
+        let c = b[i];
+        if c == 13u8 {
+            if b.len - i == 1 {
+                return Line::Incomplete;
+            }
+            if b[i + 1] == 10u8 {
+                return Line::End(i);
+            }
+            return Line::Invalid;
+        }
+        if c < 32u8 || c == 127u8 || i - start == HTTP_MAX_LINE {
+            return Line::Invalid;
+        }
+        i = i + 1;
+    }
+    Line::Incomplete
+}
+
+fn version(let b: Slice[u8]) -> bool {
+    let v = b"HTTP/1.1";
+    if b.len != 8 {
+        return false;
+    }
+    for i in 0..8 {
+        if b[i] != v[i] {
+            return false;
+        }
+    }
+    true
+}
+
+// Status zero denotes a request. This profile has no close-delimited bodies.
+fn framing_ok(let f: Framing, copy status: usize) -> bool {
+    if status == 0 {
+        return f.host;
+    }
+    if status < 200 || status == 204 || status == 304 {
+        return !f.length;
+    }
+    f.length
+}
+
+fn parse(
+    let b: Slice[u8],
+    copy limit: usize,
+    copy request: bool,
+    copy head: bool
+) -> HttpResult {
+    let end = match line_end(b, 0usize) {
+        Line::End(x) => x,
+        Line::Incomplete => return HttpResult::Incomplete,
+        Line::Invalid => return HttpResult::Invalid
+    };
+    var method = ByteRange {
+        offset: 0usize,
+        len: 0usize
+    };
+    var target = method;
+    var status = 0usize;
+    if request {
+        var i = 0usize;
+        while i < end && b[i] != 32u8 {
+            i = i + 1;
+        }
+        if i >= end || end - i < 11 || !token(b[0..i]) || b[end - 9] != 32u8 || !version(b[end - 8..end]) || !target_ok(b[i + 1..end - 9]) {
+            return HttpResult::Invalid;
+        }
+        method.len = i;
+        target.offset = i + 1;
+        target.len = end - i - 10;
+    } else {
+        if end < 13 || !version(b[0..8]) || b[8] != 32u8 || b[12] != 32u8 {
+            return HttpResult::Invalid;
+        }
+        for j in 9..12 {
+            if !decimal(b[j]) {
+                return HttpResult::Invalid;
+            }
+            status = status * 10 + ((b[j] - 48u8) as usize);
+        }
+        if status < 100 || status > 599 {
+            return HttpResult::Invalid;
+        }
+    }
+    var p = end + 2;
+    let empty = Header {
+        start: 0usize,
+        colon: 0usize,
+        end: 0usize
+    };
+    var headers = [empty; 32];
+    var count = 0usize;
+    var f = Framing {
+        host: false,
+        length: false,
+        size: 0usize
+    };
+    loop {
+        let stop = match line_end(b, p) {
+            Line::End(x) => x,
+            Line::Incomplete => return HttpResult::Incomplete,
+            Line::Invalid => return HttpResult::Invalid
+        };
+        if stop == p {
+            p = p + 2;
+            break;
+        }
+        if count >= HTTP_MAX_HEADERS {
+            return HttpResult::Invalid;
+        }
+        var colon = p;
+        while colon < stop && b[colon] != 58u8 {
+            colon = colon + 1;
+        }
+        if colon == stop || !field(inout f, b[p..colon], b[colon + 1..stop], limit) {
+            return HttpResult::Invalid;
+        }
+        headers[count] = Header {
+            start: p,
+            colon: colon,
+            end: stop
+        };
+        count = count + 1;
+        p = stop + 2;
+    }
+    if !framing_ok(f, status) {
+        return HttpResult::Invalid;
+    }
+    let size = if head {
+        0usize
+    } else {
+        f.size
+    };
+    if size > b.len - p {
+        return HttpResult::Incomplete;
+    }
+    HttpResult::Complete(HttpMessage {
+        method: method,
+        target: target,
+        headers: headers,
+        header_end: p,
+        content_length: f.size,
+        consumed: p + size,
+        header_count: count,
+        status: status
+    })
+}
+
+pub fn http_parse_request(let b: Slice[u8], copy max_body_len: usize) -> HttpResult {
+    parse(b, max_body_len, true, false)
+}
+
+pub fn http_parse_response(let b: Slice[u8], copy max_body_len: usize) -> HttpResult {
+    parse(b, max_body_len, false, false)
+}
+
+pub fn http_parse_head_response(let b: Slice[u8], copy max_body_len: usize) -> HttpResult {
+    parse(b, max_body_len, false, true)
+}
+
+pub fn http_find_header(let b: Slice[u8], let m: HttpMessage, let name: Slice[u8]) -> Option[Header] {
+    if m.header_count > HTTP_MAX_HEADERS || m.header_end > b.len {
+        return Option::None;
+    }
+    for i in 0..m.header_count {
+        let h = m.headers[i];
+        if h.start >= h.colon || h.colon >= h.end || h.end > m.header_end || b[h.colon] != 58u8 {
+            return Option::None;
+        }
+        if same(b[h.start..h.colon], name) {
+            return Option::Some(h);
+        }
+    }
+    Option::None
+}
+
+fn write_length(inout w: ByteWriter, copy size: usize) -> bool {
+    let prefix = b"Content-Length: ";
+    var digits = [0u8; 20];
+    var i = digits.len;
+    var n = size;
+    loop {
+        i = i - 1;
+        digits[i] = 48u8 + ((n % 10) as u8);
+        n = n / 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let crlf = [13u8, 10u8];
+    (inout w).write_bytes(prefix[..]) && (inout w).write_bytes(digits[i..]) && (inout w).write_bytes(crlf[..])
+}
+
+fn finish(
+    inout w: ByteWriter,
+    let storage: Slice[u8],
+    let headers: Slice[Header],
+    let body: Slice[u8],
+    copy status: usize
+) -> Option[usize] {
+    let crlf = [13u8, 10u8];
+    if headers.len > HTTP_MAX_HEADERS || !(inout w).write_bytes(crlf[..]) {
+        return Option::None;
+    }
+    var f = Framing {
+        host: false,
+        length: false,
+        size: 0usize
+    };
+    for i in 0..headers.len {
+        let h = headers[i];
+        if h.start >= h.colon || h.colon >= h.end || h.end > storage.len || h.end - h.start > HTTP_MAX_LINE || storage[h.colon] != 58u8 {
+            return Option::None;
+        }
+        let had_length = f.length;
+        if !field(
+            inout f,
+            storage[h.start..h.colon],
+            storage[h.colon + 1..h.end],
+            body.len
+        ) {
+            return Option::None;
+        }
+        // Emit a single canonical length after validating all response headers.
+        if status != 0 && !had_length && f.length {
+            continue;
+        }
+        if !(inout w).write_bytes(storage[h.start..h.end]) || !(inout w).write_bytes(crlf[..]) {
+            return Option::None;
+        }
+    }
+    if status >= 200 && status != 204 && status != 304 {
+        if (f.length && f.size != body.len) || (!f.length && headers.len == HTTP_MAX_HEADERS) || !write_length(inout w, body.len) {
+            return Option::None;
+        }
+        f.length = true;
+        f.size = body.len;
+    }
+    if !framing_ok(f, status) || f.size != body.len || !(inout w).write_bytes(crlf[..]) || !(inout w).write_bytes(body) {
+        return Option::None;
+    }
+    Option::Some(w.off)
+}
+
+pub fn http_write_request(
+    inout dst: MutSlice[u8],
+    let method: Slice[u8],
+    let target: Slice[u8],
+    let storage: Slice[u8],
+    let headers: Slice[Header],
+    let body: Slice[u8]
+) -> Option[usize] {
+    if method.len > HTTP_MAX_LINE - 10 || target.len > HTTP_MAX_LINE - 10 - method.len || !token(method) || !target_ok(target) {
+        return Option::None;
+    }
+    var w = ByteWriter {
+        buf: dst[..],
+        off: 0usize
+    };
+    let suffix = b" HTTP/1.1";
+    if !(inout w).write_bytes(method) || !(inout w).write_u8(32u8) || !(inout w).write_bytes(target) || !(inout w).write_bytes(suffix[..]) {
+        return Option::None;
+    }
+    finish(inout w, storage, headers, body, 0usize)
+}
+
+pub fn http_write_response(
+    inout dst: MutSlice[u8],
+    copy status: usize,
+    let reason: Slice[u8],
+    let storage: Slice[u8],
+    let headers: Slice[Header],
+    let body: Slice[u8]
+) -> Option[usize] {
+    if status < 100 || status > 599 || reason.len > HTTP_MAX_LINE - 13 || !visible(reason) {
+        return Option::None;
+    }
+    var w = ByteWriter {
+        buf: dst[..],
+        off: 0usize
+    };
+    let prefix = [
+        72u8,
+        84u8,
+        84u8,
+        80u8,
+        47u8,
+        49u8,
+        46u8,
+        49u8,
+        32u8,
+        48u8 + ((status / 100) as u8),
+        48u8 + ((status / 10 % 10) as u8),
+        48u8 + ((status % 10) as u8),
+        32u8
+    ];
+    if !(inout w).write_bytes(prefix[..]) || !(inout w).write_bytes(reason) {
+        return Option::None;
+    }
+    finish(inout w, storage, headers, body, status)
+}

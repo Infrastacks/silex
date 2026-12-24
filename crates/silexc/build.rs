@@ -44,6 +44,7 @@ fn main() {
         }
     }
     scan(&root.join("crates/silexc/core"), "sx", &mut files);
+    scan(&root.join("crates/silexc/std"), "sx", &mut files);
     files.sort();
     let mut bytes = Vec::new();
     for path in files {

@@ -1,0 +1,244 @@
+module std.io
+import core.bytes {
+    read_be_u16,
+    read_be_u32,
+    read_be_u64,
+    write_be_u16,
+    write_be_u32,
+    write_be_u64
+};
+
+pub struct ByteRange {
+    pub offset: usize,
+    pub len: usize
+}
+
+pub @scoped struct ByteReader {
+    pub buf: Slice[u8],
+    pub off: usize
+}
+
+impl ByteReader {
+    pub fn remaining(let self) -> usize {
+        if self.off > self.buf.len {
+            return 0usize;
+        }
+        self.buf.len - self.off
+    }
+    pub fn is_eof(let self) -> bool {
+        self.off >= self.buf.len
+    }
+    pub fn read_exact_range(inout self, copy n: usize) -> Option[ByteRange] {
+        let p = self.off;
+        if p > self.buf.len || n > self.buf.len - p {
+            return Option::None;
+        }
+        self.off = p + n;
+        Option::Some(ByteRange {
+            offset: p,
+            len: n
+        })
+    }
+    pub fn read_u8(inout self) -> Option[u8] {
+        let p = self.off;
+        if p >= self.buf.len {
+            return Option::None;
+        }
+        self.off = p + 1;
+        Option::Some(self.buf[p])
+    }
+    pub fn read_be_u16(inout self) -> Option[u16] {
+        let v = read_be_u16(self.buf, self.off)?;
+        self.off = self.off + 2;
+        Option::Some(v)
+    }
+    pub fn read_be_u32(inout self) -> Option[u32] {
+        let v = read_be_u32(self.buf, self.off)?;
+        self.off = self.off + 4;
+        Option::Some(v)
+    }
+    pub fn read_be_u64(inout self) -> Option[u64] {
+        let v = read_be_u64(self.buf, self.off)?;
+        self.off = self.off + 8;
+        Option::Some(v)
+    }
+}
+
+pub @scoped struct ByteWriter {
+    pub buf: MutSlice[u8],
+    pub off: usize
+}
+
+impl ByteWriter {
+    pub fn written(inout self) -> usize {
+        self.off
+    }
+    pub fn write_u8(inout self, copy v: u8) -> bool {
+        let p = self.off;
+        if p >= self.buf.len {
+            return false;
+        }
+        self.buf[p] = v;
+        self.off = p + 1;
+        true
+    }
+    pub fn write_bytes(inout self, let src: Slice[u8]) -> bool {
+        let p = self.off;
+        if p > self.buf.len || src.len > self.buf.len - p {
+            return false;
+        }
+        for i in 0..src.len {
+            self.buf[p + i] = src[i];
+        }
+        self.off = p + src.len;
+        true
+    }
+    pub fn write_be_u16(inout self, copy v: u16) -> bool {
+        if !write_be_u16(inout self.buf, self.off, v) {
+            return false;
+        }
+        self.off = self.off + 2;
+        true
+    }
+    pub fn write_be_u32(inout self, copy v: u32) -> bool {
+        if !write_be_u32(inout self.buf, self.off, v) {
+            return false;
+        }
+        self.off = self.off + 4;
+        true
+    }
+    pub fn write_be_u64(inout self, copy v: u64) -> bool {
+        if !write_be_u64(inout self.buf, self.off, v) {
+            return false;
+        }
+        self.off = self.off + 8;
+        true
+    }
+}
+
+pub @scoped struct LineScanner {
+    pub buf: Slice[u8],
+    pub off: usize,
+    pub max_line_len: usize
+}
+
+impl LineScanner {
+    pub fn next_line(inout self) -> Option[ByteRange] {
+        let p = self.off;
+        var i = p;
+        while i < self.buf.len {
+            let b = self.buf[i];
+            if b == 10u8 || b == 13u8 {
+                if b == 13u8 && (self.buf.len - i < 2 || self.buf[i + 1] != 10u8) {
+                    return Option::None;
+                }
+                self.off = if b == 13u8 {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                return Option::Some(ByteRange {
+                    offset: p,
+                    len: i - p
+                });
+            }
+            if i - p >= self.max_line_len {
+                return Option::None;
+            }
+            i = i + 1;
+        }
+        Option::None
+    }
+}
+
+pub struct FrameCodec {
+    pub max_frame: usize
+}
+
+pub enum FrameResult {
+    Complete(usize, usize),
+    Incomplete(usize),
+    Invalid
+}
+
+pub fn frame_encode(let codec: FrameCodec, let src: Slice[u8], inout dst: MutSlice[u8]) -> Option[usize] {
+    if src.len > codec.max_frame || src.len > 4294967295usize || dst.len < 4 || src.len > dst.len - 4 {
+        return Option::None;
+    }
+    if !write_be_u32(inout dst, 0usize, src.len as u32) {
+        return Option::None;
+    }
+    for i in 0..src.len {
+        dst[4 + i] = src[i];
+    }
+    Option::Some(4usize + src.len)
+}
+
+pub fn frame_decode(let codec: FrameCodec, let src: Slice[u8]) -> FrameResult {
+    if src.len < 4 {
+        return FrameResult::Incomplete(4usize - src.len);
+    }
+    let n = match read_be_u32(src, 0usize) {
+        Option::Some(v) => v as usize,
+        Option::None => return FrameResult::Invalid
+    };
+    if n > codec.max_frame {
+        return FrameResult::Invalid;
+    }
+    if n > src.len - 4 {
+        return FrameResult::Incomplete(n - (src.len - 4));
+    }
+    FrameResult::Complete(4usize, n)
+}
+
+// Read one Unicode scalar. The shortest encoding is mandatory.
+pub fn utf8_scalar(let b: Slice[u8], inout pos: usize) -> Option[u32] {
+    let p = pos;
+    if p >= b.len {
+        return Option::None;
+    }
+    let c = b[p];
+    if c < 128u8 {
+        pos = p + 1;
+        return Option::Some(c as u32);
+    }
+    if c < 194u8 || c > 244u8 {
+        return Option::None;
+    }
+    var n = 2usize;
+    var x = (c & 31u8) as u32;
+    if c >= 224u8 {
+        n = 3usize;
+        x = (c & 15u8) as u32;
+    }
+    if c >= 240u8 {
+        n = 4usize;
+        x = (c & 7u8) as u32;
+    }
+    if n > b.len - p {
+        return Option::None;
+    }
+    for i in 1..n {
+        let y = b[p + i];
+        if (y & 192u8) != 128u8 {
+            return Option::None;
+        }
+        x = x * 64u32 + ((y & 63u8) as u32);
+    }
+    if (n == 3 && x < 2048u32) || (n == 4 && x < 65536u32) || (x >= 55296u32 && x <= 57343u32) || x > 1114111u32 {
+        return Option::None;
+    }
+    pos = p + n;
+    Option::Some(x)
+}
+
+pub fn valid_utf8(let b: Slice[u8]) -> bool {
+    var i = 0usize;
+    while i < b.len {
+        match utf8_scalar(b, inout i) {
+            Option::Some(x) => (),
+            Option::None => return false
+        };
+    }
+    true
+}

@@ -852,3 +852,17 @@ impl TargetLayout {
         }
     }
 }
+
+pub fn is_embedded_root(name: &str) -> bool {
+    name.eq_ignore_ascii_case("core") || name.eq_ignore_ascii_case("std")
+}
+
+pub fn is_embedded_module(name: &str) -> bool {
+    name.split_once('.')
+        .is_some_and(|(root, rest)| is_embedded_root(root) && !rest.is_empty())
+}
+
+pub fn embedded_source_path(path: &str) -> Option<String> {
+    let name = path.strip_prefix('<')?.strip_suffix('>')?;
+    is_embedded_module(name).then(|| format!("{}.sx", name.replacen('.', "/", 1)))
+}

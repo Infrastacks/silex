@@ -180,13 +180,7 @@ pub fn debug_path(path: &str) -> Result<Option<String>, String> {
     if path.contains(['\0', '\\', ':']) {
         return Err("non-portable debug source path".into());
     }
-    let mut name = path.to_owned();
-    if let Some(core) = name
-        .strip_prefix("<core.")
-        .and_then(|s| s.strip_suffix('>'))
-    {
-        name = format!("core/{core}.sx");
-    }
+    let name = silex_ast::embedded_source_path(path).unwrap_or_else(|| path.to_owned());
     if !std::path::Path::new(&name)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("sx"))

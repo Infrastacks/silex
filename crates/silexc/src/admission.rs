@@ -7,12 +7,8 @@ use std::{io, os::unix::fs::MetadataExt};
 pub use silex_typeck::manifest::valid_package_name;
 
 pub fn normalize(file: &Path, root: Option<&Path>) -> String {
-    if let Some(core) = file
-        .to_str()
-        .and_then(|s| s.strip_prefix("<core."))
-        .and_then(|s| s.strip_suffix('>'))
-    {
-        return format!("core/{core}.sx");
+    if let Some(path) = file.to_str().and_then(silex_ast::embedded_source_path) {
+        return path;
     }
     let relative = || {
         let name = file.file_name()?;

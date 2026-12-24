@@ -198,7 +198,7 @@ impl InspectInfo {
                 .join(".");
             info.owners.insert(m.span.file, module.clone());
             let path = &s.get(m.span.file).unwrap().path;
-            let package = if module.starts_with("core.") {
+            let package = if silex_ast::is_embedded_module(&module) {
                 "core"
             } else if path.starts_with("vendor/") {
                 &m.path[0].name

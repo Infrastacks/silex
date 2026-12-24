@@ -101,7 +101,7 @@ pub(crate) fn check_with_tests(
     let mut root = policy;
     let loaded = std::mem::take(&mut root.loaded_dependencies);
     let owner = |path: &[String]| match path.first() {
-        Some(key) if key == "core" => PackageId::Core,
+        Some(key) if silex_ast::is_embedded_root(key) => PackageId::Core,
         Some(key) if loaded.contains_key(key) => PackageId::Dep {
             key: key.clone(),
             lock_digest: loaded[key].0.clone(),

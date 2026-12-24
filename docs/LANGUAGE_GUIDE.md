@@ -366,3 +366,23 @@ The following features are intentionally out of scope for `v1.0.0` and deferred 
 - **Structural `Copy` trait bounds:** Silex has no built-in `Copy` trait; declaration bounds accept user-declared traits only.
 - **Mutual-recursion termination:** `decreases` on functions proves strict descent on direct self-calls only.
 - **Self-hosting:** `silexc` is implemented in Rust (`#![forbid(unsafe_code)]`).
+
+## Use the embedded standard library (M64)
+
+Import the items you need. A reader borrows the input. A writer uses a mutable slice and records its position in `off`. Check the result before you use the output.
+
+```sx
+module example
+import std.io {ByteReader};
+
+fn read_size(let data: Slice[u8]) -> Option[u32] {
+    var r = ByteReader {buf: data, off: 0usize};
+    (inout r).read_be_u32()
+}
+```
+
+Use `std.collections` for fixed storage. Give each byte arena a unique ID. Discard all its old marks and slices after a successful reset.
+
+Use `json_validate` or `cbor_validate` to check a complete document. The writers emit individual tokens. Supply the object keys in canonical order and the correct container counts. JSON string lookup takes a decoded UTF-8 key and returns the number of bytes written.
+
+For `std.http`, put each header in caller storage as `name:value` without CRLF. A `Header` gives the start, colon and exclusive end offsets. Supply a matching Content-Length for a nonempty body. Advance the input by `HttpMessage.consumed` after a successful parse.

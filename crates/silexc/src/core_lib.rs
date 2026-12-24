@@ -2,6 +2,11 @@ use super::{BuildPolicy, DiagBag, Module, SourceMap, TypedProgram};
 use std::collections::BTreeSet;
 
 pub(super) const LIBRARY: &[(&str, &str)] = &[
+    ("std.collections", include_str!("../std/collections.sx")),
+    ("std.io", include_str!("../std/io.sx")),
+    ("std.json", include_str!("../std/json.sx")),
+    ("std.cbor", include_str!("../std/cbor.sx")),
+    ("std.http", include_str!("../std/http.sx")),
     ("core.codec", include_str!("../core/codec.sx")),
     ("core.ring", include_str!("../core/ring.sx")),
     ("core.collections", include_str!("../core/collections.sx")),

@@ -1,0 +1,231 @@
+module std.cbor
+import std.io {
+    valid_utf8
+};
+
+pub const CBOR_MAX_DEPTH: usize = 32usize;
+
+pub struct CborHead {
+    pub major: u8,
+    pub value: u64
+}
+
+pub @scoped struct CborReader {
+    pub buf: Slice[u8],
+    pub off: usize
+}
+
+impl CborReader {
+    pub fn read_head(inout self) -> Option[CborHead] {
+        let p = self.off;
+        if p >= self.buf.len {
+            return Option::None;
+        }
+        let tag = self.buf[p];
+        let major = tag / 32u8;
+        let info = tag % 32u8;
+        if major == 6u8 || info > 27u8 || (major == 7u8 && (info < 20u8 || info > 22u8)) {
+            return Option::None;
+        }
+        var v = info as u64;
+        var width = 0usize;
+        if info >= 24u8 {
+            width = 1usize;
+            var min = 24u64;
+            if info == 25u8 {
+                width = 2usize;
+                min = 256u64;
+            }
+            if info == 26u8 {
+                width = 4usize;
+                min = 65536u64;
+            }
+            if info == 27u8 {
+                width = 8usize;
+                min = 4294967296u64;
+            }
+            if width >= self.buf.len - p {
+                return Option::None;
+            }
+            v = 0u64;
+            for i in 0..width {
+                v = v * 256u64 + (self.buf[p + 1 + i] as u64);
+            }
+            if v < min {
+                return Option::None;
+            }
+        }
+        self.off = p + 1 + width;
+        Option::Some(CborHead {
+            major: major,
+            value: v
+        })
+    }
+}
+
+fn less(
+    let b: Slice[u8],
+    copy a: usize,
+    copy end: usize,
+    copy c: usize,
+    copy stop: usize
+) -> bool {
+    var i = a;
+    var j = c;
+    while i < end && j < stop {
+        if b[i] != b[j] {
+            return b[i] < b[j];
+        }
+        i = i + 1;
+        j = j + 1;
+    }
+    i == end && j < stop
+}
+
+// Each active map records both bounds of the last complete encoded key.
+pub fn cbor_validate(let b: Slice[u8]) -> bool {
+    var r = CborReader {
+        buf: b,
+        off: 0usize
+    };
+    var left = [0usize; 33];
+    var maps = [false; 33];
+    var prev = [0usize; 33];
+    var ends = [0usize; 33];
+    var start = [0usize; 33];
+    var depth = 0usize;
+    left[0] = 1usize;
+    while left[0] != 0 {
+        start[depth] = r.off;
+        let h = match (inout r).read_head() {
+            Option::Some(x) => x,
+            Option::None => return false
+        };
+        if h.major >= 2u8 && h.major <= 5u8 {
+            if h.value > ((b.len - r.off) as u64) {
+                return false;
+            }
+            let n = h.value as usize;
+            if h.major <= 3u8 {
+                let end = r.off + n;
+                if h.major == 3u8 && !valid_utf8(b[r.off..end]) {
+                    return false;
+                }
+                r.off = end;
+            } else {
+                if depth >= CBOR_MAX_DEPTH {
+                    return false;
+                }
+                if n != 0 {
+                    depth = depth + 1;
+                    maps[depth] = h.major == 5u8;
+                    ends[depth] = 0usize;
+                    if maps[depth] && n > (b.len - r.off) / 2 {
+                        return false;
+                    }
+                    left[depth] = if maps[depth] {
+                        n * 2
+                    } else {
+                        n
+                    };
+                    continue;
+                }
+            }
+        }
+        // Finish this item, then any containers that it completes.
+        loop {
+            if maps[depth] && left[depth] % 2 == 0 {
+                if ends[depth] != 0 && !less(b, prev[depth], ends[depth], start[depth], r.off) {
+                    return false;
+                }
+                prev[depth] = start[depth];
+                ends[depth] = r.off;
+            }
+            left[depth] = left[depth] - 1;
+            if left[depth] != 0 || depth == 0 {
+                break;
+            }
+            depth = depth - 1;
+        }
+    }
+    r.off == b.len
+}
+
+pub @scoped struct CborWriter {
+    pub buf: MutSlice[u8],
+    pub off: usize
+}
+
+impl CborWriter {
+    fn head(inout self, copy major: u8, copy v: u64, copy payload: usize) -> bool {
+        var info = v & 31u64;
+        var n = 0usize;
+        if v >= 24u64 {
+            info = 24u64;
+            n = 1usize;
+        }
+        if v >= 256u64 {
+            info = 25u64;
+            n = 2usize;
+        }
+        if v >= 65536u64 {
+            info = 26u64;
+            n = 4usize;
+        }
+        if v >= 4294967296u64 {
+            info = 27u64;
+            n = 8usize;
+        }
+        let p = self.off;
+        if p >= self.buf.len || n >= self.buf.len - p || payload > self.buf.len - p - 1 - n {
+            return false;
+        }
+        self.buf[p] = major * 32u8 + (info as u8);
+        var x = v;
+        for i in 0..n {
+            self.buf[p + n - i] = (x % 256u64) as u8;
+            x = x / 256u64;
+        }
+        self.off = p + n + 1;
+        true
+    }
+    pub fn uint(inout self, copy v: u64) -> bool {
+        (inout self).head(0u8, v, 0usize)
+    }
+    // The represented integer is -1 - v.
+    pub fn negative(inout self, copy v: u64) -> bool {
+        (inout self).head(1u8, v, 0usize)
+    }
+    pub fn array(inout self, copy n: usize) -> bool {
+        (inout self).head(4u8, n as u64, 0usize)
+    }
+    pub fn map(inout self, copy n: usize) -> bool {
+        (inout self).head(5u8, n as u64, 0usize)
+    }
+    pub fn boolean(inout self, copy v: bool) -> bool {
+        (inout self).head(7u8, if v {
+            21u64
+        } else {
+            20u64
+        }, 0usize)
+    }
+    pub fn null(inout self) -> bool {
+        (inout self).head(7u8, 22u64, 0usize)
+    }
+    fn blob(inout self, copy major: u8, let b: Slice[u8]) -> bool {
+        if !(inout self).head(major, b.len as u64, b.len) {
+            return false;
+        }
+        for i in 0..b.len {
+            self.buf[self.off + i] = b[i];
+        }
+        self.off = self.off + b.len;
+        true
+    }
+    pub fn bytes(inout self, let b: Slice[u8]) -> bool {
+        (inout self).blob(2u8, b)
+    }
+    pub fn text(inout self, let b: Slice[u8]) -> bool {
+        valid_utf8(b) && (inout self).blob(3u8, b)
+    }
+}

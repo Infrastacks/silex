@@ -1,0 +1,511 @@
+module std.json
+import std.io {
+    valid_utf8,
+    utf8_scalar
+};
+
+pub const JSON_MAX_INPUT: usize = 65536usize;
+
+pub const JSON_MAX_DEPTH: usize = 32usize;
+
+pub enum JsonError {
+    Invalid,
+    DuplicateKey,
+    TooLong,
+    TooDeep
+}
+
+fn space(let b: Slice[u8], copy start: usize) -> usize {
+    var i = start;
+    while i < b.len {
+        let c = b[i];
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+            break;
+        }
+        i = i + 1;
+    }
+    i
+}
+
+fn hex4(let b: Slice[u8], inout p: usize) -> Option[u32] {
+    if b.len - p < 4 {
+        return Option::None;
+    }
+    var x = 0u32;
+    for j in 0..4 {
+        let c = b[p + j];
+        x = x * 16u32;
+        if c >= 48u8 && c <= 57u8 {
+            x = x + ((c - 48u8) as u32);
+        } else if c >= 65u8 && c <= 70u8 {
+            x = x + ((c - 55u8) as u32);
+        } else if c >= 97u8 && c <= 102u8 {
+            x = x + ((c - 87u8) as u32);
+        } else {
+            return Option::None;
+        }
+    }
+    p = p + 4;
+    Option::Some(x)
+}
+
+// Decode one scalar inside a quoted string. Callers handle the closing quote.
+fn scalar(let b: Slice[u8], inout p: usize) -> Option[u32] {
+    if p >= b.len || b[p] < 32u8 {
+        return Option::None;
+    }
+    if b[p] != 92u8 {
+        return utf8_scalar(b, inout p);
+    }
+    if b.len - p < 2 {
+        return Option::None;
+    }
+    let c = b[p + 1];
+    p = p + 2;
+    if c == 34u8 || c == 92u8 || c == 47u8 {
+        return Option::Some(c as u32);
+    }
+    if c == 98u8 {
+        return Option::Some(8u32);
+    }
+    if c == 102u8 {
+        return Option::Some(12u32);
+    }
+    if c == 110u8 {
+        return Option::Some(10u32);
+    }
+    if c == 114u8 {
+        return Option::Some(13u32);
+    }
+    if c == 116u8 {
+        return Option::Some(9u32);
+    }
+    if c != 117u8 {
+        return Option::None;
+    }
+    let x = hex4(b, inout p)?;
+    if x < 55296u32 || x > 57343u32 {
+        return Option::Some(x);
+    }
+    if x >= 56320u32 || b.len - p < 6 || b[p] != 92u8 || b[p + 1] != 117u8 {
+        return Option::None;
+    }
+    p = p + 2;
+    let y = hex4(b, inout p)?;
+    if y < 56320u32 || y > 57343u32 {
+        return Option::None;
+    }
+    Option::Some(65536u32 + (x - 55296u32) * 1024u32 + (y - 56320u32))
+}
+
+fn string_end(let b: Slice[u8], copy start: usize) -> usize {
+    var p = start + 1;
+    while p < b.len {
+        if b[p] == 34u8 {
+            return p + 1;
+        }
+        match scalar(b, inout p) {
+            Option::None => return 0usize,
+            Option::Some(x) => ()
+        };
+    }
+    0usize
+}
+
+// The first string is quoted JSON. The second is either JSON or a raw lookup key.
+fn equal_key(
+    let b: Slice[u8],
+    copy start: usize,
+    let key: Slice[u8],
+    copy at: usize,
+    copy quoted: bool
+) -> bool {
+    var p = start + 1;
+    var q = at;
+    while b[p] != 34u8 {
+        if q >= key.len || (quoted && key[q] == 34u8) {
+            return false;
+        }
+        let x = match scalar(b, inout p) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        let y = if quoted {
+            scalar(key, inout q)
+        } else {
+            utf8_scalar(key, inout q)
+        };
+        match y {
+            Option::Some(v) => {
+                if x != v {
+                    return false;
+                }
+            },
+            Option::None => return false
+        };
+    }
+    if quoted {
+        q < key.len && key[q] == 34u8
+    } else {
+        q == key.len
+    }
+}
+
+// Rescan only the already validated prefix of this object, skipping nested keys.
+fn duplicate(let b: Slice[u8], copy start: usize, copy key: usize) -> bool {
+    var i = start;
+    var nesting = 0usize;
+    while i < key {
+        let c = b[i];
+        if c == 34u8 {
+            let end = space(b, string_end(b, i));
+            if nesting == 0 && b[end] == 58u8 && equal_key(b, i, b, key + 1, true) {
+                return true;
+            }
+            i = end;
+        } else {
+            if c == 91u8 || c == 123u8 {
+                nesting = nesting + 1;
+            }
+            if c == 93u8 || c == 125u8 {
+                nesting = nesting - 1;
+            }
+            i = i + 1;
+        }
+    }
+    false
+}
+
+fn digit(copy c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn digits(let b: Slice[u8], copy start: usize) -> usize {
+    var p = start;
+    while p < b.len && digit(b[p]) {
+        p = p + 1;
+    }
+    p
+}
+
+fn number_end(let b: Slice[u8], copy start: usize) -> usize {
+    var p = start;
+    if b[p] == 45u8 {
+        p = p + 1;
+    }
+    if p >= b.len || !digit(b[p]) {
+        return 0usize;
+    }
+    if b[p] == 48u8 {
+        p = p + 1;
+    } else {
+        p = digits(b, p);
+    }
+    if p < b.len && b[p] == 46u8 {
+        p = p + 1;
+        if p >= b.len || !digit(b[p]) {
+            return 0usize;
+        }
+        p = digits(b, p);
+    }
+    if p < b.len && (b[p] == 101u8 || b[p] == 69u8) {
+        p = p + 1;
+        if p < b.len && (b[p] == 43u8 || b[p] == 45u8) {
+            p = p + 1;
+        }
+        if p >= b.len || !digit(b[p]) {
+            return 0usize;
+        }
+        p = digits(b, p);
+    }
+    p
+}
+
+fn token_end(let b: Slice[u8], copy p: usize) -> usize {
+    let c = b[p];
+    if c == 34u8 {
+        return string_end(b, p);
+    }
+    if b.len - p >= 4 {
+        if c == 110u8 && b[p + 1] == 117u8 && b[p + 2] == 108u8 && b[p + 3] == 108u8 {
+            return p + 4;
+        }
+        if c == 116u8 && b[p + 1] == 114u8 && b[p + 2] == 117u8 && b[p + 3] == 101u8 {
+            return p + 4;
+        }
+        if b.len - p >= 5 && c == 102u8 && b[p + 1] == 97u8 && b[p + 2] == 108u8 && b[p + 3] == 115u8 && b[p + 4] == 101u8 {
+            return p + 5;
+        }
+    }
+    number_end(b, p)
+}
+
+// Record a candidate value, but expose it only after consuming the complete document.
+fn parse_json(let b: Slice[u8], let key: Slice[u8], copy search: bool) -> Result[usize, JsonError] {
+    if b.len > JSON_MAX_INPUT {
+        return Result::Err(JsonError::TooLong);
+    }
+    if !valid_utf8(b) {
+        return Result::Err(JsonError::Invalid);
+    }
+    var found = b.len;
+    var p = space(b, 0usize);
+    var depth = 0usize;
+    var closing = [0u8; 33];
+    var starts = [0usize; 33];
+    while p < b.len {
+        if closing[depth] == 125u8 {
+            if b[p] != 34u8 {
+                return Result::Err(JsonError::Invalid);
+            }
+            let end = string_end(b, p);
+            if end == 0 {
+                return Result::Err(JsonError::Invalid);
+            }
+            let colon = space(b, end);
+            if colon >= b.len || b[colon] != 58u8 {
+                return Result::Err(JsonError::Invalid);
+            }
+            if duplicate(b, starts[depth], p) {
+                return Result::Err(JsonError::DuplicateKey);
+            }
+            let value = space(b, colon + 1);
+            if search && depth == 1 && equal_key(b, p, key, 0usize, false) {
+                found = value;
+            }
+            p = value;
+            if p >= b.len {
+                return Result::Err(JsonError::Invalid);
+            }
+        }
+        let c = b[p];
+        if c == 91u8 || c == 123u8 {
+            if depth >= JSON_MAX_DEPTH {
+                return Result::Err(JsonError::TooDeep);
+            }
+            depth = depth + 1;
+            closing[depth] = c + 2u8;
+            p = space(b, p + 1);
+            starts[depth] = p;
+            if p >= b.len || b[p] != closing[depth] {
+                continue;
+            }
+            p = p + 1;
+            depth = depth - 1;
+        } else {
+            p = token_end(b, p);
+            if p == 0 {
+                return Result::Err(JsonError::Invalid);
+            }
+        }
+        p = space(b, p);
+        while depth > 0 && p < b.len && b[p] == closing[depth] {
+            depth = depth - 1;
+            p = space(b, p + 1);
+        }
+        if depth == 0 {
+            if p != b.len {
+                return Result::Err(JsonError::Invalid);
+            }
+            return Result::Ok(found);
+        }
+        if p >= b.len || b[p] != 44u8 {
+            return Result::Err(JsonError::Invalid);
+        }
+        p = space(b, p + 1);
+    }
+    Result::Err(JsonError::Invalid)
+}
+
+pub fn json_validate(let b: Slice[u8]) -> Result[(), JsonError] {
+    let n = parse_json(b, b, false)?;
+    Result::Ok(())
+}
+
+pub fn json_object_get_u64(let b: Slice[u8], let key: Slice[u8]) -> Option[u64] {
+    var p = match parse_json(b, key, true) {
+        Result::Ok(i) => i,
+        Result::Err(e) => return Option::None
+    };
+    if p >= b.len || !digit(b[p]) {
+        return Option::None;
+    }
+    var v = 0u64;
+    while p < b.len && digit(b[p]) {
+        let d = (b[p] - 48u8) as u64;
+        if v > (18446744073709551615u64 - d) / 10u64 {
+            return Option::None;
+        }
+        v = v * 10u64 + d;
+        p = p + 1;
+    }
+    if p < b.len && (b[p] == 46u8 || b[p] == 101u8 || b[p] == 69u8) {
+        return Option::None;
+    }
+    Option::Some(v)
+}
+
+pub fn json_object_get_string(let b: Slice[u8], let key: Slice[u8], inout dst: MutSlice[u8]) -> Option[usize] {
+    var p = match parse_json(b, key, true) {
+        Result::Ok(i) => i,
+        Result::Err(e) => return Option::None
+    };
+    if p >= b.len || b[p] != 34u8 {
+        return Option::None;
+    }
+    p = p + 1;
+    var n = 0usize;
+    while b[p] != 34u8 {
+        var x = scalar(b, inout p)?;
+        var size = 1usize;
+        var lead = 0u8;
+        if x >= 128u32 {
+            size = 2usize;
+            lead = 192u8;
+        }
+        if x >= 2048u32 {
+            size = 3usize;
+            lead = 224u8;
+        }
+        if x >= 65536u32 {
+            size = 4usize;
+            lead = 240u8;
+        }
+        if size > dst.len - n {
+            return Option::None;
+        }
+        for j in 1..size {
+            dst[n + size - j] = 128u8 + ((x % 64u32) as u8);
+            x = x / 64u32;
+        }
+        dst[n] = lead + (x as u8);
+        n = n + size;
+    }
+    Option::Some(n)
+}
+
+fn hex_digit(copy x: u8) -> u8 {
+    if x < 10u8 {
+        x + 48u8
+    } else {
+        x + 87u8
+    }
+}
+
+fn escape(copy c: u8) -> u8 {
+    if c == 34u8 || c == 92u8 {
+        return c;
+    }
+    if c == 8u8 {
+        return 98u8;
+    }
+    if c == 9u8 {
+        return 116u8;
+    }
+    if c == 10u8 {
+        return 110u8;
+    }
+    if c == 12u8 {
+        return 102u8;
+    }
+    if c == 13u8 {
+        return 114u8;
+    }
+    0u8
+}
+
+pub @scoped struct JsonWriter {
+    pub buf: MutSlice[u8],
+    pub off: usize
+}
+
+impl JsonWriter {
+    fn emit(inout self, let b: Slice[u8]) -> bool {
+        let p = self.off;
+        if p > self.buf.len || b.len > self.buf.len - p {
+            return false;
+        }
+        for i in 0..b.len {
+            self.buf[p + i] = b[i];
+        }
+        self.off = p + b.len;
+        true
+    }
+    pub fn punctuation(inout self, copy c: u8) -> bool {
+        if c != 123u8 && c != 125u8 && c != 91u8 && c != 93u8 && c != 44u8 && c != 58u8 {
+            return false;
+        }
+        let token = [c];
+        (inout self).emit(token[..])
+    }
+    pub fn boolean(inout self, copy v: bool) -> bool {
+        let yes = b"true";
+        let no = b"false";
+        if v {
+            (inout self).emit(yes[..])
+        } else {
+            (inout self).emit(no[..])
+        }
+    }
+    pub fn null(inout self) -> bool {
+        let word = b"null";
+        (inout self).emit(word[..])
+    }
+    pub fn uint(inout self, copy v: u64) -> bool {
+        var x = v;
+        var digits_buf = [0u8; 20];
+        var i = 20usize;
+        loop {
+            i = i - 1;
+            digits_buf[i] = 48u8 + ((x % 10u64) as u8);
+            x = x / 10u64;
+            if x == 0u64 {
+                break;
+            }
+        }
+        (inout self).emit(digits_buf[i..20])
+    }
+    pub fn string(inout self, let b: Slice[u8]) -> bool {
+        var p = self.off;
+        if p >= self.buf.len || !valid_utf8(b) {
+            return false;
+        }
+        self.buf[p] = 34u8;
+        p = p + 1;
+        for i in 0..b.len {
+            let c = b[i];
+            let e = escape(c);
+            if e != 0u8 {
+                if self.buf.len - p < 2 {
+                    return false;
+                }
+                self.buf[p] = 92u8;
+                self.buf[p + 1] = e;
+                p = p + 2;
+            } else if c < 32u8 {
+                if self.buf.len - p < 6 {
+                    return false;
+                }
+                self.buf[p] = 92u8;
+                self.buf[p + 1] = 117u8;
+                self.buf[p + 2] = 48u8;
+                self.buf[p + 3] = 48u8;
+                self.buf[p + 4] = hex_digit(c / 16u8);
+                self.buf[p + 5] = hex_digit(c % 16u8);
+                p = p + 6;
+            } else {
+                if p >= self.buf.len {
+                    return false;
+                }
+                self.buf[p] = c;
+                p = p + 1;
+            }
+        }
+        if p >= self.buf.len {
+            return false;
+        }
+        self.buf[p] = 34u8;
+        self.off = p + 1;
+        true
+    }
+}
