@@ -1,0 +1,50 @@
+# Silex Roadmap (`v1.1.0` & `v2.0.0`)
+
+Silex `v1.0.0` delivered the core language, proof engine, dual compiler backends (Cranelift + LLVM/MLIR), zero-unsafe compiler workspace (`#![forbid(unsafe_code)]`), binary verification (`native_verify` / `wasm_verify`), and embedded high-assurance core workflow.
+
+This roadmap charts two clear releases:
+
+- **`v1.1.0` (Phase 13, M56–M59):** Backward-compatible compiler ergonomics, precision, debugging, and distribution driven directly by real-world dogfooding (`silex-verify`).
+- **`v2.0.0` (Phases 14–16, M60–M67):** Capability-gated native OS I/O, process/sandbox isolation, structured concurrency, and a zero-ambient-authority standard library — enabling full standalone agent-authored security runtimes in pure Silex.
+
+---
+
+## Release 1: `v1.1.0` — Embedded Scale, Ergonomics & Tooling (Phase 13)
+
+### M56 — Empirical Compiler & Ergonomic Fixes (`silex-verify` Friction Log)
+1. **Package-name artifact emission:** Derive emitted `.a`, `.h`, and `.caps.json` basenames from `[package] name` in `silex.toml` when present, rather than the parent directory name.
+2. **Liveness-aware stack-slot coalescing (`E0606`):** Coalesce non-overlapping local/temporary stack slots in the static stack budget estimator so multi-stage binary parsers stay within the default `4,096 B` 32-bit WASM/MCU budget.
+3. **Inline mutable slice views (`inout arr[..]`):** Support scoped `inout arr[..]` sugar and add a targeted fix-it hint to `E0201_SECOND_CLASS_FORBIDDEN` (`use 'let', not 'var', for MutSlice views`).
+4. **Two-phase scalar `copy` evaluation alongside `inout`:** Allow reading a `copy` scalar field of a struct in the same call that borrows that struct `inout` (e.g. `read_tlv(der, c.end, limit, inout c)`), evaluating the scalar copy before taking the mutable borrow.
+5. **Scalar `copy` on `export "C"` parameters:** Accept `copy` mode on scalar C ABI parameters (equivalent to `let` at the C ABI).
+6. **Actionable `--diag=json` hints for linear consumption:** Include concrete destructuring guidance (`let Name { .. } = sink value;`) on `E0301_LINEAR_NOT_CONSUMED` and `E0112_INVALID_CALL_ARG_MODE`.
+
+### M57 — Large-Codebase Type-System Ergonomics
+- Chained associated-type projections (`T::A::B`) and direct method calls on `T::X`.
+- Built-in `Copy` trait bound and bounded `dyn Trait` / ergonomic static enum-dispatch with zero hidden heap allocations.
+
+### M58 — Debugging, Distribution & Companion Showcase
+- Full DWARF local variable and type descriptions (`!DILocalVariable` / `llvm.dbg.value`) + Cranelift DWARF emission.
+- Signed prebuilt `silexc` release binaries for Tier 1 native hosts (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`).
+- Companion `silex-verify` repository with hosted CI verifying native Rust/Python and zero-import `wasm32-unknown-unknown` parity.
+
+### M59 — `v1.1.0` General Availability
+- Cross-family soundness audit (`0 Critical / 0 High`), 8/8 hosted CI targets green, Ed25519-signed `v1.1.0` tag and release evidence.
+
+---
+
+## Release 2: `v2.0.0` — Standalone Agent-Authored Systems Runtime (Phases 14–16)
+
+### Phase 14 — Capability-Gated Native Host I/O
+- **M60 — Native `cap Fs[Mode, Root]` Runtime:** Port `WasiFd[Root("...")]` confinement to native Linux/macOS via kernel-enforced `openat2` (`RESOLVE_BENEATH` / `O_NOFOLLOW`) with linear `FileHandle` (exact-once close).
+- **M61 — Native `cap Net[AllowHost]` & TLS 1.3 Runtime:** Wire `NetAllowHost(host)` to native POSIX sockets, `epoll`/`kqueue` event loops, and TLS 1.3 with linear `TcpStream` / `TlsSession` handles.
+
+### Phase 15 — Process Isolation & Structured Concurrency
+- **M62 — `cap Proc` & `cap Sandbox`:** Linear `ProcessHandle` (must be waited/reaped or killed), typed pipe descriptors, and declarative OS confinement (Linux namespaces + Landlock + seccomp-bpf; macOS Seatbelt) bound to `silex.toml`.
+- **M63 — Structured Concurrency (`spawn` + Linear Channels):** Scoped OS threads/tasks built on MVS `sink` ownership transfer (zero lifetime syntax), cross-thread `SpscChannel` handoff, and `@enclave` atomics.
+
+### Phase 16 — Standard Library, Verification & Flagship Standalone Runtime
+- **M64 — Zero-Ambient-Authority Standard Library:** Arena-backed, bounds-proved `std.io`, `std.json`, `std.cbor`, `std.http`, and `std.collections`.
+- **M65 — Standalone `native_verify` Syscall / Import Gate:** Extend post-link binary verification to standalone executables, proving offline that only OS runtime shims authorized by `silex.toml` are linked.
+- **M66 — Flagship Standalone Proof (`silex-shell`):** An OpenShell-class agent sandbox and credential-isolating proxy written end-to-end in pure Silex (`silex.toml` manifest, linear `ApprovalTicket` + `ProcessHandle`, `@enclave` secret isolation, offline Ed25519 receipts).
+- **M67 — `v2.0.0` General Availability:** Dual cross-family adversarial soundness audits (`0 Critical / 0 High`), signed `v2.0.0` release, and public documentation launch.
