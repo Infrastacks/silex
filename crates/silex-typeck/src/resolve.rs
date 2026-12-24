@@ -642,6 +642,25 @@ impl<'r> TypeLookup<'r, '_> {
             }
             BaseTypeKind::Cap(k) => Ty::Cap(self.resolved.policies.borrow_mut().intern(k)),
             BaseTypeKind::RootCap => Ty::RootCap,
+            BaseTypeKind::NetHandle(kind, k) => {
+                if self.resolved.target_layout.is_bare_metal()
+                    || self.resolved.target_layout.is_wasm()
+                {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0604_UNSUPPORTED_TARGET,
+                        ast_ty.span,
+                        "network handles require a hosted target",
+                    ));
+                }
+                if k.native_net().is_none() {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0511_NET_CAP_MISMATCH,
+                        ast_ty.span,
+                        "invalid native network policy",
+                    ));
+                }
+                Ty::NetHandle(*kind, self.resolved.policies.borrow_mut().intern(k))
+            }
             BaseTypeKind::FileHandle(k) => {
                 if self.resolved.target_layout.is_bare_metal()
                     || self.resolved.target_layout.is_wasm()
@@ -1210,6 +1229,71 @@ impl Scope<'_> {
     }
 }
 
+fn native_structs(resolved: &mut ResolvedModule<'_>, diags: &mut DiagBag) {
+    // One nominal definition per graph, shared by all module scopes.
+    use IntPrim::{U16, U32, U64};
+    for (name, fields) in [
+        (
+            "NetEvent",
+            [("token", U64), ("readiness", U32), ("_pad", U32)],
+        ),
+        ("NetAddrV4", [("ip", U32), ("port", U16), ("_pad", U16)]),
+    ] {
+        let id = if let Some(def) = resolved
+            .structs
+            .iter()
+            .find(|s| s.name == name && s.module_path == ["$native"])
+        {
+            def.id
+        } else {
+            let id = StructId(u32::try_from(resolved.structs.len()).expect("too many structs"));
+            resolved.structs.push(StructDef {
+                id,
+                name: name.into(),
+                module_path: vec!["$native".into()],
+                is_pub: true,
+                is_repr_c: true,
+                is_scoped: false,
+                alignment: None,
+                is_linear: false,
+                type_params: vec![],
+                span: Span::dummy(),
+                fields: fields
+                    .into_iter()
+                    .map(|(name, i)| FieldDef {
+                        name: name.into(),
+                        is_pub: true,
+                        ty: SpacedTy::host(Ty::Prim(PrimType::Int(i))),
+                        refinement: None,
+                        span: Span::dummy(),
+                    })
+                    .collect(),
+            });
+            id
+        };
+        let scope = &resolved.scope;
+        let declaration = scope
+            .struct_map
+            .get(name)
+            .map(|id| resolved.structs[id.0 as usize].span)
+            .or_else(|| {
+                scope
+                    .enum_map
+                    .get(name)
+                    .map(|id| resolved.enums[id.0 as usize].span)
+            })
+            .or_else(|| scope.type_aliases.get(name).map(|(_, alias)| alias.span));
+        if let Some(span) = declaration {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0202_TYPE_MISMATCH,
+                span,
+                format!("reserved native type {name}"),
+            ));
+        } else {
+            resolved.scope.struct_map.insert(name.into(), id);
+        }
+    }
+}
 pub(crate) fn resolve_items<'a>(
     module: &'a Module,
     resolved: &mut ResolvedModule<'a>,
@@ -1276,6 +1360,7 @@ pub(crate) fn resolve_items<'a>(
         }
     }
 
+    native_structs(resolved, diags);
     // Intern by trait identity across imports. Install payloads before any
     // field can query the layout, space or ownership of the closed enum.
     for item in &module.items {
@@ -1920,6 +2005,7 @@ fn finite_definitions(resolved: &ResolvedModule<'_>, diags: &mut DiagBag) -> boo
             | Ty::Cap(_)
             | Ty::RootCap
             | Ty::Atomic(_)
+            | Ty::NetHandle(..)
             | Ty::FileHandle(_)
             | Ty::WasiFd(_)
             | Ty::MmioRegion

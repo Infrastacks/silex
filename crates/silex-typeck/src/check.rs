@@ -654,6 +654,12 @@ impl FnChecker<'_, '_> {
     }
 
     fn fmt_ty(&self, ty: &Ty) -> String {
+        if let Ty::NetHandle(k, id) = ty {
+            return format!(
+                "{k:?}[{}]",
+                self.prog.resolved.policies.borrow().resolve(*id)
+            );
+        }
         if let Ty::FileHandle(id) = ty {
             return self
                 .prog
@@ -835,6 +841,8 @@ impl FnChecker<'_, '_> {
         diags.push(Diagnostic::error(
             if matches!((expected, actual), (Ty::FileHandle(_), Ty::FileHandle(_))) {
                 ErrorCode::E0510_FS_CAP_MISMATCH
+            } else if matches!((expected, actual), (Ty::NetHandle(..), Ty::NetHandle(..))) {
+                ErrorCode::E0511_NET_CAP_MISMATCH
             } else if matches!(expected, Ty::Cap(crate::types::CapPolicyId::ALLOC)) {
                 ErrorCode::E0501_CAP_FORGE
             } else {
@@ -4006,7 +4014,7 @@ impl FnChecker<'_, '_> {
                 if let Some(id) = target
                     && matches!(
                         self.prog.resolved.policies.borrow().resolve(id),
-                        CapPolicy::NetAllowHost(_)
+                        CapPolicy::NetAllowHost(_) | CapPolicy::NetListen(_)
                     ) =>
             {
                 IntrinsicKind::CapExtract(id)
@@ -4022,17 +4030,31 @@ impl FnChecker<'_, '_> {
                 "AtomicU64 requires native 64-bit atomics",
             ));
         }
-        if matches!(kind, IntrinsicKind::Fs(_))
+        if matches!(kind, IntrinsicKind::Fs(_) | IntrinsicKind::Net(_))
             && (self.type_env().target_layout.is_wasm()
                 || self.type_env().target_layout.is_bare_metal())
         {
             diags.push(Diagnostic::error(
                 ErrorCode::E0604_UNSUPPORTED_TARGET,
                 span,
-                "native filesystem requires a hosted target",
+                "native I/O requires a hosted target",
             ));
         }
         let mut sig = intrinsic_sig(kind, self.type_env().target_layout);
+        if let IntrinsicKind::Net(op) = kind {
+            use crate::intrinsics::NetOp;
+            let builtin = |name: &str| Ty::Struct {
+                id: self.scope.struct_map[name],
+                args: vec![],
+            };
+            match op {
+                NetOp::ReactorPoll => {
+                    sig.params[2].ty.ty = Ty::MutSlice(Box::new(builtin("NetEvent")));
+                }
+                NetOp::UdpRecvFrom => sig.params[2].ty.ty = builtin("NetAddrV4"),
+                _ => {}
+            }
+        }
         if kind == IntrinsicKind::DmaReadPod {
             sig.ret.ty = expected.unwrap().clone();
         }
@@ -4273,7 +4295,30 @@ impl FnChecker<'_, '_> {
                     "capability extraction requires RootCap",
                 ));
             }
-            if let IntrinsicKind::Fs(op) = kind
+            if let IntrinsicKind::Net(op) = kind
+                && matches!(param.ty.ty, Ty::Cap(_) | Ty::NetHandle(..))
+            {
+                let id = match (&param.ty.ty, &a_hir.ty.ty) {
+                    (Ty::Cap(_), Ty::Cap(id)) => Some(*id),
+                    (Ty::NetHandle(k, _), Ty::NetHandle(actual, id)) if k == actual => Some(*id),
+                    _ => None,
+                };
+                if let Some(id) = id
+                    && op.accepts(self.prog.resolved.policies.borrow().resolve(id))
+                {
+                    if let Some(k) = op.output()
+                        && let Ty::Result { ok, .. } = &mut sig.ret.ty
+                    {
+                        **ok = Ty::NetHandle(k, id);
+                    }
+                } else {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0511_NET_CAP_MISMATCH,
+                        arg.span,
+                        "expected a matching network handle or policy with a valid endpoint",
+                    ));
+                }
+            } else if let IntrinsicKind::Fs(op) = kind
                 && hir_args.is_empty()
             {
                 use crate::intrinsics::FsOp;
@@ -4382,7 +4427,9 @@ impl FnChecker<'_, '_> {
 
         // Preserve secrecy space for pure arithmetic/byte-order intrinsics.
         let out_space = match kind {
-            k if k.wasi() || matches!(k, IntrinsicKind::Fs(_)) => MemorySpace::Host,
+            k if k.wasi() || matches!(k, IntrinsicKind::Fs(_) | IntrinsicKind::Net(_)) => {
+                MemorySpace::Host
+            }
             IntrinsicKind::DmaAtomicLoad(..)
             | IntrinsicKind::DmaAtomicStore(..)
             | IntrinsicKind::DmaAtomicFetchAdd(..)

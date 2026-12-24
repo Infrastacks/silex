@@ -209,7 +209,7 @@ impl Restrictions<'_> {
         use silex_ast::BaseTypeKind as K;
         match &ty.kind {
             K::Cap(cap) if self.wasi && wasi_cap(cap) => None,
-            K::RootCap | K::FileHandle(_) | K::Cap(_) => Some(ty.span),
+            K::RootCap | K::NetHandle(..) | K::FileHandle(_) | K::Cap(_) => Some(ty.span),
             K::Named { name, .. }
                 if self.wasm_functions.is_some()
                     && crate::types::SpscRole::parse(&name.name).is_some() =>
@@ -864,6 +864,7 @@ fn wasm_intrinsic(k: crate::intrinsics::IntrinsicKind) -> bool {
         | K::AtomicFetchAdd(..)
         | K::AtomicCas(..)
         | K::Fs(_)
+        | K::Net(_)
         | K::MmioRegion
         | K::MmioRead(..)
         | K::MmioWrite(..)

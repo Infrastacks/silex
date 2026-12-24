@@ -9,35 +9,44 @@ use silex_typeck::{
 };
 use std::io;
 
-pub fn uses_fs(p: &TypedProgram) -> bool {
-    let mut found = false;
-    for f in &p.mono_fns {
-        f.body.visit(&mut |e| {
-            found |= matches!(
-                e.kind,
-                HirExprKind::Call {
-                    callee: Callee::Intrinsic(IntrinsicKind::Fs(_)),
+use native_verify::RuntimeUnits;
+pub fn units<'a>(programs: impl IntoIterator<Item = &'a TypedProgram>) -> RuntimeUnits {
+    let mut units = RuntimeUnits::default();
+    for p in programs {
+        for f in &p.mono_fns {
+            f.body.visit(&mut |e| {
+                if let HirExprKind::Call {
+                    callee: Callee::Intrinsic(k),
                     ..
+                } = e.kind
+                {
+                    match k {
+                        IntrinsicKind::Fs(_) => units.fs = true,
+                        IntrinsicKind::Net(op) if op.reactor() => units.reactor = true,
+                        IntrinsicKind::Net(_) => units.net = true,
+                        _ => {}
+                    }
                 }
-            );
-        });
+            });
+        }
     }
-    found
+    units
 }
 
 pub fn admit(programs: &mut [TypedProgram], exe: bool, mode: BuildMode, d: &mut DiagBag) {
-    let fs = programs.iter().any(uses_fs);
+    let units = units(programs.iter());
+    let any = units != RuntimeUnits::default();
     let mut error = |code, msg| d.push(Diagnostic::error(code, Span::dummy(), msg));
-    if fs && mode.freestanding {
+    if any && mode.freestanding {
         error(
             ErrorCode::E0604_UNSUPPORTED_TARGET,
-            "native filesystem requires a hosted target",
+            "native I/O requires a hosted target",
         );
     }
-    if fs && mode.limit.is_some() {
+    if any && mode.limit.is_some() {
         error(
             ErrorCode::E0606_STACK_BUDGET_EXCEEDED,
-            "cannot bound external filesystem frames",
+            "cannot bound external native I/O frames",
         );
     }
     let mut entries = 0;
@@ -51,7 +60,9 @@ pub fn admit(programs: &mut [TypedProgram], exe: bool, mode: BuildMode, d: &mut 
         }
         for f in &p.mono_fns {
             if f.is_export_c
-                && ((fs && native_verify::fs_import(&f.name))
+                && ((units.fs && native_verify::fs_import(&f.name))
+                    || (units.net && native_verify::net_import(&f.name))
+                    || (units.reactor && native_verify::reactor_import(&f.name))
                     || (exe && matches!(f.name.as_str(), "main" | "silex_main")))
             {
                 error(
@@ -109,10 +120,23 @@ fn run(cmd: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
-pub fn runtime(dir: &Path) -> io::Result<PathBuf> {
-    let source = dir.join("silex_rt_fs.c");
-    let object = dir.join("silex_rt_fs.o");
-    fs::write(&source, silex_codegen_mlir::FS_RUNTIME)?;
+pub fn runtimes(cmd: &mut Command, dir: &Path, units: RuntimeUnits) -> io::Result<()> {
+    use silex_codegen_mlir::{FS_RUNTIME, NET_RUNTIME, REACTOR_RUNTIME};
+    for (needed, name, source) in [
+        (units.fs, "fs", FS_RUNTIME),
+        (units.net, "net", NET_RUNTIME),
+        (units.reactor, "reactor", REACTOR_RUNTIME),
+    ] {
+        if needed {
+            cmd.arg(runtime(dir, name, source)?);
+        }
+    }
+    Ok(())
+}
+fn runtime(dir: &Path, name: &str, text: &str) -> io::Result<PathBuf> {
+    let source = dir.join(format!("silex_rt_{name}.c"));
+    let object = dir.join(format!("silex_rt_{name}.o"));
+    fs::write(&source, text)?;
     let mut cmd = silex_codegen_mlir::clang_driver(None)?;
     cmd.args([
         "-std=c11",
@@ -145,7 +169,7 @@ pub fn runtime(dir: &Path) -> io::Result<PathBuf> {
     Ok(object)
 }
 
-fn link(objects: &[(String, Vec<u8>)], fs: bool, unit: bool) -> io::Result<Vec<u8>> {
+fn link(objects: &[(String, Vec<u8>)], units: RuntimeUnits, unit: bool) -> io::Result<Vec<u8>> {
     let dir = TempDirGuard::create("silex-exe")?;
     let entry = dir.0.join("entry.c");
     fs::write(
@@ -177,9 +201,7 @@ fn link(objects: &[(String, Vec<u8>)], fs: bool, unit: bool) -> io::Result<Vec<u
         fs::write(&path, bytes)?;
         cmd.arg(path);
     }
-    if fs {
-        cmd.arg(runtime(&dir.0)?);
-    }
+    runtimes(&mut cmd, &dir.0, units)?;
     let exe = dir.0.join("program");
     run(cmd.arg("-o").arg(&exe))?;
     fs::read(exe)
@@ -192,7 +214,7 @@ pub fn stage(
     proofs: &[silex_refine::RefinementProofs<'_>],
     d: &mut DiagBag,
 ) -> Option<()> {
-    let fs = proofs.iter().any(|p| uses_fs(p.program()));
+    let units = units(proofs.iter().map(silex_refine::RefinementProofs::program));
     let unit = proofs.iter().flat_map(|p| &p.program().mono_fns).any(|f| {
         f.name == "main"
             && f.defining_package == silex_typeck::PackageId::Root
@@ -205,9 +227,11 @@ pub fn stage(
             e.to_string(),
         )
     };
-    let bytes = link(objects, fs, unit).map_err(|e| d.push(fail(e))).ok()?;
+    let bytes = link(objects, units, unit)
+        .map_err(|e| d.push(fail(e)))
+        .ok()?;
     verified(
-        native_verify::verify_native_executable(&bytes, silex_ir::HOST, fs),
+        native_verify::verify_executable_units(&bytes, silex_ir::HOST, units),
         d,
     )?;
     outputs

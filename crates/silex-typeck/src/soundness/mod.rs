@@ -50,7 +50,7 @@ impl Effects {
                 && !f.locals.iter().any(|l| {
                     l.param_mode.is_some()
                         && (l.ty.ty == Ty::Cap(k)
-                            || p.type_env().file_brands(&l.ty.ty).contains(&k))
+                            || p.type_env().os_handle_brands(&l.ty.ty).contains(&k))
                 })
             {
                 d.push(
@@ -174,7 +174,7 @@ impl Context<'_> {
                     "atomic storage cannot be moved into a sink parameter",
                 );
             }
-            for k in self.env.file_brands(&l.ty.ty) {
+            for k in self.env.os_handle_brands(&l.ty.ty) {
                 self.grant(k, l.span);
             }
             if let Ty::Cap(k) = l.ty.ty {
@@ -203,7 +203,7 @@ impl Context<'_> {
                 );
             }
         }
-        for k in self.env.file_brands(&self.f.ret.ty) {
+        for k in self.env.os_handle_brands(&self.f.ret.ty) {
             self.grant(k, self.f.span);
         }
         caps_abi::validate(self.p, &self.f.ret, self.f.span, self.d);

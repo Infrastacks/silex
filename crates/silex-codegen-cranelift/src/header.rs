@@ -218,6 +218,9 @@ pub fn render(p: &TypedProgram, name: &str) -> Res<(String, String)> {
 
         let name = policy.as_str();
         let fields = match policy {
+            CapPolicy::NetListen(host) => {
+                format!(r#""kind": "Net", "listen": {}"#, quote(host))
+            }
             CapPolicy::NetAllowHost(host) => {
                 format!(r#""kind": "Net", "host": {}"#, quote(host))
             }

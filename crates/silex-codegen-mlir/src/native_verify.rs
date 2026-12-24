@@ -4,7 +4,83 @@
 use silex_ir::{IrProgram, Linkage};
 use std::collections::{BTreeMap, BTreeSet};
 mod executable;
-pub use executable::verify_native_executable;
+pub use executable::{verify_executable_units, verify_native_executable};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeUnits {
+    pub fs: bool,
+    pub net: bool,
+    pub reactor: bool,
+}
+
+fn common_import(name: &str) -> bool {
+    matches!(
+        name,
+        "__error"
+            | "__errno_location"
+            | "__stack_chk_fail"
+            | "__stack_chk_guard"
+            | "__chkstk_darwin"
+            | "close"
+            | "fcntl"
+            | "clock_gettime"
+            | "memset"
+            | "memcpy"
+    )
+}
+pub fn net_import(name: &str) -> bool {
+    common_import(name)
+        || matches!(
+            name,
+            "socket"
+                | "bind"
+                | "connect"
+                | "listen"
+                | "accept"
+                | "accept4"
+                | "poll"
+                | "getsockopt"
+                | "setsockopt"
+                | "getaddrinfo"
+                | "freeaddrinfo"
+                | "recv"
+                | "recvfrom"
+                | "send"
+                | "memcmp"
+                | "bcmp"
+        )
+}
+pub fn reactor_import(name: &str) -> bool {
+    common_import(name)
+        || matches!(
+            name,
+            "epoll_create1" | "epoll_ctl" | "epoll_wait" | "kqueue" | "kevent"
+        )
+}
+
+fn net_granted(
+    p: &silex_typeck::TypedProgram,
+    f: &silex_typeck::hir::MonoFn,
+    policy: &silex_ast::CapKind,
+) -> bool {
+    use silex_typeck::PackageId;
+    let allows = |caps: &BTreeSet<_>| caps.iter().any(|g| silex_ast::policy_subsumes(policy, g));
+    std::iter::once(&f.defining_package)
+        .chain(&f.impl_package)
+        .all(|owner| {
+            p.package_policies
+                .get(owner)
+                .is_some_and(|m| allows(&m.capabilities))
+                && match owner {
+                    PackageId::Dep { key, .. } => p
+                        .package_policies
+                        .get(&PackageId::Root)
+                        .and_then(|m| m.dependencies.get(key))
+                        .is_some_and(|e| allows(&e.capabilities)),
+                    _ => true,
+                }
+        })
+}
 
 /// All platform spellings used by the pinned Fs translation unit.
 pub fn fs_import(name: &str) -> bool {
@@ -78,15 +154,60 @@ pub fn authorized_expected(
     )?;
     for (index, function) in ir.functions.iter().enumerate() {
         let insts = || function.blocks.iter().flat_map(|b| &b.insts);
-        if !insts().any(|i| matches!(i.kind, IrInst::Fs(..))) {
+        if !insts().any(|i| i.kind.native_call().is_some()) {
             continue;
         }
         let f = index
             .checked_sub(p.extern_fns.len())
             .and_then(|i| p.mono_fns.get(i))
             .ok_or("missing native function")?;
+        require(
+            function.source_name == f.name && function.span == f.span,
+            "native function mismatch",
+        )?;
+        let mut network = std::collections::HashSet::new();
         let mut admitted = std::collections::HashSet::new();
         f.body.visit(&mut |e| {
+            if let HirExprKind::Call {
+                callee: Callee::Intrinsic(IntrinsicKind::Net(op)),
+                args,
+            } = &e.kind
+            {
+                if args
+                    .iter()
+                    .any(|a| a.expr.ty.space != silex_ast::MemorySpace::Host)
+                {
+                    return;
+                }
+                let id = match (op.receiver(), args.first().map(|a| &a.expr.ty.ty)) {
+                    (None, Some(Ty::Cap(id))) => *id,
+                    (Some(k), Some(Ty::NetHandle(actual, id))) if k == *actual => *id,
+                    _ => return,
+                };
+                if let Some(k) = op.output()
+                    && !matches!(&e.ty.ty,Ty::Result{ok,..} if **ok==Ty::NetHandle(k,id))
+                {
+                    return;
+                }
+                let policy = p.policies.resolve(id);
+                if !op.accepts(policy) || !net_granted(p, f, policy) {
+                    return;
+                }
+                let socket = if let Some(k) = op.socket() {
+                    let Some(Ty::NetHandle(actual, id)) = args.get(1).map(|a| &a.expr.ty.ty) else {
+                        return;
+                    };
+                    let q = p.policies.resolve(*id);
+                    if k != *actual || q.native_net().is_none() || !net_granted(p, f, q) {
+                        return;
+                    }
+                    Some(q)
+                } else {
+                    None
+                };
+                network.insert((*op, policy, socket));
+                return;
+            }
             let HirExprKind::Call {
                 callee: Callee::Intrinsic(IntrinsicKind::Fs(op)),
                 args,
@@ -125,6 +246,24 @@ pub fn authorized_expected(
             .filter_map(|i| Some((i.outputs.first()?.id, &i.kind)))
             .collect();
         for inst in insts() {
+            if let IrInst::Net(op, policy, socket, args) = &inst.kind {
+                require(
+                    network.contains(&(*op, policy, socket.as_ref())),
+                    "unauthorized native networking operation",
+                )?;
+                if op.endpoint() {
+                    let (tag, endpoint) = policy.native_net().ok_or("missing network policy")?;
+                    let def = |n: usize| args.get(n).and_then(|v| defs.get(&v.id).copied());
+                    require(
+                        matches!(def(0),Some(IrInst::Const(v)) if *v==tag)
+                            && matches!(def(1),Some(IrInst::Bytes(index)) if ir.rodata.get(*index).is_some_and(|b|b==endpoint.as_bytes()))
+                            && matches!(def(2),Some(IrInst::Const(len)) if usize::try_from(*len)==Ok(endpoint.len())),
+                        "invalid network policy tag or endpoint",
+                    )?;
+                }
+                expected.externs.insert(op.symbol().into());
+                continue;
+            }
             let IrInst::Fs(op, policy, args) = &inst.kind else {
                 continue;
             };

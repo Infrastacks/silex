@@ -268,13 +268,13 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.insts)
     {
-        if let Op::Fs(op, _, args) = &inst.kind
-            && declared.insert(op.symbol())
+        if let Some((symbol, args)) = inst.kind.native_call()
+            && declared.insert(symbol)
         {
             writeln!(
                 text,
                 "declare i32 @{}({})",
-                op.symbol(),
+                symbol,
                 args.iter()
                     .map(|v| v.ty.to_string())
                     .collect::<Vec<_>>()
@@ -477,14 +477,17 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         .unwrap();
                         format!("extractvalue {{ {}, i1 }} {tmp}pair, 0", x.ty)
                     }
-                    Op::Fs(op, _, args) => format!(
-                        "call i32 @{}({})",
-                        op.symbol(),
-                        args.iter()
-                            .map(|v| format!("{} {v}", v.ty))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
+                    op @ (Op::Fs(..) | Op::Net(..)) => {
+                        let (symbol, args) = op.native_call().unwrap();
+                        format!(
+                            "call i32 @{}({})",
+                            symbol,
+                            args.iter()
+                                .map(|v| format!("{} {v}", v.ty))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
                     Op::WasiClockTimeGet(id, out) => {
                         format!("call i32 @__silex_clock(i32 {id}, i32 {out})")
                     }

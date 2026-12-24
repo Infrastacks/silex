@@ -323,7 +323,7 @@ fn ci_contract() {
         ("wasm-strict-validation", &[44, 48][..]),
         (
             "native-macho",
-            &[42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 56, 57, 58, 60][..],
+            &[42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 56, 57, 58, 60, 61][..],
         ),
     ] {
         let body = ci.split_once(&format!("\n  {job}:\n")).unwrap().1;

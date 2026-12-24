@@ -157,6 +157,9 @@ fn module(obj: &Object) -> Option<()> {
             return None;
         }
         let valid = match policy {
+            CapPolicy::NetListen(host) => {
+                fields.len() == 2 && kind == "Net" && fields.get("listen")?.text()? == host
+            }
             CapPolicy::NetAllowHost(host) => {
                 fields.len() == 2 && kind == "Net" && fields.get("host")?.text()? == host
             }
@@ -254,7 +257,10 @@ fn closed_schema() {
         package.replace("\"exports\"", "\"other\""),
         package.replace("\"name\"", "\"name\":\"x\",\"name\""),
         crate::merge_caps_json("pkg", &[("mismatch".into(), good.into())]),
-        crate::merge_caps_json("pkg", &[("a".into(), good.into()), ("a".into(), good.into())]),
+        crate::merge_caps_json(
+            "pkg",
+            &[("a".into(), good.into()), ("a".into(), good.into())],
+        ),
     ] {
         assert!(validate_caps_json(&bad).is_err(), "{bad}");
     }

@@ -173,6 +173,39 @@ The runtime copies paths before use. Roots can contain up to 256 bytes and relat
 
 Protect the directory tree from concurrent changes by untrusted host processes. Use OS isolation and a mount that disallows devices. The runtime alone cannot prevent hostile same-filesystem directory renames, device swaps between checks, or new hard links after validation. Pure test blocks have no root authority. Run native I/O integration tests as [host executables](CLI_AND_DIAGNOSTICS.md#native-executables).
 
+### Native networking and Reactor
+
+Grant only the endpoints the program needs. A server that also connects to its own listener can use this manifest.
+
+```toml
+[policy]
+capabilities = ["Net[Listen(\"127.0.0.1:8080\")]", "Net[AllowHost(\"127.0.0.1:8080\")]"]
+```
+
+Extract each grant separately with `cap_net(root)`. The declared result type selects the policy. For example, use `let server: cap Net[Listen("127.0.0.1:8080")] = cap_net(root);`. Unrestricted `Net` permits both operations and can attenuate to either policy. The two restricted policies cannot convert to each other or to `Net`. A dependency needs both its own grant and the root package's grant on its dependency edge.
+
+Native operations require a port from 1 through 65535. Use four decimal IPv4 octets without leading zeros. `Listen` requires an IPv4 literal. `AllowHost` also accepts a lowercase ASCII DNS name. The host bytes and port must match the grant exactly. An IPv4 literal bypasses DNS and can explicitly grant a private address. For a restricted name other than `localhost`, the runtime resolves an absolute DNS name and rejects the entire answer if any address is outside the permitted global unicast ranges. This includes private, loopback, metadata, documentation, mapped and translation addresses. The runtime resolves restricted `localhost` without a trailing dot for local host file lookup and denies the connection. Unrestricted `Net` skips that filter. After validation, UDP uses only IPv4 addresses. DNS can block and allocate inside libc. The literal path and reactor use no heap.
+
+Each of `TcpStream[P]`, `TcpListener[P]`, `UdpSocket[P]` and `Reactor[P]` owns one non-blocking host descriptor represented by an `i32` of at least 3. The policy brand must match exactly. Use host operands only. Handles cannot cross the C ABI or appear in arrays or non-linear structs. Close each handle once on every path, including early returns. A close consumes the handle even if it fails. Operations return `Result[T, i32]` with the [portable file error numbers](#native-file-access).
+
+| Operation | Success value or effect |
+|---|---|
+| `net_tcp_bind(cap, host, port)`, `net_udp_bind(cap, host, port)` | A listener or bound datagram socket with the bind policy |
+| `net_tcp_connect(cap, host, port, timeout_ms)`, `net_udp_connect(cap, host, port)` | A stream or connected datagram socket with the outbound policy. TCP uses a `u32` timeout in milliseconds. |
+| `net_tcp_accept(inout listener)` | A stream with the listener's brand |
+| `net_tcp_read(inout stream, inout buf)`, `net_tcp_write(inout stream, data)` | A `usize` byte count. Check for short transfers. |
+| `net_udp_send(inout socket, data)`, `net_udp_recv_from(inout socket, inout buf, inout peer)` | A datagram byte count. A truncated datagram gives error 90 (`SX_EMSGSIZE`). On this error, buffer contents are unspecified and can vary by platform. |
+| `reactor_new(cap)` | A reactor with any valid native network policy |
+| `reactor_register_*` and `reactor_deregister_*` | Unit. Replace `*` with `tcp_stream`, `tcp_listener` or `udp`. |
+| `reactor_poll(inout r, timeout_ms, inout events)` | A `usize` event count, at most 64. Use a nonempty `MutSlice[NetEvent]` and an `i32` timeout. Use -1 to wait indefinitely or 0 to check immediately. |
+| `net_tcp_close`, `net_listener_close`, `net_udp_close`, `reactor_close` | Unit. Pass the handle with `sink`. |
+
+Register with `reactor_register_tcp_stream(inout r, stream, token, interest)`. The reactor borrows the socket. Their brands can differ. Both grants are required. Set the `u32` interest to 1 for read, 2 for write or 3 for both. A duplicate gives error 17. Events are edge-triggered. Drain each ready socket until error 11 (would block). **Deregister before close** with `reactor_deregister_tcp_stream(inout r, stream)` or the matching listener or UDP function. macOS tracks up to 256 registrations across reactors. macOS checks for stale registrations on descriptor reuse and when the table is full.
+
+The two built-in value structs are copyable. `NetEvent` has a caller-supplied `token: u64`, `readiness: u32` (read 1, write 2, error or hangup 4) and `_pad: u32`. Equal tokens on different descriptors remain separate events. `NetAddrV4` has `ip: u32` in network byte order, `port: u16` in host byte order and `_pad: u16`. Peer data grants no authority. Both runtimes write zero to padding.
+
+For `--emit=exe`, the entry function cannot have a `requires` clause. Do not combine `exe` with `obj`, `lib` or `header`. See [native executables](CLI_AND_DIAGNOSTICS.md#native-executables) for linking and verification.
+
 Silex v1.0 does not support self-hosting.
 
 ### DMA word access and GPU transfers
@@ -318,7 +351,7 @@ Outside DMA intrinsics, `E0414_DMA_DIRECT_ACCESS` permits only two uses of a loc
 ### 4.3 Zero Ambient Authority (Linear Capability Tokens)
 Every side effect is a first-class capability token rooted in `fn main(sink root: RootCap)`:
 
-- `cap Net` — sockets, DNS, HTTP (attenuable to `Net[AllowHost("127.0.0.1:8081")]` — makes SSRF statically impossible!).
+- `cap Net` — [native TCP, UDP and reactor operations](#native-networking-and-reactor).
 - `cap Fs` — filesystem access, for example `Fs[ReadOnly, Root("/models")]`. On WASI the launcher enforces directory confinement.
 - `cap Clock` — wall-clock and monotonic time (also makes tests 100% deterministic by passing a fake clock!).
 - `cap Rng` — CSPRNG / hardware entropy.

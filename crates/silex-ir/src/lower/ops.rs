@@ -378,7 +378,8 @@ impl Cx<'_, '_> {
             K::ArenaNew | K::ArenaAlloc | K::ArenaReset | K::ArenaUsed | K::ArenaRemaining => {
                 return Err("arena operation outside its storage context".into());
             }
-            K::Fs(_)
+            K::Net(_)
+            | K::Fs(_)
             | K::WasiClockTimeGet
             | K::WasiRandomGet
             | K::WasiFdRead
@@ -397,6 +398,43 @@ impl Cx<'_, '_> {
                     Err("missing WASI filesystem policy".into())
                 };
                 let (op, length) = match (kind, input) {
+                    (K::Net(op), input) => {
+                        let (Ty::Cap(id) | Ty::NetHandle(_, id)) = args[0].expr.ty.ty else {
+                            return Err("missing network policy".into());
+                        };
+                        let policy = self.p.policies.resolve(id);
+                        let socket = if op.socket().is_some() {
+                            let Ty::NetHandle(_, id) = args[1].expr.ty.ty else {
+                                return Err("missing socket policy".into());
+                            };
+                            Some(self.p.policies.resolve(id).clone())
+                        } else {
+                            None
+                        };
+                        let mut values = input.to_vec();
+                        if op.endpoint() {
+                            let (tag, endpoint) =
+                                policy.native_net().ok_or("invalid network policy")?;
+                            self.budget.charge(endpoint.len() as u64)?;
+                            let index = self.data.blobs.len();
+                            self.data.blobs.push(endpoint.as_bytes().to_vec());
+                            values[2] = self.resize(values[2], I32, false);
+                            values.splice(
+                                ..0,
+                                [
+                                    self.b.iconst(I32, tag),
+                                    self.b.one(I64, IrInst::Bytes(index)),
+                                    self.b.iconst(I64, i64::try_from(endpoint.len())?),
+                                ],
+                            );
+                        } else if op.receiver().is_some() && !op.closes() {
+                            values[0] = self.b.load(I32, values[0], 0);
+                        }
+                        if op.has_output() {
+                            values.push(self.offset(out, repr.variants[0][0]));
+                        }
+                        (IrInst::Net(op, policy.clone(), socket, values), None)
+                    }
                     (K::Fs(op), input) => {
                         use silex_typeck::intrinsics::FsOp;
                         let (Ty::Cap(id) | Ty::FileHandle(id)) = args[0].expr.ty.ty else {

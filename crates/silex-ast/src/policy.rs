@@ -9,6 +9,7 @@ pub enum FsMode {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CapPolicy {
     Net,
+    NetListen(String),
     NetAllowHost(String),
     Fs { mode: FsMode, root: String },
     Clock,
@@ -24,6 +25,7 @@ pub enum CapPolicy {
 impl fmt::Display for CapPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NetListen(host) => write!(f, "Net[Listen({host:?})]"),
             Self::NetAllowHost(host) => write!(f, "Net[AllowHost({host:?})]"),
             Self::Fs { mode, root } => write!(f, "Fs[{mode:?}, Root({root:?})]"),
             Self::GpuConfidential => f.write_str("Gpu[Confidential]"),
@@ -51,6 +53,11 @@ impl CapPolicy {
             "Declassify" => Self::Declassify,
             _ => {
                 let body = s.strip_suffix("\")]")?;
+                if let Some(host) = body.strip_prefix("Net[Listen(\"") {
+                    let policy = Self::NetListen(host.into());
+                    policy.native_net()?;
+                    return Some(policy);
+                }
                 if let Some(host) = body.strip_prefix("Net[AllowHost(\"") {
                     return Self::net_allow_host(host.into());
                 }
@@ -75,6 +82,20 @@ impl CapPolicy {
                 return Self::fs(mode, root);
             }
         })
+    }
+
+    /// Portless `AllowHost` remains valid for non-native capability use.
+    pub fn native_net(&self) -> Option<(i64, &str)> {
+        match self {
+            Self::Net => Some((1, "")),
+            Self::NetAllowHost(s) if valid_host(s) && s.contains(':') => Some((2, s)),
+            Self::NetListen(s)
+                if valid_host(s) && s.split_once(':')?.0.parse::<std::net::Ipv4Addr>().is_ok() =>
+            {
+                Some((3, s))
+            }
+            _ => None,
+        }
     }
 
     pub fn net_allow_host(host: String) -> Option<Self> {
@@ -148,7 +169,7 @@ pub fn policy_subsumes(narrow: &CapPolicy, wide: &CapPolicy) -> bool {
                     || r2 == "/"
                     || r1.strip_prefix(r2).is_some_and(|s| s.starts_with('/')))
         }
-        (NetAllowHost(_), Net) => true,
+        (NetAllowHost(_) | CapPolicy::NetListen(_), Net) => true,
         _ => narrow == wide,
     }
 }

@@ -559,6 +559,7 @@ impl Context<'_> {
                             | K::AtomicFetchAdd(..)
                             | K::AtomicCas(..)
                             | K::Fs(_)
+                            | K::Net(_)
                             | K::MmioRegion
                             | K::WasiClockTimeGet
                             | K::WasiRandomGet

@@ -50,6 +50,7 @@ impl SpscRole {
 pub enum Ty {
     Spsc(SpscRole, Box<Ty>, u64),
     Atomic(IntPrim),
+    NetHandle(silex_ast::NetHandle, CapPolicyId),
     FileHandle(CapPolicyId),
     WasiFd(String),
     MmioRegion,
@@ -211,6 +212,7 @@ impl Ty {
             | Self::Cap(_)
             | Self::RootCap
             | Self::Atomic(_)
+            | Self::NetHandle(..)
             | Self::FileHandle(_)
             | Self::WasiFd(_)
             | Self::MmioRegion
@@ -274,6 +276,7 @@ impl Ty {
             | Self::Never
             | Self::Cap(_)
             | Self::Atomic(_)
+            | Self::NetHandle(..)
             | Self::FileHandle(_)
             | Self::WasiFd(_)
             | Self::MmioRegion
@@ -371,6 +374,7 @@ impl Ty {
             | Self::Never
             | Self::Cap(_)
             | Self::Atomic(_)
+            | Self::NetHandle(..)
             | Self::FileHandle(_)
             | Self::WasiFd(_)
             | Self::MmioRegion
@@ -393,6 +397,7 @@ impl Ty {
             }
             Self::Atomic(i) => format!("Atomic{i:?}"),
             Self::Spsc(r, t, n) => format!("Spsc{r:?}[{}, {n}]", t.display_name(structs, enums)),
+            Self::NetHandle(kind, id) => format!("{kind:?} #{}", id.0),
             Self::FileHandle(id) => format!("FileHandle #{}", id.0),
             Self::WasiFd(root) => format!("WasiFd[Root({root:?})]"),
             Self::MmioRegion => "MmioRegion".into(),
@@ -677,7 +682,7 @@ impl<'a> TypeEnv<'a> {
             Ty::ProjectedArray { elem, .. } | Ty::Array { elem, .. } => {
                 self.is_linear_depth(elem, depth + 1)
             }
-            Ty::FileHandle(_) | Ty::WasiFd(_) => true,
+            Ty::NetHandle(..) | Ty::FileHandle(_) | Ty::WasiFd(_) => true,
             Ty::Prim(_)
             | Ty::Unit
             | Ty::Never
@@ -695,10 +700,10 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
-    pub(crate) fn file_brands(&self, ty: &Ty) -> std::collections::BTreeSet<CapPolicyId> {
+    pub(crate) fn os_handle_brands(&self, ty: &Ty) -> std::collections::BTreeSet<CapPolicyId> {
         let ids = std::cell::RefCell::new(std::collections::BTreeSet::new());
         self.contains_storage(ty, 0, |t| {
-            if let Ty::FileHandle(id) = t {
+            if let Ty::FileHandle(id) | Ty::NetHandle(_, id) = t {
                 ids.borrow_mut().insert(*id);
             }
             false
@@ -706,7 +711,9 @@ impl<'a> TypeEnv<'a> {
         ids.into_inner()
     }
     pub fn contains_os_handle(&self, ty: &Ty) -> bool {
-        self.contains_storage(ty, 0, |t| matches!(t, Ty::FileHandle(_) | Ty::WasiFd(_)))
+        self.contains_storage(ty, 0, |t| {
+            matches!(t, Ty::NetHandle(..) | Ty::FileHandle(_) | Ty::WasiFd(_))
+        })
     }
     pub fn requires_host(&self, ty: &Ty) -> bool {
         self.contains_storage(ty, 0, |t| {
@@ -828,6 +835,7 @@ impl<'a> TypeEnv<'a> {
             Ty::Slice(_)
             | Ty::Atomic(_)
             | Ty::Spsc(..)
+            | Ty::NetHandle(..)
             | Ty::FileHandle(_)
             | Ty::WasiFd(_)
             | Ty::MmioRegion
@@ -886,6 +894,7 @@ impl<'a> TypeEnv<'a> {
             | Ty::TypeParam(_)
             | Ty::Atomic(_)
             | Ty::Spsc(..)
+            | Ty::NetHandle(..)
             | Ty::FileHandle(_)
             | Ty::WasiFd(_)
             | Ty::MmioRegion

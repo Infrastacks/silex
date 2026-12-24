@@ -63,6 +63,12 @@ pub enum TrapReason {
 }
 #[derive(Debug, Clone)]
 pub enum IrInst {
+    Net(
+        silex_typeck::intrinsics::NetOp,
+        silex_ast::CapKind,
+        Option<silex_ast::CapKind>,
+        Vec<Value>,
+    ),
     Fs(
         silex_typeck::intrinsics::FsOp,
         silex_ast::CapKind,
@@ -236,5 +242,15 @@ pub struct IrProgram {
 impl std::fmt::Debug for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{self}:{}@{}", self.ty, self.space.name())
+    }
+}
+
+impl IrInst {
+    pub fn native_call(&self) -> Option<(&'static str, &[Value])> {
+        match self {
+            Self::Net(op, _, _, args) => Some((op.symbol(), args)),
+            Self::Fs(op, _, args) => Some((op.symbol(), args)),
+            _ => None,
+        }
     }
 }

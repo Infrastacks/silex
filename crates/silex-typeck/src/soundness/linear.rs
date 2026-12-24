@@ -483,6 +483,7 @@ impl Graph<'_, '_> {
                 | K::AtomicFetchAdd(..)
                 | K::AtomicCas(..)
                 | K::Fs(_)
+                | K::Net(_)
                 | K::MmioRegion
                 | K::WasiClockTimeGet
                 | K::WasiRandomGet
@@ -554,10 +555,10 @@ impl Graph<'_, '_> {
         let depth = self.pending;
         for (i, a) in args.iter().enumerate() {
             let e = &a.expr;
-            for k in self.cx.env.file_brands(&e.ty.ty) {
+            for k in self.cx.env.os_handle_brands(&e.ty.ty) {
                 self.cx.grant(k, s);
             }
-            if matches!(c, Callee::Intrinsic(K::Fs(_))) {
+            if matches!(c, Callee::Intrinsic(K::Fs(_) | K::Net(_))) {
                 if let Ty::Cap(k) = e.ty.ty {
                     self.cx.grant(k, s);
                 }
@@ -565,7 +566,7 @@ impl Graph<'_, '_> {
                     self.cx.err(
                         silex_diag::ErrorCode::E0401_SPACE_MISMATCH,
                         e.span,
-                        "native filesystem operands require host memory",
+                        "native I/O operands require host memory",
                     );
                 }
             }

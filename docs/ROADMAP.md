@@ -37,7 +37,7 @@ This roadmap charts two clear releases:
 
 ### Phase 14 — Capability-Gated Native Host I/O
 - **M60 — Native `cap Fs[Mode, Root]` Runtime:** Port `WasiFd[Root("...")]` confinement to native Linux/macOS via kernel-enforced `openat2` (`RESOLVE_BENEATH` / `O_NOFOLLOW`) with linear `FileHandle` (exact-once close).
-- **M61 — Native `cap Net[AllowHost]` & TLS 1.3 Runtime:** Wire `NetAllowHost(host)` to native POSIX sockets, `epoll`/`kqueue` event loops, and TLS 1.3 with linear `TcpStream` / `TlsSession` handles.
+- **M61 — Native `cap Net[AllowHost]` Runtime:** Wire `NetAllowHost(host)` to native POSIX sockets and `epoll`/`kqueue` event loops. Phase 16 adds TLS 1.3 as a separate layer over `TcpStream`, outside `silex_rt_net.c`.
 
 ### Phase 15 — Process Isolation & Structured Concurrency
 - **M62 — `cap Proc` & `cap Sandbox`:** Linear `ProcessHandle` (must be waited/reaped or killed), typed pipe descriptors, and declarative OS confinement (Linux namespaces + Landlock + seccomp-bpf; macOS Seatbelt) bound to `silex.toml`.

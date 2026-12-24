@@ -68,7 +68,147 @@ impl FsOp {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NetOp {
+    TcpConnect,
+    TcpBind,
+    TcpAccept,
+    TcpRead,
+    TcpWrite,
+    TcpClose,
+    ListenerClose,
+    UdpBind,
+    UdpConnect,
+    UdpSend,
+    UdpRecvFrom,
+    UdpClose,
+    ReactorNew,
+    ReactorRegisterTcpStream,
+    ReactorRegisterTcpListener,
+    ReactorRegisterUdp,
+    ReactorDeregisterTcpStream,
+    ReactorDeregisterTcpListener,
+    ReactorDeregisterUdp,
+    ReactorPoll,
+    ReactorClose,
+}
+impl NetOp {
+    pub const ALL: [Self; 21] = [
+        Self::TcpConnect,
+        Self::TcpBind,
+        Self::TcpAccept,
+        Self::TcpRead,
+        Self::TcpWrite,
+        Self::TcpClose,
+        Self::ListenerClose,
+        Self::UdpBind,
+        Self::UdpConnect,
+        Self::UdpSend,
+        Self::UdpRecvFrom,
+        Self::UdpClose,
+        Self::ReactorNew,
+        Self::ReactorRegisterTcpStream,
+        Self::ReactorRegisterTcpListener,
+        Self::ReactorRegisterUdp,
+        Self::ReactorDeregisterTcpStream,
+        Self::ReactorDeregisterTcpListener,
+        Self::ReactorDeregisterUdp,
+        Self::ReactorPoll,
+        Self::ReactorClose,
+    ];
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::TcpConnect => "__silex_net_tcp_connect",
+            Self::TcpBind => "__silex_net_tcp_bind",
+            Self::TcpAccept => "__silex_net_tcp_accept",
+            Self::TcpRead => "__silex_net_tcp_read",
+            Self::TcpWrite => "__silex_net_tcp_write",
+            Self::TcpClose => "__silex_net_tcp_close",
+            Self::ListenerClose => "__silex_net_listener_close",
+            Self::UdpBind => "__silex_net_udp_bind",
+            Self::UdpConnect => "__silex_net_udp_connect",
+            Self::UdpSend => "__silex_net_udp_send",
+            Self::UdpRecvFrom => "__silex_net_udp_recv_from",
+            Self::UdpClose => "__silex_net_udp_close",
+            Self::ReactorNew => "__silex_reactor_new",
+            Self::ReactorRegisterTcpStream => "__silex_reactor_register_tcp_stream",
+            Self::ReactorRegisterTcpListener => "__silex_reactor_register_tcp_listener",
+            Self::ReactorRegisterUdp => "__silex_reactor_register_udp",
+            Self::ReactorDeregisterTcpStream => "__silex_reactor_deregister_tcp_stream",
+            Self::ReactorDeregisterTcpListener => "__silex_reactor_deregister_tcp_listener",
+            Self::ReactorDeregisterUdp => "__silex_reactor_deregister_udp",
+            Self::ReactorPoll => "__silex_reactor_poll",
+            Self::ReactorClose => "__silex_reactor_close",
+        }
+    }
+    pub fn reactor(self) -> bool {
+        self.symbol().starts_with("__silex_reactor_")
+    }
+    pub fn endpoint(self) -> bool {
+        matches!(
+            self,
+            Self::TcpConnect | Self::UdpConnect | Self::TcpBind | Self::UdpBind
+        )
+    }
+    pub fn accepts(self, p: &silex_ast::CapKind) -> bool {
+        use NetOp::{ListenerClose, TcpAccept, TcpBind, TcpConnect, UdpBind, UdpConnect};
+        match p.native_net() {
+            Some((1, _)) => true,
+            Some((2, _)) => !matches!(self, TcpBind | UdpBind | TcpAccept | ListenerClose),
+            Some((3, _)) => !matches!(self, TcpConnect | UdpConnect),
+            _ => false,
+        }
+    }
+    pub fn socket(self) -> Option<silex_ast::NetHandle> {
+        use NetOp::{
+            ReactorDeregisterTcpListener, ReactorDeregisterTcpStream, ReactorDeregisterUdp,
+            ReactorRegisterTcpListener, ReactorRegisterTcpStream, ReactorRegisterUdp,
+        };
+        use silex_ast::NetHandle::{TcpListener, TcpStream, UdpSocket};
+        Some(match self {
+            ReactorRegisterTcpListener | ReactorDeregisterTcpListener => TcpListener,
+            ReactorRegisterTcpStream | ReactorDeregisterTcpStream => TcpStream,
+            ReactorRegisterUdp | ReactorDeregisterUdp => UdpSocket,
+            _ => return None,
+        })
+    }
+    pub fn receiver(self) -> Option<silex_ast::NetHandle> {
+        use NetOp::{
+            ListenerClose, ReactorNew, TcpAccept, TcpBind, TcpClose, TcpConnect, TcpRead, TcpWrite,
+            UdpBind, UdpClose, UdpConnect, UdpRecvFrom, UdpSend,
+        };
+        use silex_ast::NetHandle::{Reactor, TcpListener, TcpStream, UdpSocket};
+        Some(match self {
+            TcpBind | UdpBind | TcpConnect | UdpConnect | ReactorNew => return None,
+            TcpAccept | ListenerClose => TcpListener,
+            TcpRead | TcpWrite | TcpClose => TcpStream,
+            UdpSend | UdpRecvFrom | UdpClose => UdpSocket,
+            _ => Reactor,
+        })
+    }
+    pub fn output(self) -> Option<silex_ast::NetHandle> {
+        use NetOp::{ReactorNew, TcpAccept, TcpBind, TcpConnect, UdpBind, UdpConnect};
+        use silex_ast::NetHandle::{Reactor, TcpListener, TcpStream, UdpSocket};
+        Some(match self {
+            TcpConnect | TcpAccept => TcpStream,
+            TcpBind => TcpListener,
+            UdpConnect | UdpBind => UdpSocket,
+            ReactorNew => Reactor,
+            _ => return None,
+        })
+    }
+    pub fn closes(self) -> bool {
+        matches!(
+            self,
+            Self::TcpClose | Self::ListenerClose | Self::UdpClose | Self::ReactorClose
+        )
+    }
+    pub fn has_output(self) -> bool {
+        !self.closes() && self.socket().is_none()
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntrinsicKind {
+    Net(NetOp),
     Fs(FsOp),
     AtomicNew(IntPrim),
     AtomicLoad(IntPrim, Ordering),
@@ -214,6 +354,13 @@ impl IntrinsicKind {
 
 /// Resolve a built-in intrinsic name, if any.
 pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
+    if (name.starts_with("net_") || name.starts_with("reactor_"))
+        && let Some(op) = NetOp::ALL
+            .into_iter()
+            .find(|op| op.symbol().strip_prefix("__silex_") == Some(name))
+    {
+        return Some(IntrinsicKind::Net(op));
+    }
     match name {
         "atomic_u32_new" => return Some(IntrinsicKind::AtomicNew(IntPrim::U32)),
         "atomic_u64_new" => return Some(IntrinsicKind::AtomicNew(IntPrim::U64)),
@@ -384,6 +531,69 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
     };
     let word = || p_copy(int_ty(IntPrim::U64));
     match kind {
+        K::Net(op) => {
+            use NetOp::{
+                ReactorPoll, ReactorRegisterTcpListener, ReactorRegisterTcpStream,
+                ReactorRegisterUdp, TcpBind, TcpConnect, TcpRead, TcpWrite, UdpBind, UdpConnect,
+                UdpRecvFrom, UdpSend,
+            };
+            let handle = |k| Ty::NetHandle(k, CapPolicyId::NET);
+            let exclusive = |ty| IntrinsicParam {
+                mode: ParamMode::Inout,
+                ty: SpacedTy::host(ty),
+            };
+            let mut params = vec![match op.receiver() {
+                None => shared(Ty::Cap(CapPolicyId::NET)),
+                Some(k) if op.closes() => IntrinsicParam {
+                    mode: ParamMode::Sink,
+                    ty: SpacedTy::host(handle(k)),
+                },
+                Some(k) => exclusive(handle(k)),
+            }];
+            if let Some(k) = op.socket() {
+                params.push(shared(handle(k)));
+                if matches!(
+                    op,
+                    ReactorRegisterTcpStream | ReactorRegisterTcpListener | ReactorRegisterUdp
+                ) {
+                    params.push(word());
+                    params.push(p_copy(int_ty(IntPrim::U32)));
+                }
+            }
+            match op {
+                TcpConnect | UdpConnect | TcpBind | UdpBind => {
+                    params.push(shared(Ty::Slice(Box::new(u8_ty))));
+                    params.push(p_copy(int_ty(IntPrim::U16)));
+                    if op == TcpConnect {
+                        params.push(p_copy(int_ty(IntPrim::U32)));
+                    }
+                }
+                TcpRead | UdpRecvFrom => {
+                    params.push(exclusive(Ty::MutSlice(Box::new(u8_ty))));
+                    if op == UdpRecvFrom {
+                        params.push(exclusive(Ty::TypeParam(0)));
+                    }
+                }
+                TcpWrite | UdpSend => params.push(shared(Ty::Slice(Box::new(u8_ty)))),
+                ReactorPoll => {
+                    params.push(p_copy(int_ty(IntPrim::I32)));
+                    params.push(exclusive(Ty::MutSlice(Box::new(Ty::TypeParam(0)))));
+                }
+                _ => {}
+            }
+            let ok = match op.output() {
+                Some(k) => handle(k),
+                None if op.has_output() => int_ty(IntPrim::Usize),
+                None => Ty::Unit,
+            };
+            sig(
+                params,
+                Ty::Result {
+                    ok: Box::new(ok),
+                    err: Box::new(int_ty(IntPrim::I32)),
+                },
+            )
+        }
         K::Fs(op) => {
             use FsOp::{Close, Open, Pread, Pwrite, Read, Sync, Write};
             let exclusive = |ty| IntrinsicParam {

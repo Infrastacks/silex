@@ -46,9 +46,9 @@ silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=
 
 Run `silexc build --no-cache --emit=exe --out out m.sx` to create `out/m`. Add `--release` for LLVM. A package uses its package name. The target must match the host. Use one `fn main(sink root: RootCap)` with an `i32` or unit result. Unit returns exit status zero. The compiler supplies the root token and keeps other Silex functions local. User C imports are forbidden in executables.
 
-The compiler checks each filesystem operation and its policy against the source function, the package manifest and dependency grants before it combines modules. The executable link bypasses the object cache. The compiler links its embedded filesystem runtime only for programs with filesystem operations. For `obj` and `lib`, the host supplies the matching [runtime object](../crates/silex-codegen-mlir/src/silex_rt_fs.c). A user C export that replaces a runtime import gives `E0505`. Native filesystem operations require a hosted target (`E0604`). They cannot use `--max-stack-bytes` because the compiler cannot measure host library frames (`E0606`).
+The compiler checks each native I/O operation and its policy against the source function, the package manifest and dependency grants before it combines modules. The executable link bypasses the object cache. The compiler links only the required runtime units. For `obj` and `lib`, the host supplies the matching [file](../crates/silex-codegen-mlir/src/silex_rt_fs.c), [network](../crates/silex-codegen-mlir/src/silex_rt_net.c) and [reactor](../crates/silex-codegen-mlir/src/silex_rt_reactor.c) objects. A user C export that replaces a runtime import gives `E0505`. Native I/O operations require a hosted target (`E0604`). They cannot use `--max-stack-bytes` because the compiler cannot measure host library frames (`E0606`).
 
-The final check requires a dynamic PIE with the system loader, approved libraries, startup code and imports. It rejects runtime search paths. It verifies the linked runtime class and the exact bytes published with mode `0755`. It does not inspect machine instructions or recover root strings from the executable. Source and IR checks enforce the root and mode. The pinned C code enforces path confinement. See [native file access](SPEC.md#native-file-access).
+The final check requires a dynamic PIE with the system loader, approved libraries, startup code and imports. It rejects runtime search paths. It verifies the linked runtime class and the exact bytes published with mode `0755`. It does not inspect machine instructions or recover root strings from the executable. Source and IR checks enforce the root, mode and network policy. The pinned C code enforces path confinement and checks [network endpoints](SPEC.md#native-networking-and-reactor). See [native file access](SPEC.md#native-file-access).
 
 ## Exit Codes
 
@@ -91,7 +91,7 @@ Human diagnostics show a `help:` line when the JSON field `suggested_fix` has a 
 
 ## Error Code Reference (`E01xx`–`E09xx`)
 
-Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (100 codes). Run `silexc --explain <CODE>` to inspect any entry from the CLI.
+Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (103 codes). Run `silexc --explain <CODE>` to inspect any entry from the CLI.
 
 | Code | Obligation Kind | Explanation |
 |---|---|---|
@@ -170,6 +170,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (100 
 | `E0508_CAP_UNAUTHORIZED` | `capability` | The build policy does not authorize this capability. |
 | `E0509_INVALID_CAP_POLICY` | `capability` | Check policy arguments, their canonical order and the package name. |
 | `E0510_FS_CAP_MISMATCH` | `capability` | Use the exact file handle root and mode. Writes require ReadWrite. |
+| `E0511_NET_CAP_MISMATCH` | `capability` | Use a matching network policy with an explicit host and port for restricted native operations. |
 | `E0601_ABI_FORBIDDEN_TYPE` | `abi` | Use a type supported by the C ABI. |
 | `E0602_REPR_C_PADDING` | `abi` | Make C layout padding explicit. |
 | `E0603_CODEGEN_ERROR` | `abi` | Check the backend diagnostic and target configuration. |

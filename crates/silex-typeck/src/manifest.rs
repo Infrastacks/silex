@@ -738,6 +738,9 @@ fn malformed_fs_root(item: &str) -> bool {
 }
 
 fn policy_error(item: &str) -> ErrorCode {
+    if item.starts_with("Net[Listen(") {
+        return ErrorCode::E0511_NET_CAP_MISMATCH;
+    }
     if malformed_fs_root(item) {
         return ErrorCode::E0503_MANIFEST_CAP_DENIED;
     }

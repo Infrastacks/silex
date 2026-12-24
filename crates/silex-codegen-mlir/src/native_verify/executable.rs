@@ -1,5 +1,5 @@
 //! Check the linked image independently of the relocatable object format.
-use super::{Check, Reader, fs_import, require};
+use super::{Check, Reader, RuntimeUnits, fs_import, net_import, reactor_import, require};
 use silex_typeck::intrinsics::FsOp::{Close, Open, Pread, Pwrite, Read, Sync, Write};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,6 +10,17 @@ struct Image<'a> {
 }
 
 pub fn verify_native_executable(bytes: &[u8], target: &str, fs: bool) -> Check<()> {
+    verify_executable_units(
+        bytes,
+        target,
+        RuntimeUnits {
+            fs,
+            ..Default::default()
+        },
+    )
+}
+pub fn verify_executable_units(bytes: &[u8], target: &str, units: RuntimeUnits) -> Check<()> {
+    let RuntimeUnits { fs, net, reactor } = units;
     let r = Reader(bytes);
     let image = match target {
         "aarch64-apple-darwin" => macho(r)?,
@@ -22,16 +33,14 @@ pub fn verify_native_executable(bytes: &[u8], target: &str, fs: bool) -> Check<(
     }
     let mut shims = BTreeSet::new();
     for name in image.defined.keys() {
-        if name.starts_with("__silex_fs_") {
+        if ["__silex_fs_", "__silex_net_", "__silex_reactor_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
             shims.insert(*name);
         }
-        require(
-            !name.starts_with("__silex_net_") && !name.starts_with("__silex_reactor_"),
-            "unexpected runtime class",
-        )?;
     }
-
-    let expected = if fs {
+    let mut expected = if fs {
         [Open, Read, Write, Pread, Pwrite, Sync, Close]
             .map(silex_typeck::intrinsics::FsOp::symbol)
             .into_iter()
@@ -39,7 +48,12 @@ pub fn verify_native_executable(bytes: &[u8], target: &str, fs: bool) -> Check<(
     } else {
         BTreeSet::new()
     };
-    require(shims == expected, "incorrect filesystem runtime")?;
+    for op in silex_typeck::intrinsics::NetOp::ALL {
+        if if op.reactor() { reactor } else { net } {
+            expected.insert(op.symbol());
+        }
+    }
+    require(shims == expected, "incorrect native runtime units")?;
     for name in image.imports {
         let crt = if target.ends_with("darwin") {
             name == "dyld_stub_binder"
@@ -57,16 +71,33 @@ pub fn verify_native_executable(bytes: &[u8], target: &str, fs: bool) -> Check<(
         let platform_import = if target.ends_with("darwin") {
             !matches!(
                 name,
-                "fsync" | "__errno_location" | "__fxstat" | "__fxstatat"
+                "accept4"
+                    | "epoll_wait"
+                    | "epoll_create1"
+                    | "epoll_ctl"
+                    | "fsync"
+                    | "__errno_location"
+                    | "__fxstat"
+                    | "__fxstatat"
             )
         } else {
             !matches!(
                 name,
-                "open" | "openat" | "strchr" | "__error" | "__chkstk_darwin"
+                "accept"
+                    | "kevent"
+                    | "kqueue"
+                    | "open"
+                    | "openat"
+                    | "strchr"
+                    | "__error"
+                    | "__chkstk_darwin"
             )
         };
         if !(crt
-            || fs && platform_import && fs_import(name)
+            || platform_import
+                && (fs && fs_import(name)
+                    || net && net_import(name)
+                    || reactor && reactor_import(name))
             || silex_ast::compiler_runtime_helpers(target).any(|s| s == name))
         {
             return Err(format!("unauthorized dynamic import {name}"));

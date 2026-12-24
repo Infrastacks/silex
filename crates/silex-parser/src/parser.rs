@@ -2107,6 +2107,26 @@ impl Parser<'_> {
                             },
                         };
                     }
+                    let handle = match ident.name.as_str() {
+                        "TcpStream" => Some(silex_ast::NetHandle::TcpStream),
+                        "TcpListener" => Some(silex_ast::NetHandle::TcpListener),
+                        "UdpSocket" => Some(silex_ast::NetHandle::UdpSocket),
+                        "Reactor" => Some(silex_ast::NetHandle::Reactor),
+                        _ => None,
+                    };
+                    if let Some(handle) = handle {
+                        let code = ErrorCode::E0511_NET_CAP_MISMATCH;
+                        self.expect(&TokenKind::LBracket, code);
+                        let policy = self.policy_tokens().unwrap_or_else(|| {
+                            self.error(code, start, "expected a network policy");
+                            CapKind::Net
+                        });
+                        self.expect(&TokenKind::RBracket, code);
+                        return BaseType {
+                            kind: BaseTypeKind::NetHandle(handle, policy),
+                            span: start.merge(self.tokens[self.pos - 1].span),
+                        };
+                    }
                     if ident.name == "FileHandle" {
                         let Some(policy @ CapKind::Fs { .. }) = self.policy_args("Fs") else {
                             self.error(
@@ -2246,7 +2266,7 @@ impl Parser<'_> {
                 self.eat(&RBracket)?;
                 return Some(CapKind::GpuConfidential);
             }
-            ("Net", "AllowHost") => None,
+            ("Net", "AllowHost" | "Listen") => None,
             ("Fs", "ReadOnly" | "ReadWrite") => {
                 self.eat(&Comma)?;
                 self.eat(&Ident("Root".into()))?;
@@ -2267,6 +2287,17 @@ impl Parser<'_> {
         self.eat(&RBracket)?;
         match mode {
             Some(mode) => CapKind::fs(mode, value),
+            None if first == "Listen" => {
+                let policy = CapKind::NetListen(value);
+                if policy.native_net().is_none() {
+                    self.error(
+                        ErrorCode::E0511_NET_CAP_MISMATCH,
+                        self.tokens[self.pos - 3].span,
+                        "Listen requires a canonical IPv4 address and port",
+                    );
+                }
+                Some(policy)
+            }
             None => CapKind::net_allow_host(value),
         }
     }

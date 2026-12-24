@@ -441,6 +441,7 @@ fn check_type_once(
         | Ty::Cap(_)
         | Ty::RootCap
         | Ty::Atomic(_)
+        | Ty::NetHandle(..)
         | Ty::FileHandle(_)
         | Ty::WasiFd(_)
         | Ty::MmioRegion

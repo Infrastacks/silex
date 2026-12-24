@@ -1247,16 +1247,14 @@ fn run_tests(
         return ExitCode::from(1);
     }
 
-    let needs_fs = programs.iter().any(native::uses_fs);
-    let link_error = if needs_fs {
-        ErrorCode::E0608_NATIVE_RT_LINK_FAILED
-    } else {
+    let units = native::units(programs);
+    let link_error = if units == native_verify::RuntimeUnits::default() {
         ErrorCode::E0603_CODEGEN_ERROR
+    } else {
+        ErrorCode::E0608_NATIVE_RT_LINK_FAILED
     };
     let compile_out = match silex_codegen_mlir::clang_driver(None).and_then(|mut cmd| {
-        if needs_fs {
-            cmd.arg(native::runtime(tmp_dir)?);
-        }
+        native::runtimes(&mut cmd, tmp_dir, units)?;
         cmd.args(["-std=c99", "-O0", "-o"])
             .arg(&runner_bin_path)
             .arg(&runner_c_path)
