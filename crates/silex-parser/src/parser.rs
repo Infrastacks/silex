@@ -76,6 +76,7 @@ fn parse_checked(tokens: Vec<Token>, diags: &mut DiagBag) -> Option<Module> {
         contract_post: None,
         depth: 0,
         tokens,
+        dispatch: std::collections::BTreeMap::new(),
         tuples: std::collections::BTreeMap::new(),
         pos: 0,
         ids: NodeIdGen::new(),
@@ -95,6 +96,7 @@ fn parse_checked(tokens: Vec<Token>, diags: &mut DiagBag) -> Option<Module> {
 struct Parser<'a> {
     contract_post: Option<bool>,
     depth: usize,
+    dispatch: std::collections::BTreeMap<String, (usize, usize, Span)>,
     tuples: std::collections::BTreeMap<usize, Span>,
     tokens: Vec<Token>,
     pos: usize,
@@ -339,6 +341,51 @@ impl Parser<'_> {
             }
         }
 
+        // Like tuples, closed dispatch types use inaccessible nominal names.
+        // The leading trait arguments are phantom. Only members occupy storage.
+        for (key, &(offset, n, span)) in &self.dispatch {
+            let type_params = (0..offset + n)
+                .map(|i| GenericParam {
+                    name: format!("T{i}"),
+                    span,
+                    is_const: false,
+                    bounds: vec![],
+                })
+                .collect();
+            let variants = (offset..offset + n)
+                .map(|i| EnumVariant {
+                    id: self.ids.next_id(),
+                    span,
+                    name: Ident {
+                        name: format!("$V{i}"),
+                        span,
+                    },
+                    fields: vec![BaseType {
+                        span,
+                        kind: BaseTypeKind::Named {
+                            name: Ident {
+                                name: format!("T{i}"),
+                                span,
+                            },
+                            args: vec![],
+                        },
+                    }],
+                })
+                .collect();
+            items.push(TopItem::Enum(EnumDecl {
+                id: self.ids.next_id(),
+                is_pub: false,
+                repr_int: None,
+                is_linear: false,
+                name: Ident {
+                    name: key.clone(),
+                    span,
+                },
+                type_params,
+                variants,
+                span,
+            }));
+        }
         // Tuple syntax shares generic struct typing, layout, and ownership rules.
         // The '$' prefix is not a source identifier.
         for (&arity, &span) in &self.tuples {
@@ -1733,6 +1780,13 @@ impl Parser<'_> {
             }
         }
 
+        if space.is_some() && matches!(self.peek(), TokenKind::ColonColon) {
+            self.error(
+                ErrorCode::E0233_UNSUPPORTED_ASSOC_PROJECTION,
+                span,
+                "cannot project from a space-annotated type",
+            );
+        }
         if space.is_some() && matches!(base.kind, BaseTypeKind::AssocProj { .. }) {
             self.error(
                 ErrorCode::E0406_SPACE_ON_TYPE_PARAM,
@@ -1837,6 +1891,68 @@ impl Parser<'_> {
             };
         }
         match self.peek() {
+            TokenKind::KwDyn => {
+                self.bump();
+                let tr = self
+                    .expect_ident(ErrorCode::E0236_INVALID_DYN_TRAIT, "trait name")
+                    .unwrap_or_else(|| self.dummy_ident());
+                let mut args = vec![];
+                let mut offset = 0;
+                let mut end = start;
+                for group in 0..2 {
+                    if self.eat(&TokenKind::LBracket).is_none() {
+                        break;
+                    }
+                    offset = args.len();
+                    while !matches!(self.peek(), TokenKind::RBracket | TokenKind::Eof) {
+                        if args.len() - offset == 64 {
+                            self.error(
+                                ErrorCode::E0236_INVALID_DYN_TRAIT,
+                                start,
+                                "too many dispatch types",
+                            );
+                            break;
+                        }
+                        args.push(self.parse_base_type());
+                        if self.eat(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    end = self
+                        .expect(&TokenKind::RBracket, ErrorCode::E0236_INVALID_DYN_TRAIT)
+                        .map_or(start, |t| t.span);
+                    if args.len() == offset {
+                        self.error(
+                            ErrorCode::E0236_INVALID_DYN_TRAIT,
+                            start,
+                            "empty dispatch type list",
+                        );
+                    }
+                    if group == 1 {
+                        break;
+                    }
+                }
+                let n = args.len() - offset;
+                if n == 0 {
+                    self.error(
+                        ErrorCode::E0236_INVALID_DYN_TRAIT,
+                        start,
+                        "expected concrete dispatch members",
+                    );
+                }
+                let key = format!("$dyn${}${offset}${n}", tr.name);
+                self.dispatch.insert(key.clone(), (offset, n, start));
+                BaseType {
+                    span: start.merge(end),
+                    kind: BaseTypeKind::Named {
+                        name: Ident {
+                            name: key,
+                            span: start,
+                        },
+                        args,
+                    },
+                }
+            }
             TokenKind::LParen => {
                 self.bump();
                 let mut args = vec![];
@@ -1964,19 +2080,30 @@ impl Parser<'_> {
                         let member = self
                             .expect_ident(ErrorCode::E0108_EXPECTED_TYPE, "associated type")
                             .unwrap_or_else(|| self.dummy_ident());
+                        let mut tail = Vec::new();
                         while self.eat(&TokenKind::ColonColon).is_some() {
-                            self.error(
+                            let Some(next) = self.expect_ident(
                                 ErrorCode::E0233_UNSUPPORTED_ASSOC_PROJECTION,
-                                start,
-                                "chained projections are unsupported",
-                            );
-                            self.expect_ident(ErrorCode::E0108_EXPECTED_TYPE, "associated type");
+                                "associated type",
+                            ) else {
+                                break;
+                            };
+                            if tail.len() >= 15 {
+                                self.error(
+                                    ErrorCode::E0113_NESTING_LIMIT_EXCEEDED,
+                                    next.span,
+                                    "at most 16 associated type projections",
+                                );
+                                break;
+                            }
+                            tail.push(next);
                         }
                         return BaseType {
-                            span: start.merge(member.span),
+                            span: start.merge(tail.last().unwrap_or(&member).span),
                             kind: BaseTypeKind::AssocProj {
                                 base: ident,
                                 member,
+                                tail,
                             },
                         };
                     }

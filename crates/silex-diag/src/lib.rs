@@ -261,6 +261,8 @@ error_codes! {
     E0230_UNKNOWN_ASSOC_TYPE => "Use a unique declared associated type and a supported projection.",
     E0231_DUPLICATE_ASSOC_TYPE => "Use a unique declared associated type and a supported projection.",
     E0232_AMBIGUOUS_ASSOC_TYPE => "Use a unique declared associated type and a supported projection.",
+    E0235_BUILTIN_TRAIT_FORBIDDEN => "Copy is compiler-owned. Remove the declaration or implementation.",
+    E0236_INVALID_DYN_TRAIT => "Use 1 to 64 distinct concrete implementations of a dispatch-safe trait.",
     E0234_ASSOC_TYPE_MISMATCH => "Use the associated type required by the trait bound.",
     E0233_UNSUPPORTED_ASSOC_PROJECTION => "Use a unique declared associated type and a supported projection.",
     E0228_TRAIT_CONTRACT_MISMATCH => "Satisfy every bound and match all method names, parameter modes, types, spaces, refinements and capabilities exactly.",
@@ -392,6 +394,8 @@ impl ErrorCode {
             | Self::E0230_UNKNOWN_ASSOC_TYPE
             | Self::E0231_DUPLICATE_ASSOC_TYPE
             | Self::E0232_AMBIGUOUS_ASSOC_TYPE
+            | Self::E0235_BUILTIN_TRAIT_FORBIDDEN
+            | Self::E0236_INVALID_DYN_TRAIT
             | Self::E0234_ASSOC_TYPE_MISMATCH
             | Self::E0233_UNSUPPORTED_ASSOC_PROJECTION
             | Self::E0228_TRAIT_CONTRACT_MISMATCH

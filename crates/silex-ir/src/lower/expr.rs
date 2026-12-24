@@ -126,7 +126,13 @@ impl Cx<'_, '_> {
                 base, field_idx, ..
             } => {
                 let ptr = self.expr(base)?;
-                Ok(self.offset(ptr, layout(self.p, &base.ty.ty)?.fields[*field_idx]))
+                let repr = layout(self.p, &base.ty.ty)?;
+                let offset = if matches!(base.ty.ty, Ty::Enum { .. }) {
+                    repr.variants[*field_idx][0]
+                } else {
+                    repr.fields[*field_idx]
+                };
+                Ok(self.offset(ptr, offset))
             }
             E::Index { base, index } => {
                 let v = self.expr(base)?;

@@ -1032,6 +1032,9 @@ impl<'a> Verifier<'a, '_> {
                 base, field_idx, ..
             } => {
                 let parent = self.value(base);
+                if matches!(base.ty.ty, Ty::Enum { .. }) {
+                    return self.unknown(ty, "dispatch_payload");
+                }
                 if matches!(
                     base.ty.ty,
                     Ty::Spsc(silex_typeck::types::SpscRole::Split, ..)

@@ -463,8 +463,16 @@ fn write_base_type(w: &mut JsonWriter, ty: &BaseType) {
         BaseTypeKind::RootCap => {
             w.field_str("kind", "RootCap");
         }
-        BaseTypeKind::AssocProj { base, member } => {
+        BaseTypeKind::AssocProj { base, member, tail } => {
             w.field_str("kind", "AssocProj");
+            if !tail.is_empty() {
+                w.key("tail");
+                w.begin_array();
+                for m in tail {
+                    w.str_val(&m.name);
+                }
+                w.end_array();
+            }
             w.field_str("base", &base.name);
             w.field_str("member", &member.name);
         }

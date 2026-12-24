@@ -34,15 +34,16 @@ The compiler and all ten Cargo workspace packages share version `1.0.0`. The CLI
 | CPU atomics (M39) | Volatile fetch-add, compare-and-swap and separated SPSC headers | Coherent CPU memory only |
 | WASI files (M40) | Linear handles and checked relative paths | Host enforces preopen confinement |
 | Static methods and debug data (M41) | Generic trait declarations and native DWARF line tables | No variable debug data |
-| Static traits (M42) | Associated types and generic default bodies | No dynamic dispatch or chained projections |
+| Static traits (M42) | Associated types and generic default bodies | See M57 for closed dispatch and chains |
 | Direct recursion (M43) | Checked `decreases` and inspection results | No mutual recursion proofs |
 | DMA and WASI (M44) | Multiple producers with one consumer and exact preopen names | Coherent CPU memory and host-enforced confinement |
 | Native builds (M45) | Opt-in release object reuse | No proof or archive reuse |
-| Associated type bounds (M46) | `T: Trait[Item = U]` constrains the selected implementation | No chained projections |
+| Associated type bounds (M46) | `T: Trait[Item = U]` constrains the selected implementation | See M57 for projection chains |
 | Range contracts (M47) | `(forall i in lo..hi: P)` in contracts and loop invariants | One `@host` view, no nesting |
 | WASI handles (M48) | Linear `WasiFd[Root("/in")]` retains its root across calls | The launcher enforces directory isolation |
 | Candidate checks (M49) | Offline dependency digest, tracked file checks and schema tests | Local checks only |
-| Hardening and assoc-type bounds (M50) | Linux CI disassembler fix, tool-hash sidecar fast-path, `type Item: Bound;` declaration bounds | User-declared single-level bounds only; no `Copy` bound or direct method calls on `T::X` |
+| Hardening and assoc-type bounds (M50) | Linux CI disassembler fix, tool-hash sidecar fast-path, `type Item: Bound;` declaration bounds | See M57 for marker bounds and method calls |
+| Large-codebase types (M57) | Projection chains, direct calls, `Copy` and closed `dyn` dispatch | Up to 16 projections and 64 members |
 
 ### Loop proofs
 
@@ -68,7 +69,41 @@ A trait can declare `type Item;`. Bind it in the implementation with a definitio
 
 Use `T: Trait[Item = U]` to require that `T::Item` equals `U`. The compiler reports `E0234_ASSOC_TYPE_MISMATCH` if equalities conflict or the selected implementation gives a different type.
 
-A trait declaration may attach single-level bounds using user-declared traits only, such as `trait Container { type Item: Hashable; }`. Each bound is proved once per `impl` at declaration time in the `impl`'s own parameter context; missing satisfaction fails with `E0228_TRAIT_CONTRACT_MISMATCH`, and the bound trait is resolved in the trait's defining module. Declaration bounds are never proved inside impl selection (avoiding cyclic proof loops; unbounded type growth hits `E0805_GENERIC_INSTANTIATION_LIMIT`), and overlap checking remains blind to them. `T: A[X = U]` rewrites `T::X` to `U` and does not implicitly synthesize `U: B` (declare `U: B` explicitly). Passing `T::X` to a generic parameter bounded by `B` is supported; passing `T::X` where `B[Y = V]` is required fails closed, and direct method calls on `T::X` values remain deferred to `v1.1+`. Associated-type equalities, projections, const arguments, or non-literal array lengths inside a declaration bound fail closed with `E0233_UNSUPPORTED_ASSOC_PROJECTION`.
+A trait can require bounds on an associated type, as in `trait Container { type Item: Hashable + Copy; }`. The compiler resolves each bound in the module that declares the trait. It checks the binding in each implementation with that implementation's own bounds. A missing proof gives `E0228_TRAIT_CONTRACT_MISMATCH`. Bounds do not disambiguate overlapping implementations. A declaration bound cannot contain an associated equality, another projection, a constant argument or a non-literal array length. These forms give `E0233_UNSUPPORTED_ASSOC_PROJECTION`.
+
+Use up to 16 members in a projection, for example `T::A::B::C`. The first step uses the bounds on `T`. Each next step requires a unique matching trait on the preceding associated type. An equality such as `T: Outer[A = Concrete]` can resolve a step to a concrete type. An equality to a type parameter does not add new bounds to that parameter. Declare the bounds explicitly. Keep memory-space annotations out of the chain. Excess depth gives `E0113_NESTING_LIMIT_EXCEEDED`. Normalization and specialization share the compiler's work limits and give `E0805_GENERIC_INSTANTIATION_LIMIT` on exhaustion.
+
+For `x: T::A::B`, use `x.read()` if the bounds on `B` identify one receiver method. The compiler checks that signature and keeps the selected trait when it specializes the call. A concrete receiver uses ordinary method lookup. Receiver modes, borrowing, spaces and capability checks apply at each call.
+
+#### The Copy bound
+
+Use `fn twice[T: Copy](copy x: T) -> T { let y = x; x }` to require a value that permits repeated reads and a trivial copy. Only the compiler can grant `Copy`. A user declaration or implementation gives `E0235_BUILTIN_TRAIT_FORBIDDEN`. A type parameter needs an explicit bound. A projection needs a declared bound or a normalized type that satisfies it.
+
+Primitives, `()` and `!` satisfy `Copy`. Fixed arrays, `Option`, `Result`, non-linear enums and non-linear, non-scoped structs require every stored element or field to satisfy it. Linear and scoped types, views, arenas, file descriptors, capabilities, atomics, SPSC objects and MMIO regions fail this check. The same rule applies through nested fields.
+
+#### Closed dispatch types
+
+Use `dyn Trait[A, B]` for a trait with no type parameters. For a trait with type parameters, put its concrete type arguments first, as in `dyn Add[u32][A, B]`. The last list contains 1 to 64 distinct concrete first-class types in tag order. Each must implement the specified trait. A duplicate after alias expansion is an error. Dispatch does not support constant trait parameters. Each method needs a receiver, cannot have method type parameters and cannot use bare `Self` in another parameter or the result. All members must agree on the associated types used by the signatures. Invalid sets and signatures give `E0236_INVALID_DYN_TRAIT`.
+
+```silex
+trait Read { fn read(let self) -> u32; }
+struct A {}
+struct B {}
+impl Read for A { fn read(let self) -> u32 { 1u32 } }
+impl Read for B { fn read(let self) -> u32 { 2u32 } }
+fn example() -> u32 {
+    let d: dyn Read[A, B] = B{};
+    d.read()
+}
+```
+
+A member converts when the expected type is the closed type. Use `sink x` to transfer a named linear member. Use `d.read()` for a shared or copy receiver, `(inout d).update()` to change the stored member and `(sink d).close()` to consume it. The closed type is linear if any member is linear, even when the active member is not. It satisfies `Copy` only if all members do. Its memory space is the join of the member spaces. Each call requires the capabilities of all possible implementations.
+
+Closed dispatch preserves parameter refinements, preconditions and postconditions. The caller must prove the preconditions. Each dispatch arm must establish the postconditions. A contract that reads the concrete receiver or its fields gives `E0236_INVALID_DYN_TRAIT` at dispatch because the wrapper receives the tagged enum.
+
+The compiler stores a tag and inline payload. An exhaustive match calls the concrete methods. The receiver and arguments evaluate once. The normal stack budget includes this storage and the generated calls. Dispatch uses no heap allocation, vtable or function pointer. Trait methods run at runtime. A call in a constant initializer gives `E0802_COMPTIME_FORBIDDEN_OP`. Closed dispatch types cannot cross an `extern "C"` or `export "C"` boundary (`E0601`).
+
+#### Receiver methods and generic methods
 
 A trait can declare `fn id[T](let self, copy x: T) -> T;` or `fn read[const N: usize](let self) -> [u8; N];` without a default body. Match the count, kind, const type and bounds at each position in the implementation. Names can differ. Do not shadow enclosing parameters. The substituted signatures must agree on receiver and argument modes, types, spaces, capabilities, refinements and contracts. A concrete receiver supports type and const arguments. A receiver with a trait bound supports explicit type arguments only. Dispatch is static. Each specialization counts against the same budget and uses the defining package, implementation package and root dependency grants.
 

@@ -83,7 +83,7 @@ Human diagnostics show a `help:` line when the JSON field `suggested_fix` has a 
 
 ## Error Code Reference (`E01xx`–`E09xx`)
 
-Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (98 codes). Run `silexc --explain <CODE>` to inspect any entry from the CLI.
+Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (100 codes). Run `silexc --explain <CODE>` to inspect any entry from the CLI.
 
 | Code | Obligation Kind | Explanation |
 |---|---|---|
@@ -133,6 +133,8 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (98 c
 | `E0232_AMBIGUOUS_ASSOC_TYPE` | `type` | Use a unique declared associated type and a supported projection. |
 | `E0233_UNSUPPORTED_ASSOC_PROJECTION` | `type` | Use a unique declared associated type and a supported projection. |
 | `E0234_ASSOC_TYPE_MISMATCH` | `type` | Use the associated type required by the trait bound. |
+| `E0235_BUILTIN_TRAIT_FORBIDDEN` | `type` | Remove the user declaration or implementation of the compiler-owned `Copy` trait. |
+| `E0236_INVALID_DYN_TRAIT` | `type` | Use 1 to 64 distinct concrete implementations. Check receiver signatures and associated types for agreement. |
 | `E0301_LINEAR_NOT_CONSUMED` | `linear_state` | Consume the linear value on every exit. |
 | `E0302_LINEAR_USE_AFTER_MOVE` | `linear_state` | The value has moved. Use its new owner. |
 | `E0303_LINEAR_OVERWRITE` | `linear_state` | Consume the previous value before assignment. |

@@ -1,5 +1,6 @@
 //! Core type checker, match exhaustiveness checker, and depth-bounded monomorphizer (Milestone 2).
 
+mod dispatch;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use silex_ast::{
@@ -68,6 +69,7 @@ pub(crate) fn check_with_tests(
         dots: HashMap::new(),
         mono_queue: VecDeque::new(),
         mono_fns: Vec::new(),
+        dispatch_contracts: Vec::new(),
     };
 
     for def in &resolved.extern_fns[resolved.root_first_extern.0 as usize..] {
@@ -87,6 +89,7 @@ pub(crate) fn check_with_tests(
     let production_fns = checker.mono_fns.len();
     let production_externs = checker.extern_fns.len();
     checker.instantiate(tests, diags);
+    checker.forward_dispatch_contracts(diags);
 
     // Concrete arguments can satisfy bounds that the template never declared.
     for sig in roots {
@@ -132,13 +135,21 @@ pub(crate) fn check_with_tests(
             ));
         }
         let scope = resolved.fn_scopes[f.origin_fn.0 as usize];
-        f.trait_method = resolved.trait_origins.get(&f.origin_fn).copied();
+        let dispatch = f.name.starts_with("$dispatch");
+        if !dispatch {
+            f.trait_method = resolved.trait_origins.get(&f.origin_fn).copied();
+        }
         f.defining_package = owner(&resolved.function_scope(f.origin_fn).module_path);
         if resolved.fn_sigs[f.origin_fn.0 as usize]
             .name
             .contains("$default")
         {
             f.impl_package = Some(owner(&resolved.scope_at(scope).module_path));
+        }
+        // Wrappers inherit authority from their call site, but must have a
+        // distinct origin for recursion proofs and initializer lookup.
+        if dispatch {
+            f.origin_fn = FnId(u32::try_from(resolved.fn_sigs.len()).unwrap() + f.id.0);
         }
     }
     let current = owner(&resolved.module_path);
@@ -182,6 +193,7 @@ pub(crate) fn check_with_tests(
 // A bounded type parameter selects only from its declared trait bounds.
 #[derive(Clone)]
 enum DotTarget {
+    Projection(crate::traits::Bound),
     Static(FnId, Vec<Ty>),
     Bound { index: usize, slot: usize },
 }
@@ -194,6 +206,7 @@ struct ProgramChecker<'a> {
     mono_map: HashMap<MonoKey, MonoFnId>,
     mono_queue: VecDeque<MonoTask>,
     mono_fns: Vec<MonoFn>,
+    dispatch_contracts: Vec<(MonoFnId, MonoFnId)>,
 }
 
 impl ProgramChecker<'_> {
@@ -1198,7 +1211,25 @@ impl FnChecker<'_, '_> {
     }
 
     fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>, diags: &mut DiagBag) -> HirExpr {
-        let e = self.check_expr_inner(expr, expected, diags);
+        let mut e = self.check_expr_inner(expr, expected, diags);
+        if let Some(target @ Ty::Enum { id, args }) = expected
+            && let Some((_, members)) = self.prog.resolved.dispatch_parts(target)
+            && let Some(variant_idx) = members.iter().position(|t| t == &e.ty.ty)
+        {
+            let space = join_space(e.ty.space, self.type_env().inherent_space(target));
+            e = HirExpr {
+                span: e.span,
+                ty: SpacedTy::new(target.clone(), space),
+                kind: HirExprKind::EnumCtor {
+                    kind: EnumCtorKind::User {
+                        id: *id,
+                        type_args: args.clone(),
+                        variant_idx,
+                    },
+                    args: vec![e],
+                },
+            };
+        }
         if matches!(
             e.kind,
             HirExprKind::StructLit { .. } | HirExprKind::EnumCtor { .. }
@@ -1504,7 +1535,7 @@ impl FnChecker<'_, '_> {
                 }
             }
             ExprKind::Sink(inner) => {
-                let inner_hir = self.check_expr(inner, expected, diags);
+                let inner_hir = self.check_expr(inner, None, diags);
                 if !matches!(
                     inner_hir.kind,
                     HirExprKind::Local(_)
@@ -2887,6 +2918,18 @@ impl FnChecker<'_, '_> {
                     "method calls are forbidden in kernels",
                 ));
             }
+            if type_args.is_empty() && self.prog.resolved.dispatch_parts(&value.ty.ty).is_some() {
+                return self.dispatch_call(
+                    base,
+                    *inout_receiver,
+                    value,
+                    field,
+                    args,
+                    expected,
+                    span,
+                    diags,
+                );
+            }
             let key = (self.fn_id, field.span.start);
             let resolved = self.prog.resolved;
             let selected = match self.prog.dots.get(&key).cloned() {
@@ -2897,26 +2940,51 @@ impl FnChecker<'_, '_> {
                         .map(|p| resolved.body_type(self.fn_id, p, self.type_args, span, diags))
                         .collect(),
                 )),
+                Some(DotTarget::Projection(bound)) => resolved.instantiate_projection_method(
+                    self.fn_id,
+                    &value.ty.ty,
+                    bound,
+                    field,
+                    self.type_args,
+                    diags,
+                ),
                 Some(DotTarget::Bound { index, slot }) => {
                     resolved.bound_method(self.fn_id, self.type_args, index, slot, field, diags)
                 }
                 None => {
-                    if let Ty::TypeParam(index) = value.ty.ty {
-                        let root = silex_ast::Ident {
-                            name: self.type_params[index as usize].clone(),
-                            span: field.span,
+                    if matches!(value.ty.ty, Ty::TypeParam(_) | Ty::AssocProj { .. }) {
+                        let choice = if let Ty::TypeParam(index) = value.ty.ty {
+                            let root = silex_ast::Ident {
+                                name: self.type_params[index as usize].clone(),
+                                span: field.span,
+                            };
+                            resolved
+                                .template_method(self.fn_id, &root, field, type_args, diags)
+                                .map(|sig| {
+                                    let slot = sig.slot;
+                                    (
+                                        sig,
+                                        DotTarget::Bound {
+                                            index: index as usize,
+                                            slot,
+                                        },
+                                    )
+                                })
+                        } else {
+                            resolved
+                                .projection_method(
+                                    self.fn_id,
+                                    &value.ty.ty,
+                                    field,
+                                    type_args,
+                                    diags,
+                                )
+                                .map(|(sig, b)| (sig, DotTarget::Projection(b)))
                         };
-                        if let Some(mut sig) =
-                            resolved.template_method(self.fn_id, &root, field, type_args, diags)
+                        if let Some((mut sig, target)) = choice
                             && sig.receiver
                         {
-                            self.prog.dots.insert(
-                                key,
-                                DotTarget::Bound {
-                                    index: index as usize,
-                                    slot: sig.slot,
-                                },
-                            );
+                            self.prog.dots.insert(key, target);
                             let (mode, param) = sig.params.remove(0);
                             Self::check_mode(*inout_receiver, span, mode, diags);
                             if !receiver_mode(base, mode) {

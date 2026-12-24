@@ -410,7 +410,11 @@ fn check_type_once(
             let def = &p.enums[id.0 as usize];
             for v in &def.variants {
                 for field in &v.fields {
-                    child(&field.substitute(args), def.is_linear, diags);
+                    child(
+                        &field.substitute(args),
+                        def.is_linear || def.name.starts_with("$dyn$"),
+                        diags,
+                    );
                 }
             }
         }

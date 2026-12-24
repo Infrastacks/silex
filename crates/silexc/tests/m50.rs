@@ -79,7 +79,7 @@ fn rejected_bounds() {
     let c = Case::new();
     for src in [
         "trait Hashable{} trait Container{type Item:Hashable;} struct Bad{} struct Unhashable{} impl Container for Bad{type Item=Unhashable;}",
-        "trait A{type X:Copy;}",
+        "trait A{type X:Missing;}",
         "trait B{type Y;} trait A{type X:B;} fn need[V:B[Y=u64]](){} fn f[T:A](){need[T::X]();}",
         "trait B{} trait A{type X:B;} struct S[T]{x:T} impl[T] A for S[T]{type X=T;}",
     ] {

@@ -424,6 +424,26 @@ impl Ty {
 }
 
 fn format_named(name: &str, args: &[Ty], structs: &[StructDef], enums: &[EnumDef]) -> String {
+    if let Some(key) = name.strip_prefix("$dyn$")
+        && let Some((tr, suffix)) = key.split_once('$')
+        && let Some((n, _)) = suffix.split_once('$')
+        && let Ok(n) = n.parse::<usize>()
+        && let Some((params, members)) = args.split_at_checked(n)
+    {
+        let group = |types: &[Ty]| {
+            types
+                .iter()
+                .map(|t| t.display_name(structs, enums))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let bound = if params.is_empty() {
+            tr.into()
+        } else {
+            format!("{tr}[{}]", group(params))
+        };
+        return format!("dyn {bound}[{}]", group(members));
+    }
     if let Some((shape, source)) = name
         .strip_prefix("silex_const_")
         .and_then(|s| s.split_once('_'))
@@ -742,21 +762,26 @@ impl<'a> TypeEnv<'a> {
         visit(self, ty, &mut std::collections::HashSet::new())
     }
     pub fn is_copy(&self, ty: &Ty) -> bool {
-        self.is_copy_depth(ty, 0)
+        self.copy_with(ty, 0, &mut |_| false)
     }
 
-    fn is_copy_depth(&self, ty: &Ty, depth: usize) -> bool {
+    pub(crate) fn copy_with(
+        &self,
+        ty: &Ty,
+        depth: usize,
+        proof: &mut impl FnMut(&Ty) -> bool,
+    ) -> bool {
         if depth > 64 {
             return false;
         }
         match ty {
             Ty::Prim(_) | Ty::Unit | Ty::Never => true,
             Ty::ProjectedArray { elem, .. } | Ty::Array { elem, .. } => {
-                self.is_copy_depth(elem, depth + 1)
+                self.copy_with(elem, depth + 1, proof)
             }
-            Ty::Option(inner) => self.is_copy_depth(inner, depth + 1),
+            Ty::Option(inner) => self.copy_with(inner, depth + 1, proof),
             Ty::Result { ok, err } => {
-                self.is_copy_depth(ok, depth + 1) && self.is_copy_depth(err, depth + 1)
+                self.copy_with(ok, depth + 1, proof) && self.copy_with(err, depth + 1, proof)
             }
             Ty::Struct { id, args } => {
                 let def = &self.structs[id.0 as usize];
@@ -765,7 +790,7 @@ impl<'a> TypeEnv<'a> {
                 }
                 def.fields.iter().all(|f| {
                     let concrete = f.ty.ty.substitute(args);
-                    self.is_copy_depth(&concrete, depth + 1)
+                    self.copy_with(&concrete, depth + 1, proof)
                 })
             }
             Ty::Enum { id, args } => {
@@ -776,7 +801,7 @@ impl<'a> TypeEnv<'a> {
                 def.variants.iter().all(|v| {
                     v.fields.iter().all(|ft| {
                         let concrete = ft.substitute(args);
-                        self.is_copy_depth(&concrete, depth + 1)
+                        self.copy_with(&concrete, depth + 1, proof)
                     })
                 })
             }
@@ -789,9 +814,8 @@ impl<'a> TypeEnv<'a> {
             | Ty::MutSlice(_)
             | Ty::Cap(_)
             | Ty::RootCap
-            | Ty::AssocProj { .. }
-            | Ty::TypeParam(_)
             | Ty::Error => false,
+            Ty::AssocProj { .. } | Ty::TypeParam(_) => proof(ty),
         }
     }
 

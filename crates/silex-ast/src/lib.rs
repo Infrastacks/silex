@@ -318,18 +318,30 @@ pub enum ArrayLen {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BaseTypeKind {
     ConstValue(u64),
-    Arena { capacity: u64 },
+    Arena {
+        capacity: u64,
+    },
     Prim(PrimType),
     Never,
     Unit,
-    Array { elem: Box<BaseType>, len: ArrayLen },
+    Array {
+        elem: Box<BaseType>,
+        len: ArrayLen,
+    },
     Slice(Box<BaseType>),
     MutSlice(Box<BaseType>),
     Cap(CapKind),
     RootCap,
     WasiFd(String),
-    Named { name: Ident, args: Vec<BaseType> },
-    AssocProj { base: Ident, member: Ident },
+    Named {
+        name: Ident,
+        args: Vec<BaseType>,
+    },
+    AssocProj {
+        base: Ident,
+        member: Ident,
+        tail: Vec<Ident>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

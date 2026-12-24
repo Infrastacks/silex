@@ -293,6 +293,18 @@ impl Source<'_> {
                 let parts: Vec<_> = args.iter().map(|x| child(x, d)).collect();
                 if let Some(&(owner, item)) = self.defs[m].get(&name.name) {
                     match item {
+                        // The resolver interns closed enums by the defining trait
+                        // and generated shape, independent of the use site.
+                        TopItem::Enum(_)
+                            if let Some((head, _)) = name
+                                .name
+                                .strip_prefix("$dyn$")
+                                .and_then(|key| key.split_once('$'))
+                                && let Some((origin, TopItem::Trait(_))) =
+                                    self.defs[m].get(head) =>
+                        {
+                            return Term::Node(format!("{origin}:{}", name.name), parts);
+                        }
                         TopItem::TypeAlias(alias) => {
                             if parts.len() != alias.type_params.len() {
                                 d.push(Diagnostic::error(CONTRACT, t.span, "wrong alias arity"));
@@ -336,12 +348,22 @@ impl Source<'_> {
                 }
                 Term::Node(name.name.clone(), parts)
             }
-            K::AssocProj { base, member } if base.name == "Self" => Term::leaf(format!(
-                "$type:{}",
-                member.name
-            ))
-            .expand_binding(vars, self.budget, t.span, depth, d),
-            K::AssocProj { base, member } => Term::associated(vars, &base.name, &member.name),
+            K::AssocProj { base, member, tail } => {
+                let first = if base.name == "Self" {
+                    Term::leaf(format!("$type:{}", member.name)).expand_binding(
+                        vars,
+                        self.budget,
+                        t.span,
+                        depth,
+                        d,
+                    )
+                } else {
+                    Term::associated(vars, &base.name, &member.name)
+                };
+                tail.iter().fold(first, |t, m| {
+                    Term::Node(format!("associated {}", m.name), vec![t])
+                })
+            }
             K::ConstValue(v) => Term::leaf(format!("#{v}")),
             K::Array { elem, len } => {
                 let len = match len {
@@ -409,12 +431,21 @@ impl Source<'_> {
         let K::Named { name, args } = &bound.kind else {
             return None;
         };
-        let &(owner, TopItem::Trait(tr)) = self.defs[m].get(&name.name)? else {
-            return None;
-        };
         if !charge(self.budget, 1, bound.span, d) {
             return None;
         }
+        if copy_marker(bound) && bound.equalities.is_empty() {
+            return Some((
+                TraitId {
+                    owner: usize::MAX,
+                    name: "Copy",
+                },
+                vec![],
+            ));
+        }
+        let &(owner, TopItem::Trait(tr)) = self.defs[m].get(&name.name)? else {
+            return None;
+        };
         // Method contracts include equalities, independently of impl selection.
         let equalities = bound
             .equalities
@@ -553,6 +584,9 @@ impl Source<'_> {
         )
     }
 }
+fn copy_marker(b: &BaseType) -> bool {
+    matches!(&b.kind,K::Named{name,args} if name.name=="Copy" && args.is_empty())
+}
 pub(super) fn validate(
     modules: &[&Module],
     budget: &Instances,
@@ -585,6 +619,13 @@ pub(super) fn validate(
                 TopItem::Const(x) => &x.name,
                 TopItem::TypeAlias(x) => &x.name,
                 TopItem::Trait(x) => {
+                    if x.name.name == "Copy" {
+                        d.push(Diagnostic::error(
+                            ErrorCode::E0235_BUILTIN_TRAIT_FORBIDDEN,
+                            x.span,
+                            "cannot declare Copy",
+                        ));
+                    }
                     let mut names = BTreeSet::new();
                     for c in &x.consts {
                         if !names.insert(&c.name.name)
@@ -660,7 +701,8 @@ pub(super) fn validate(
                                 b.span,
                                 "unsupported associated type bound",
                             ));
-                        } else if !matches!(src.defs[m].get(&name.name),Some((_,TopItem::Trait(t))) if src.valid_args(m,args,&t.type_params,&x.type_params))
+                        } else if !copy_marker(b)
+                            && !matches!(src.defs[m].get(&name.name),Some((_,TopItem::Trait(t))) if src.valid_args(m,args,&t.type_params,&x.type_params))
                         {
                             d.push(Diagnostic::error(
                                 CONTRACT,
@@ -683,7 +725,8 @@ pub(super) fn validate(
                             if !charge(budget, crate::const_generics::type_cost(b), b.span, d) {
                                 return;
                             }
-                            if !matches!(&b.kind,K::Named{name,args} if matches!(src.defs[m].get(&name.name),Some((_,TopItem::Trait(t))) if src.valid_args(m,args,&t.type_params,x.type_params.iter().chain(&f.type_params))))
+                            if !copy_marker(b)
+                                && !matches!(&b.kind,K::Named{name,args} if matches!(src.defs[m].get(&name.name),Some((_,TopItem::Trait(t))) if src.valid_args(m,args,&t.type_params,x.type_params.iter().chain(&f.type_params))))
                             {
                                 d.push(Diagnostic::error(
                                     CONTRACT,
@@ -717,6 +760,7 @@ pub(super) fn validate(
                         return;
                     }
                     if let K::Named { name, args } = &b.kind
+                        && !copy_marker(b)
                         && !matches!(src.defs[m].get(&name.name),Some((_,TopItem::Trait(t))) if src.valid_args(m,args,&t.type_params,params))
                     {
                         d.push(Diagnostic::error(
@@ -785,7 +829,8 @@ pub(super) fn validate(
                             if !charge(budget, crate::const_generics::type_cost(b), b.span, d) {
                                 return;
                             }
-                            if !matches!(&b.kind,K::Named{name,args} if matches!(src.defs[m].get(&name.name),Some((_,TopItem::Trait(t))) if src.valid_args(m,args,&t.type_params,params.iter().chain(&f.type_params))))
+                            if !copy_marker(b)
+                                && !matches!(&b.kind,K::Named{name,args} if matches!(src.defs[m].get(&name.name),Some((_,TopItem::Trait(t))) if src.valid_args(m,args,&t.type_params,params.iter().chain(&f.type_params))))
                             {
                                 d.push(Diagnostic::error(
                                     CONTRACT,
@@ -812,6 +857,14 @@ pub(super) fn validate(
             let K::Named { name, args } = &r.kind else {
                 continue;
             };
+            if name.name == "Copy" {
+                d.push(Diagnostic::error(
+                    ErrorCode::E0235_BUILTIN_TRAIT_FORBIDDEN,
+                    i.span,
+                    "cannot implement Copy",
+                ));
+                continue;
+            }
             let Some(&(owner, TopItem::Trait(tr))) = src.defs[m].get(&name.name) else {
                 d.push(Diagnostic::error(CONTRACT, i.span, "unknown trait"));
                 continue;
@@ -1103,7 +1156,7 @@ enum Arg {
     Type(Ty),
 }
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Bound {
+pub(super) struct Bound {
     owner: usize,
     name: String,
     args: Vec<Arg>,
@@ -1154,6 +1207,8 @@ pub(crate) struct ImplIndex<'a> {
     associated: Vec<ConstantProvider<'a>>,
     nominal: BTreeMap<Root, (usize, &'a [GenericParam])>,
     ready: bool,
+    // Structural evidence is unavailable while nominal types are stubs.
+    deferred: Option<std::cell::RefCell<Vec<(Ty, Span)>>>,
     checking: std::cell::RefCell<std::collections::HashSet<(Ty, Span)>>,
     normalized: std::cell::RefCell<std::collections::HashMap<ProjectionKey, Ty>>,
     projection_depth: std::cell::Cell<usize>,
@@ -1165,6 +1220,101 @@ pub(crate) struct ImplIndex<'a> {
     cache: std::cell::RefCell<std::collections::HashMap<Query, Option<Selection>>>,
 }
 impl<'a> ResolvedModule<'a> {
+    pub(super) fn dispatch_parts<'t>(&self, ty: &'t Ty) -> Option<(Bound, &'t [Ty])> {
+        let Ty::Enum { id, args } = ty else {
+            return None;
+        };
+        let (owner, name, offset) = self.dispatch.get(id)?;
+        let (actual, members) = args.split_at_checked(*offset)?;
+        Some((
+            Bound {
+                owner: *owner,
+                name: name.clone(),
+                args: actual.iter().cloned().map(Arg::Type).collect(),
+            },
+            members,
+        ))
+    }
+    pub(super) fn valid_dispatch(&self, ty: &Ty, span: Span, d: &mut DiagBag) -> bool {
+        fn safe(t: &BaseType, used: &mut BTreeSet<String>) -> bool {
+            match &t.kind {
+                K::Named { name, args } => {
+                    name.name != "Self" && args.iter().all(|a| safe(a, used))
+                }
+                K::AssocProj { base, member, .. } if base.name == "Self" => {
+                    used.insert(member.name.clone());
+                    true
+                }
+                K::Array { elem, len } => {
+                    !matches!(len,ArrayLen::Associated{base,..} if base.name=="Self")
+                        && safe(elem, used)
+                }
+                K::Slice(elem) | K::MutSlice(elem) => safe(elem, used),
+                _ => true,
+            }
+        }
+        if let Some(queue) = &self.impls.deferred {
+            queue.borrow_mut().push((ty.clone(), span));
+            return true;
+        }
+        let Some((bound, members)) = self.dispatch_parts(ty) else {
+            return false;
+        };
+        if bound.owner == usize::MAX || ty.unresolved() || !(1..=64).contains(&members.len()) {
+            return false;
+        }
+        let scope = self.scope_at(bound.owner);
+        let Some((_, tr)) = scope.traits.get(&bound.name) else {
+            return false;
+        };
+        if tr.type_params.len() != bound.args.len() || tr.type_params.iter().any(|p| p.is_const) {
+            return false;
+        }
+        if !charge(
+            &self.instances,
+            (1 + tr.methods.len()).saturating_mul(members.len()),
+            span,
+            d,
+        ) {
+            return false;
+        }
+        let mut used = BTreeSet::new();
+        for f in &tr.methods {
+            if !f.type_params.is_empty()
+                || f.params.first().is_none_or(|p| p.name.name != "self")
+                || !f
+                    .params
+                    .iter()
+                    .skip(1)
+                    .map(|p| &p.ty)
+                    .chain(&f.ret)
+                    .all(|t| safe(&t.base, &mut used))
+            {
+                return false;
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut common = BTreeMap::new();
+        for t in members {
+            if !seen.insert(t) || t.is_second_class(&self.type_env()) {
+                return false;
+            }
+            let Some(sel) = self.select(None, t, Some(&bound), None, 0, span, d) else {
+                return false;
+            };
+            for name in &used {
+                let actual = self.selected_type(&sel, name, 0, span, d);
+                if actual.unresolved()
+                    || common
+                        .insert(name, actual.clone())
+                        .is_some_and(|prev| prev != actual)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
     fn binding_type(
         &self,
         owner: usize,
@@ -1521,6 +1671,7 @@ impl<'a> ResolvedModule<'a> {
     }
     pub(crate) fn prepare_impls(&mut self, module: &'a Module, d: &mut DiagBag) {
         self.impls.ready = false;
+        self.impls.deferred = Some(std::cell::RefCell::default());
         let mut providers = vec![];
         for item in &module.items {
             let (key, params) = match item {
@@ -1610,70 +1761,6 @@ impl<'a> ResolvedModule<'a> {
                 self.types_in(&self.scope)
                     .with_params(&i.type_params)
                     .resolve_base_type(&i.target, &names, false, d);
-                let lookup = self.types_in(&self.scope).with_params(&i.type_params);
-                let head = i
-                    .trait_ref
-                    .as_ref()
-                    .and_then(|r| self.bound(lookup, r, &names, &[], d));
-                for binding in &i.assoc_types {
-                    let mut ty = self.binding_type(self.previous.len(), i, &binding.name.name, d);
-                    let Some(head) = &head else {
-                        continue;
-                    };
-                    let Some((_, tr)) = self.scope.traits.get(&head.name) else {
-                        continue;
-                    };
-                    let Some(member) = tr.assoc_types.iter().find(|a| a.name == binding.name.name)
-                    else {
-                        continue;
-                    };
-                    if member.bounds.is_empty() {
-                        continue;
-                    }
-                    // Apply explicit equalities before using declaration evidence.
-                    self.normalize(&mut ty, Some((lookup, &names)), 0, binding.span, d);
-                    let actual = head
-                        .args
-                        .iter()
-                        .map(|arg| match arg {
-                            Arg::Type(t) => t.clone(),
-                            Arg::Const(_) => Ty::Error,
-                        })
-                        .collect::<Vec<_>>();
-                    let defining = self
-                        .types_in(self.scope_at(head.owner))
-                        .with_params(&tr.type_params);
-                    let formals = tr
-                        .type_params
-                        .iter()
-                        .map(|p| p.name.clone())
-                        .collect::<Vec<_>>();
-                    for decl in &member.bounds {
-                        let ok = self
-                            .bound(defining, decl, &formals, &actual, d)
-                            .is_some_and(|required| match &ty {
-                                Ty::TypeParam(index) => {
-                                    i.type_params.get(*index as usize).is_some_and(|p| {
-                                        p.bounds.iter().any(|b| {
-                                            self.bound(lookup, b, &names, &[], d).as_ref()
-                                                == Some(&required)
-                                        })
-                                    })
-                                }
-                                Ty::AssocProj { .. } => self.projection_proves(&ty, &required, d),
-                                _ => self
-                                    .select(None, &ty, Some(&required), None, 0, binding.span, d)
-                                    .is_some(),
-                            });
-                        if !ok {
-                            d.push(Diagnostic::error(
-                                CONTRACT,
-                                binding.span,
-                                "associated type does not satisfy its declared bound",
-                            ));
-                        }
-                    }
-                }
             }
             self.validate_bounds(self.types_in(&self.scope).with_params(params), &names, d);
         }
@@ -1759,6 +1846,101 @@ impl<'a> ResolvedModule<'a> {
         }
     }
 
+    pub(super) fn validate_bindings(&mut self, module: &'a Module, d: &mut DiagBag) {
+        self.impls.cache.get_mut().clear();
+        self.impls.normalized.get_mut().clear();
+        if let Some(queue) = self.impls.deferred.take() {
+            for (ty, span) in queue.into_inner() {
+                if self.dispatch_parts(&ty).is_some() {
+                    if !self.valid_dispatch(&ty, span, d) {
+                        d.push(Diagnostic::error(
+                            ErrorCode::E0236_INVALID_DYN_TRAIT,
+                            span,
+                            "invalid dispatch member or method signature",
+                        ));
+                    }
+                } else {
+                    self.nominal_bounds(&ty, None, span, d);
+                }
+            }
+        }
+        for item in &module.items {
+            if let TopItem::Impl(i) = item {
+                let names = i
+                    .type_params
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect::<Vec<_>>();
+                let lookup = self.types_in(&self.scope).with_params(&i.type_params);
+                let head = i
+                    .trait_ref
+                    .as_ref()
+                    .and_then(|r| self.bound(lookup, r, &names, &[], d));
+                for binding in &i.assoc_types {
+                    let mut ty = self.binding_type(self.previous.len(), i, &binding.name.name, d);
+                    let Some(head) = &head else {
+                        continue;
+                    };
+                    let Some((_, tr)) = self.scope.traits.get(&head.name) else {
+                        continue;
+                    };
+                    let Some(member) = tr.assoc_types.iter().find(|a| a.name == binding.name.name)
+                    else {
+                        continue;
+                    };
+                    if member.bounds.is_empty() {
+                        continue;
+                    }
+                    // Apply explicit equalities before using declaration evidence.
+                    self.normalize(&mut ty, Some((lookup, &names)), 0, binding.span, d);
+                    let actual = head
+                        .args
+                        .iter()
+                        .map(|arg| match arg {
+                            Arg::Type(t) => t.clone(),
+                            Arg::Const(_) => Ty::Error,
+                        })
+                        .collect::<Vec<_>>();
+                    let defining = self
+                        .types_in(self.scope_at(head.owner))
+                        .with_params(&tr.type_params);
+                    let formals = tr
+                        .type_params
+                        .iter()
+                        .map(|p| p.name.clone())
+                        .collect::<Vec<_>>();
+                    for decl in &member.bounds {
+                        let ok = self
+                            .bound(defining, decl, &formals, &actual, d)
+                            .is_some_and(|required| match &ty {
+                                Ty::TypeParam(index) => {
+                                    i.type_params.get(*index as usize).is_some_and(|p| {
+                                        p.bounds.iter().any(|b| {
+                                            self.bound(lookup, b, &names, &[], d).as_ref()
+                                                == Some(&required)
+                                        })
+                                    })
+                                }
+                                Ty::AssocProj { .. } => self.projection_proves(&ty, &required, d),
+                                _ if required.name == "Copy" => {
+                                    self.proves_copy(&ty, &i.type_params, &[], d)
+                                }
+                                _ => self
+                                    .select(None, &ty, Some(&required), None, 0, binding.span, d)
+                                    .is_some(),
+                            });
+                        if !ok {
+                            d.push(Diagnostic::error(
+                                CONTRACT,
+                                binding.span,
+                                "associated type does not satisfy its declared bound",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn validate_bounds(&self, lookup: TypeLookup<'_, '_>, names: &[String], d: &mut DiagBag) {
         for p in lookup.params {
             let mut seen = std::collections::HashMap::new();
@@ -1767,6 +1949,14 @@ impl<'a> ResolvedModule<'a> {
                 let Some(bound) = self.bound(lookup, decl, names, &[], d) else {
                     continue;
                 };
+                if bound.name == "Copy" && !decl.equalities.is_empty() {
+                    d.push(Diagnostic::error(
+                        CONTRACT,
+                        decl.span,
+                        "Copy takes no arguments or equalities",
+                    ));
+                    continue;
+                }
                 for eq in &decl.equalities {
                     let mut rhs = self.equality(lookup, names, &bound, eq, d);
                     if rhs.contains_type_param() {
@@ -1879,6 +2069,10 @@ impl<'a> ResolvedModule<'a> {
         if caller.is_none() && t.contains_type_param() && self.scope.params_at(span).is_none() {
             return;
         }
+        if let Some(queue) = &self.impls.deferred {
+            queue.borrow_mut().push((t.clone(), span));
+            return;
+        }
         let key = (t.clone(), span);
         if self.impls.checking.borrow().len() >= 32 {
             d.push(Diagnostic::error(
@@ -1989,6 +2183,13 @@ impl<'a> ResolvedModule<'a> {
             return None;
         }
         let scope = lookup.scope;
+        if copy_marker(t) {
+            return Some(Bound {
+                owner: usize::MAX,
+                name: "Copy".into(),
+                args: vec![],
+            });
+        }
         let owner = scope.traits.get(&name.name)?.0;
         let args = args
             .iter()
@@ -2201,7 +2402,7 @@ impl<'a> ResolvedModule<'a> {
     }
     // The projection already identifies its declaring trait. No impl search
     // or inference of equalities is permitted from a declaration alone.
-    fn projection_proves(&self, ty: &Ty, required: &Bound, d: &mut DiagBag) -> bool {
+    fn projection_bounds(&self, ty: &Ty, d: &mut DiagBag) -> Vec<Bound> {
         let Ty::AssocProj {
             owner,
             trait_name,
@@ -2210,11 +2411,11 @@ impl<'a> ResolvedModule<'a> {
             ..
         } = ty
         else {
-            return false;
+            return vec![];
         };
         let scope = self.scope_at(*owner);
         let Some((_, tr)) = scope.traits.get(trait_name) else {
-            return false;
+            return vec![];
         };
         if !charge(
             &self.instances,
@@ -2222,10 +2423,10 @@ impl<'a> ResolvedModule<'a> {
             tr.span,
             d,
         ) {
-            return false;
+            return vec![];
         }
         let Some(a) = tr.assoc_types.iter().find(|a| a.name == *member) else {
-            return false;
+            return vec![];
         };
         let names = tr
             .type_params
@@ -2235,7 +2436,110 @@ impl<'a> ResolvedModule<'a> {
         let lookup = self.types_in(scope).with_params(&tr.type_params);
         a.bounds
             .iter()
-            .any(|b| self.bound(lookup, b, &names, args, d).as_ref() == Some(required))
+            .filter_map(|b| self.bound(lookup, b, &names, args, d))
+            .collect()
+    }
+    fn proves_copy(
+        &self,
+        ty: &Ty,
+        formals: &[GenericParam],
+        inherited: &[GenericParam],
+        d: &mut DiagBag,
+    ) -> bool {
+        self.type_env().copy_with(ty, 0, &mut |leaf| match leaf {
+            Ty::TypeParam(i) => inherited
+                .get(*i as usize)
+                .or_else(|| formals.get(*i as usize))
+                .is_some_and(|p| {
+                    p.bounds
+                        .iter()
+                        .any(|b| copy_marker(b) && b.equalities.is_empty())
+                }),
+            Ty::AssocProj { .. } => self
+                .projection_bounds(leaf, d)
+                .iter()
+                .any(|b| b.name == "Copy"),
+            _ => false,
+        })
+    }
+    fn projection_proves(&self, ty: &Ty, required: &Bound, d: &mut DiagBag) -> bool {
+        self.projection_bounds(ty, d).contains(required)
+    }
+    pub(super) fn project_next(
+        &self,
+        lookup: TypeLookup<'_, '_>,
+        names: &[String],
+        mut receiver: Ty,
+        next: &Ident,
+        d: &mut DiagBag,
+    ) -> Ty {
+        let mut choices = self.projection_bounds(&receiver, d);
+        self.normalize(&mut receiver, Some((lookup, names)), 0, next.span, d);
+        if let Ty::TypeParam(i) = receiver
+            && let Some(p) = lookup.params.get(i as usize)
+        {
+            choices.extend(
+                p.bounds
+                    .iter()
+                    .filter_map(|b| self.bound(lookup, b, names, &[], d)),
+            );
+        }
+        let declares = |b: &Bound| {
+            b.name != "Copy"
+                && self
+                    .scope_at(b.owner)
+                    .traits
+                    .get(&b.name)
+                    .is_some_and(|(_, tr)| tr.assoc_types.iter().any(|a| a.name == next.name))
+        };
+        choices.retain(declares);
+        if choices.is_empty() && !receiver.contains_type_param() {
+            for (name, (owner, tr)) in &lookup.scope.traits {
+                let b = Bound {
+                    owner: *owner,
+                    name: name.clone(),
+                    args: vec![],
+                };
+                if tr.type_params.is_empty()
+                    && declares(&b)
+                    && self
+                        .select(None, &receiver, Some(&b), None, 0, next.span, d)
+                        .is_some()
+                {
+                    choices.push(b);
+                }
+            }
+        }
+        choices.dedup();
+        if choices.len() != 1 {
+            d.push(Diagnostic::error(
+                ErrorCode::E0233_UNSUPPORTED_ASSOC_PROJECTION,
+                next.span,
+                "expected one associated type bound",
+            ));
+            return Ty::Error;
+        }
+        let b = choices.pop().unwrap();
+        let Some(args) = b
+            .args
+            .into_iter()
+            .map(|a| if let Arg::Type(t) = a { Some(t) } else { None })
+            .collect()
+        else {
+            d.push(Diagnostic::error(
+                CONTRACT,
+                next.span,
+                "unsupported constant projection",
+            ));
+            return Ty::Error;
+        };
+        Ty::AssocProj {
+            receiver: Box::new(receiver),
+            owner: b.owner,
+            trait_name: b.name,
+            args,
+            member: next.name.clone(),
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn satisfied(
@@ -2264,6 +2568,19 @@ impl<'a> ResolvedModule<'a> {
             };
             p.bounds.iter().all(|decl| {
                 self.bound(lookup, decl, &names, args, d).is_some_and(|b| {
+                    if b.name == "Copy" {
+                        let formals = caller
+                            .map(|id| self.function_types(id).params)
+                            .or_else(|| self.scope.params_at(span))
+                            .unwrap_or_default();
+                        // Only the leading impl slots have hidden bounds. Keep
+                        // method parameters at their original indices.
+                        let inherited = caller
+                            .filter(|id| self.generic_decls.get(id).is_some_and(|f| f.name.name.contains("$default")))
+                            .and_then(|id| self.function_scope(id).self_impl)
+                            .map_or(&[][..], |i| i.type_params.as_slice());
+                        return decl.equalities.is_empty() && self.proves_copy(t, formals, inherited, d);
+                    }
                     let before = self.unresolved.get();
                     let mut required = vec![];
                     for eq in &decl.equalities {
@@ -2399,13 +2716,88 @@ impl<'a> ResolvedModule<'a> {
             let sig = tr.methods.iter().find(|f| f.name.name == method.name)?;
             Some((slot, b, owner, tr, sig))
         });
-        let (slot, b, owner, tr, sig) = matches.next()?;
+        let (slot, b, ..) = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
         let bound = self.bound(self.function_types(id), b, names, &[], d)?;
+        self.trait_signature(
+            id,
+            Ty::TypeParam(u32::try_from(index).ok()?),
+            slot,
+            bound,
+            method,
+            method_args,
+            d,
+        )
+    }
+    pub(super) fn projection_method(
+        &self,
+        id: FnId,
+        target: &Ty,
+        method: &Ident,
+        method_args: &[BaseType],
+        d: &mut DiagBag,
+    ) -> Option<(TemplateMethod, Bound)> {
+        let mut choices = self.projection_bounds(target, d).into_iter().filter(|b| {
+            b.name != "Copy"
+                && self
+                    .scope_at(b.owner)
+                    .traits
+                    .get(&b.name)
+                    .is_some_and(|(_, tr)| tr.methods.iter().any(|f| f.name.name == method.name))
+        });
+        let bound = choices.next()?;
+        if choices.next().is_some() {
+            return None;
+        }
+        Some((
+            self.trait_signature(id, target.clone(), 0, bound.clone(), method, method_args, d)?,
+            bound,
+        ))
+    }
+    pub(super) fn instantiate_projection_method(
+        &self,
+        id: FnId,
+        target: &Ty,
+        mut bound: Bound,
+        method: &Ident,
+        args: &[Ty],
+        d: &mut DiagBag,
+    ) -> Option<(FnId, Vec<Ty>)> {
+        for a in &mut bound.args {
+            if let Arg::Type(t) = a {
+                *t = self.body_type(id, t, args, method.span, d);
+            }
+        }
+        let (callee, actual, ..) = self.select(
+            Some(id),
+            target,
+            Some(&bound),
+            Some((&method.name, false)),
+            0,
+            method.span,
+            d,
+        )?;
+        Some((callee?, actual))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn trait_signature(
+        &self,
+        id: FnId,
+        target: Ty,
+        slot: usize,
+        bound: Bound,
+        method: &Ident,
+        method_args: &[BaseType],
+        d: &mut DiagBag,
+    ) -> Option<TemplateMethod> {
+        let names = &self.fn_sigs[id.0 as usize].type_params;
+        let owner = bound.owner;
+        let (_, tr) = self.scope_at(owner).traits.get(&bound.name)?;
+        let sig = tr.methods.iter().find(|f| f.name.name == method.name)?;
         let mut formal = vec!["Self".to_owned()];
-        let mut actual = vec![Ty::TypeParam(u32::try_from(index).ok()?)];
+        let mut actual = vec![target];
         // The const expansion pass has already specialized the signature.
         for (param, arg) in tr.type_params.iter().zip(bound.args) {
             let Arg::Type(t) = arg else { return None };

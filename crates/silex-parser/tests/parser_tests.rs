@@ -739,6 +739,7 @@ fn comptime_modifiers() {
 
 #[test]
 fn associated_types_and_default_generic_methods() {
+    parse_ok("module test fn f[T: Trait](let x: T::A::B) {}");
     parse_ok("module test fn f[T: Trait[Item = u8]]() {}");
     parse_ok(
         "module test
@@ -751,7 +752,7 @@ fn associated_types_and_default_generic_methods() {
         "impl Trait[T::Item] for S {}",
         "impl Trait[Item = u8] for S {}",
         "fn f[T: Trait[T::Item]]() {}",
-        "fn f(let x: T::A::B) {}",
+        "fn f(let x: T::A::) {}",
     ] {
         assert!(
             parse_err_codes(&format!(

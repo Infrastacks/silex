@@ -98,7 +98,7 @@ fn diagnostics() {
             "trait A[T]{} struct C[T]{} impl[T] A[T::X] for C[T]{}",
         ),
         ("E0233", "fn f[T:A[T::X]](){}"),
-        ("E0233", "fn f[T:A](let x:T::X::Y){}"),
+        ("E0233", "trait A{type X;} fn f[T:A](let x:T::X::Y){}"),
         (
             "E0406",
             "trait A{type X;} struct C{} impl A for C{type X=u8@host;}",

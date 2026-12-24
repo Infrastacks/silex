@@ -37,6 +37,7 @@ pub struct ResolvedModule<'a> {
     pub module_path: Vec<String>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
+    pub(crate) dispatch: HashMap<EnumId, (usize, String, usize)>,
     pub consts: Vec<ConstDef>,
     pub root_first_fn: FnId,
     pub root_first_extern: ExternFnId,
@@ -556,9 +557,21 @@ impl<'r> TypeLookup<'r, '_> {
         }
 
         let ty = match &ast_ty.kind {
-            BaseTypeKind::AssocProj { base, member } => {
-                self.resolved
-                    .assoc_type(self.scope, self.params, base, member, type_params, diags)
+            BaseTypeKind::AssocProj { base, member, tail } => {
+                let mut ty = self.resolved.assoc_type(
+                    self.scope,
+                    self.params,
+                    base,
+                    member,
+                    type_params,
+                    diags,
+                );
+                for next in tail {
+                    ty = self
+                        .resolved
+                        .project_next(*self, type_params, ty, next, diags);
+                }
+                ty
             }
             BaseTypeKind::ConstValue(_) => {
                 diags.push(Diagnostic::error(
@@ -837,6 +850,19 @@ impl<'r> TypeLookup<'r, '_> {
                 id,
                 args: resolved_args,
             };
+            if self.resolved.dispatch.contains_key(&id) {
+                for arg in args {
+                    self.reject_erased(arg, diags);
+                }
+                if !self.resolved.valid_dispatch(&concrete, span, diags) {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0236_INVALID_DYN_TRAIT,
+                        span,
+                        "expected distinct concrete members implementing one dispatch-safe trait",
+                    ));
+                    return Ty::Error;
+                }
+            }
             if expected > 0
                 && !concrete.contains_type_param()
                 && !self.resolved.instances.reserve(
@@ -1204,6 +1230,7 @@ pub(crate) fn resolve_items<'a>(
                     register_struct_stub(s, &module_path, resolved, diags);
                 }
             }
+            TopItem::Enum(e) if e.name.name.starts_with("$dyn$") => {}
             TopItem::Enum(e) => register_enum_stub(e, &module_path, resolved, diags),
             TopItem::TypeAlias(ta) => {
                 if resolved.scope.struct_map.contains_key(&ta.name.name)
@@ -1237,6 +1264,29 @@ pub(crate) fn resolve_items<'a>(
         }
     }
 
+    // Intern by trait identity across imports. Install payloads before any
+    // field can query the layout, space or ownership of the closed enum.
+    for item in &module.items {
+        let TopItem::Enum(e) = item else { continue };
+        let Some(key) = e.name.name.strip_prefix("$dyn$") else {
+            continue;
+        };
+        let Some((name, _)) = key.split_once('$') else {
+            continue;
+        };
+        let owner = resolved.scope.traits.get(name).map_or(usize::MAX, |t| t.0);
+        let offset = e.type_params.len() - e.variants.len();
+        if let Some((&id, _)) = resolved.dispatch.iter().find(|(id, (m, _, _))| {
+            *m == owner && resolved.enums[id.0 as usize].name == e.name.name
+        }) {
+            resolved.scope.enum_map.insert(e.name.name.clone(), id);
+        } else {
+            register_enum_stub(e, &module_path, resolved, diags);
+            let id = resolved.scope.enum_map[&e.name.name];
+            resolved.dispatch.insert(id, (owner, name.into(), offset));
+            populate_enum_variants(e, resolved, diags);
+        }
+    }
     for item in &module.items {
         let (span, params) = match item {
             TopItem::Fn(x) => (x.span, &x.type_params),
@@ -1287,6 +1337,7 @@ pub(crate) fn resolve_items<'a>(
                         .insert(resolved.scope.struct_map[&s.name.name]);
                 }
             }
+            TopItem::Enum(e) if e.name.name.starts_with("$dyn$") => {}
             TopItem::Enum(e) => {
                 let before = resolved.unresolved.get();
                 populate_enum_variants(e, resolved, diags);
@@ -1305,6 +1356,7 @@ pub(crate) fn resolve_items<'a>(
         return;
     }
 
+    resolved.validate_bindings(module, diags);
     // Pass 2b: Validate linearity contagion (E0307) and linear arrays (E0310) on type definitions.
     validate_type_definitions(resolved, diags);
 
