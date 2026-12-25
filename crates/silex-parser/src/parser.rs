@@ -15,6 +15,17 @@ use crate::lexer::{Token, TokenKind, parse_int_prim};
 
 /// Parse a lexed token stream into a canonical [`Module`] AST.
 pub fn parse_tokens(tokens: Vec<Token>, diags: &mut DiagBag) -> Option<Module> {
+    parse_configured(tokens, diags, None)
+}
+pub struct Settings<'a> {
+    pub config: &'a std::collections::BTreeMap<String, Literal>,
+    pub aliases: &'a std::collections::BTreeMap<String, String>,
+}
+pub fn parse_configured(
+    tokens: Vec<Token>,
+    diags: &mut DiagBag,
+    settings: Option<Settings<'_>>,
+) -> Option<Module> {
     // Scan even tokens that recovery would discard. Exclude the outer item body.
     let mut stack = Vec::new();
     let mut in_method_container = false;
@@ -56,7 +67,7 @@ pub fn parse_tokens(tokens: Vec<Token>, diags: &mut DiagBag) -> Option<Module> {
     let result = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
-            .spawn_scoped(scope, || parse_checked(tokens, diags))
+            .spawn_scoped(scope, || parse_checked(tokens, diags, settings))
             .map(|handle| {
                 handle
                     .join()
@@ -72,8 +83,13 @@ pub fn parse_tokens(tokens: Vec<Token>, diags: &mut DiagBag) -> Option<Module> {
         None
     })
 }
-fn parse_checked(tokens: Vec<Token>, diags: &mut DiagBag) -> Option<Module> {
+fn parse_checked(
+    tokens: Vec<Token>,
+    diags: &mut DiagBag,
+    settings: Option<Settings<'_>>,
+) -> Option<Module> {
     let mut parser = Parser {
+        settings,
         standard_module: false,
         contract_post: None,
         depth: 0,
@@ -96,6 +112,7 @@ fn parse_checked(tokens: Vec<Token>, diags: &mut DiagBag) -> Option<Module> {
 }
 
 struct Parser<'a> {
+    settings: Option<Settings<'a>>,
     standard_module: bool,
     contract_post: Option<bool>,
     depth: usize,
@@ -540,6 +557,11 @@ impl Parser<'_> {
                     return None;
                 };
                 self.bump();
+                let params = if matches!(self.peek(), TokenKind::LParen) {
+                    self.parse_param_list(false)
+                } else {
+                    vec![]
+                };
                 if !matches!(self.peek(), TokenKind::LBrace) {
                     self.error(
                         ErrorCode::E0224_TEST_SIGNATURE,
@@ -550,6 +572,7 @@ impl Parser<'_> {
                 }
                 let body = self.parse_block();
                 return Some(TopItem::Test(silex_ast::TestDecl {
+                    params,
                     id: self.ids.next_id(),
                     name,
                     span: start.merge(body.span),
@@ -2339,7 +2362,9 @@ impl Parser<'_> {
             ("Proc", "Exec") | ("Net", "AllowHost" | "Listen") => None,
             ("Fs", "ReadOnly" | "ReadWrite") => {
                 self.eat(&Comma)?;
-                self.eat(&Ident("Root".into()))?;
+                if !matches!(self.peek(), TokenKind::At) {
+                    self.eat(&Ident("Root".into()))?;
+                }
                 Some(if first == "ReadOnly" {
                     FsMode::ReadOnly
                 } else {
@@ -2348,13 +2373,47 @@ impl Parser<'_> {
             }
             _ => return None,
         };
-        self.eat(&LParen)?;
-        let StrLit(value) = self.peek().clone() else {
-            return None;
+        let direct = mode.is_some() && matches!(self.peek(), TokenKind::At);
+        if !direct {
+            self.eat(&LParen)?;
+        }
+        let value = if self.eat(&TokenKind::At).is_some() {
+            let Ident(key) = self.peek().clone() else {
+                return None;
+            };
+            let site = self.bump().span;
+            if !direct {
+                self.eat(&RParen)?;
+            }
+            self.eat(&RBracket)?;
+            let Some(settings) = &self.settings else {
+                // Syntax-only parsing for fmt retains the symbolic argument.
+                let alias = format!("@{key}");
+                return Some(match mode {
+                    Some(mode) => CapKind::Fs { mode, root: alias },
+                    None if first == "Listen" => CapKind::NetListen(alias),
+                    None if first == "AllowHost" => CapKind::NetAllowHost(alias),
+                    _ => return None,
+                });
+            };
+            let Some(value) = settings.aliases.get(&key) else {
+                self.error(
+                    ErrorCode::E0506_INVALID_MANIFEST,
+                    site,
+                    "unknown or unforwarded policy alias",
+                );
+                return None;
+            };
+            value.clone()
+        } else {
+            let StrLit(value) = self.peek().clone() else {
+                return None;
+            };
+            self.bump();
+            self.eat(&RParen)?;
+            self.eat(&RBracket)?;
+            value
         };
-        self.bump();
-        self.eat(&RParen)?;
-        self.eat(&RBracket)?;
         match mode {
             Some(mode) => CapKind::fs(mode, value),
             None if first == "Exec" => {
@@ -3189,7 +3248,51 @@ impl Parser<'_> {
         }
 
         let start = self.current_span();
+        if let TokenKind::Ident(name) = self.peek().clone()
+            && matches!(name.as_str(), "config_str" | "config_u64" | "config_bool")
+            && matches!(self.peek_at(1), TokenKind::LParen)
+            && let Some(settings) = &self.settings
+        {
+            let value = match (self.peek_at(2), self.peek_at(3)) {
+                (TokenKind::StrLit(key), TokenKind::RParen) => settings.config.get(key).cloned(),
+                _ => None,
+            };
+            if matches!(
+                (name.as_str(), &value),
+                ("config_str", Some(Literal::StaticStr(_)))
+                    | ("config_bool", Some(Literal::Bool(_)))
+                    | ("config_u64", Some(Literal::Int { .. }))
+            ) {
+                self.bump();
+                self.bump();
+                self.bump();
+                let end = self.bump().span;
+                let span = start.merge(end);
+                return Expr {
+                    id: self.ids.next_id(),
+                    span,
+                    kind: ExprKind::Literal(value.unwrap()),
+                };
+            }
+            self.error(
+                ErrorCode::E0512_INVALID_CONFIG,
+                start,
+                "expected a literal key with a matching root config value",
+            );
+        }
         match self.peek() {
+            TokenKind::StrLit(s)
+                if self.pos >= 2
+                    && matches!(self.tokens[self.pos-2].kind,TokenKind::Ident(ref n) if matches!(n.as_str(),"config_str"|"config_bool"|"config_u64")) =>
+            {
+                let bytes = s.as_bytes().to_vec();
+                self.bump();
+                Expr {
+                    id: self.ids.next_id(),
+                    span: start,
+                    kind: ExprKind::Literal(Literal::ByteStr(bytes)),
+                }
+            }
             TokenKind::IntLit { value, suffix } => {
                 let v = *value;
                 let s = *suffix;

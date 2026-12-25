@@ -1171,6 +1171,17 @@ pub(crate) fn resolve_ordered<'a>(
                         offset + resolved.test_exports.len()
                     );
                     resolved.test_exports.push((t.name.clone(), name.clone()));
+                    let params =
+                        resolve_params(&t.params, &[], &resolved.types_in(&resolved.scope), diags);
+                    if !params.is_empty()
+                        && !matches!(params.as_slice(),[p] if p.mode==silex_ast::ParamMode::Let && p.ty==SpacedTy::host(Ty::RootCap) && p.refinement.is_none())
+                    {
+                        diags.push(Diagnostic::error(
+                            ErrorCode::E0224_TEST_SIGNATURE,
+                            t.span,
+                            "expected one let RootCap parameter",
+                        ));
+                    }
                     resolved.fn_sigs.push(FnSig {
                         return_refinement: None,
                         requires: vec![],
@@ -1185,7 +1196,7 @@ pub(crate) fn resolve_ordered<'a>(
                         is_kernel: false,
                         is_export_c: true,
                         type_params: vec![],
-                        params: vec![],
+                        params,
                         ret: SpacedTy::unit(),
                         span: t.span,
                     });

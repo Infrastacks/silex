@@ -80,6 +80,33 @@ fn verify_image(
     policy: Option<&[u8]>,
     descriptor: Option<&[u8]>,
 ) -> Check<(RuntimeUnits, usize)> {
+    if let Some(data) = descriptor {
+        let [version, flags, lo, hi, entries @ ..] = data else {
+            return Err("short sandbox header".into());
+        };
+        require(
+            matches!((*version, *flags), (1, 0..=3) | (2, 0..=7))
+                && (*flags & 4 != 0) == authorized.rng
+                && (*flags & 1 != 0) == authorized.thread
+                && (*flags & 2 != 0) == authorized.stdio,
+            "invalid sandbox flags",
+        )?;
+        let count = u16::from_le_bytes([*lo, *hi]);
+        require(count <= 64, "too many sandbox roots")?;
+        let mut tail = entries;
+        for _ in 0..count {
+            let [1 | 2, a, b, rest @ ..] = tail else {
+                return Err("invalid sandbox entry".into());
+            };
+            let len = usize::from(u16::from_le_bytes([*a, *b]));
+            tail = rest.get(len..).ok_or("short sandbox root")?;
+            require(
+                std::str::from_utf8(&rest[..len]).is_ok_and(silex_ast::valid_fs_root),
+                "invalid sandbox root",
+            )?;
+        }
+        require(tail.is_empty(), "trailing sandbox data")?;
+    }
     let r = Reader(bytes);
     let image = match target {
         "aarch64-apple-darwin" => macho(r)?,
@@ -148,6 +175,8 @@ fn verify_image(
     let mut shims = BTreeSet::new();
     for name in image.defined.keys() {
         if [
+            "__silex_clock_",
+            "__silex_rng_",
             "__silex_fs_",
             "__silex_net_",
             "__silex_reactor_",
@@ -166,6 +195,8 @@ fn verify_image(
     }
     let has = |prefix: &str| shims.iter().any(|name| name.starts_with(prefix));
     let linked = RuntimeUnits {
+        clock: has("__silex_clock_"),
+        rng: has("__silex_rng_"),
         fs: has("__silex_fs_"),
         net: has("__silex_net_"),
         reactor: has("__silex_reactor_"),
@@ -175,6 +206,8 @@ fn verify_image(
         stdio: has("__silex_stdio_"),
     };
     let RuntimeUnits {
+        clock,
+        rng,
         fs,
         net,
         reactor,
@@ -184,7 +217,9 @@ fn verify_image(
         stdio,
     } = linked;
     require(
-        (!fs || authorized.fs)
+        clock == authorized.clock
+            && rng == authorized.rng
+            && (!fs || authorized.fs)
             && (!net || authorized.net)
             && (!reactor || authorized.reactor)
             && (!proc || authorized.proc)
@@ -223,6 +258,12 @@ fn verify_image(
         expected.extend(
             silex_typeck::intrinsics::ProcOp::ALL.map(silex_typeck::intrinsics::ProcOp::symbol),
         );
+    }
+    if clock {
+        expected.extend(["__silex_clock_monotonic_ns", "__silex_clock_utc_secs"]);
+    }
+    if rng {
+        expected.extend(["__silex_rng_fill", "__silex_rng_fill_enclave"]);
     }
     if stdio {
         expected.extend(
@@ -278,7 +319,9 @@ fn verify_image(
         };
         if !(crt
             || platform_import
-                && (fs && fs_import(name)
+                && (clock && super::clock_import(name)
+                    || rng && super::rng_import(name, target)
+                    || fs && fs_import(name)
                     || net && net_import(name)
                     || reactor && reactor_import(name)
                     || proc && super::proc_import(name, target)

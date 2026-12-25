@@ -14,7 +14,7 @@ silexc fmt [--check] [--diag=human|json] <path...>
 silexc parse <file.sx> [--ast=json|--emit=ast-json] [--diag=human|json]
 silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]
 silexc build <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--require-gpu-tools] [--diag=human|json|sarif]
-silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=sim] [--emit=mlir,ptx,spv] [--require-gpu-tools] [--diag=human|json]
+silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--emit=mlir,ptx,spv] [--require-gpu-tools] [--diag=human|json]
 ```
 
 ### Flag Summary
@@ -30,11 +30,12 @@ silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=
 | `--target <triple>` | `check`, `build`, `inspect` | Target triple (default: host) |
 | `--freestanding` | `check`, `build`, `inspect` | Freestanding mode (required for bare-metal; requires `--release` for `build`) |
 | `--max-stack-bytes <N>` | `check`, `build`, `inspect` | Positive static stack limit (default: 4096 on 32-bit, 16384 on 64-bit bare metal) |
-| `--dev` / `--release` | `build` (`--release` on `test`) | Select Cranelift dev or LLVM/MLIR release backend (mutually exclusive) |
+| `--dev` / `--release` | `build`, `test` | Select Cranelift dev or LLVM/MLIR release backend (mutually exclusive) |
 | `-g` / `--debug-info` | `build` | Emit DWARF 4 lines, types, parameters and locals under `/silex` for native `obj,lib` builds. Add `--release` for `llvm-ir`. |
 | `--out <dir>` | `build` | Output directory for generated artifacts |
 | `--name <pkg>` / `--pkg-name <pkg>` | `build` | Override package artifact stem |
 | `--emit=<list>` | `build`, `test` | Comma-separated outputs (`exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm`; `h` aliases `header`) |
+| `--allow-caps=Thread,Clock,Rng` | `test` | Enable only listed manifest grants. The default grant is empty. A test can take one `let root: RootCap` parameter with this option. |
 | `--gpu=sim` | `test` | Run kernels sequentially on CPU (does not detect inter-thread GPU write races) |
 | `--require-wasm-tools` | `build` | Fail if `clang` or `wasm-ld` is missing |
 | `--require-gpu-tools` | `build`, `test` | Fail if required GPU validators (`mlir-opt`, `ptxas`, `mlir-translate`, `spirv-val`) are missing |
@@ -71,7 +72,7 @@ The compiler checks each native I/O operation and its policy against the source 
 
 The final check requires a dynamic PIE with the system loader, approved libraries, startup code and imports. It rejects runtime search paths. It verifies the linked runtime class and the exact bytes published with mode `0755`. It does not inspect machine instructions or recover root strings from the executable. Source and IR checks enforce the root, mode and network policy. The pinned C code enforces path confinement and checks [network endpoints](SPEC.md#native-networking-and-reactor). See [native file access](SPEC.md#native-file-access).
 
-Use `silexc check` to check [process and sandbox policies](SPEC.md#native-processes-and-startup-confinement). Use `silexc build --emit=exe` to run them. Freestanding builds, WASI, `silexc test` and separate object or library output give `E0604`. The same error applies to a process grant with writable file access or to a sandbox with process or network access anywhere in the package graph. Only the root manifest can declare `Sandbox` or `Stdio` (`E0503`). `Stdio` requires `Sandbox` (`E0604`).
+Use `silexc check` to check [process and sandbox policies](SPEC.md#native-processes-and-startup-confinement). Use `silexc build --emit=exe` to run them. Freestanding builds, WASI and separate object or library output give `E0604`. Hosted tests with `--allow-caps` install Sandbox in each child before it calls the test. The same error applies to a process grant with writable file access or to a sandbox with process or network access anywhere in the package graph. Only the root manifest can declare `Sandbox` or `Stdio` (`E0503`). `Stdio` requires `Sandbox` (`E0604`).
 
 The compiler checks the process and sandbox objects against separate import lists. It checks the pinned executable path in IR and the sandbox descriptor in the linked image. A mismatch fails verification. By default, a sandboxed program redirects all standard streams to `/dev/null`. With `Stdio`, it retains FIFO input and output only. Exit status 126 indicates that startup confinement failed before the program could run.
 
@@ -100,10 +101,12 @@ version = "1.0.0"
 capabilities = ["Fs[ReadOnly, Root(\"/in\")]", "Fs[ReadWrite, Root(\"/out\")]"]
 ```
 
-- Package builds use the local `[package]` name for archives, headers and capability manifests. Use one or more ASCII letters, digits, underscores or hyphens. An invalid or empty name gives `E0509`. If the name is absent, the compiler uses the directory name. An explicit `--pkg-name` or `--name` takes priority. The compiler replaces each character outside `A-Z`, `a-z`, `0-9` and `_` with `_`.
+- Package builds use the local `[package]` name for archives, headers and capability manifests. Use one or more ASCII letters, digits, underscores or hyphens. An invalid or empty name gives `E0509`. If the name is absent, the compiler uses the directory name. An explicit `--pkg-name` or `--name` takes priority. For `--emit=exe`, an explicit name is literal. Use ASCII letters, digits, periods, underscores and hyphens. Empty names, a single period, `..` anywhere and path separators are invalid. JSON reports the absolute `artifact_path` and `--verbose` prints it. Library and header names use underscores for hyphens. The aliases `staticlib` and `c-header` select `lib` and `header`.
 - Each package must authorize its own capabilities in `[policy]`. A locked dependency edge can grant a service capabilities that the root package does not hold. See [Locked service grants](SPEC.md#locked-service-grants).
 - `silexc lock` writes `silex.lock` for offline flat vendored dependency graphs.
 - Pass `--locked` in CI and release builds to verify that `silex.lock` matches the sources on disk.
+
+See [flat dependencies, configuration and tests](SPEC.md#flat-dependencies-configuration-and-tests-m69) for multiline arrays, per-edge scope checks, root configuration and explicit alias forwarding. Missing or mismatched config keys give `E0512`. A missing clock or entropy token gives `E0502`. A denied manifest or dependency grant gives `E0503`. A host buffer passed to `rng_fill_enclave` gives `E0401`. Cycles and invalid executable names give `E0506`.
 
 ## Stability Policy (`v2.x`)
 
@@ -121,7 +124,7 @@ Human diagnostics show a `help:` line when the JSON field `suggested_fix` has a 
 
 ## Error Code Reference (`E01xx`–`E09xx`)
 
-Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (104 codes). Run `silexc --explain <CODE>` to inspect any entry from the CLI.
+Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (105 codes). Run `silexc --explain <CODE>` to inspect any entry from the CLI.
 
 | Code | Obligation Kind | Explanation |
 |---|---|---|
@@ -160,7 +163,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (104 
 | `E0221_PRIVATE_ITEM` | `type` | Export the item with pub before importing it. |
 | `E0222_UNKNOWN_MODULE` | `type` | Check the module path and package sources. |
 | `E0223_UNKNOWN_IMPORT_SYMBOL` | `type` | Check the spelling of the imported declaration. |
-| `E0224_TEST_SIGNATURE` | `type` | Use a parameterless test with a supported result. |
+| `E0224_TEST_SIGNATURE` | `type` | Use a test with no parameters or one shared RootCap and a unit result. |
 | `E0225_INVALID_ARENA_CAPACITY` | `type` | Supply a supported constant arena capacity. |
 | `E0226_TRAIT_ORPHAN_IMPL` | `type` | Implement a trait on a nominal type in the module that defines the trait or type. |
 | `E0227_TRAIT_IMPL_OVERLAP` | `type` | Remove overlapping implementations. Alias expansion and generic substitution must leave one matching impl. |
@@ -201,6 +204,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (104 
 | `E0509_INVALID_CAP_POLICY` | `capability` | Check policy arguments, their canonical order and the package name. |
 | `E0510_FS_CAP_MISMATCH` | `capability` | Use the exact file handle root and mode. Writes require ReadWrite. |
 | `E0511_NET_CAP_MISMATCH` | `capability` | Use a matching network policy with an explicit host and port for restricted native operations. |
+| `E0512_INVALID_CONFIG` | `capability` | Use a literal key with a matching value in the root config table. |
 | `E0601_ABI_FORBIDDEN_TYPE` | `abi` | Use a type supported by the C ABI. |
 | `E0602_REPR_C_PADDING` | `abi` | Make C layout padding explicit. |
 | `E0603_CODEGEN_ERROR` | `abi` | Check the backend diagnostic and target configuration. |

@@ -151,6 +151,7 @@ fn main() -> ExitCode {
     let mut dev = false;
     let mut out = None;
     let mut target = None;
+    let mut allow_caps = None;
     let mut pkg_name_override: Option<String> = None;
     let mut emit = None;
     let mut iter = args[1..].iter();
@@ -223,6 +224,15 @@ fn main() -> ExitCode {
                 key,
                 "--out" | "--target" | "--emit" | "--name" | "--pkg-name"
             ) {
+                if matches!(key, "--name" | "--pkg-name") {
+                    pkg_name_override = Some(
+                        inline
+                            .or_else(|| iter.next().map(String::as_str))
+                            .unwrap_or("")
+                            .to_owned(),
+                    );
+                    continue;
+                }
                 if key == "--target" {
                     let value = inline
                         .or_else(|| iter.next().map(String::as_str))
@@ -244,43 +254,38 @@ fn main() -> ExitCode {
                 else {
                     return usage_error(&format!("missing value for {key}"));
                 };
-                match key {
-                    "--out" => out = Some(PathBuf::from(value)),
-                    "--name" | "--pkg-name" => {
-                        if !admission::valid_package_name(value) {
-                            return usage_error(&format!("invalid package name: {value}"));
-                        }
-                        pkg_name_override = Some(sanitize_package_name(value));
+                if key == "--out" {
+                    out = Some(PathBuf::from(value));
+                } else {
+                    if value.split(',').any(|v| {
+                        !matches!(
+                            v,
+                            "obj"
+                                | "exe"
+                                | "staticlib"
+                                | "c-header"
+                                | "lib"
+                                | "wasm"
+                                | "h"
+                                | "header"
+                                | "caps"
+                                | "ir"
+                                | "llvm-ir"
+                                | "mlir"
+                                | "ptx"
+                                | "spv"
+                        )
+                    }) {
+                        return usage_error(&format!("invalid emission list: {value}"));
                     }
-                    _ => {
-                        if value.split(',').any(|v| {
-                            !matches!(
-                                v,
-                                "obj"
-                                    | "exe"
-                                    | "lib"
-                                    | "wasm"
-                                    | "h"
-                                    | "header"
-                                    | "caps"
-                                    | "ir"
-                                    | "llvm-ir"
-                                    | "mlir"
-                                    | "ptx"
-                                    | "spv"
-                            )
-                        }) {
-                            return usage_error(&format!("invalid emission list: {value}"));
-                        }
-                        if cmd == "test"
-                            && value
-                                .split(',')
-                                .any(|v| !matches!(v, "mlir" | "ptx" | "spv"))
-                        {
-                            gpu_error = Some("test validation supports only mlir,ptx,spv");
-                        }
-                        emit = Some(value);
+                    if cmd == "test"
+                        && value
+                            .split(',')
+                            .any(|v| !matches!(v, "mlir" | "ptx" | "spv"))
+                    {
+                        gpu_error = Some("test validation supports only mlir,ptx,spv");
                     }
+                    emit = Some(value);
                 }
                 continue;
             }
@@ -292,7 +297,10 @@ fn main() -> ExitCode {
             "--require-gpu-tools" if matches!(cmd, "test" | "build") => strict = true,
             "-g" | "--debug-info" => debug = true,
             "--release" if cmd == "build" || cmd == "test" => release = true,
-            "--dev" if cmd == "build" => dev = true,
+            a if cmd == "test" && a.starts_with("--allow-caps=") => {
+                allow_caps = Some(&a["--allow-caps=".len()..]);
+            }
+            "--dev" if matches!(cmd, "build" | "test") => dev = true,
             "--locked" if matches!(cmd, "check" | "build" | "test" | "inspect" | "lock") => {
                 locked = true;
             }
@@ -336,7 +344,11 @@ fn main() -> ExitCode {
             "obj,lib,header,caps"
         })
         .split(',')
-        .map(|v| if v == "h" { "header" } else { v })
+        .map(|v| match v {
+            "h" | "c-header" => "header",
+            "staticlib" => "lib",
+            _ => v,
+        })
         .collect::<Vec<_>>()
         .join(",");
     let emit = normalized.as_str();
@@ -395,6 +407,34 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     let exe = emit.split(',').any(|k| k == "exe");
+    if let Some(name) = &mut pkg_name_override {
+        if exe {
+            if name.is_empty()
+                || name == "."
+                || name.contains("..")
+                || name.eq_ignore_ascii_case("silex.toml")
+                || name.eq_ignore_ascii_case("silex.lock")
+                || Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sx"))
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                diags.push(Diagnostic::error(
+                    ErrorCode::E0506_INVALID_MANIFEST,
+                    Span::dummy(),
+                    "invalid executable name",
+                ));
+                emit_diagnostics(diag_fmt, &diags, &sources);
+                return ExitCode::FAILURE;
+            }
+        } else if !admission::valid_package_name(name) {
+            return usage_error("invalid package name");
+        } else if emit.split(',').any(|k| matches!(k, "lib" | "header")) {
+            *name = sanitize_package_name(name);
+        }
+    }
     let wasm_error = if exe && (layout.triple != silex_ir::HOST || mode.freestanding) {
         Some("--emit=exe requires the hosted native target")
     } else if exe
@@ -501,7 +541,7 @@ fn main() -> ExitCode {
     let mut cache = cache::Cache::new(cache_dir, locked, mode);
     let checked = admission::admit(
         input_path,
-        cmd,
+        (cmd, allow_caps),
         &mut cache,
         debug || diag_fmt == DiagFormat::Sarif,
         layout,
@@ -530,7 +570,7 @@ fn main() -> ExitCode {
     native::admit(
         &mut programs,
         exe && cmd == "build",
-        matches!(cmd, "check" | "inspect"),
+        matches!(cmd, "check" | "inspect") || allow_caps.is_some(),
         mode,
         &mut diags,
     );
@@ -587,7 +627,13 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
-                let objects = cache::Objects::new(object_dir, output.clone());
+                let mut objects = cache::Objects::new(object_dir, output.clone());
+                if let Some(root) = programs
+                    .iter()
+                    .find_map(|p| p.package_policies.get(&silex_typeck::PackageId::Root))
+                {
+                    objects.settings.clone_from(&root.config_digest);
+                }
                 let mode = BuildMode {
                     objects: Some(&objects),
                     sources: debug.then_some(&sources),
@@ -617,6 +663,10 @@ fn main() -> ExitCode {
                         }
                         emit_diagnostics(diag_fmt, &diags, &sources);
                         return ExitCode::FAILURE;
+                    }
+                    if exe {
+                        diags.artifact_path =
+                            Some(output.join(&package_name).display().to_string());
                     }
                 } else {
                     let stem = input_path
@@ -666,6 +716,9 @@ fn main() -> ExitCode {
         }
     }
     if verbose {
+        if let Some(path) = &diags.artifact_path {
+            eprintln!("executable: {path}");
+        }
         for entry in &diags.host_stack {
             let bytes = entry
                 .max_call_chain_bytes
@@ -1261,7 +1314,31 @@ fn run_tests(
     let runner_c_path = tmp_dir.join("runner.c");
     let runner_bin_path = tmp_dir.join("runner");
 
-    let runner_src = generate_test_runner_c(&tests, sim);
+    let mut units = native::units(programs);
+    let root = programs
+        .iter()
+        .find_map(|p| p.package_policies.get(&silex_typeck::PackageId::Root));
+    let allowed = root.and_then(|p| p.test_caps.as_ref());
+    // Whole-module objects include ordinary functions. Retain their runtime
+    // symbols. The test effect check and child sandbox use only allowed grants.
+    units.stdio = false;
+    let mut startup = String::new();
+    if units.sandbox {
+        let mut policy = BuildPolicy::default();
+        policy.capabilities.insert(silex_ast::CapKind::Sandbox);
+        if let Some(caps) = allowed {
+            policy.capabilities.extend(caps.iter().cloned());
+        }
+        let data =
+            native_verify::sandbox_from_policies([(&silex_typeck::PackageId::Root, &policy)])
+                .expect("only test capabilities")
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+        write!(startup,"extern int __silex_sandbox_init(const unsigned char*,size_t); static const unsigned char policy[]={{{data}}}; if(__silex_sandbox_init(policy,sizeof policy)) _exit(126);").unwrap();
+    }
+    let runner_src = generate_test_runner_c(&tests, sim, &startup);
     if let Err(err) = fs::write(&archive_path, &archive)
         .and_then(|()| fs::write(&runner_c_path, runner_src.as_bytes()))
     {
@@ -1274,7 +1351,6 @@ fn run_tests(
         return ExitCode::from(1);
     }
 
-    let units = native::units(programs);
     let link_error = if units == native_verify::RuntimeUnits::default() {
         ErrorCode::E0603_CODEGEN_ERROR
     } else {
@@ -1373,7 +1449,7 @@ fn run_tests(
     }
 }
 
-fn generate_test_runner_c(tests: &[(String, String)], sim: bool) -> String {
+fn generate_test_runner_c(tests: &[(String, String)], sim: bool, startup: &str) -> String {
     let mut out = String::new();
     out.push_str("#define _POSIX_C_SOURCE 200809L\n");
     out.push_str("#include <stdio.h>\n");
@@ -1394,8 +1470,10 @@ fn generate_test_runner_c(tests: &[(String, String)], sim: bool) -> String {
          \tpid_t pid = fork();\n\
          \tif (pid < 0) return -1;\n\
          \tif (pid == 0) {\n\
-         \t\tfn();\n",
+         ",
     );
+    out.push_str(startup);
+    out.push_str("fn();\n");
     if sim {
         out.push_str("        silex_sim_teardown();\n");
     }
@@ -1449,7 +1527,7 @@ fn print_usage() {
         "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=sim] [--diag=human|json]"
+        "  silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--diag=human|json]"
     );
     println!(
         "  build/test: --require-gpu-tools validates selected GPU outputs (default mlir,ptx,spv)"

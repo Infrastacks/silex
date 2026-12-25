@@ -380,6 +380,7 @@ impl Cx<'_, '_> {
             }
             K::Proc(_)
             | K::Net(_)
+            | K::Host(_)
             | K::Fs(_)
             | K::WasiClockTimeGet
             | K::WasiRandomGet
@@ -465,6 +466,13 @@ impl Cx<'_, '_> {
                             values.push(self.offset(out, repr.variants[0][0]));
                         }
                         (IrInst::Net(op, policy.clone(), socket, values), None)
+                    }
+                    (K::Host(op), input) => {
+                        let mut values = input.to_vec();
+                        if op.clock() {
+                            values.push(self.offset(out, repr.variants[0][0]));
+                        }
+                        (IrInst::Host(op, values), None)
                     }
                     (K::Fs(op), input) => {
                         use silex_typeck::intrinsics::FsOp;

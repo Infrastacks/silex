@@ -112,7 +112,7 @@ fn build(dir: &Path, name: &str) -> PathBuf {
     }
     run(&mut c);
     let exe = dir.join("out").join(name);
-    fs::rename(dir.join("out").join(name.replace('-', "_")), &exe).unwrap();
+    assert!(exe.is_file(), "expected executable at {}", exe.display());
     exe
 }
 fn pin(s: &str) -> String {
@@ -1082,7 +1082,7 @@ fn delegated_boundaries() {
     reject(p, source, "E0503_MANIFEST_CAP_DENIED");
     fs::write(
         p.join("vendor/client/silex.toml"),
-        "[policy]\ncapabilities=[\"Declassify\"]\n[dependencies]\nlib=\"vendor/lib\"",
+        "[policy]\ncapabilities=[\"Declassify\"]\n[dependencies]\nlib={path=\"vendor/lib\",capabilities=[\"Declassify\"]}",
     )
     .unwrap();
     run(cli(p).args(["lock", "."]));

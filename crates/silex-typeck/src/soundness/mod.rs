@@ -101,6 +101,21 @@ impl Effects {
         // including requirements reached through helpers or other methods.
         for (id, k) in contracts {
             let f = &p.mono_fns[id.0 as usize];
+            if p.test_exports.iter().any(|(_, name)| name == &f.name)
+                && p.policy
+                    .test_caps
+                    .as_ref()
+                    .is_some_and(|caps| !caps.contains(p.policies.resolve(k)))
+            {
+                d.push(
+                    Diagnostic::error(
+                        ErrorCode::E0503_MANIFEST_CAP_DENIED,
+                        f.span,
+                        "test capability was not explicitly enabled",
+                    )
+                    .with_required_capability(p.policies.resolve(k).as_str()),
+                );
+            }
             if let Some(site) = f.trait_method
                 && !f.locals.iter().any(|l| {
                     l.param_mode.is_some()

@@ -323,6 +323,7 @@ impl Builder<'_> {
         if matches!(
             kind,
             IrInst::DeclassifyBarrier { .. }
+                | IrInst::Host(silex_typeck::intrinsics::HostOp::RngFillEnclave, ..)
                 | IrInst::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, ..)
         ) {
             v.space = MemorySpace::Host;

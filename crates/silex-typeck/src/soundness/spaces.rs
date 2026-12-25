@@ -475,11 +475,10 @@ impl Context<'_> {
                             args[0].expr.ty.space
                         }
                         Callee::Intrinsic(K::SecureZero) => v.ty.space,
-                        Callee::Intrinsic(K::Fs(crate::intrinsics::FsOp::ReadEnclave))
-                            if i == 1 =>
-                        {
-                            Enclave
-                        }
+                        Callee::Intrinsic(
+                            K::Host(crate::intrinsics::HostOp::RngFillEnclave)
+                            | K::Fs(crate::intrinsics::FsOp::ReadEnclave),
+                        ) if i == 1 => Enclave,
                         Callee::Intrinsic(IntrinsicKind::Declassify) => {
                             if i == 0
                                 && !(matches!(v.ty.ty, Ty::Prim(_))
@@ -578,7 +577,8 @@ impl Context<'_> {
                         ) => args[0].expr.ty.space,
                         Callee::ThreadJoin
                         | Callee::Intrinsic(
-                            K::Fs(_)
+                            K::Host(_)
+                            | K::Fs(_)
                             | K::Proc(_)
                             | K::Net(_)
                             | K::MmioRegion

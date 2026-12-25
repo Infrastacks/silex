@@ -69,6 +69,7 @@ impl IrInst {
             | Self::TrapIf { cond: v, .. } => vec![*v],
             Self::Call(_, args)
             | Self::Proc(_, _, args)
+            | Self::Host(_, args)
             | Self::Fs(_, _, args)
             | Self::Net(_, _, _, args) => args.clone(),
             Self::GpuCopyTo {
@@ -236,6 +237,11 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
         I::SecureZero { ptr, len_bytes } => {
             !kernel && matches!(ptr.space, Host | Enclave) && cpu(*len_bytes, ptr.space == Enclave)
         }
+        I::Host(silex_typeck::intrinsics::HostOp::RngFillEnclave, args) => {
+            !kernel
+                && matches!(args.as_slice(),[ptr,len] if ptr.space==Enclave && len.space==Enclave)
+                && i.outputs.iter().all(|v| v.space == Host)
+        }
         I::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, _, args) => {
             !kernel
                 && matches!(args.as_slice(),[fd,ptr,len,out] if fd.space==Host && ptr.space==Enclave && len.space==Enclave && out.space==Host)
@@ -243,6 +249,7 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
         }
         I::ThreadSpawn { .. }
         | I::ThreadJoin { .. }
+        | I::Host(..)
         | I::Fs(..)
         | I::Proc(..)
         | I::Net(..)
@@ -513,6 +520,12 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::SecureZero { ptr, len_bytes } => {
             ptr.ty == program.word() && len_bytes.ty == program.word() && results.is_empty()
         }
+        IrInst::Host(op, args) => {
+            crate::TARGETS.contains(&program.target_layout.triple)
+                && results == [crate::I32]
+                && args.len() == if op.clock() { 1 } else { 2 }
+                && args.iter().all(|a| a.ty == I64)
+        }
         IrInst::Fs(op, policy, args) => {
             use crate::I32;
             use silex_typeck::intrinsics::FsOp::{Close, Open, Pread, Pwrite, Read, Sync, Write};
@@ -767,6 +780,7 @@ fn check(
                     i.kind,
                     IrInst::DeclassifyBarrier { .. }
                         | IrInst::Call(..)
+                        | IrInst::Host(silex_typeck::intrinsics::HostOp::RngFillEnclave, ..)
                         | IrInst::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, ..)
                 )
                 && i.outputs.iter().any(|v| v.space != MemorySpace::Enclave)
@@ -959,7 +973,8 @@ fn check(
             available.extend(i.outputs.iter().map(|v| v.id));
             // A write through an alias or a call may repopulate a wiped slot.
             match i.kind {
-                IrInst::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, ..)
+                IrInst::Host(silex_typeck::intrinsics::HostOp::RngFillEnclave, ..)
+                | IrInst::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, ..)
                 | IrInst::Store(..)
                 | IrInst::AtomicStore(..)
                 | IrInst::AtomicFetchAdd(..)
@@ -1023,6 +1038,7 @@ fn check(
                 | IrInst::AtomicFetchAdd(..)
                 | IrInst::DmaAtomicCas(..)
                 | IrInst::AtomicCas(..)
+                | IrInst::Host(..)
                 | IrInst::Fs(..)
                 | IrInst::ThreadSpawn { .. }
                 | IrInst::ThreadJoin { .. }
@@ -1135,6 +1151,7 @@ pub fn verify_ir(program: &IrProgram) -> Result<(), Vec<String>> {
                     | IrInst::CtEq(..)
                     | IrInst::CtSelect(..)
                     | IrInst::CtEqBytes(..)
+                    | IrInst::Host(..)
                     | IrInst::Fs(..)
                     | IrInst::ThreadSpawn { .. }
                     | IrInst::ThreadJoin { .. }
@@ -1246,6 +1263,7 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             Op::CtEq(..)
             | Op::CtSelect(..)
             | Op::CtEqBytes(..)
+            | Op::Host(..)
             | Op::Fs(..)
             | Op::ThreadSpawn { .. }
             | Op::ThreadJoin { .. }
@@ -1511,7 +1529,7 @@ mod tests {
     }
 
     #[test]
-    fn enclave_atomic_dirties_wiped_slot() {
+    fn enclave_writes_dirty_wiped_slot() {
         let target_layout = silex_ast::TargetLayout::host();
         let word = if target_layout.pointer_bytes == 4 {
             I32
@@ -1540,6 +1558,18 @@ mod tests {
         };
         let dummy = silex_diag::Span::dummy();
         for dirty_inst in [
+            Instruction {
+                span: dummy,
+                outputs: vec![Value {
+                    ty: I32,
+                    space: MemorySpace::Host,
+                    ..out
+                }],
+                kind: IrInst::Host(
+                    silex_typeck::intrinsics::HostOp::RngFillEnclave,
+                    vec![slot, val],
+                ),
+            },
             Instruction {
                 span: dummy,
                 outputs: vec![],

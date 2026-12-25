@@ -1,3 +1,6 @@
+#ifndef SILEX_RT_OS_INCLUDED
+#include "silex_rt_os.h"
+#endif
 // Startup only. No user code runs after an error.
 #ifdef __APPLE__
 #include <libproc.h>
@@ -22,7 +25,7 @@ static int scrub(void) {
 static unsigned le16(const uint8_t *p) { return p[0] | (unsigned)p[1] << 8; }
 
 static int validate(const uint8_t *p, size_t n) {
-    if (!p || n < 4 || p[0] != 1 || (p[1] & ~3U) || le16(p+2) > 64) return SX_EINVAL;
+    if (!p || n < 4 || (p[0] == 1 ? (p[1] & ~3U) : p[0] == 2 ? (p[1] & ~7U) : 1U) || le16(p+2) > 64) return SX_EINVAL;
     unsigned count = le16(p+2);
     size_t pos = 4;
     for (unsigned i = 0; i < count; ++i) {
@@ -105,11 +108,14 @@ static const unsigned core[] = {63,64,67,68,57,80,79,25,82,46,437,
     214,222,215,226,134,135,139,113,93,94,172,178,98,124,293,128};
 #endif
 
-static int filter(int allow_thread) {
+static int filter(int allow_thread, int allow_rng) {
     enum { N = sizeof core / sizeof core[0] };
-    struct sock_filter code[2*N+20];
+    struct sock_filter code[2*N+32];
     unsigned k = 0;
-#define EMIT(insn) code[k++] = (struct sock_filter)insn
+#define EMIT(insn) do { \
+    if (k >= sizeof code / sizeof code[0]) return SX_E2BIG; \
+    code[k++] = (struct sock_filter)insn; \
+} while (0)
 #define DENY BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
     EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)));
     EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ARCH, 1, 0));
@@ -119,6 +125,15 @@ static int filter(int allow_thread) {
     EMIT(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x40000000, 0, 1));
     EMIT(DENY);
 #endif
+    if (allow_rng) {
+#ifdef __x86_64__
+        enum { Random = 318 };
+#else
+        enum { Random = 278 };
+#endif
+        EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, Random, 0, 1));
+        EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    }
     if (allow_thread) {
 #ifdef __x86_64__
         enum { Clone = 56, Robust = 273, Advise = 28 };
@@ -165,7 +180,7 @@ static int confine(const uint8_t *p) {
         MAKE_SYM | REFER | TRUNCATE;
     int rules = (int)create_ruleset((long)&handled_access_fs, sizeof handled_access_fs, 0, 0);
     if (rules < 0) return SX_EPERM;
-    int allow_thread = p[1] & 1;
+    int allow_thread = p[1] & 1, allow_rng = p[1] & 4;
     unsigned count = le16(p+2);
     p += 4;
     for (unsigned i = 0; i < count; ++i) {
@@ -186,7 +201,7 @@ static int confine(const uint8_t *p) {
     }
     if (restrict_self(rules, 0, 0, 0)) goto fail;
     if (close(rules)) return SX_EIO;
-    return filter(allow_thread);
+    return filter(allow_thread, allow_rng);
 fail:
     close(rules);
     return SX_EPERM;

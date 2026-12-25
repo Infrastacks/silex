@@ -180,6 +180,21 @@ The result holds a linear, host-only `WasiFd` or an errno. The compiler closes a
 
 New host bindings and aggregate returns can use the final storage directly. A repeat evaluates its element once. A mutating assignment evaluates the right side before it changes the destination. Enclave aggregates keep separate initialization and full-slot cleanup.
 
+### Native clocks and random bytes (M69)
+
+Declare `Clock` or `Rng` in the package policy. Obtain a token with `cap_clock(root)` or `cap_rng(root)`. Each call borrows the token. The hosted linker and the offline verifier use separate runtime units and symbol prefixes for these two grants.
+
+| Call | Success value |
+|---|---|
+| `clock_monotonic_ns(c)` | `u64` nanoseconds from a monotonic clock |
+| `clock_utc_secs(c)` | `u64` seconds since the Unix epoch |
+| `rng_fill(r, inout dst)` | `()` after filling a host `MutSlice[u8]` |
+| `rng_fill_enclave(r, inout dst)` | `()` after filling a `MutSlice[u8]@enclave` |
+
+Each call returns `Result[T, i32]`. Clock failures return the OS error before the runtime reads the timestamp. Negative seconds give error 22. Empty destinations succeed without an OS call. Linux retries `getrandom` only for `EINTR` and rejects zero progress. macOS calls `getentropy` in chunks of at most 256 bytes. On failure the runtime clears the written prefix with volatile stores. On macOS it also clears the failed chunk. The IR verifier requires a full volatile wipe of each dirty enclave stack slot on every exit.
+
+Linux permits clock reads in the base filter. Time can also come from the vDSO. The Clock token controls Silex calls. Linux seccomp permits `getrandom` only with Rng. On macOS 27.3 arm64, a live probe under the default-deny Seatbelt profile read both clocks and filled 513 bytes with `getentropy` with the Rng bit set and with it clear. Seatbelt did not enforce that bit. On this platform the Rng guarantee covers Silex capability checks and executable import verification only.
+
 ### Native file access
 
 Declare the widest permitted root in the package manifest. For example, use `capabilities = ["Fs[ReadWrite, Root(\"/data\")]"]` under `[policy]`. A dependency needs both a local grant and a grant on its dependency edge. Extract a capability with `let fs: cap Fs[ReadOnly, Root("/data/input")] = cap_fs(root);`. Use `attenuate` to remove write permission or select a descendant by complete path components.
@@ -272,7 +287,7 @@ The runtime rejects symlinks, scripts and executables without native binary magi
 
 #### Sandbox startup
 
-Declare `capabilities = ["Sandbox"]` in the root manifest for computation without file access. Add explicit file grants for directories that the program needs. The compiler encodes the combined file grants in read-only memory. The descriptor starts with version 1, a flags byte (bit 0 grants thread creation, bit 1 grants FIFO input and output, and the other bits are zero) and a little-endian 16-bit count of at most 64. Each entry contains mode 1 (read) or 2 (read and write), a little-endian 16-bit byte length and the absolute root bytes. Use canonical roots without quotes or backslashes.
+Declare `capabilities = ["Sandbox"]` in the root manifest for computation without file access. Add explicit file grants for directories that the program needs. The compiler encodes the combined file grants in read-only memory. The descriptor starts with a version byte, a flags byte and a little-endian 16-bit count of at most 64. Version 1 permits bits 0 (threads) and 1 (FIFO streams). Version 2 also permits bit 2 (Rng). The compiler emits version 2 for Rng and version 1 otherwise. There is no clock bit. Unknown versions, unknown bits and incomplete entries stop startup and verification. Each entry contains mode 1 (read) or 2 (read and write), a little-endian 16-bit byte length and the absolute root bytes. Use canonical roots without quotes or backslashes.
 
 Before calling Silex code, the entry point closes inherited descriptors above 2 and, by default, redirects standard input, output and error to `/dev/null`. Linux requires Landlock ABI 3 or later and a synchronized seccomp filter. File grants do not permit execution, links or special file creation. macOS uses a default-deny Seatbelt profile with the declared file subpaths, self process information and three system queries (`hw.ncpu`, `hw.pagesize`, `kern.osrelease`). Any startup failure exits with status 126 before `main` runs. This can occur inside an existing sandbox.
 
@@ -292,7 +307,7 @@ Use `let c: Cap[Stdio] = cap_stdio(root);` and `stdio_take(sink c)`. The call re
 
 #### Executable policy
 
-Each hosted executable contains a read-only `silex_policy` descriptor. It starts with ASCII `SILEX-POLICY`, byte 1 and a little-endian 32-bit record count. Each record has three UTF-8 fields. Each field starts with a little-endian 32-bit byte length. The fields are the package key, lock digest and canonical capability spelling. The root uses `$root` and an empty digest. A dependency uses its manifest key and verified lock digest. The compiler sorts distinct records by the three fields. Each sandbox executable also contains the separate `silex_sandbox_policy` startup descriptor.
+Each hosted executable contains a read-only `silex_policy` descriptor. It starts with ASCII `SILEX-POLICY`, byte 1 and a little-endian 32-bit record count. Each record has three UTF-8 fields. Each field starts with a little-endian 32-bit byte length. The fields are the package key, lock digest and canonical capability spelling. Root capability records use `$root` and an empty digest. A nonempty config or alias table adds a `$root` record with the settings SHA-256 digest and the marker `$settings`. A dependency uses its manifest key and verified lock digest. The compiler sorts distinct records by the three fields. Each sandbox executable also contains the separate `silex_sandbox_policy` startup descriptor.
 
 The linker and [offline verifier](CLI_AND_DIAGNOSTICS.md#offline-executable-verification) check each descriptor byte in a single immutable file mapping. No writable segment can share a descriptor page. ELF relocations must target writable data outside executable segments. Mach-O chained fixups cannot target a policy segment.
 
@@ -365,6 +380,38 @@ Only the Clang step from LLVM IR to a native object can use a hit. Every build r
 The SHA-256 key covers the schema, compiler build fingerprint, LLVM IR, ordered arguments, debug mode, resolved Clang executable content and version output. On macOS the compiler resolves the system Clang shim through `xcrun` on every invocation (preserving `DEVELOPER_DIR`/`TOOLCHAINS`). A local tool-hash sidecar record (`<sha256(path)>.sha256`, mode `0600`) maps `(resolved_canonical_path, dev, ino, size, mtime_ns, ctime_ns)` to the executable's `sha256` after opening the binary once and matching `fstat` before and after hashing. Sidecar records are refused for files smaller than 1 MiB (wrapper scripts are always hashed directly) and for files whose `ctime` is less than 2 seconds old. Any malformed, unreadable, or mismatched record forces a rehash. A custom wrapper is the selected executable. The binary digest does not cover tools behind a wrapper or shared libraries such as `libLLVM.so` and `libclang-cpp.so`. If you patch these without changing the executable or its `--version` output, use a new directory or `--no-cache`. The compiler bypasses the object cache if any environment variable starts with `LD_` or `DYLD_`, even if its value is empty.
 
 Use a private directory (0700) separate from the output tree. Unsafe paths disable reuse. The compiler checks owner-only regular files (0600), a manifest of at most 64 KiB and an object of at most 64 MiB. Invalid entries cause a fresh compilation. The compiler replaces the object atomically before it replaces the manifest. SHA-256 detects corruption only. Processes that run as the same OS user are inside the local trust boundary and can replace cached objects, manifests, and tool-hash sidecars. Release, CI, signing, and oracle evidence MUST pass `--no-cache` to every `silexc` build invocation and set `SILEX_CACHE_DIR=""`. The cache has no size limit. Remove the cache directory to clear old entries and stale `.silex-*.tmp` files.
+
+### Flat dependencies, configuration and tests (M69)
+
+The root lists all packages under `vendor/<dep>/`. Each parent lists its direct dependencies with the same paths. Each edge must cover all child grants and stay within the parent grants. The [locked service exception](#locked-service-grants) applies only to explicit root grants. A child shared by two parents must pass both checks. File grants restrict mode and directory scope. Network grants restrict endpoints. Cycles are invalid. The loader pins directories, opens regular files without following links, and uses the same snapshot for the lock digest and compilation.
+
+Manifest arrays may span lines and contain comments. Only the root defines `[config]` and `[policy_aliases]`. For example,
+
+```toml
+[config]
+label = "worker"
+limit = 128
+enabled = true
+
+[policy_aliases]
+policy_root = "/etc/silex/policy"
+listen_addr = "127.0.0.1:8080"
+
+[policy]
+capabilities = [
+  "Fs[ReadOnly, @policy_root]", # shared with store
+  "Net[Listen(@listen_addr)]",
+]
+
+[dependencies.store]
+path = "vendor/store"
+aliases = ["policy_root"]
+capabilities = ["Fs[ReadOnly, @policy_root]"]
+```
+
+Root source can use `config_str("label")` as an immutable UTF-8 `Slice[u8]`, `config_u64("limit")` as a `u64`, and `config_bool("enabled")` as a `bool`. A missing key or wrong type gives `E0512`. Config values can be present in the binary. Keep secrets out of these tables. Each alias must be forwarded explicitly by every parent. The formatter preserves symbolic arguments. The compiler hashes the sorted, length-prefixed settings for the cache and executable policy.
+
+Tests have no capability grant by default. Use `silexc test --allow-caps=Clock,Rng .` to enable a subset of the manifest grants. The only permitted names are `Clock`, `Rng` and `Thread`. A test may then use `test "time"(let root: RootCap) { let c = cap_clock(root); let _ = clock_utc_secs(c); }`. The checker includes calls through helpers and dependencies. With Sandbox, each child closes inherited descriptors and installs the restricted policy before the test runs.
 
 ### Tool contracts
 

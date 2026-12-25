@@ -71,7 +71,7 @@ nodes! {
  StructDecl(name,type_params,constraint,fields); StructField(name,ty); EnumDecl(name,type_params,variants);
  EnumVariant(name,fields); TypeAlias(name,type_params,target,refinement); ConstDecl(name,ty,value);
  FnDecl(name,type_params,params,ret,return_refinement,requires,ensures,decreases,body); ExportFnDecl(name,params,ret,return_refinement,requires,ensures,decreases,body);
- TestDecl(body); ExternBlock(fns); ExternFnDecl(name,params,ret,return_refinement,requires,ensures); Param(name,ty);
+ TestDecl(params,body); ExternBlock(fns); ExternFnDecl(name,params,ret,return_refinement,requires,ensures); Param(name,ty);
  SpacedType(base); BaseType(kind); Block(stmts,tail); Stmt(kind);
  StructFieldInit(name,value); MatchArm(pattern,body); CallArg(expr); Pattern(kind);
  StructFieldPattern(name,pattern);

@@ -137,6 +137,11 @@ fn transitive() {
             "c={path=\"vendor/c\",capabilities=[\"Net\"]}",
         ),
     );
+    check(&p, "E0503");
+    p.write("vendor/b/silex.toml",r#"[policy]
+capabilities=["Net"]
+[dependencies]
+c={path="vendor/c",capabilities=["Net"]}"#);
     check(&p, "");
     p.run("test --locked .", "");
     p.run("build --locked --emit=obj,lib,header,caps --name app .", "");
@@ -191,7 +196,7 @@ fn edges() {
     for invalid in [
         "",
         "[dependencies]\nc=\"vendor/d\"",
-        "[dependencies]\nc={path=\"vendor/c\",capabilities=[]}",
+        "[dependencies]\nc={path=\"vendor/c\",capabilities=[1]}",
         "[policy]\ntrusted_ffi_files=[]",
         "[[ffi_imports]]\nsymbol=\"x\"",
     ] {
@@ -391,7 +396,7 @@ fn embedded_firewall() {
     use silex_diag::{DiagBag, FileId};
     use silex_typeck::{BuildPolicy, check_package_with_policy};
     let parse = |s| BuildPolicy::parse(s, FileId(0), &mut DiagBag::new()).unwrap();
-    let mut root = parse("[dependencies]\nb={path=\"vendor/b\",capabilities=[\"Net\"]}");
+    let mut root = parse("[policy]\ncapabilities=[\"Net\"]\n[dependencies]\nb={path=\"vendor/b\",capabilities=[\"Net\"]}");
     let dep = parse("[policy]\ncapabilities=[\"Net\"]");
     root.loaded_dependencies
         .insert("b".into(), ("digest".into(), dep));
@@ -542,7 +547,7 @@ fn wildcard_policy() {
     let p = P::new();
     p.write(
         "silex.toml",
-        "[dependencies]\nb={path=\"vendor/b\",capabilities=[\"Net\"]}",
+        "[policy]\ncapabilities=[\"Net\"]\n[dependencies]\nb={path=\"vendor/b\",capabilities=[\"Net\"]}",
     );
     p.write("a.sx", "module a fn f(){}");
     p.write("vendor/b/silex.toml", "[policy]\ncapabilities=[\"Net\"]");

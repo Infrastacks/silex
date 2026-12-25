@@ -24,6 +24,7 @@ fn load(path: &Path, d: &mut DiagBag) -> Option<Policies> {
     let mut sources = SourceMap::new();
     let (mut root, dir) =
         BuildPolicy::discover_with_reader(&path, &mut sources, d, None, lockfile::read_input)?;
+    admission::bind_settings(&mut root);
     let base = path.parent()?;
     if dir.as_deref() != Some(base) || d.has_errors() {
         return None;
@@ -37,15 +38,16 @@ fn load(path: &Path, d: &mut DiagBag) -> Option<Policies> {
     if locked {
         let mut cache = cache::Cache::new(None, true, BuildMode::default());
         let (packages, _) = lockfile::verify(base, &root, &mut cache, d)?;
+        let mut modules = vec![];
         lockfile::load(
             packages,
             &mut root,
-            &mut vec![],
+            &mut modules,
             &mut vec![],
             &mut sources,
             d,
         )?;
-        root.check_dependencies(Span::dummy(), d);
+        root.check_graph(modules.iter().map(|(_, m)| m), Span::dummy(), d);
         if d.has_errors() {
             return None;
         }
@@ -72,6 +74,8 @@ fn authorized(p: &Policies) -> Result<RuntimeUnits, Failure> {
                 units.reactor = true;
             }
             CapKind::ProcExec(_) => units.proc = true,
+            CapKind::Clock => units.clock = true,
+            CapKind::Rng => units.rng = true,
             CapKind::Thread => units.thread = true,
             CapKind::Sandbox => units.sandbox = true,
             CapKind::Stdio => units.stdio = true,
@@ -90,6 +94,8 @@ fn write_units(w: &mut JsonWriter, key: &str, u: RuntimeUnits) {
     w.key(key);
     w.begin_array();
     for (name, enabled) in [
+        ("clock", u.clock),
+        ("rng", u.rng),
         ("fs", u.fs),
         ("net", u.net),
         ("proc", u.proc),

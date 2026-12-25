@@ -213,8 +213,8 @@ fn pin_and_policy() {
         for key in [
             "\"sandbox_policy_sha256\":null",
             "structural_trusted_compiler",
-            "\"linked_units\":[]",
-            "\"authorized_units\":[\"net\",\"reactor\"]",
+            "\"linked_units\":[\"clock\"]",
+            "\"authorized_units\":[\"clock\",\"net\",\"reactor\"]",
             "\"import_count\":",
         ] {
             assert!(report.contains(key), "{report}");
@@ -291,7 +291,7 @@ fn locked_grants() {
         .unwrap();
     };
     for release in [false, true] {
-        grants("", "\"Clock\"");
+        grants("\"Clock\"", "\"Clock\"");
         d.run(&["lock", "."], "", None);
         let mut args = vec![
             "build",

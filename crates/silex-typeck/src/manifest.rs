@@ -35,6 +35,7 @@ pub struct FfiImportPolicy {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DependencySpec {
+    pub aliases: BTreeSet<String>,
     pub path: String,
     pub capabilities: BTreeSet<CapKind>,
 }
@@ -48,6 +49,10 @@ pub enum PackageId {
 /// Authoritative root build policy parsed from `silex.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildPolicy {
+    pub config: BTreeMap<String, silex_ast::Literal>,
+    pub policy_aliases: BTreeMap<String, String>,
+    pub config_digest: String,
+    pub test_caps: Option<BTreeSet<CapKind>>,
     pub dependencies: BTreeMap<String, DependencySpec>,
     /// Verified snapshots, populated only by the offline loader.
     pub loaded_dependencies: BTreeMap<String, (String, BuildPolicy)>,
@@ -118,7 +123,7 @@ impl BuildPolicy {
                 Diagnostic::error(
                     ErrorCode::E0503_MANIFEST_CAP_DENIED,
                     span,
-                    format!("root does not grant {} to {key}", cap.as_str()),
+                    format!("parent does not grant {} to {key}", cap.as_str()),
                 )
                 .with_required_capability(cap.as_str()),
             );
@@ -126,6 +131,43 @@ impl BuildPolicy {
     }
 
     pub fn check_dependencies(&self, span: Span, d: &mut DiagBag) {
+        self.check_graph(std::iter::empty(), span, d);
+    }
+    pub fn check_graph<'a>(
+        &self,
+        modules: impl Iterator<Item = &'a silex_ast::Module>,
+        span: Span,
+        d: &mut DiagBag,
+    ) {
+        // Only the root can delegate to locked services. The concrete call checker
+        // also rejects authority-bearing arguments/results and disallowed effects.
+        let entry = |f: &silex_ast::FnDecl| {
+            f.is_pub
+                && f.type_params.is_empty()
+                && f.params.first().is_some_and(|p| {
+                    p.mode == silex_ast::ParamMode::Let
+                        && matches!(p.ty.base.kind, silex_ast::BaseTypeKind::RootCap)
+                })
+                && !f
+                    .params
+                    .iter()
+                    .any(|p| p.mode == silex_ast::ParamMode::Inout)
+        };
+        let services = modules
+            .filter(|m| {
+                m.path.len() > 1
+                    && m.items.iter().any(|item| match item {
+                        silex_ast::TopItem::Fn(f) => entry(f),
+                        silex_ast::TopItem::Impl(i)
+                            if i.trait_ref.is_none() && i.type_params.is_empty() =>
+                        {
+                            i.methods.iter().any(entry)
+                        }
+                        _ => false,
+                    })
+            })
+            .map(|m| &m.path[0].name)
+            .collect::<BTreeSet<_>>();
         let mut names = BTreeSet::new();
         let mut paths = BTreeSet::new();
         for (key, spec) in &self.dependencies {
@@ -148,6 +190,23 @@ impl BuildPolicy {
                     "dependency cannot declare C interfaces",
                 ));
             }
+            for cap in &self.dependencies[key].capabilities {
+                // Only an explicit root service grant can exceed the caller's authority.
+                if !services.contains(key)
+                    || !dep.capabilities.contains(cap)
+                    || !matches!(
+                        cap,
+                        CapKind::ProcExec(_)
+                            | CapKind::Declassify
+                            | CapKind::Fs {
+                                mode: silex_ast::FsMode::ReadOnly,
+                                ..
+                            }
+                    )
+                {
+                    self.grant(cap, span, d);
+                }
+            }
             for cap in &dep.capabilities {
                 self.check_dependency_grant(key, cap, span, d);
             }
@@ -160,6 +219,29 @@ impl BuildPolicy {
                 {
                     invalid(span, d, "missing or mismatched dependency edge");
                     return;
+                }
+                let child = &self.loaded_dependencies[name].1;
+                for grant in &edge.capabilities {
+                    dep.grant(grant, span, d);
+                }
+                for cap in &child.capabilities {
+                    let root_service_cap = services.contains(name)
+                        && self.dependencies[name].capabilities.contains(cap)
+                        && matches!(
+                            cap,
+                            CapKind::ProcExec(_)
+                                | CapKind::Declassify
+                                | CapKind::Fs {
+                                    mode: silex_ast::FsMode::ReadOnly,
+                                    ..
+                                }
+                        );
+                    if !root_service_cap {
+                        dep.check_dependency_grant(name, cap, span, d);
+                    }
+                }
+                if !self.dependencies[name].aliases.is_subset(&edge.aliases) {
+                    invalid(span, d, "missing forwarded policy alias");
                 }
             }
         }
@@ -253,16 +335,31 @@ impl BuildPolicy {
 
     /// Parse a root `silex.toml` document strictly.
     pub fn parse(content: &str, file_id: FileId, diags: &mut DiagBag) -> Option<Self> {
-        Self::parse_document(content, file_id, diags, false)
+        Self::parse_document(content, file_id, diags, false, BTreeMap::new())
     }
     pub fn parse_dependency(content: &str, file_id: FileId, diags: &mut DiagBag) -> Option<Self> {
-        Self::parse_document(content, file_id, diags, true)
+        Self::parse_document(content, file_id, diags, true, BTreeMap::new())
+    }
+    pub fn parse_forwarded(
+        &self,
+        key: &str,
+        content: &str,
+        id: FileId,
+        d: &mut DiagBag,
+    ) -> Option<Self> {
+        let aliases = self.dependencies[key]
+            .aliases
+            .iter()
+            .filter_map(|k| Some((k.clone(), self.policy_aliases.get(k)?.clone())))
+            .collect();
+        Self::parse_document(content, id, d, true, aliases)
     }
     fn parse_document(
         content: &str,
         file_id: FileId,
         diags: &mut DiagBag,
         vendored: bool,
+        mut aliases: BTreeMap<String, String>,
     ) -> Option<Self> {
         let mut edges: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
         let mut table = "";
@@ -275,7 +372,29 @@ impl BuildPolicy {
             return None;
         }
 
-        let mut policy = Self::default();
+        let content = logical_lines(content);
+        // Read aliases first so grant resolution is independent of table order.
+        if !vendored {
+            let mut active = false;
+            for line in content.lines().map(str::trim) {
+                if line.starts_with('[') {
+                    active = line
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .is_some_and(|s| s.trim() == "policy_aliases");
+                } else if active
+                    && let Some((k, v)) = line.split_once('=')
+                    && let Some(value) =
+                        parse_toml_string(v.trim(), Span::new(file_id, 0, 0), diags)
+                {
+                    aliases.insert(k.trim().into(), value);
+                }
+            }
+        }
+        let mut policy = Self {
+            policy_aliases: aliases,
+            ..Self::default()
+        };
         let mut section = Section::Root;
         let mut sections = BTreeSet::new();
         let mut keys = BTreeSet::new();
@@ -335,6 +454,8 @@ impl BuildPolicy {
                     continue;
                 }
                 section = match name {
+                    "config" if !vendored => Section::Config,
+                    "policy_aliases" if !vendored => Section::Aliases,
                     "dependencies" => Section::Dependencies,
                     n if n.starts_with("dependencies.") => {
                         table = &n["dependencies.".len()..];
@@ -377,6 +498,37 @@ impl BuildPolicy {
             let val = raw_val.trim();
 
             match section {
+                Section::Config | Section::Aliases => {
+                    if !valid_key(key) {
+                        invalid(line_span, diags, "invalid configuration key");
+                        continue;
+                    }
+                    if section == Section::Config {
+                        use silex_ast::Literal;
+                        let value = match val {
+                            "true" | "false" => Some(Literal::Bool(val == "true")),
+                            s if s.starts_with('"') => parse_toml_string(s, line_span, diags)
+                                .map(|s| Literal::StaticStr(s.into_bytes())),
+                            s if s.bytes().all(|b| b.is_ascii_digit()) => {
+                                s.parse::<u64>().ok().map(|n| Literal::Int {
+                                    value: n.into(),
+                                    negative: false,
+                                    suffix: Some(silex_ast::IntPrim::U64),
+                                })
+                            }
+                            _ => None,
+                        };
+                        if let Some(value) = value {
+                            policy.config.insert(key.into(), value);
+                        } else {
+                            diags.push(Diagnostic::error(
+                                ErrorCode::E0512_INVALID_CONFIG,
+                                line_span,
+                                "expected string, u64 or bool",
+                            ));
+                        }
+                    }
+                }
                 Section::Edge => edges.get_mut(table).unwrap().push((key, val)),
                 Section::Dependencies => {
                     let fields = if let Some(body) =
@@ -426,7 +578,7 @@ impl BuildPolicy {
                     "capabilities" => {
                         if let Some(items) = parse_toml_string_array(val, line_span, diags) {
                             for item in items {
-                                if let Some(cap) = parse_cap_kind(&item) {
+                                if let Some(cap) = resolve_grant(&item, &policy.policy_aliases) {
                                     if vendored && matches!(cap, CapKind::Sandbox | CapKind::Stdio)
                                     {
                                         diags.push(
@@ -486,7 +638,9 @@ impl BuildPolicy {
                                 {
                                     let mut caps = Vec::with_capacity(items.len());
                                     for item in items {
-                                        if let Some(cap) = parse_cap_kind(&item) {
+                                        if let Some(cap) =
+                                            resolve_grant(&item, &policy.policy_aliases)
+                                        {
                                             caps.push(cap);
                                         } else {
                                             diags.push(Diagnostic::error(
@@ -540,10 +694,20 @@ impl BuildPolicy {
                 }
                 match key {
                     "path" => spec.path = parse_toml_string(value, span, diags).unwrap_or_default(),
-                    "capabilities" if !vendored => {
+                    "aliases" => {
+                        for alias in parse_toml_string_array(value, span, diags).unwrap_or_default()
+                        {
+                            if !policy.policy_aliases.contains_key(&alias)
+                                || !spec.aliases.insert(alias)
+                            {
+                                invalid(span, diags, "unknown or duplicate forwarded alias");
+                            }
+                        }
+                    }
+                    "capabilities" => {
                         for item in parse_toml_string_array(value, span, diags).unwrap_or_default()
                         {
-                            if let Some(k) = parse_cap_kind(&item) {
+                            if let Some(k) = resolve_grant(&item, &policy.policy_aliases) {
                                 if matches!(k, CapKind::Sandbox | CapKind::Stdio) {
                                     diags.push(Diagnostic::error(
                                         ErrorCode::E0503_MANIFEST_CAP_DENIED,
@@ -593,6 +757,8 @@ impl BuildPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
+    Config,
+    Aliases,
     Dependencies,
     Edge,
     Root,
@@ -648,6 +814,69 @@ fn finalize_ffi_import(raw: RawFfiImport, policy: &mut BuildPolicy, diags: &mut 
     });
 }
 
+fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+fn resolve_grant(item: &str, aliases: &BTreeMap<String, String>) -> Option<CapKind> {
+    if let Some(cap) = parse_cap_kind(item) {
+        return Some(cap);
+    }
+    for (prefix, suffix) in [
+        ("Fs[ReadOnly, ", "]"),
+        ("Fs[ReadWrite, ", "]"),
+        ("Net[Listen(", ")]"),
+        ("Net[AllowHost(", ")]"),
+    ] {
+        if let Some(key) = item
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_prefix('@'))
+            .and_then(|s| s.strip_suffix(suffix))
+        {
+            let value = aliases.get(key)?;
+            return if prefix.starts_with("Fs") {
+                parse_cap_kind(&format!("{prefix}Root(\"{value}\")]"))
+            } else {
+                parse_cap_kind(&format!("{prefix}\"{value}\"{suffix}"))
+            };
+        }
+    }
+    None
+}
+// Keep byte offsets stable while joining array continuations and removing comments.
+fn logical_lines(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut depth = 0usize;
+    for raw in content.split_inclusive('\n') {
+        let line = strip_comment(raw.trim_end_matches('\n'));
+        let mut quoted = false;
+        let mut escape = false;
+        for ch in line.chars() {
+            if escape {
+                escape = false;
+            } else if quoted && ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                quoted = !quoted;
+            } else if !quoted {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+        out.push_str(line);
+        let newline = usize::from(raw.ends_with('\n') && (depth == 0 || quoted));
+        out.extend(std::iter::repeat_n(' ', raw.len() - line.len() - newline));
+        if newline != 0 {
+            out.push('\n');
+        }
+    }
+    out
+}
 fn strip_comment(line: &str) -> &str {
     let mut in_str = false;
     let mut escaped = false;
@@ -705,6 +934,9 @@ fn parse_toml_string(raw: &str, span: Span, diags: &mut DiagBag) -> Option<Strin
                     return None;
                 }
             }
+        } else if ch == '"' {
+            invalid(span, diags, "unexpected quote");
+            return None;
         } else {
             out.push(ch);
         }
@@ -760,6 +992,9 @@ fn malformed_fs_root(item: &str) -> bool {
 }
 
 fn policy_error(item: &str) -> ErrorCode {
+    if item.contains('@') {
+        return ErrorCode::E0506_INVALID_MANIFEST;
+    }
     if item.starts_with("Net[Listen(") {
         return ErrorCode::E0511_NET_CAP_MISMATCH;
     }

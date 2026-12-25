@@ -310,7 +310,7 @@ pub fn load(
         let manifest = files.remove("silex.toml")?;
         let id = s.add_file(format!("{path}/silex.toml"), manifest);
         inputs.push((format!("{path}/silex.toml"), id));
-        let dep = BuildPolicy::parse_dependency(&s.get(id)?.content, id, d)?;
+        let dep = policy.parse_forwarded(&key, &s.get(id)?.content, id, d)?;
         for (name, edge) in &dep.dependencies {
             if policy
                 .dependencies
@@ -342,7 +342,8 @@ pub fn load(
             let file = format!("{path}/{name}");
             let id = s.add_file(file.clone(), text);
             inputs.push((file.clone(), id));
-            let mut m = silex_parser::parse_module(id, &s.get(id)?.content, d)?;
+            let tokens = silex_parser::lexer::lex(id, &s.get(id)?.content, d);
+            let mut m = super::admission::parse(tokens, &dep, d)?;
             if m.path.len() < 2
                 || m.path[0].name != key
                 || m.imports.iter().any(|i| {

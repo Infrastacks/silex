@@ -94,6 +94,12 @@ fn check_ordered(
     }
     let (mut program, production_fns, production_externs) =
         check::check_with_tests(&resolved, source_file, policy.clone(), diags);
+    if test_offset.is_some() {
+        program
+            .policy
+            .test_caps
+            .get_or_insert_with(Default::default);
+    }
     if program.target_layout.is_wasm()
         && program
             .module_path

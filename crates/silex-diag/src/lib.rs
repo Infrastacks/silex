@@ -269,7 +269,7 @@ error_codes! {
     E0227_TRAIT_IMPL_OVERLAP => "Remove overlapping implementations. Alias expansion and generic substitution must leave one matching impl.",
     E0226_TRAIT_ORPHAN_IMPL => "Implement a trait on a nominal type in the module that defines the trait or type.",
     E0225_INVALID_ARENA_CAPACITY => "Supply a supported constant arena capacity.",
-    E0224_TEST_SIGNATURE => "Use a parameterless test with a supported result.",
+    E0224_TEST_SIGNATURE => "Use a test with no parameters or one shared RootCap and a unit result.",
     E0301_LINEAR_NOT_CONSUMED => "Consume the linear value on every exit.",
     E0302_LINEAR_USE_AFTER_MOVE => "The value has moved. Use its new owner.",
     E0303_LINEAR_OVERWRITE => "Consume the previous value before assignment.",
@@ -295,6 +295,7 @@ error_codes! {
     E0505_FFI_SYMBOL_COLLISION => "Use distinct names for external symbols.",
     E0507_CAP_ESCALATION => "Attenuation must preserve or reduce authority.",
     E0509_INVALID_CAP_POLICY => "Check policy arguments, their canonical order and the package name.",
+    E0512_INVALID_CONFIG => "Use a literal key with a matching value in the root config table.",
     E0511_NET_CAP_MISMATCH => "Use a matching network policy with an explicit host and port for restricted native operations.",
     E0510_FS_CAP_MISMATCH => "Use the exact file handle root and mode. Writes require ReadWrite.",
     E0506_INVALID_MANIFEST => "Correct the package manifest at the indicated field.",
@@ -435,6 +436,7 @@ impl ErrorCode {
             | Self::E0505_FFI_SYMBOL_COLLISION
             | Self::E0507_CAP_ESCALATION
             | Self::E0509_INVALID_CAP_POLICY
+            | Self::E0512_INVALID_CONFIG
             | Self::E0511_NET_CAP_MISMATCH
             | Self::E0510_FS_CAP_MISMATCH
             | Self::E0506_INVALID_MANIFEST => ObligationKind::Capability,
@@ -545,6 +547,7 @@ pub struct HostStack {
 #[derive(Debug, Default, Clone)]
 pub struct DiagBag {
     items: Vec<Diagnostic>,
+    pub artifact_path: Option<String>,
     pub host_stack: Vec<HostStack>,
 }
 
@@ -592,6 +595,10 @@ impl DiagBag {
         w.field_str("compiler_version", COMPILER_VERSION);
         w.field_usize("error_count", self.error_count());
         w.field_usize("warning_count", self.warning_count());
+        if let Some(path) = &self.artifact_path {
+            w.key("artifact_path");
+            w.str_val(path);
+        }
         if !self.host_stack.is_empty() {
             w.key("host_stack");
             w.begin_array();

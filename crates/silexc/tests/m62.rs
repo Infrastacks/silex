@@ -290,7 +290,8 @@ fn union() {
         ("Sandbox", r#"Net[Listen("127.0.0.1:80")]"#),
         ("Clock", "Sandbox"),
     ] {
-        fs::write(d.0.join("silex.toml"),format!("[policy]\ncapabilities=[{root:?}]\n[dependencies]\nb={{path=\"vendor/b\",capabilities=[{dep:?}]}}")).unwrap();
+        // Give the root both grants so this test reaches native compatibility checks.
+        fs::write(d.0.join("silex.toml"),format!("[policy]\ncapabilities=[{root:?},{dep:?}]\n[dependencies]\nb={{path=\"vendor/b\",capabilities=[{dep:?}]}}")).unwrap();
         fs::write(
             d.0.join("vendor/b/silex.toml"),
             format!("[policy]\ncapabilities=[{dep:?}]"),

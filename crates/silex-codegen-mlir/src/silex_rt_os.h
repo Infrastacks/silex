@@ -1,3 +1,4 @@
+#define SILEX_RT_OS_INCLUDED 1
 // Shared prelude for the process and confinement translation units.
 #include <errno.h>
 #include <fcntl.h>

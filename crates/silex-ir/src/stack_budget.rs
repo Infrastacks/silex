@@ -143,7 +143,7 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
         // New instructions must account for any helper frames they require.
         helper |= block.insts.iter().any(|i| match i.kind {
             // The helper frame covers the aligned clock slot and host call spills.
-            IrInst::Fs(..) | IrInst::ThreadSpawn{..} | IrInst::ThreadJoin{..} | IrInst::Proc(..) | IrInst::Net(..) | IrInst::WasiClockTimeGet(..)
+            IrInst::Host(..) | IrInst::Fs(..) | IrInst::ThreadSpawn{..} | IrInst::ThreadJoin{..} | IrInst::Proc(..) | IrInst::Net(..) | IrInst::WasiClockTimeGet(..)
             | IrInst::WasiRandomGet(..)
             | IrInst::WasiFdRead(..)
             | IrInst::WasiFdWrite(..)
@@ -275,7 +275,8 @@ pub fn verify_measured_stack_budget(
         f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             matches!(
                 i.kind,
-                IrInst::Fs(..)
+                IrInst::Host(..)
+                    | IrInst::Fs(..)
                     | IrInst::ThreadSpawn { .. }
                     | IrInst::ThreadJoin { .. }
                     | IrInst::Proc(..)

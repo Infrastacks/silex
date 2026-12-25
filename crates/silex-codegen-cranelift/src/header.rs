@@ -263,6 +263,7 @@ pub fn render(p: &TypedProgram, name: &str) -> Res<(String, String)> {
             let mutable = a.param_mode == Some(ParamMode::Inout);
             let qualifier = if mutable { "" } else { "const " };
             match &a.ty.ty {
+                Ty::RootCap if p.test_exports.iter().any(|(_, name)| name == &f.name) => {}
                 Ty::Cap(k) => {
                     caps.insert(record(p.policies.resolve(*k)));
                 }

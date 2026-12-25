@@ -196,6 +196,10 @@ fn write_item(w: &mut JsonWriter, item: &TopItem) {
         TopItem::Test(t) => {
             w.begin_object();
             w.field_str("kind", "Test");
+            if !t.params.is_empty() {
+                w.key("params");
+                write_params(w, &t.params);
+            }
             w.field_str("name", &t.name);
             w.key("body");
             write_block(w, &t.body);
@@ -933,7 +937,7 @@ fn write_literal(w: &mut JsonWriter, lit: &Literal) {
             w.field_str("kind", "Byte");
             w.field_u64("value", u64::from(*b));
         }
-        Literal::ByteStr(bytes) => {
+        Literal::StaticStr(bytes) | Literal::ByteStr(bytes) => {
             w.field_str("kind", "ByteStr");
             w.key("bytes");
             w.begin_array();

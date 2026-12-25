@@ -512,7 +512,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     } => format!(
                         "call void @__silex_thread_join(i64 {handle}, i64 {ret_ptr}, i64 {ret_size}, i64 {ret_align})"
                     ),
-                    op @ (Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
+                    op @ (Op::Host(..) | Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
                         let (symbol, args) = op.native_call().unwrap();
                         format!(
                             "call i32 @{}({})",

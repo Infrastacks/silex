@@ -278,6 +278,7 @@ impl Restrictions<'_> {
                                 | K::Attenuate
                                 | K::Proc(_)
                                 | K::Net(_)
+                                | K::Host(_)
                                 | K::Fs(_)
                                 | K::Declassify
                         )
@@ -589,7 +590,7 @@ fn check_graph(
         .first()
         .map_or_else(silex_diag::Span::dummy, |(_, m)| m.span);
     policy.check_import_grants(span, diags);
-    policy.check_dependencies(span, diags);
+    policy.check_graph(modules.iter().map(|(_, m)| *m), span, diags);
     if diags.has_errors() {
         return None;
     }
@@ -947,6 +948,7 @@ fn wasm_intrinsic(k: crate::intrinsics::IntrinsicKind) -> bool {
         | K::AtomicStore(..)
         | K::AtomicFetchAdd(..)
         | K::AtomicCas(..)
+        | K::Host(_)
         | K::Fs(_)
         | K::Proc(_)
         | K::Net(_)

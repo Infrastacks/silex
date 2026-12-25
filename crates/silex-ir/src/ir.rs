@@ -90,6 +90,7 @@ pub enum IrInst {
         Option<silex_ast::CapKind>,
         Vec<Value>,
     ),
+    Host(silex_typeck::intrinsics::HostOp, Vec<Value>),
     Fs(
         silex_typeck::intrinsics::FsOp,
         silex_ast::CapKind,
@@ -275,6 +276,7 @@ impl IrInst {
         match self {
             Self::Proc(op, _, args) => Some((op.symbol(), args)),
             Self::Net(op, _, _, args) => Some((op.symbol(), args)),
+            Self::Host(op, args) => Some((op.symbol(), args)),
             Self::Fs(op, _, args) => Some((op.symbol(), args)),
             _ => None,
         }

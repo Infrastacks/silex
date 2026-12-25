@@ -1891,7 +1891,7 @@ fn contract_cost(pre: &[Expr], post: &[Expr], ret: Option<&Expr>, measure: Optio
 }
 fn expr_cost(e: &Expr) -> usize {
     1 + match &e.kind {
-        ExprKind::Literal(Literal::ByteStr(bytes)) => bytes.len(),
+        ExprKind::Literal(Literal::StaticStr(bytes) | Literal::ByteStr(bytes)) => bytes.len(),
         ExprKind::EnumVariantPath { type_args, .. } => type_args.iter().map(type_cost).sum(),
         ExprKind::StructLit {
             type_args, fields, ..

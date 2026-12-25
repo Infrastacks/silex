@@ -539,7 +539,7 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                             "func.call @__silex_thread_join({handle}, {ret_ptr}, {tmp}s, {tmp}a) : (i64,i64,i64,i64) -> ()"
                         )
                     }
-                    op @ (Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
+                    op @ (Op::Host(..) | Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
                         let (symbol, args) = op.native_call().unwrap();
                         let name = symbol;
                         let types = list(args, |v| v.ty.to_string());

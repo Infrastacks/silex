@@ -485,6 +485,7 @@ impl Graph<'_, '_> {
                 | K::AtomicStore(..)
                 | K::AtomicFetchAdd(..)
                 | K::AtomicCas(..)
+                | K::Host(_)
                 | K::Fs(_)
                 | K::Proc(_)
                 | K::Net(_)
@@ -565,14 +566,20 @@ impl Graph<'_, '_> {
             for k in self.cx.env.os_handle_brands(&e.ty.ty) {
                 self.cx.grant(k, s);
             }
-            if matches!(c, Callee::Intrinsic(K::Fs(_) | K::Proc(_) | K::Net(_))) {
+            if matches!(
+                c,
+                Callee::Intrinsic(K::Host(_) | K::Fs(_) | K::Proc(_) | K::Net(_))
+            ) {
                 if let Ty::Cap(k) = e.ty.ty {
                     self.cx.grant(k, s);
                 }
                 let expected = if i == 1
                     && matches!(
                         c,
-                        Callee::Intrinsic(K::Fs(crate::intrinsics::FsOp::ReadEnclave))
+                        Callee::Intrinsic(
+                            K::Host(crate::intrinsics::HostOp::RngFillEnclave)
+                                | K::Fs(crate::intrinsics::FsOp::ReadEnclave)
+                        )
                     ) {
                     MemorySpace::Enclave
                 } else {

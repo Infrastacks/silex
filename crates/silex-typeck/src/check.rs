@@ -1878,6 +1878,11 @@ impl FnChecker<'_, '_> {
                 ty: SpacedTy::host(Ty::Prim(PrimType::Int(IntPrim::U8))),
                 span,
             },
+            Literal::StaticStr(bytes) => HirExpr {
+                kind: HirExprKind::ByteStrLit(bytes.clone()),
+                ty: SpacedTy::host(Ty::Slice(Box::new(Ty::Prim(PrimType::Int(IntPrim::U8))))),
+                span,
+            },
             Literal::ByteStr(bytes) => {
                 let len = bytes.len() as u64;
                 HirExpr {
@@ -4268,7 +4273,10 @@ impl FnChecker<'_, '_> {
         }
         if matches!(
             kind,
-            IntrinsicKind::Proc(_) | IntrinsicKind::Fs(_) | IntrinsicKind::Net(_)
+            IntrinsicKind::Host(_)
+                | IntrinsicKind::Proc(_)
+                | IntrinsicKind::Fs(_)
+                | IntrinsicKind::Net(_)
         ) && (self.type_env().target_layout.is_wasm()
             || self.type_env().target_layout.is_bare_metal())
         {
@@ -4301,7 +4309,11 @@ impl FnChecker<'_, '_> {
         }
         if args.len() != sig.params.len() {
             diags.push(Diagnostic::error(
-                ErrorCode::E0215_ARG_COUNT_MISMATCH,
+                if matches!(kind, IntrinsicKind::Host(_)) && args.len() < sig.params.len() {
+                    ErrorCode::E0502_MISSING_CAP
+                } else {
+                    ErrorCode::E0215_ARG_COUNT_MISMATCH
+                },
                 span,
                 format!(
                     "intrinsic expects {} argument(s), found {}",
@@ -4661,6 +4673,22 @@ impl FnChecker<'_, '_> {
                         "expected a matching filesystem capability or file handle",
                     ));
                 }
+            } else if let IntrinsicKind::Host(op) = kind
+                && hir_args.is_empty()
+                && a_hir.ty.ty != Ty::Cap(op.token())
+            {
+                diags.push(
+                    Diagnostic::error(
+                        ErrorCode::E0502_MISSING_CAP,
+                        arg.span,
+                        "expected explicit clock or entropy token",
+                    )
+                    .with_required_capability(if op.clock() {
+                        "Clock"
+                    } else {
+                        "Rng"
+                    }),
+                );
             } else if kind.wasi()
                 && let (Ty::Cap(required), Ty::Cap(actual)) = (&param.ty.ty, &a_hir.ty.ty)
             {
@@ -4740,7 +4768,10 @@ impl FnChecker<'_, '_> {
             k if k.wasi()
                 || matches!(
                     k,
-                    IntrinsicKind::Proc(_) | IntrinsicKind::Fs(_) | IntrinsicKind::Net(_)
+                    IntrinsicKind::Host(_)
+                        | IntrinsicKind::Proc(_)
+                        | IntrinsicKind::Fs(_)
+                        | IntrinsicKind::Net(_)
                 ) =>
             {
                 MemorySpace::Host
@@ -5329,7 +5360,7 @@ impl FnChecker<'_, '_> {
                         span: pat.span,
                     }
                 }
-                Literal::ByteStr(_) => {
+                Literal::StaticStr(_) | Literal::ByteStr(_) => {
                     diags.push(Diagnostic::error(
                         ErrorCode::E0202_TYPE_MISMATCH,
                         pat.span,

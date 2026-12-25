@@ -42,6 +42,33 @@ impl Ordering {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostOp {
+    ClockMonotonicNs,
+    ClockUtcSecs,
+    RngFill,
+    RngFillEnclave,
+}
+impl HostOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::ClockMonotonicNs => "__silex_clock_monotonic_ns",
+            Self::ClockUtcSecs => "__silex_clock_utc_secs",
+            Self::RngFill => "__silex_rng_fill",
+            Self::RngFillEnclave => "__silex_rng_fill_enclave",
+        }
+    }
+    pub fn clock(self) -> bool {
+        matches!(self, Self::ClockMonotonicNs | Self::ClockUtcSecs)
+    }
+    pub fn token(self) -> CapPolicyId {
+        if self.clock() {
+            CapPolicyId::CLOCK
+        } else {
+            CapPolicyId::RNG
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FsOp {
     Open,
     Read,
@@ -300,6 +327,7 @@ pub enum IntrinsicKind {
     Proc(ProcOp),
     ExtractProc,
     Net(NetOp),
+    Host(HostOp),
     Fs(FsOp),
     AtomicNew(IntPrim),
     AtomicLoad(IntPrim, Ordering),
@@ -460,6 +488,10 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "wasi_clock_time_get" => return Some(IntrinsicKind::WasiClockTimeGet),
         "wasi_path_open_ro" => return Some(IntrinsicKind::WasiPathOpenRo),
         "wasi_path_open_create" => return Some(IntrinsicKind::WasiPathOpenCreate),
+        "clock_monotonic_ns" => return Some(IntrinsicKind::Host(HostOp::ClockMonotonicNs)),
+        "clock_utc_secs" => return Some(IntrinsicKind::Host(HostOp::ClockUtcSecs)),
+        "rng_fill" => return Some(IntrinsicKind::Host(HostOp::RngFill)),
+        "rng_fill_enclave" => return Some(IntrinsicKind::Host(HostOp::RngFillEnclave)),
         "fs_open" => return Some(IntrinsicKind::Fs(FsOp::Open)),
         "secure_zero" => return Some(IntrinsicKind::SecureZero),
         "fs_read_enclave" => return Some(IntrinsicKind::Fs(FsOp::ReadEnclave)),
@@ -802,6 +834,32 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
             }],
             Ty::Unit,
         ),
+        K::Host(op) => {
+            let mut params = vec![shared(Ty::Cap(op.token()))];
+            let ok = if op.clock() {
+                int_ty(IntPrim::U64)
+            } else {
+                params.push(IntrinsicParam {
+                    mode: ParamMode::Inout,
+                    ty: SpacedTy::new(
+                        Ty::MutSlice(Box::new(u8_ty)),
+                        if op == HostOp::RngFillEnclave {
+                            MemorySpace::Enclave
+                        } else {
+                            MemorySpace::Host
+                        },
+                    ),
+                });
+                Ty::Unit
+            };
+            sig(
+                params,
+                Ty::Result {
+                    ok: Box::new(ok),
+                    err: Box::new(int_ty(IntPrim::I32)),
+                },
+            )
+        }
         K::Fs(op) => {
             use FsOp::{Close, Open, Pread, Pwrite, Read, Sync, Write};
             let exclusive = |ty| IntrinsicParam {

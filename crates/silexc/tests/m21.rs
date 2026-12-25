@@ -213,6 +213,7 @@ fn package_firewall() {
             root.dependencies.insert(
                 key.into(),
                 DependencySpec {
+                    aliases: std::collections::BTreeSet::new(),
                     path: format!("vendor/{key}"),
                     capabilities: [CapKind::Net].into(),
                 },

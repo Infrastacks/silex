@@ -82,9 +82,49 @@ pub struct Checked {
     pub manifest_name: Option<String>,
 }
 
+pub fn bind_settings(policy: &mut BuildPolicy) {
+    if policy.config.is_empty() && policy.policy_aliases.is_empty() {
+        return;
+    }
+    let mut bytes = Vec::new();
+    for (key, value) in &policy.config {
+        super::sha256::field(&mut bytes, "key", key.as_bytes());
+        match value {
+            silex_ast::Literal::Int { value, .. } => {
+                super::sha256::field(&mut bytes, "u64", &value.to_le_bytes());
+            }
+            silex_ast::Literal::StaticStr(s) | silex_ast::Literal::ByteStr(s) => {
+                super::sha256::field(&mut bytes, "string", s);
+            }
+            silex_ast::Literal::Bool(b) => {
+                super::sha256::field(&mut bytes, "bool", &[u8::from(*b)]);
+            }
+            silex_ast::Literal::Byte(_) => unreachable!(),
+        }
+    }
+    for (key, v) in &policy.policy_aliases {
+        super::sha256::field(&mut bytes, "alias", key.as_bytes());
+        super::sha256::field(&mut bytes, "value", v.as_bytes());
+    }
+    policy.config_digest = super::sha256::digest(bytes);
+}
+pub fn parse(
+    tokens: Vec<silex_parser::lexer::Token>,
+    policy: &BuildPolicy,
+    d: &mut DiagBag,
+) -> Option<silex_ast::Module> {
+    silex_parser::parser::parse_configured(
+        tokens,
+        d,
+        Some(silex_parser::parser::Settings {
+            config: &policy.config,
+            aliases: &policy.policy_aliases,
+        }),
+    )
+}
 pub fn admit(
     input: &Path,
-    cmd: &str,
+    (cmd, allowed): (&str, Option<&str>),
     cache: &mut super::cache::Cache,
     portable: bool,
     layout: silex_ast::TargetLayout,
@@ -119,6 +159,25 @@ pub fn admit(
     if root.is_none() && (locked || cmd == "lock") {
         invalid(d, "expected a project with silex.toml");
         return None;
+    }
+    bind_settings(&mut policy);
+    if let Some(list) = allowed {
+        let mut caps = std::collections::BTreeSet::new();
+        for name in list.split(',') {
+            let Some(
+                cap @ (silex_ast::CapKind::Thread
+                | silex_ast::CapKind::Clock
+                | silex_ast::CapKind::Rng),
+            ) = silex_ast::CapKind::parse(name)
+            else {
+                invalid(d, "invalid test capability");
+                return None;
+            };
+            if policy.capabilities.contains(&cap) {
+                caps.insert(cap);
+            }
+        }
+        policy.test_caps = Some(caps);
     }
     let dir = package.or_else(|| path.parent())?;
     let base = root.as_deref().unwrap_or(dir);
@@ -222,7 +281,21 @@ pub fn admit(
                 }
             }
         }
-        let module = silex_parser::parser::parse_tokens(tokens, d)?;
+        let module = parse(tokens, &policy, d)?;
+        if cmd == "test"
+            && allowed.is_none()
+            && module
+                .items
+                .iter()
+                .any(|item| matches!(item,silex_ast::TopItem::Test(t) if !t.params.is_empty()))
+        {
+            d.push(Diagnostic::error(
+                ErrorCode::E0503_MANIFEST_CAP_DENIED,
+                module.span,
+                "test RootCap requires --allow-caps",
+            ));
+            return None;
+        }
         inputs.push((name.clone(), id));
         parsed.push((name, module));
     }
@@ -238,7 +311,7 @@ pub fn admit(
             .lookup(
                 layout,
                 package.is_some(),
-                root.is_some(),
+                root.is_some().then_some(policy.config_digest.as_str()),
                 lock.as_deref(),
                 &mut inputs,
                 s,

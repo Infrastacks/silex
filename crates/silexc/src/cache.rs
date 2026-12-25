@@ -42,7 +42,7 @@ impl Cache {
         &mut self,
         layout: silex_ast::TargetLayout,
         package: bool,
-        manifest: bool,
+        manifest: Option<&str>,
         lock: Option<&str>,
         files: &mut [(String, silex_diag::FileId)],
         sources: &SourceMap,
@@ -84,7 +84,8 @@ impl Cache {
                 .as_flattened(),
         );
         // Manifest discovery is the first and only producer of a root file ID.
-        if manifest {
+        if let Some(settings) = manifest {
+            field(&mut key, "settings", settings.as_bytes());
             field(
                 &mut key,
                 "manifest",
@@ -492,6 +493,7 @@ use std::{cell::Cell, io, path::Path};
 const OBJECT_SCHEMA: &str = "silex-clang-obj-cache-v1";
 
 pub struct Objects {
+    pub settings: String,
     dir: Option<PathBuf>,
     output: PathBuf,
     pub status: Cell<Option<&'static str>>,
@@ -612,6 +614,7 @@ impl Objects {
         Self {
             dir,
             output,
+            settings: String::new(),
             status: Cell::new(None),
         }
     }
@@ -627,7 +630,7 @@ impl Objects {
             && let Ok(path) = resolve(program)
             && let Some(entry) = storage::object_entry(dir, &self.output)?
             && let Some((tool, binary)) = Tool::hash(program, path, &entry)?
-            && let Ok(key) = object_key(invocation, &tool.path, &binary)
+            && let Ok(key) = object_key(invocation, &tool.path, &binary, &self.settings)
         {
             if let Some(bytes) = entry.read_object(&key)?
                 && tool.unchanged()
@@ -679,8 +682,14 @@ fn resolve(program: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn object_key(call: &ClangInvocation<'_>, path: &Path, binary: &str) -> io::Result<String> {
+fn object_key(
+    call: &ClangInvocation<'_>,
+    path: &Path,
+    binary: &str,
+    settings: &str,
+) -> io::Result<String> {
     let mut key = Vec::new();
+    field(&mut key, "settings", settings.as_bytes());
     field(&mut key, "schema", OBJECT_SCHEMA.as_bytes());
     field(&mut key, "build", BUILD.as_bytes());
     field(

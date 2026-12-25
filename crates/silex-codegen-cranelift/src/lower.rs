@@ -272,7 +272,7 @@ pub fn compile(
                         }
                         b.inst_results(call)[0]
                     }
-                    op @ (Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
+                    op @ (Op::Host(..) | Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
                         let (symbol, values) = op.native_call().unwrap();
                         let mut sig = module.make_signature();
                         sig.params

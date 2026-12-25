@@ -66,6 +66,7 @@ pub enum TopItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestDecl {
+    pub params: Vec<Param>,
     pub id: NodeId,
     pub name: String,
     pub body: Block,
@@ -696,6 +697,7 @@ pub enum Literal {
     Bool(bool),
     Byte(u8),
     ByteStr(Vec<u8>),
+    StaticStr(Vec<u8>),
 }
 
 /// Serialize a parsed [`Module`] into deterministic canonical JSON (`--ast=json`).

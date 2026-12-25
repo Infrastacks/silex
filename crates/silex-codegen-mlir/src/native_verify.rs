@@ -14,6 +14,8 @@ pub use executable::{
     reason = "one independent link flag per runtime translation unit"
 )]
 pub struct RuntimeUnits {
+    pub clock: bool,
+    pub rng: bool,
     pub fs: bool,
     pub net: bool,
     pub reactor: bool,
@@ -33,13 +35,30 @@ fn common_import(name: &str) -> bool {
             | "__chkstk_darwin"
             | "close"
             | "fcntl"
-            | "clock_gettime"
             | "memset"
             | "memcpy"
     )
 }
+pub fn clock_import(name: &str) -> bool {
+    matches!(
+        name,
+        "clock_gettime" | "__error" | "__errno_location" | "__stack_chk_fail" | "__stack_chk_guard"
+    )
+}
+pub fn rng_import(name: &str, target: &str) -> bool {
+    matches!(
+        name,
+        "__error" | "__errno_location" | "__stack_chk_fail" | "__stack_chk_guard"
+    ) || name
+        == if target.ends_with("darwin") {
+            "getentropy"
+        } else {
+            "getrandom"
+        }
+}
 pub fn net_import(name: &str) -> bool {
     common_import(name)
+        || name == "clock_gettime"
         || matches!(
             name,
             "socket"
@@ -62,6 +81,7 @@ pub fn net_import(name: &str) -> bool {
 }
 pub fn reactor_import(name: &str) -> bool {
     common_import(name)
+        || name == "clock_gettime"
         || matches!(
             name,
             "epoll_create1" | "epoll_ctl" | "epoll_wait" | "kqueue" | "kevent"
@@ -70,6 +90,7 @@ pub fn reactor_import(name: &str) -> bool {
 
 pub fn proc_import(name: &str, target: &str) -> bool {
     common_import(name)
+        || name == "clock_gettime"
         || matches!(
             name,
             "poll"
@@ -154,6 +175,8 @@ pub fn verify_runtime_imports(bytes: &[u8], target: &str, unit: &str) -> Check<(
     symbols.object(Reader(bytes), target, 0)?;
     for name in symbols.imports {
         if !match unit {
+            "clock" => clock_import(name),
+            "rng" => rng_import(name, target),
             "proc" => proc_import(name, target),
             "thread" => thread_import(name),
             "sandbox" => sandbox_import(name, target),
@@ -186,6 +209,9 @@ pub fn policy_descriptor_from_policies<'a>(
             PackageId::Core => ("$core", ""),
             PackageId::Dep { key, lock_digest } => (key.as_str(), lock_digest.as_str()),
         };
+        if *owner == PackageId::Root && !m.config_digest.is_empty() {
+            records.insert((key, m.config_digest.as_str(), "$settings".to_owned()));
+        }
         for cap in &m.capabilities {
             let name = match cap {
                 C::Fs { .. }
@@ -235,9 +261,11 @@ pub fn sandbox_from_policies<'a>(policies: impl IntoIterator<Item = Grant<'a>>) 
     let mut thread = false;
     let mut incompatible = false;
     let mut stdio = false;
+    let mut rng = false;
     for (owner, m) in policies {
         for cap in &m.capabilities {
             match cap {
+                CapKind::Rng => rng = true,
                 CapKind::Thread => thread = true,
                 CapKind::Stdio => {
                     require(*owner == PackageId::Root, "dependency stdio")?;
@@ -263,7 +291,10 @@ pub fn sandbox_from_policies<'a>(policies: impl IntoIterator<Item = Grant<'a>>) 
         return Ok(vec![]);
     }
     require(!incompatible && roots.len() <= 64, "invalid sandbox grants")?;
-    let mut data = vec![1, u8::from(thread) | (u8::from(stdio) << 1)];
+    let mut data = vec![
+        if rng { 2 } else { 1 },
+        u8::from(thread) | (u8::from(stdio) << 1) | (u8::from(rng) << 2),
+    ];
     data.extend(u16::try_from(roots.len()).unwrap().to_le_bytes());
     for (mode, root) in roots {
         require(silex_ast::valid_fs_root(root), "invalid sandbox root")?;
@@ -467,6 +498,7 @@ pub fn authorized_expected(
         let mut joins = std::collections::HashSet::new();
         let mut process = std::collections::HashSet::new();
         let mut network = std::collections::HashSet::new();
+        let mut hosted = std::collections::HashSet::new();
         let mut admitted = std::collections::HashSet::new();
         f.body.visit(&mut |e| {
             if let HirExprKind::Call { callee, args } = &e.kind
@@ -537,6 +569,24 @@ pub fn authorized_expected(
                     None
                 };
                 network.insert((*op, policy, socket));
+                return;
+            }
+            if let HirExprKind::Call {
+                callee: Callee::Intrinsic(IntrinsicKind::Host(op)),
+                args,
+            } = &e.kind
+            {
+                let sig = silex_typeck::intrinsics::intrinsic_sig(
+                    IntrinsicKind::Host(*op),
+                    p.target_layout,
+                );
+                if args.len() == sig.params.len()
+                    && args.iter().zip(sig.params).all(|(a, b)| a.expr.ty == b.ty)
+                    && e.ty == sig.ret
+                    && policy_granted(p, f, p.policies.resolve(op.token()))
+                {
+                    hosted.insert(*op);
+                }
                 return;
             }
             let HirExprKind::Call {
@@ -691,6 +741,14 @@ pub fn authorized_expected(
                         "invalid network policy tag or endpoint",
                     )?;
                 }
+                expected.externs.insert(op.symbol().into());
+                continue;
+            }
+            if let IrInst::Host(op, _) = &inst.kind {
+                require(
+                    hosted.contains(op),
+                    "unauthorized clock or entropy operation",
+                )?;
                 expected.externs.insert(op.symbol().into());
                 continue;
             }

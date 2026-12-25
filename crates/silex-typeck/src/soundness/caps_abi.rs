@@ -284,6 +284,9 @@ pub(super) fn declarations(p: &TypedProgram, d: &mut DiagBag) {
         }
         for id in &f.params {
             let a = &f.locals[id.0 as usize];
+            if a.ty.ty == Ty::RootCap && p.test_exports.iter().any(|(_, sym)| sym == &f.name) {
+                continue;
+            }
             param(p, &a.ty, a.param_mode.unwrap(), true, a.span, d);
         }
         result(p, &f.ret, f.span, d);

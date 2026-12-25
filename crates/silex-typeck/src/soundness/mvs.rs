@@ -156,6 +156,7 @@ impl Loan {
                     self.add(&arm.body, loans, cx);
                 }
             }
+            E::ByteStrLit(_) if matches!(e.ty.ty, Ty::Slice(_)) => {}
             E::Slice { base, .. } if is_const_projection(base) => {}
             E::Slice { base, .. }
                 if matches!(base.ty.ty, Ty::Slice(_) | Ty::MutSlice(_))

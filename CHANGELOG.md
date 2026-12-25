@@ -2,6 +2,12 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## Unreleased (M69)
+
+- **Breaking change.** `silexc build --emit=exe --name my-app` now writes `my-app`. Update scripts that expect `my_app`. Library and C header names still use underscores. JSON and verbose output report the executable path.
+- Added explicit Clock and Rng calls, enclave random fill, sandbox policy version 2 and a bounded Linux seccomp filter.
+- Each flat vendor edge must now grant the capabilities its child declares. Add explicit grants on intermediate edges. Root settings, forwarded aliases, multiline arrays and opt-in hosted test capabilities are available.
+
 ## [2.0.0]
 
 ### Phases 14–16 — Standalone Agent-Authored Systems Runtime (M60–M67)

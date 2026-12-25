@@ -14,6 +14,12 @@ use native_verify::RuntimeUnits;
 pub fn units<'a>(programs: impl IntoIterator<Item = &'a TypedProgram>) -> RuntimeUnits {
     let mut units = RuntimeUnits::default();
     for p in programs {
+        if !p.target_layout.is_wasm() && !p.target_layout.is_bare_metal() {
+            for m in p.package_policies.values() {
+                units.clock |= m.capabilities.contains(&CapKind::Clock);
+                units.rng |= m.capabilities.contains(&CapKind::Rng);
+            }
+        }
         units.stdio |= p
             .package_policies
             .values()
@@ -126,7 +132,9 @@ pub fn admit(
         }
         for f in &p.mono_fns {
             if f.is_export_c
-                && ((units.fs && native_verify::fs_import(&f.name))
+                && ((units.clock && native_verify::clock_import(&f.name))
+                    || (units.rng && native_verify::rng_import(&f.name, p.target_layout.triple))
+                    || (units.fs && native_verify::fs_import(&f.name))
                     || (units.net && native_verify::net_import(&f.name))
                     || (units.reactor && native_verify::reactor_import(&f.name))
                     || (units.proc && native_verify::proc_import(&f.name, p.target_layout.triple))
@@ -210,6 +218,8 @@ pub fn runtimes(cmd: &mut Command, dir: &Path, units: RuntimeUnits) -> io::Resul
             if units.stdio { "stdio" } else { "sandbox" },
             SANDBOX_RUNTIME,
         ),
+        (units.clock, "clock", silex_codegen_mlir::CLOCK_RUNTIME),
+        (units.rng, "rng", silex_codegen_mlir::RNG_RUNTIME),
         (units.fs, "fs", FS_RUNTIME),
         (units.net, "net", NET_RUNTIME),
         (units.reactor, "reactor", REACTOR_RUNTIME),
@@ -259,7 +269,10 @@ fn runtime(dir: &Path, name: &str, text: &str) -> io::Result<PathBuf> {
             .args(["-isystem", "/usr/include"]);
     }
     run(cmd.arg("-c").arg(source).arg("-o").arg(&object))?;
-    if matches!(name, "proc" | "sandbox" | "stdio" | "thread") {
+    if matches!(
+        name,
+        "clock" | "rng" | "proc" | "sandbox" | "stdio" | "thread"
+    ) {
         native_verify::verify_runtime_imports(&fs::read(&object)?, silex_ir::HOST, name)
             .map_err(io::Error::other)?;
     }
