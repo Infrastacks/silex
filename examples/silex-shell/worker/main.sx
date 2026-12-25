@@ -1,0 +1,191 @@
+module worker
+import std.io {
+    FrameCodec,
+    FrameResult,
+    frame_decode,
+    frame_encode
+};
+
+import std.cbor {
+    CborReader,
+    CborWriter,
+    cbor_validate
+};
+
+import std.collections {
+    byte_arena_new,
+    byte_arena_alloc,
+    byte_arena_copy_in,
+    byte_arena_copy_out
+};
+
+import core.hash {
+    sha256
+};
+
+// Accept canonical ASCII components only. No decoding or aliases.
+fn valid_path(let path: Slice[u8]) -> bool {
+    if path.len == 0 || path.len > 240 {
+        return false;
+    }
+    var start = true;
+    var dot = false;
+    for i in 0..path.len {
+        let b = path[i];
+        if b == 47u8 {
+            if start || dot {
+                return false;
+            }
+            start = true;
+        } else {
+            if b == 46u8 {
+                if start || dot {
+                    return false;
+                }
+                dot = true;
+            } else {
+                if !(b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b >= 48u8 && b <= 57u8 || b == 45u8 || b == 95u8) {
+                    return false;
+                }
+                dot = false;
+            }
+            start = false;
+        }
+    }
+    !start && !dot
+}
+
+fn digest(let data: [u8; 4096], let n: usize) -> [u8; 32] {
+    sha256(data[..n])
+}
+
+fn read_file(let root: RootCap, let path: Slice[u8]) -> Option[[u8; 32]] {
+    let fs: cap Fs[ReadOnly, Root("/WORKSPACE")] = cap_fs(root);
+    let opened = fs_open(fs, path, FS_OPEN_READ);
+    var file = match sink opened {
+        Ok(f) => sink f,
+        Err(_) => return Option::None
+    };
+    var buf = [0u8; 4097];
+    var n = 0usize;
+    loop {
+        let got = match fs_read(inout file, inout buf[n..]) {
+            Ok(k) => k,
+            Err(_) => {
+                let _ = fs_close(sink file);
+                return Option::None;
+            }
+        };
+        if got == 0 {
+            break;
+        }
+        n = n + got;
+        if n > 4096 {
+            let _ = fs_close(sink file);
+            return Option::None;
+        }
+    }
+    let _ = fs_close(sink file);
+    var arena = byte_arena_new[4096](1u64);
+    let slot = byte_arena_alloc[4096](inout arena, n, 1usize)?;
+    if !byte_arena_copy_in[4096](inout arena, slot, buf[..n]) {
+        return Option::None;
+    }
+    var data = [0u8; 4096];
+    let size = byte_arena_copy_out[4096](arena, slot, inout data[..])?;
+    let t = cap_thread(root);
+    let h = thread_spawn(t, digest, data, size);
+    Option::Some(thread_join(sink h))
+}
+
+fn process(let root: RootCap, let req: Slice[u8], inout out: MutSlice[u8]) -> Option[usize] {
+    let codec = FrameCodec {
+        max_frame: 4092usize
+    };
+    match frame_decode(codec, req) {
+        FrameResult::Complete(off, n) => {
+            if off + n != req.len {
+                return Option::None;
+            }
+        },
+        _ => return Option::None
+    };
+    let body: Slice[u8] = req[4..];
+    if !cbor_validate(body) {
+        return Option::None;
+    }
+    var r = CborReader {
+        buf: body,
+        off: 0usize
+    };
+    let head = (inout r).read_head()?;
+    if head.major != 3u8 || head.value != ((body.len - r.off) as u64) {
+        return Option::None;
+    }
+    let path: Slice[u8] = body[r.off..];
+    if !valid_path(path) {
+        return Option::None;
+    }
+    let hash = read_file(root, path)?;
+    var payload = [0u8; 34];
+    var w = CborWriter {
+        buf: payload[..],
+        off: 0usize
+    };
+    if !(inout w).bytes(hash[..]) {
+        return Option::None;
+    }
+    frame_encode(codec, payload[..], inout out)
+}
+
+fn serve(let root: RootCap, inout input: Stdin, inout output: Stdout) -> i32 {
+    var buf = [0u8; 4096];
+    var n = 0usize;
+    loop {
+        let got = match stdin_read(inout input, inout buf[n..]) {
+            Ok(k) => k,
+            Err(e) => return e
+        };
+        if got == 0 {
+            break;
+        }
+        n = n + got;
+        // A full buffer cannot be one canonical path frame.
+        if n == 4096 {
+            return 90i32;
+        }
+    }
+    var out = [0u8; 38];
+    let count = match process(root, buf[..n], inout out[..]) {
+        Option::Some(k) => k,
+        Option::None => return 22i32
+    };
+    match stdout_write(inout output, out[..count]) {
+        Ok(k) => if k == count {
+            0i32
+        } else {
+            5i32
+        },
+        Err(e) => e
+    }
+}
+
+fn main(sink root: RootCap) -> i32 {
+    let c: Cap[Stdio] = cap_stdio(root);
+    let first = stdio_take(sink c);
+    let pair = match sink first {
+        Ok(x) => sink x,
+        Err(e) => return e
+    };
+    let StdioPair {
+        stdin,
+        stdout
+    }
+    = sink pair;
+    var input = sink stdin;
+    var output = sink stdout;
+    let status = serve(root, inout input, inout output);
+    let _ = stdin_close(sink input);
+    let _ = stdout_close(sink output);
+    status
+}

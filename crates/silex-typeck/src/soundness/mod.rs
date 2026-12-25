@@ -29,15 +29,69 @@ struct Effects {
     external: BTreeSet<MonoFnId>,
     conditional: Vec<(MonoFnId, Span)>,
 }
+// A locked service can use its own edge grant behind a public RootCap
+// entry point. Never treat a capability or handle transfer as a service.
+fn delegated(p: &TypedProgram, caller: &MonoFn, f: &MonoFn, k: crate::types::CapPolicyId) -> bool {
+    use crate::PackageId;
+    use silex_ast::{CapKind, FsMode, MemorySpace};
+    let env = p.type_env();
+    caller.defining_package == PackageId::Root
+        && caller.impl_package.is_none()
+        && matches!(f.defining_package, PackageId::Dep { .. })
+        && f.is_pub
+        && f.impl_package.is_none()
+        && f.type_args.is_empty()
+        && matches!(
+            p.policies.resolve(k),
+            CapKind::ProcExec(_)
+                | CapKind::Declassify
+                | CapKind::Fs {
+                    mode: FsMode::ReadOnly,
+                    ..
+                }
+        )
+        && f.params.first().is_some_and(|id| {
+            let root = &f.locals[id.0 as usize];
+            root.ty.ty == Ty::RootCap && root.param_mode == Some(ParamMode::Let)
+        })
+        && (!matches!(p.policies.resolve(k), CapKind::Declassify)
+            || f.params.iter().all(|id| {
+                let t = &f.locals[id.0 as usize].ty;
+                t.space == MemorySpace::Host && env.inherent_space(&t.ty) == MemorySpace::Host
+            }))
+        && !env.contains_authority(&f.ret.ty)
+        && f.params.iter().skip(1).all(|id| {
+            let l = &f.locals[id.0 as usize];
+            l.param_mode != Some(ParamMode::Inout) && !env.contains_authority(&l.ty.ty)
+        })
+}
+
 impl Effects {
     fn check(mut self, p: &TypedProgram, d: &mut DiagBag) {
         self.dma.check(d);
         // A helper may extract a capability internally. Propagate requirements
         // through concrete calls even when the signature has no capability.
-        let mut work: Vec<_> = self.grants.iter().copied().collect();
+        // Trait contracts still account for all observable effects, including
+        // delegated calls. Only local grant requirements stop at the edge.
+        let mut contracts = self.grants.clone();
+        let mut work: Vec<_> = contracts.iter().copied().collect();
+        while let Some((callee, k)) = work.pop() {
+            for &(caller, _) in self.callers.get(&callee).into_iter().flatten() {
+                if contracts.insert((caller, k)) {
+                    work.push((caller, k));
+                }
+            }
+        }
+        work.extend(self.grants.iter().copied());
         while let Some((callee, k)) = work.pop() {
             for &(caller, span) in self.callers.get(&callee).into_iter().flatten() {
-                if self.grants.insert((caller, k)) {
+                if !delegated(
+                    p,
+                    &p.mono_fns[caller.0 as usize],
+                    &p.mono_fns[callee.0 as usize],
+                    k,
+                ) && self.grants.insert((caller, k))
+                {
                     grant_packages(p, &p.mono_fns[caller.0 as usize], k, span, d);
                     work.push((caller, k));
                 }
@@ -45,7 +99,7 @@ impl Effects {
         }
         // A trait contract must expose every policy used by its implementation,
         // including requirements reached through helpers or other methods.
-        for (id, k) in self.grants {
+        for (id, k) in contracts {
             let f = &p.mono_fns[id.0 as usize];
             if let Some(site) = f.trait_method
                 && !f.locals.iter().any(|l| {

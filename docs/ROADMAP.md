@@ -46,5 +46,5 @@ This roadmap charts two clear releases:
 ### Phase 16 — Standard Library, Verification & Flagship Standalone Runtime
 - **M64 — Zero-Ambient-Authority Standard Library:** Implemented fixed collections, byte cursors, JSON, deterministic CBOR and HTTP/1.1 in five embedded `std.*` modules. All use caller storage and the core package policy.
 - **M65 — [Offline executable verification](CLI_AND_DIAGNOSTICS.md#offline-executable-verification)** adds immutable package policies, optional SHA-256 pinning, sandboxed FIFO channels, timed reads and waits, wrapping multiplication and compile-time thread transfer limits.
-- **M66 — Flagship Standalone Proof (`silex-shell`):** An OpenShell-class agent sandbox and credential-isolating proxy written end-to-end in pure Silex (`silex.toml` manifest, linear `ApprovalTicket` + `ProcessHandle`, `@enclave` secret isolation, offline Ed25519 receipts).
+- **M66 — [Flagship Standalone Proof](../examples/silex-shell/README.md) (complete).** The Silex proxy authenticates loopback requests, runs a confined file worker and signs deterministic CBOR receipts with Ed25519. The integration test verifies both binaries, kernel confinement and receipt signatures.
 - **M67 — `v2.0.0` General Availability:** Dual cross-family adversarial soundness audits (`0 Critical / 0 High`), signed `v2.0.0` release, and public documentation launch.

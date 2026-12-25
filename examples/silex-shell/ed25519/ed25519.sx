@@ -1,0 +1,1160 @@
+module ed25519.ed25519
+
+const IV: [u64; 8] = [
+    0x6a09e667f3bcc908u64,
+    0xbb67ae8584caa73bu64,
+    0x3c6ef372fe94f82bu64,
+    0xa54ff53a5f1d36f1u64,
+    0x510e527fade682d1u64,
+    0x9b05688c2b3e6c1fu64,
+    0x1f83d9abfb41bd6bu64,
+    0x5be0cd19137e2179u64
+];
+const K: [u64; 80] = [
+    0x428a2f98d728ae22u64,
+    0x7137449123ef65cdu64,
+    0xb5c0fbcfec4d3b2fu64,
+    0xe9b5dba58189dbbcu64,
+    0x3956c25bf348b538u64,
+    0x59f111f1b605d019u64,
+    0x923f82a4af194f9bu64,
+    0xab1c5ed5da6d8118u64,
+    0xd807aa98a3030242u64,
+    0x12835b0145706fbeu64,
+    0x243185be4ee4b28cu64,
+    0x550c7dc3d5ffb4e2u64,
+    0x72be5d74f27b896fu64,
+    0x80deb1fe3b1696b1u64,
+    0x9bdc06a725c71235u64,
+    0xc19bf174cf692694u64,
+    0xe49b69c19ef14ad2u64,
+    0xefbe4786384f25e3u64,
+    0xfc19dc68b8cd5b5u64,
+    0x240ca1cc77ac9c65u64,
+    0x2de92c6f592b0275u64,
+    0x4a7484aa6ea6e483u64,
+    0x5cb0a9dcbd41fbd4u64,
+    0x76f988da831153b5u64,
+    0x983e5152ee66dfabu64,
+    0xa831c66d2db43210u64,
+    0xb00327c898fb213fu64,
+    0xbf597fc7beef0ee4u64,
+    0xc6e00bf33da88fc2u64,
+    0xd5a79147930aa725u64,
+    0x6ca6351e003826fu64,
+    0x142929670a0e6e70u64,
+    0x27b70a8546d22ffcu64,
+    0x2e1b21385c26c926u64,
+    0x4d2c6dfc5ac42aedu64,
+    0x53380d139d95b3dfu64,
+    0x650a73548baf63deu64,
+    0x766a0abb3c77b2a8u64,
+    0x81c2c92e47edaee6u64,
+    0x92722c851482353bu64,
+    0xa2bfe8a14cf10364u64,
+    0xa81a664bbc423001u64,
+    0xc24b8b70d0f89791u64,
+    0xc76c51a30654be30u64,
+    0xd192e819d6ef5218u64,
+    0xd69906245565a910u64,
+    0xf40e35855771202au64,
+    0x106aa07032bbd1b8u64,
+    0x19a4c116b8d2d0c8u64,
+    0x1e376c085141ab53u64,
+    0x2748774cdf8eeb99u64,
+    0x34b0bcb5e19b48a8u64,
+    0x391c0cb3c5c95a63u64,
+    0x4ed8aa4ae3418acbu64,
+    0x5b9cca4f7763e373u64,
+    0x682e6ff3d6b2b8a3u64,
+    0x748f82ee5defb2fcu64,
+    0x78a5636f43172f60u64,
+    0x84c87814a1f0ab72u64,
+    0x8cc702081a6439ecu64,
+    0x90befffa23631e28u64,
+    0xa4506cebde82bde9u64,
+    0xbef9a3f7b2c67915u64,
+    0xc67178f2e372532bu64,
+    0xca273eceea26619cu64,
+    0xd186b8c721c0c207u64,
+    0xeada7dd6cde0eb1eu64,
+    0xf57d4f7fee6ed178u64,
+    0x6f067aa72176fbau64,
+    0xa637dc5a2c898a6u64,
+    0x113f9804bef90daeu64,
+    0x1b710b35131c471bu64,
+    0x28db77f523047d84u64,
+    0x32caab7b40c72493u64,
+    0x3c9ebe0a15c9bebcu64,
+    0x431d67c49c100d4cu64,
+    0x4cc5d4becb3e42b6u64,
+    0x597f299cfc657e2au64,
+    0x5fcb6fab3ad6faecu64,
+    0x6c44198c4a475817u64
+];
+const BX: [u64; 17] = [
+    21786u64,
+    7755u64,
+    13698u64,
+    19121u64,
+    31532u64,
+    9396u64,
+    22565u64,
+    5731u64,
+    23657u64,
+    11704u64,
+    18423u64,
+    10001u64,
+    27658u64,
+    19071u64,
+    29531u64,
+    7017u64,
+    8553u64
+];
+const BY: [u64; 17] = [
+    26200u64,
+    19660u64,
+    6553u64,
+    13107u64,
+    26214u64,
+    19660u64,
+    6553u64,
+    13107u64,
+    26214u64,
+    19660u64,
+    6553u64,
+    13107u64,
+    26214u64,
+    19660u64,
+    6553u64,
+    13107u64,
+    26214u64
+];
+const BT: [u64; 17] = [
+    23971u64,
+    19311u64,
+    10958u64,
+    28404u64,
+    12118u64,
+    27178u64,
+    24605u64,
+    30799u64,
+    32032u64,
+    22470u64,
+    14738u64,
+    21108u64,
+    22126u64,
+    28364u64,
+    30178u64,
+    12167u64,
+    26503u64
+];
+const D: [u64; 17] = [
+    30883u64,
+    9906u64,
+    14120u64,
+    12122u64,
+    2743u64,
+    10299u64,
+    4944u64,
+    14341u64,
+    6144u64,
+    29649u64,
+    26077u64,
+    14851u64,
+    14540u64,
+    32718u64,
+    2779u64,
+    13943u64,
+    20995u64
+];
+const D2: [u64; 17] = [
+    29017u64,
+    19813u64,
+    28240u64,
+    24244u64,
+    5486u64,
+    20598u64,
+    9888u64,
+    28682u64,
+    12288u64,
+    26530u64,
+    19387u64,
+    29703u64,
+    29080u64,
+    32668u64,
+    5559u64,
+    27886u64,
+    9222u64
+];
+const SQRT_M1: [u64; 17] = [
+    8368u64,
+    5149u64,
+    27805u64,
+    10096u64,
+    18316u64,
+    9724u64,
+    427u64,
+    8588u64,
+    10031u64,
+    30639u64,
+    25847u64,
+    26628u64,
+    12980u64,
+    15329u64,
+    5104u64,
+    4672u64,
+    11139u64
+];
+const ORDER: [u8; 32] = [
+    0xedu8,
+    0xd3u8,
+    0xf5u8,
+    0x5cu8,
+    0x1au8,
+    0x63u8,
+    0x12u8,
+    0x58u8,
+    0xd6u8,
+    0x9cu8,
+    0xf7u8,
+    0xa2u8,
+    0xdeu8,
+    0xf9u8,
+    0xdeu8,
+    0x14u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x10u8
+];
+const INVERSE: [u8; 32] = [
+    0xebu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0x7fu8
+];
+const SQRT_EXP: [u8; 32] = [
+    0xfeu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xfu8
+];
+
+// FIPS 180-4. Only public lengths and loop counters control padding.
+fn plus(copy a: u64@enclave, copy b: u64@enclave) -> u64@enclave {
+    wrapping_add_u64(a, b)
+}
+
+fn times(copy a: u64@enclave, copy b: u64@enclave) -> u64@enclave {
+    wrapping_mul_u64(a, b)
+}
+
+fn wide(copy a: u8@enclave) -> u64@enclave {
+    from_le_bytes_u64([a, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+}
+
+fn low(copy a: u64@enclave) -> u8@enclave {
+    let b = to_le_bytes_u64(a);
+    b[0]
+}
+
+fn sha512(let prefix: [u8; 64]@enclave, copy n: usize, let msg: Slice[u8]) -> [u8; 64]@enclave {
+    var state: [u64; 8]@enclave = IV;
+    let size = n + msg.len;
+    let blocks = (size + 144) / 128;
+    let bits = to_be_bytes_u64((size as u64) * 8u64);
+    for block in 0..blocks {
+        var w: [u64; 80]@enclave = [0u64; 80];
+        for j in 0..128 {
+            let i = block * 128 + j;
+            var v: u8@enclave = 0u8;
+            if i < n {
+                v = prefix[i];
+            } else if i < size {
+                v = msg[i - n];
+            } else if i == size {
+                v = 128u8;
+            } else if i >= blocks * 128 - 8 {
+                v = bits[j - 120];
+            }
+            w[j / 8] = (w[j / 8] << 8) | wide(v);
+        }
+        for i in 16..80 {
+            let x = w[i - 15];
+            let y = w[i - 2];
+            let s = ((x >> 1) | (x << 63)) ^ ((x >> 8) | (x << 56)) ^ (x >> 7);
+            let t = ((y >> 19) | (y << 45)) ^ ((y >> 61) | (y << 3)) ^ (y >> 6);
+            w[i] = plus(plus(w[i - 16], s), plus(w[i - 7], t));
+        }
+        var a = state[0];
+        var b = state[1];
+        var c = state[2];
+        var z = state[3];
+        var e = state[4];
+        var f = state[5];
+        var g = state[6];
+        var h = state[7];
+        for i in 0..80 {
+            let s = ((e >> 14) | (e << 50)) ^ ((e >> 18) | (e << 46)) ^ ((e >> 41) | (e << 23));
+            let t = plus(plus(h, s), plus(g ^ (e & (f ^ g)), plus(K[i], w[i])));
+            let r = ((a >> 28) | (a << 36)) ^ ((a >> 34) | (a << 30)) ^ ((a >> 39) | (a << 25));
+            let u = plus(r, (a & b) ^ (c & (a ^ b)));
+            h = g;
+            g = f;
+            f = e;
+            e = plus(z, t);
+            z = c;
+            c = b;
+            b = a;
+            a = plus(t, u);
+        }
+        let row = [a, b, c, z, e, f, g, h];
+        for i in 0..8 {
+            state[i] = plus(state[i], row[i]);
+        }
+    }
+    var out: [u8; 64]@enclave = [0u8; 64];
+    for i in 0..8 {
+        let v = to_be_bytes_u64(state[i]);
+        for j in 0..8 {
+            out[8 * i + j] = v[j];
+        }
+    }
+    out
+}
+
+// Radix 2^15, 17 limbs. Fold 2^255 to 19. Products fit below 2^39.
+// Three carry passes absorb the final wrap. Select x-p iff x+19 carries.
+const ZERO: [u64; 17] = [0u64; 17];
+
+fn one() -> [u64; 17] {
+    var v = ZERO;
+    v[0] = 1u64;
+    v
+}
+
+fn norm(inout v: [u64; 17]@enclave) {
+    for pass in 0..3 {
+        var carry: u64@enclave = 0u64;
+        for i in 0..17 {
+            let t = plus(v[i], carry);
+            v[i] = t & 32767u64;
+            carry = t >> 15;
+        }
+        v[0] = plus(v[0], times(carry, 19u64));
+    }
+    var c: u64@enclave = 19u64;
+    var reduced: [u64; 17]@enclave = ZERO;
+    for i in 0..17 {
+        let t = plus(v[i], c);
+        reduced[i] = t & 32767u64;
+        c = t >> 15;
+    }
+    for i in 0..17 {
+        v[i] = ct_select_u64(low(c), reduced[i], v[i]);
+    }
+}
+
+fn add(let a: [u64; 17]@enclave, let b: [u64; 17]@enclave) -> [u64; 17]@enclave {
+    var v: [u64; 17]@enclave = ZERO;
+    for i in 0..17 {
+        v[i] = plus(a[i], b[i]);
+    }
+    norm(inout v);
+    v
+}
+
+fn sub(let a: [u64; 17]@enclave, let b: [u64; 17]@enclave) -> [u64; 17]@enclave {
+    var v: [u64; 17]@enclave = ZERO;
+    for i in 0..17 {
+        v[i] = wrapping_sub_u64(plus(a[i], 65534u64), b[i]);
+    }
+    v[0] = wrapping_sub_u64(v[0], 36u64);
+    norm(inout v);
+    v
+}
+
+fn mul(let a: [u64; 17]@enclave, let b: [u64; 17]@enclave) -> [u64; 17]@enclave {
+    var v: [u64; 17]@enclave = ZERO;
+    for i in 0..17 {
+        for j in 0..17 - i {
+            v[i + j] = plus(v[i + j], times(a[i], b[j]));
+        }
+        let hi = times(a[i], 19u64);
+        for j in 17 - i..17 {
+            v[i + j - 17] = plus(v[i + j - 17], times(hi, b[j]));
+        }
+    }
+    norm(inout v);
+    v
+}
+
+fn power(let a: [u64; 17]@enclave, let exponent: [u8; 32]) -> [u64; 17]@enclave {
+    var v: [u64; 17]@enclave = one();
+    for j in 0..255 {
+        let i = 254usize - j;
+        v = mul(v, v);
+        if ((exponent[i / 8] >> ((i % 8) as u8)) & 1u8) != 0u8 {
+            v = mul(v, a);
+        }
+    }
+    v
+}
+
+struct Point {
+    x: [u64; 17],
+    y: [u64; 17],
+    z: [u64; 17],
+    t: [u64; 17]
+}
+
+fn base() -> Point {
+    Point {
+        x: BX,
+        y: BY,
+        z: one(),
+        t: BT
+    }
+}
+
+fn identity() -> Point {
+    Point {
+        x: ZERO,
+        y: one(),
+        z: one(),
+        t: ZERO
+    }
+}
+
+// Complete extended Edwards addition, RFC 8032 section 5.1.4.
+fn sum(let p: Point@enclave, let q: Point@enclave) -> Point@enclave {
+    let a = mul(sub(p.y, p.x), sub(q.y, q.x));
+    let b = mul(add(p.y, p.x), add(q.y, q.x));
+    let c = mul(mul(p.t, q.t), D2);
+    let zz = mul(p.z, q.z);
+    let d = add(zz, zz);
+    let e = sub(b, a);
+    let f = sub(d, c);
+    let g = add(d, c);
+    let h = add(b, a);
+    Point {
+        x: mul(e, f),
+        y: mul(g, h),
+        z: mul(f, g),
+        t: mul(e, h)
+    }
+}
+
+fn scale(let point: Point@enclave, let k: [u8; 32]@enclave) -> Point@enclave {
+    var p: Point@enclave = identity();
+    for j in 0..256 {
+        let i = 255usize - j;
+        let bit = (k[i / 8] >> ((i % 8) as u8)) & 1u8;
+        let a = sum(p, p);
+        let b = sum(a, point);
+        for l in 0..17 {
+            p.x[l] = ct_select_u64(bit, b.x[l], a.x[l]);
+            p.y[l] = ct_select_u64(bit, b.y[l], a.y[l]);
+            p.z[l] = ct_select_u64(bit, b.z[l], a.z[l]);
+            p.t[l] = ct_select_u64(bit, b.t[l], a.t[l]);
+        }
+    }
+    p
+}
+
+fn encode(let p: Point@enclave) -> [u8; 32]@enclave {
+    let inv = power(p.z, INVERSE);
+    let y = mul(p.y, inv);
+    let x = mul(p.x, inv);
+    var b: [u8; 32]@enclave = [0u8; 32];
+    for i in 0..255 {
+        b[i / 8] = b[i / 8] | ((low(y[i / 15] >> ((i % 15) as u64)) & 1u8) << ((i % 8) as u8));
+    }
+    b[31] = b[31] | ((low(x[0]) & 1u8) << 7);
+    b
+}
+
+// Long reduction modulo L. Each step starts below L, so one masked
+// subtraction suffices. No quotient or memory address depends on the input.
+fn reduce(let a: [u8; 64]@enclave) -> [u8; 32]@enclave {
+    var r: [u64; 32]@enclave = [0u64; 32];
+    var t: [u64; 32]@enclave = [0u64; 32];
+    for j in 0..512 {
+        let i = 511usize - j;
+        var c = wide((a[i / 8] >> ((i % 8) as u8)) & 1u8);
+        var borrow: u64@enclave = 0u64;
+        for l in 0..32 {
+            let u = plus(r[l] << 1, c);
+            r[l] = u & 255u64;
+            c = u >> 8;
+            let v = wrapping_sub_u64(r[l], plus(wide(ORDER[l]), borrow));
+            t[l] = v & 255u64;
+            borrow = v >> 63;
+        }
+        for l in 0..32 {
+            r[l] = ct_select_u64(low(borrow), r[l], t[l]);
+        }
+    }
+    var b: [u8; 32]@enclave = [0u8; 32];
+    for i in 0..32 {
+        b[i] = low(r[i]);
+    }
+    b
+}
+
+fn scalar_sum(
+    let r: [u8; 32]@enclave,
+    let h: [u8; 32]@enclave,
+    let a: [u8; 32]@enclave
+) -> [u8; 32]@enclave {
+    var t: [u64; 64]@enclave = [0u64; 64];
+    for i in 0..32 {
+        t[i] = plus(t[i], wide(r[i]));
+        for j in 0..32 {
+            t[i + j] = plus(t[i + j], times(wide(h[i]), wide(a[j])));
+        }
+    }
+    var b: [u8; 64]@enclave = [0u8; 64];
+    var c: u64@enclave = 0u64;
+    for i in 0..64 {
+        let v = plus(t[i], c);
+        b[i] = low(v);
+        c = v >> 8;
+    }
+    reduce(b)
+}
+
+fn challenge(
+    let r: [u8; 32]@enclave,
+    let pk: [u8; 32]@enclave,
+    let msg: Slice[u8]
+) -> [u8; 32]@enclave {
+    var b: [u8; 64]@enclave = [0u8; 64];
+    for i in 0..32 {
+        b[i] = r[i];
+        b[32 + i] = pk[i];
+    }
+    reduce(sha512(b, 64usize, msg))
+}
+
+pub fn sign(let seed: [u8; 32]@enclave, let msg: Slice[u8]) -> [u8; 64]@enclave {
+    var buf: [u8; 64]@enclave = [0u8; 64];
+    for i in 0..32 {
+        buf[i] = seed[i];
+    }
+    let hash = sha512(buf, 32usize, msg[..0]);
+    var a: [u8; 32]@enclave = [0u8; 32];
+    for i in 0..32 {
+        a[i] = hash[i];
+        buf[i] = hash[32 + i];
+    }
+    a[0] = a[0] & 248u8;
+    a[31] = (a[31] & 63u8) | 64u8;
+    let pk = encode(scale(base(), a));
+    let r = reduce(sha512(buf, 32usize, msg));
+    let point = encode(scale(base(), r));
+    let s = scalar_sum(r, challenge(point, pk, msg), a);
+    for i in 0..32 {
+        buf[i] = point[i];
+        buf[32 + i] = s[i];
+    }
+    buf
+}
+
+// Verification inputs are public. Re-encode A for canonicality, require a
+// nonidentity prime-order key, and compare the canonical encoding of sB-hA.
+fn equal(let a: [u64; 17]@enclave, let b: [u64; 17]@enclave) -> bool@enclave {
+    var v: u64@enclave = 0u64;
+    for i in 0..17 {
+        v = v | (a[i] ^ b[i]);
+    }
+    v == 0u64
+}
+
+pub fn verify(let pk: [u8; 32], let msg: Slice[u8], let sig: [u8; 64]) -> bool@enclave {
+    var r: [u8; 32]@enclave = [0u8; 32];
+    var s: [u8; 32]@enclave = [0u8; 32];
+    var t: [u8; 64]@enclave = [0u8; 64];
+    for i in 0..32 {
+        r[i] = sig[i];
+        s[i] = sig[i + 32];
+        t[i] = s[i];
+    }
+    let canonical = reduce(t);
+    if ct_eq_bytes(s[..], canonical[..]) != 1u8 {
+        return false;
+    }
+    var y: [u64; 17]@enclave = ZERO;
+    for i in 0..255 {
+        y[i / 15] = y[i / 15] | ((((pk[i / 8] >> ((i % 8) as u8)) & 1u8) as u64) << ((i % 15) as u64));
+    }
+    let yy = mul(y, y);
+    let xx = mul(sub(yy, one()), power(add(mul(D, yy), one()), INVERSE));
+    var x = power(xx, SQRT_EXP);
+    if !equal(mul(x, x), xx) {
+        x = mul(x, SQRT_M1);
+    }
+    if !equal(mul(x, x), xx) {
+        return false;
+    }
+    if (low(x[0]) & 1u8) != (pk[31] >> 7) {
+        x = sub(ZERO, x);
+    }
+    let a = Point {
+        x: x,
+        y: y,
+        z: one(),
+        t: mul(x, y)
+    };
+    let enc = encode(a);
+    let id = encode(identity());
+    let check = encode(scale(a, ORDER));
+    if ct_eq_bytes(pk[..], enc[..]) != 1u8 || ct_eq_bytes(pk[..], id[..]) == 1u8 || ct_eq_bytes(check[..], id[..]) != 1u8 {
+        return false;
+    }
+    let nx = sub(ZERO, x);
+    let neg = Point {
+        x: nx,
+        y: y,
+        z: one(),
+        t: mul(nx, y)
+    };
+    let result = encode(sum(scale(base(), s), scale(neg, challenge(r, pk, msg))));
+    ct_eq_bytes(result[..], r[..]) == 1u8
+}
+
+test "RFC 8032 section 7.1 TV1" {
+    let seed = [
+        0x9du8,
+        0x61u8,
+        0xb1u8,
+        0x9du8,
+        0xefu8,
+        0xfdu8,
+        0x5au8,
+        0x60u8,
+        0xbau8,
+        0x84u8,
+        0x4au8,
+        0xf4u8,
+        0x92u8,
+        0xecu8,
+        0x2cu8,
+        0xc4u8,
+        0x44u8,
+        0x49u8,
+        0xc5u8,
+        0x69u8,
+        0x7bu8,
+        0x32u8,
+        0x69u8,
+        0x19u8,
+        0x70u8,
+        0x3bu8,
+        0xacu8,
+        0x3u8,
+        0x1cu8,
+        0xaeu8,
+        0x7fu8,
+        0x60u8
+    ];
+    let pk = [
+        0xd7u8,
+        0x5au8,
+        0x98u8,
+        0x1u8,
+        0x82u8,
+        0xb1u8,
+        0xau8,
+        0xb7u8,
+        0xd5u8,
+        0x4bu8,
+        0xfeu8,
+        0xd3u8,
+        0xc9u8,
+        0x64u8,
+        0x7u8,
+        0x3au8,
+        0xeu8,
+        0xe1u8,
+        0x72u8,
+        0xf3u8,
+        0xdau8,
+        0xa6u8,
+        0x23u8,
+        0x25u8,
+        0xafu8,
+        0x2u8,
+        0x1au8,
+        0x68u8,
+        0xf7u8,
+        0x7u8,
+        0x51u8,
+        0x1au8
+    ];
+    let msg = [0u8; 1];
+    let expected = [
+        0xe5u8,
+        0x56u8,
+        0x43u8,
+        0x0u8,
+        0xc3u8,
+        0x60u8,
+        0xacu8,
+        0x72u8,
+        0x90u8,
+        0x86u8,
+        0xe2u8,
+        0xccu8,
+        0x80u8,
+        0x6eu8,
+        0x82u8,
+        0x8au8,
+        0x84u8,
+        0x87u8,
+        0x7fu8,
+        0x1eu8,
+        0xb8u8,
+        0xe5u8,
+        0xd9u8,
+        0x74u8,
+        0xd8u8,
+        0x73u8,
+        0xe0u8,
+        0x65u8,
+        0x22u8,
+        0x49u8,
+        0x1u8,
+        0x55u8,
+        0x5fu8,
+        0xb8u8,
+        0x82u8,
+        0x15u8,
+        0x90u8,
+        0xa3u8,
+        0x3bu8,
+        0xacu8,
+        0xc6u8,
+        0x1eu8,
+        0x39u8,
+        0x70u8,
+        0x1cu8,
+        0xf9u8,
+        0xb4u8,
+        0x6bu8,
+        0xd2u8,
+        0x5bu8,
+        0xf5u8,
+        0xf0u8,
+        0x59u8,
+        0x5bu8,
+        0xbeu8,
+        0x24u8,
+        0x65u8,
+        0x51u8,
+        0x41u8,
+        0x43u8,
+        0x8eu8,
+        0x7au8,
+        0x10u8,
+        0xbu8
+    ];
+    let actual = sign(seed, msg[..0]);
+    if ct_eq_bytes(actual[..], expected[..]) != 1u8 {
+        trap();
+    }
+    if !verify(pk, msg[..0], expected) {
+        trap();
+    }
+    var bad = expected;
+    for j in 0..32 {
+        bad[32 + j] = ORDER[j];
+    }
+    if verify(pk, msg[..0], bad) {
+        trap();
+    }
+    // S + L has the same group action as S but is not canonical.
+    var carry = 0u16;
+    for j in 0..32 {
+        let t = (expected[32 + j] as u16) + (ORDER[j] as u16) + carry;
+        bad[32 + j] = (t & 255u16) as u8;
+        carry = t >> 8;
+    }
+    if verify(pk, msg[..0], bad) {
+        trap();
+    }
+    // Identity A and R with S=0 satisfy the equation for every message.
+    var weak = [0u8; 32];
+    var forged = [0u8; 64];
+    weak[0] = 1u8;
+    forged[0] = 1u8;
+    if verify(weak, msg[..0], forged) {
+        trap();
+    }
+    if verify(pk, msg[..], expected) {
+        trap();
+    }
+    let invalid = [0u8; 32];
+    if verify(invalid, msg[..0], expected) {
+        trap();
+    }
+}
+
+test "RFC 8032 section 7.1 TV2" {
+    let seed = [
+        0x4cu8,
+        0xcdu8,
+        0x8u8,
+        0x9bu8,
+        0x28u8,
+        0xffu8,
+        0x96u8,
+        0xdau8,
+        0x9du8,
+        0xb6u8,
+        0xc3u8,
+        0x46u8,
+        0xecu8,
+        0x11u8,
+        0x4eu8,
+        0xfu8,
+        0x5bu8,
+        0x8au8,
+        0x31u8,
+        0x9fu8,
+        0x35u8,
+        0xabu8,
+        0xa6u8,
+        0x24u8,
+        0xdau8,
+        0x8cu8,
+        0xf6u8,
+        0xedu8,
+        0x4fu8,
+        0xb8u8,
+        0xa6u8,
+        0xfbu8
+    ];
+    let pk = [
+        0x3du8,
+        0x40u8,
+        0x17u8,
+        0xc3u8,
+        0xe8u8,
+        0x43u8,
+        0x89u8,
+        0x5au8,
+        0x92u8,
+        0xb7u8,
+        0xau8,
+        0xa7u8,
+        0x4du8,
+        0x1bu8,
+        0x7eu8,
+        0xbcu8,
+        0x9cu8,
+        0x98u8,
+        0x2cu8,
+        0xcfu8,
+        0x2eu8,
+        0xc4u8,
+        0x96u8,
+        0x8cu8,
+        0xc0u8,
+        0xcdu8,
+        0x55u8,
+        0xf1u8,
+        0x2au8,
+        0xf4u8,
+        0x66u8,
+        0xcu8
+    ];
+    let msg = [0x72u8];
+    let expected = [
+        0x92u8,
+        0xa0u8,
+        0x9u8,
+        0xa9u8,
+        0xf0u8,
+        0xd4u8,
+        0xcau8,
+        0xb8u8,
+        0x72u8,
+        0xeu8,
+        0x82u8,
+        0xbu8,
+        0x5fu8,
+        0x64u8,
+        0x25u8,
+        0x40u8,
+        0xa2u8,
+        0xb2u8,
+        0x7bu8,
+        0x54u8,
+        0x16u8,
+        0x50u8,
+        0x3fu8,
+        0x8fu8,
+        0xb3u8,
+        0x76u8,
+        0x22u8,
+        0x23u8,
+        0xebu8,
+        0xdbu8,
+        0x69u8,
+        0xdau8,
+        0x8u8,
+        0x5au8,
+        0xc1u8,
+        0xe4u8,
+        0x3eu8,
+        0x15u8,
+        0x99u8,
+        0x6eu8,
+        0x45u8,
+        0x8fu8,
+        0x36u8,
+        0x13u8,
+        0xd0u8,
+        0xf1u8,
+        0x1du8,
+        0x8cu8,
+        0x38u8,
+        0x7bu8,
+        0x2eu8,
+        0xaeu8,
+        0xb4u8,
+        0x30u8,
+        0x2au8,
+        0xeeu8,
+        0xb0u8,
+        0xdu8,
+        0x29u8,
+        0x16u8,
+        0x12u8,
+        0xbbu8,
+        0xcu8,
+        0x0u8
+    ];
+    let actual = sign(seed, msg[..1]);
+    if ct_eq_bytes(actual[..], expected[..]) != 1u8 {
+        trap();
+    }
+    if !verify(pk, msg[..1], expected) {
+        trap();
+    }
+}
+
+test "RFC 8032 section 7.1 TV3" {
+    let seed = [
+        0xc5u8,
+        0xaau8,
+        0x8du8,
+        0xf4u8,
+        0x3fu8,
+        0x9fu8,
+        0x83u8,
+        0x7bu8,
+        0xedu8,
+        0xb7u8,
+        0x44u8,
+        0x2fu8,
+        0x31u8,
+        0xdcu8,
+        0xb7u8,
+        0xb1u8,
+        0x66u8,
+        0xd3u8,
+        0x85u8,
+        0x35u8,
+        0x7u8,
+        0x6fu8,
+        0x9u8,
+        0x4bu8,
+        0x85u8,
+        0xceu8,
+        0x3au8,
+        0x2eu8,
+        0xbu8,
+        0x44u8,
+        0x58u8,
+        0xf7u8
+    ];
+    let pk = [
+        0xfcu8,
+        0x51u8,
+        0xcdu8,
+        0x8eu8,
+        0x62u8,
+        0x18u8,
+        0xa1u8,
+        0xa3u8,
+        0x8du8,
+        0xa4u8,
+        0x7eu8,
+        0xd0u8,
+        0x2u8,
+        0x30u8,
+        0xf0u8,
+        0x58u8,
+        0x8u8,
+        0x16u8,
+        0xedu8,
+        0x13u8,
+        0xbau8,
+        0x33u8,
+        0x3u8,
+        0xacu8,
+        0x5du8,
+        0xebu8,
+        0x91u8,
+        0x15u8,
+        0x48u8,
+        0x90u8,
+        0x80u8,
+        0x25u8
+    ];
+    let msg = [0xafu8, 0x82u8];
+    let expected = [
+        0x62u8,
+        0x91u8,
+        0xd6u8,
+        0x57u8,
+        0xdeu8,
+        0xecu8,
+        0x24u8,
+        0x2u8,
+        0x48u8,
+        0x27u8,
+        0xe6u8,
+        0x9cu8,
+        0x3au8,
+        0xbeu8,
+        0x1u8,
+        0xa3u8,
+        0xcu8,
+        0xe5u8,
+        0x48u8,
+        0xa2u8,
+        0x84u8,
+        0x74u8,
+        0x3au8,
+        0x44u8,
+        0x5eu8,
+        0x36u8,
+        0x80u8,
+        0xd7u8,
+        0xdbu8,
+        0x5au8,
+        0xc3u8,
+        0xacu8,
+        0x18u8,
+        0xffu8,
+        0x9bu8,
+        0x53u8,
+        0x8du8,
+        0x16u8,
+        0xf2u8,
+        0x90u8,
+        0xaeu8,
+        0x67u8,
+        0xf7u8,
+        0x60u8,
+        0x98u8,
+        0x4du8,
+        0xc6u8,
+        0x59u8,
+        0x4au8,
+        0x7cu8,
+        0x15u8,
+        0xe9u8,
+        0x71u8,
+        0x6eu8,
+        0xd2u8,
+        0x8du8,
+        0xc0u8,
+        0x27u8,
+        0xbeu8,
+        0xceu8,
+        0xeau8,
+        0x1eu8,
+        0xc4u8,
+        0xau8
+    ];
+    let actual = sign(seed, msg[..2]);
+    if ct_eq_bytes(actual[..], expected[..]) != 1u8 {
+        trap();
+    }
+    if !verify(pk, msg[..2], expected) {
+        trap();
+    }
+}

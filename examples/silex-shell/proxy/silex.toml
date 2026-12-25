@@ -1,0 +1,9 @@
+[package]
+name = "silex-shell-proxy"
+
+[policy]
+capabilities = ["Net[Listen(\"127.0.0.1:18080\")]", "Thread"]
+[dependencies]
+approval = { path = "vendor/approval", capabilities = ["Proc[Exec(\"/WORKER\")]"] }
+signer = { path = "vendor/signer", capabilities = ["Fs[ReadOnly, Root(\"/SECRETS\")]", "Declassify"] }
+ed25519 = "vendor/ed25519"

@@ -1,0 +1,5 @@
+[policy]
+capabilities = ["Fs[ReadOnly, Root(\"/SECRETS\")]", "Declassify"]
+[dependencies]
+approval = "vendor/approval"
+ed25519 = "vendor/ed25519"

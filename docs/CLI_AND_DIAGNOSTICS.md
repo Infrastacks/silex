@@ -99,7 +99,7 @@ capabilities = ["Fs[ReadOnly, Root(\"/in\")]", "Fs[ReadWrite, Root(\"/out\")]"]
 ```
 
 - Package builds use the local `[package]` name for archives, headers and capability manifests. Use one or more ASCII letters, digits, underscores or hyphens. An invalid or empty name gives `E0509`. If the name is absent, the compiler uses the directory name. An explicit `--pkg-name` or `--name` takes priority. The compiler replaces each character outside `A-Z`, `a-z`, `0-9` and `_` with `_`.
-- Every capability used by a package or its vendored dependencies must be authorized in `[policy]`.
+- Each package must authorize its own capabilities in `[policy]`. A locked dependency edge can grant a service capabilities that the root package does not hold. See [Locked service grants](SPEC.md#locked-service-grants).
 - `silexc lock` writes `silex.lock` for offline flat vendored dependency graphs.
 - Pass `--locked` in CI and release builds to verify that `silex.lock` matches the sources on disk.
 

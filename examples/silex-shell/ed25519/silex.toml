@@ -1,0 +1,5 @@
+[package]
+name = "ed25519"
+
+[policy]
+capabilities = []

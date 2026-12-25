@@ -1,0 +1,276 @@
+module approval.lib
+import core.hash {
+    sha256
+};
+
+import std.io {
+    FrameCodec,
+    FrameResult,
+    frame_encode,
+    frame_decode
+};
+
+import std.cbor {
+    CborWriter,
+    cbor_validate
+};
+
+// Deployment substitutes both pins before locking the graph.
+const POLICY: [u8; 32] = [0u8; 32];
+const BINARY: [u8; 32] = [0u8; 32];
+
+pub struct Path {
+    pub bytes: [u8; 240],
+    pub len: usize
+}
+
+pub linear struct ApprovalTicket {
+    nonce: u64,
+    req_sha256: [u8; 32],
+    path: Path
+}
+
+pub linear struct ExecutionRecord {
+    nonce: u64,
+    req_sha256: [u8; 32],
+    approved_path: Path,
+    worker_policy_sha256: [u8; 32],
+    worker_sha256: [u8; 32],
+    exit_kind: u8,
+    exit_code: i32,
+    result_sha256: [u8; 32]
+}
+
+pub struct Fields {
+    pub nonce: u64,
+    pub req_sha256: [u8; 32],
+    pub approved_path: Path,
+    pub worker_policy_sha256: [u8; 32],
+    pub worker_sha256: [u8; 32],
+    pub exit_kind: u8,
+    pub exit_code: i32,
+    pub result_sha256: [u8; 32]
+}
+
+pub fn extract(sink rec: ExecutionRecord) -> Fields {
+    let ExecutionRecord {
+        nonce,
+        req_sha256,
+        approved_path,
+        worker_policy_sha256,
+        worker_sha256,
+        exit_kind,
+        exit_code,
+        result_sha256
+    }
+    = sink rec;
+    Fields {
+        nonce: nonce,
+        req_sha256: req_sha256,
+        approved_path: approved_path,
+        worker_policy_sha256: worker_policy_sha256,
+        worker_sha256: worker_sha256,
+        exit_kind: exit_kind,
+        exit_code: exit_code,
+        result_sha256: result_sha256
+    }
+}
+
+// Accept canonical ASCII components only. No decoding or aliases.
+fn valid_path(let path: Slice[u8]) -> bool {
+    if path.len == 0 || path.len > 240 {
+        return false;
+    }
+    var start = true;
+    var dot = false;
+    for i in 0..path.len {
+        let b = path[i];
+        if b == 47u8 {
+            if start || dot {
+                return false;
+            }
+            start = true;
+        } else {
+            if b == 46u8 {
+                if start || dot {
+                    return false;
+                }
+                dot = true;
+            } else {
+                if !(b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b >= 48u8 && b <= 57u8 || b == 45u8 || b == 95u8) {
+                    return false;
+                }
+                dot = false;
+            }
+            start = false;
+        }
+    }
+    !start && !dot
+}
+
+pub fn evaluate_policy(let path: Slice[u8], copy nonce: u64) -> Option[ApprovalTicket] {
+    if !valid_path(path) {
+        return Option::None;
+    }
+    var bytes = [0u8; 240];
+    for i in 0..path.len {
+        bytes[i] = path[i];
+    }
+    Option::Some(ApprovalTicket {
+        nonce: nonce,
+        req_sha256: sha256(path),
+        path: Path {
+            bytes: bytes,
+            len: path.len
+        }
+    })
+}
+
+fn request(let path: Path, inout dst: MutSlice[u8]) -> Option[usize] {
+    var b = [0u8; 256];
+    var w = CborWriter {
+        buf: b[..],
+        off: 0usize
+    };
+    if !(inout w).text(path.bytes[..path.len]) {
+        return Option::None;
+    }
+    let n = w.off;
+    frame_encode(FrameCodec {
+        max_frame: 4092usize
+    }, b[..n], inout dst)
+}
+
+fn response(inout reader: PipeRead[Proc[Exec("/WORKER")]]) -> Option[[u8; 32]] {
+    var b = [0u8; 39];
+    var n = 0usize;
+    // Require EOF after exactly one CBOR byte string, even for a slow writer.
+    for i in 0..8 {
+        let got = match pipe_read_timeout(inout reader, inout b[n..], 500u32) {
+            Ok(k) => k,
+            Err(_) => return Option::None
+        };
+        if got == 0 {
+            if n != 38 || b[4] != 88u8 || b[5] != 32u8 || !cbor_validate(b[4..n]) {
+                return Option::None;
+            }
+            return match frame_decode(FrameCodec {
+                max_frame: 34usize
+            }, b[..n]) {
+                FrameResult::Complete(off, len) => Option::Some(sha256(b[off..off + len])),
+                _ => Option::None
+            };
+        }
+        n = n + got;
+        if n > 38 {
+            return Option::None;
+        }
+    }
+    Option::None
+}
+
+pub fn execute_approved(let root: RootCap, sink ticket: ApprovalTicket) -> Option[ExecutionRecord] {
+    let ApprovalTicket {
+        nonce,
+        req_sha256,
+        path
+    }
+    = sink ticket;
+    let zero = [0u8; 32];
+    let binary = BINARY;
+    let policy = POLICY;
+    if ct_eq_bytes(binary[..], zero[..]) == 1u8 || ct_eq_bytes(policy[..], zero[..]) == 1u8 {
+        return Option::None;
+    }
+    var frame = [0u8; 4096];
+    let n = match request(path, inout frame[..]) {
+        Option::Some(k) => k,
+        Option::None => return Option::None
+    };
+    let c: cap Proc[Exec("/WORKER")] = cap_proc(root);
+    let p = proc_pipe(c);
+    let a = match sink p {
+        Ok(x) => sink x,
+        Err(_) => return Option::None
+    };
+    let PipePair {
+        reader: input,
+        writer: w
+    }
+    = sink a;
+    let q = proc_pipe(c);
+    let b = match sink q {
+        Ok(x) => sink x,
+        Err(_) => {
+            let _ = pipe_read_close(sink input);
+            let _ = pipe_write_close(sink w);
+            return Option::None;
+        }
+    };
+    let PipePair {
+        reader: r,
+        writer: output
+    }
+    = sink b;
+    let t = proc_pipe(c);
+    let z = match sink t {
+        Ok(x) => sink x,
+        Err(_) => {
+            let _ = pipe_read_close(sink input);
+            let _ = pipe_write_close(sink w);
+            let _ = pipe_read_close(sink r);
+            let _ = pipe_write_close(sink output);
+            return Option::None;
+        }
+    };
+    let PipePair {
+        reader: err,
+        writer: errors
+    }
+    = sink z;
+    var wr = sink w;
+    var rd = sink r;
+    let args = b"";
+    let child = proc_spawn_io(c, args[..], sink input, sink output, sink errors);
+    let _ = pipe_read_close(sink err);
+    let h = match sink child {
+        Ok(x) => sink x,
+        Err(_) => {
+            let _ = pipe_read_close(sink rd);
+            let _ = pipe_write_close(sink wr);
+            return Option::None;
+        }
+    };
+    let sent = match pipe_write(inout wr, frame[..n]) {
+        Ok(k) => k == (n as u64),
+        Err(_) => false
+    };
+    let _ = pipe_write_close(sink wr);
+    let result: Option[[u8; 32]] = if sent {
+        response(inout rd)
+    } else {
+        Option::None
+    };
+    let _ = pipe_read_close(sink rd);
+    let hash = match result {
+        Option::Some(v) => v,
+        Option::None => {
+            let _ = proc_wait_timeout(sink h, 0u32);
+            return Option::None;
+        }
+    };
+    let status = match proc_wait_timeout(sink h, 1000u32) {
+        Ok(v) => v,
+        Err(_) => return Option::None
+    };
+    Option::Some(ExecutionRecord {
+        nonce: nonce,
+        req_sha256: req_sha256,
+        approved_path: path,
+        worker_policy_sha256: POLICY,
+        worker_sha256: BINARY,
+        exit_kind: status.kind,
+        exit_code: status.code,
+        result_sha256: hash
+    })
+}

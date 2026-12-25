@@ -230,6 +230,10 @@ For `--emit=exe`, the entry function cannot have a `requires` clause. Do not com
 
 Use a hosted executable for these policies. The compiler checks the grants of all linked packages together. A process grant cannot coexist with any writable file grant. A sandbox grant cannot coexist with any process or network grant, including restricted endpoints. Both new policies permit only exact attenuation. Neither policy is available on WASI.
 
+#### Locked service grants
+
+A root function can call a public, nongeneric dependency function with a first parameter of `let root: RootCap`. For this call, the dependency can use its own `Proc[Exec]`, read-only `Fs` and `Declassify` grants without granting them to the root package. Each grant must also appear on the root dependency edge. Inherent methods follow the same signature rules. A method with a receiver before the root parameter cannot qualify. Functions with a separate implementation package for a default trait body cannot use this exception as caller or callee. The rule excludes additional mutable parameters and capabilities or OS handles in the remaining parameters or result. For `Declassify`, every parameter must have host memory space and a type whose inherent memory space is host. Other calls retain transitive grant checks. Trait contracts and enclave effect checks include delegated calls. Direct access in the root still needs a root grant.
+
 #### Process ownership
 
 Pin each executable separately in the manifest. For example, set `capabilities = ["Proc[Exec(\"/opt/tools/filter\")]"]` under `[policy]`. Extract the token with `let c: cap Proc[Exec("/opt/tools/filter")] = cap_proc(root);`. The absolute path must contain 2 through 256 graphic ASCII bytes. Do not use quotes, backslashes, empty components, a trailing slash, `.` or `..`. There is no wildcard, shell or PATH search.

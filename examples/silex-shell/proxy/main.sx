@@ -1,0 +1,253 @@
+module proxy
+import std.http {
+    HttpResult,
+    HttpMessage,
+    Header,
+    http_parse_request,
+    http_write_response
+};
+
+import core.hash {
+    sha256
+};
+
+import approval.lib {
+    evaluate_policy,
+    execute_approved
+};
+
+import signer.lib {
+    verify_auth,
+    discard,
+    sign_receipt
+};
+
+fn reply(inout out: MutSlice[u8], copy status: usize, let body: Slice[u8]) -> usize {
+    let empty = b"";
+    let headers = [Header {
+        start: 0usize,
+        colon: 0usize,
+        end: 0usize
+    }; 1];
+    match http_write_response(inout out, status, empty[..], empty[..], headers[..0], body) {
+        Option::Some(n) => n,
+        Option::None => 0usize
+    }
+}
+
+fn token_offset(let b: Slice[u8], let m: HttpMessage) -> usize {
+    let name = b"x-silex-auth";
+    var off = 0usize;
+    for i in 0..m.header_count {
+        let h = m.headers[i];
+        if h.colon - h.start == name.len {
+            var same = true;
+            for j in 0..name.len {
+                let c = b[h.start + j];
+                let lower = if c >= 65u8 && c <= 90u8 {
+                    c + 32u8
+                } else {
+                    c
+                };
+                if lower != name[j] {
+                    same = false;
+                }
+            }
+            if same {
+                if off != 0 {
+                    return 0usize;
+                }
+                off = h.colon + 1;
+                while off < h.end && b[off] == 32u8 {
+                    off = off + 1;
+                }
+                if h.end - off != 32 {
+                    return 0usize;
+                }
+            }
+        }
+    }
+    off
+}
+
+fn dispatch(
+    let root: RootCap,
+    let b: Slice[u8],
+    let m: HttpMessage,
+    copy nonce: u64,
+    inout out: MutSlice[u8]
+) -> usize {
+    let empty = b"";
+    let get = b"GET";
+    if m.consumed != b.len || ct_eq_bytes(b[..m.method.len], get[..]) != 1u8 || m.target.len < 2 || m.target.len > 241 || b[m.target.offset + 1] == 47u8 {
+        return reply(inout out, 403usize, empty[..]);
+    }
+    let path: Slice[u8] = b[m.target.offset + 1..m.target.offset + m.target.len];
+    let off = token_offset(b, m);
+    if off == 0 {
+        return reply(inout out, 401usize, empty[..]);
+    }
+    let checked = verify_auth(root, b[off..off + 32], nonce, sha256(path));
+    let auth = match sink checked {
+        Option::Some(a) => sink a,
+        Option::None => return reply(inout out, 401usize, empty[..])
+    };
+    let policy = evaluate_policy(path, nonce);
+    let ticket = match sink policy {
+        Option::Some(t) => sink t,
+        Option::None => {
+            discard(sink auth);
+            return reply(inout out, 403usize, empty[..]);
+        }
+    };
+    let ran = execute_approved(root, sink ticket);
+    let rec = match sink ran {
+        Option::Some(r) => sink r,
+        Option::None => {
+            discard(sink auth);
+            return reply(inout out, 403usize, empty[..]);
+        }
+    };
+    let signed = match sign_receipt(root, sink auth, sink rec) {
+        Ok(s) => s,
+        Err(_) => return reply(inout out, 403usize, empty[..])
+    };
+    var data = [0u8; 576];
+    for i in 0..signed.len {
+        data[i] = signed.body[i];
+    }
+    for i in 0..64 {
+        data[signed.len + i] = signed.signature[i];
+    }
+    reply(inout out, 200usize, data[..signed.len + 64])
+}
+
+fn wait_ready(inout r: Reactor[Net[Listen("127.0.0.1:18080")]], copy ms: i32) -> bool {
+    var events = [NetEvent {
+        token: 0u64,
+        readiness: 0u32,
+        _pad: 0u32
+    }; 1];
+    match reactor_poll(inout r, ms, inout events[..]) {
+        Ok(n) => n > 0,
+        Err(_) => false
+    }
+}
+
+fn receive(
+    let root: RootCap,
+    inout s: TcpStream[Net[Listen("127.0.0.1:18080")]],
+    inout r: Reactor[Net[Listen("127.0.0.1:18080")]],
+    copy nonce: u64,
+    inout out: MutSlice[u8]
+) -> usize {
+    var buf = [0u8; 4096];
+    var n = 0usize;
+    let empty = b"";
+    for attempt in 0..32 {
+        let got = match net_tcp_read(inout s, inout buf[n..]) {
+            Ok(k) => {
+                if k == 0 {
+                    return 0usize;
+                }
+                k
+            },
+            Err(e) => {
+                if e != 11i32 || !wait_ready(inout r, 500i32) {
+                    return 0usize;
+                }
+                0usize
+            }
+        };
+        n = n + got;
+        match http_parse_request(buf[..n], 0usize) {
+            HttpResult::Complete(m) => return dispatch(root, buf[..n], m, nonce, inout out),
+            HttpResult::Invalid => return reply(inout out, 403usize, empty[..]),
+            HttpResult::Incomplete => {
+                if n == 4096 {
+                    return reply(inout out, 403usize, empty[..]);
+                }
+            }
+        };
+    }
+    0usize
+}
+
+fn serve(
+    let root: RootCap,
+    inout s: TcpStream[Net[Listen("127.0.0.1:18080")]],
+    copy nonce: u64
+) {
+    let c: cap Net[Listen("127.0.0.1:18080")] = cap_net(root);
+    let q = reactor_new(c);
+    var r = match sink q {
+        Ok(x) => sink x,
+        Err(_) => return
+    };
+    let ok = match reactor_register_tcp_stream(inout r, s, 1u64, 1u32) {
+        Ok(_) => true,
+        Err(_) => false
+    };
+    if ok {
+        var out = [0u8; 1024];
+        let n = receive(root, inout s, inout r, nonce, inout out[..]);
+        let _ = reactor_deregister_tcp_stream(inout r, s);
+        var pos = 0usize;
+        while pos < n {
+            let k = match net_tcp_write(inout s, out[pos..n]) {
+                Ok(k) => k,
+                Err(_) => 0usize
+            };
+            if k == 0 {
+                break;
+            }
+            pos = pos + k;
+        }
+    }
+    let _ = reactor_close(sink r);
+}
+
+fn main(sink root: RootCap) -> i32 {
+    let c: cap Net[Listen("127.0.0.1:18080")] = cap_net(root);
+    let host = b"127.0.0.1";
+    let b = net_tcp_bind(c, host[..], 18080u16);
+    var l = match sink b {
+        Ok(x) => sink x,
+        Err(e) => return e
+    };
+    let q = reactor_new(c);
+    var r = match sink q {
+        Ok(x) => sink x,
+        Err(e) => {
+            let _ = net_listener_close(sink l);
+            return e;
+        }
+    };
+    let ok = match reactor_register_tcp_listener(inout r, l, 1u64, 1u32) {
+        Ok(_) => true,
+        Err(_) => false
+    };
+    var nonce = 0u64;
+    if ok {
+        loop {
+            let next = net_tcp_accept(inout l);
+            match sink next {
+                Ok(x) => {
+                    var s = sink x;
+                    nonce = nonce + 1u64;
+                    serve(root, inout s, nonce);
+                    let _ = net_tcp_close(sink s);
+                },
+                Err(e) => {
+                    if e != 11i32 || !wait_ready(inout r, -1i32) {
+                        break;
+                    }
+                }
+            };
+        }
+        let _ = reactor_deregister_tcp_listener(inout r, l);
+    }
+    let _ = reactor_close(sink r);
+    let _ = net_listener_close(sink l);
+    1i32
+}

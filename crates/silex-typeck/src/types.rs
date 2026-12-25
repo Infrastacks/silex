@@ -730,6 +730,10 @@ impl<'a> TypeEnv<'a> {
         });
         ids.into_inner()
     }
+    pub(crate) fn contains_authority(&self, ty: &Ty) -> bool {
+        self.contains_os_handle(ty)
+            || self.contains_storage(ty, 0, |t| matches!(t, Ty::Cap(_) | Ty::RootCap))
+    }
     pub fn contains_os_handle(&self, ty: &Ty) -> bool {
         self.contains_storage(ty, 0, |t| {
             matches!(

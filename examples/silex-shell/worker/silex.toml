@@ -1,0 +1,5 @@
+[package]
+name = "silex-shell-worker"
+
+[policy]
+capabilities = ["Sandbox", "Stdio", "Fs[ReadOnly, Root(\"/WORKSPACE\")]", "Thread"]

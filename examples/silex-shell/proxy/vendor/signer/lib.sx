@@ -1,0 +1,145 @@
+module signer.lib
+import approval.lib {
+    ExecutionRecord,
+    Fields,
+    extract
+};
+
+import ed25519.ed25519 {
+    sign
+};
+
+import std.cbor {
+    CborWriter
+};
+
+pub linear struct AuthProof {
+    nonce: u64,
+    req_sha256: [u8; 32]
+}
+
+pub struct SignedReceipt {
+    pub body: [u8; 512],
+    pub len: usize,
+    pub signature: [u8; 64]
+}
+
+fn load(
+    let root: RootCap,
+    let name: Slice[u8],
+    inout secret: [u8; 32]@enclave
+) -> bool {
+    let fs: cap Fs[ReadOnly, Root("/SECRETS")] = cap_fs(root);
+    let opened = fs_open(fs, name, FS_OPEN_READ);
+    var file = match sink opened {
+        Ok(f) => sink f,
+        Err(_) => return false
+    };
+    // fs_read requires host memory. Overwriting this staging buffer for
+    // <secrets-dir> is best effort. Only @enclave stack slots have
+    // compiler-guaranteed VolatileZeroize.
+    var buf = [0u8; 33];
+    var n = 0usize;
+    while n < 33 {
+        let got = match fs_read(inout file, inout buf[n..]) {
+            Ok(k) => k,
+            Err(_) => {
+                n = 33usize;
+                break;
+            }
+        };
+        if got == 0 {
+            break;
+        }
+        n = n + got;
+    }
+    let closed = match fs_close(sink file) {
+        Ok(_) => true,
+        Err(_) => false
+    };
+    for i in 0..32 {
+        secret[i] = buf[i];
+        buf[i] = 0u8;
+    }
+    buf[32] = 0u8;
+    closed && n == 32
+}
+
+// Release 1: only the one-bit equality result leaves enclave storage.
+pub fn verify_auth(
+    let root: RootCap,
+    let header_token: Slice[u8],
+    copy nonce: u64,
+    copy req_sha256: [u8; 32]
+) -> Option[AuthProof] {
+    var secret: [u8; 32]@enclave = [0u8; 32];
+    let name = b"auth";
+    if header_token.len != 32 || !load(root, name[..], inout secret) {
+        return Option::None;
+    }
+    let d = cap_declassify(root);
+    if !declassify(ct_eq_bytes(secret[..], header_token) == 1u8, d) {
+        return Option::None;
+    }
+    Option::Some(AuthProof {
+        nonce: nonce,
+        req_sha256: req_sha256
+    })
+}
+
+pub fn discard(sink auth: AuthProof) {
+    let AuthProof {
+        nonce,
+        req_sha256
+    }
+    = sink auth;
+}
+
+fn encode(let f: Fields, inout dst: MutSlice[u8]) -> usize {
+    var w = CborWriter {
+        buf: dst[..],
+        off: 0usize
+    };
+    if !(inout w).array(9usize) || !(inout w).uint(1u64) || !(inout w).uint(f.nonce) || !(inout w).bytes(f.req_sha256[..]) || !(inout w).text(f.approved_path.bytes[..f.approved_path.len]) || !(inout w).bytes(f.worker_policy_sha256[..]) || !(inout w).bytes(f.worker_sha256[..]) || !(inout w).uint(f.exit_kind as u64) || !(inout w).uint(f.exit_code as u64) || !(inout w).bytes(f.result_sha256[..]) {
+        return 0usize;
+    }
+    w.off
+}
+
+pub fn sign_receipt(let root: RootCap, sink auth: AuthProof, sink rec: ExecutionRecord) -> Result[SignedReceipt, i32] {
+    let AuthProof {
+        nonce,
+        req_sha256
+    }
+    = sink auth;
+    let f = extract(sink rec);
+    if nonce != f.nonce || ct_eq_bytes(req_sha256[..], f.req_sha256[..]) != 1u8 {
+        return Result::Err(13i32);
+    }
+    var body = [0u8; 512];
+    let n = encode(f, inout body[..]);
+    if n == 0 {
+        return Result::Err(90i32);
+    }
+    let domain = b"silex-shell-receipt-v1";
+    var msg = [0u8; 535];
+    for i in 0..domain.len {
+        msg[i] = domain[i];
+    }
+    for i in 0..n {
+        msg[domain.len + 1 + i] = body[i];
+    }
+    var seed: [u8; 32]@enclave = [0u8; 32];
+    let name = b"seed";
+    if !load(root, name[..], inout seed) {
+        return Result::Err(5i32);
+    }
+    let sig = sign(seed, msg[..domain.len + 1 + n]);
+    // Release 2: only the signature. The encoded execution fields are public.
+    let d = cap_declassify(root);
+    Result::Ok(SignedReceipt {
+        body: body,
+        len: n,
+        signature: declassify(sig, d)
+    })
+}
