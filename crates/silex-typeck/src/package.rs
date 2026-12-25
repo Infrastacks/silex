@@ -200,6 +200,7 @@ fn wasi_cap(cap: &silex_ast::CapKind) -> bool {
 }
 // Inspect declarations before expansion drops unused const templates.
 struct Restrictions<'a> {
+    declassify: Option<&'a str>,
     wasi: bool,
     // Before template expansion, mirror the call resolver's user-function precedence.
     wasm_functions: Option<&'a BTreeSet<&'a str>>,
@@ -339,10 +340,18 @@ impl Restrictions<'_> {
                 type_args,
                 callee,
                 args,
-            } => self
-                .callee(callee)
-                .or_else(|| type_args.iter().find_map(ty))
-                .or_else(|| args.iter().find_map(|a| expr(&a.expr))),
+            } => {
+                let explicit = matches!(&callee.kind, E::Ident(n) if n.name == "declassify")
+                    && args.len() == 2
+                    && matches!(&args[1].expr.kind, E::Ident(id) if Some(id.name.as_str()) == self.declassify);
+                if !explicit && let Some(span) = self.callee(callee) {
+                    return Some(span);
+                }
+                type_args
+                    .iter()
+                    .find_map(ty)
+                    .or_else(|| args.iter().find_map(|a| expr(&a.expr)))
+            }
             E::ArrayLit(es) => es.iter().find_map(expr),
             E::Field { base: x, .. }
             | E::ArrayRepeat { value: x, .. }
@@ -400,7 +409,18 @@ impl Restrictions<'_> {
         let signature = |params: &[Param], ret: &Option<SpacedType>| {
             params
                 .iter()
-                .find_map(|p| self.spaced(&p.ty))
+                .find_map(|p| {
+                    if self.declassify == Some(p.name.name.as_str())
+                        && matches!(
+                            p.ty.base.kind,
+                            silex_ast::BaseTypeKind::Cap(silex_ast::CapKind::Declassify)
+                        )
+                    {
+                        None
+                    } else {
+                        self.spaced(&p.ty)
+                    }
+                })
                 .or_else(|| ret.as_ref().and_then(|t| self.spaced(t)))
         };
         let bounds = |params: &[silex_ast::GenericParam]| {
@@ -499,14 +519,33 @@ fn forbidden_wasm_span(
         }
     }
     let restrictions = Restrictions {
+        declassify: None,
         wasi,
         wasm_functions: Some(&functions),
     };
     m.items.iter().find_map(|item| restrictions.item(item))
 }
 
-fn forbidden_core_item(item: &TopItem) -> Option<Diagnostic> {
+fn forbidden_core_item(item: &TopItem, standard: bool) -> Option<Diagnostic> {
+    // No manifest grant is added to Core. Only top-level std functions
+    // can borrow an explicit token, and only by its parameter name.
+    let declassify = match item {
+        TopItem::Fn(f) if standard => f
+            .params
+            .iter()
+            .find(|p| {
+                p.mode == silex_ast::ParamMode::Let
+                    && p.ty.space.is_none_or(|s| s == silex_ast::MemorySpace::Host)
+                    && matches!(
+                        p.ty.base.kind,
+                        silex_ast::BaseTypeKind::Cap(silex_ast::CapKind::Declassify)
+                    )
+            })
+            .map(|p| p.name.name.as_str()),
+        _ => None,
+    };
     let restrictions = Restrictions {
+        declassify,
         wasi: false,
         wasm_functions: None,
     };
@@ -640,7 +679,11 @@ fn check_graph(
                 m.span,
                 "invalid embedded module namespace or import",
             ));
-        } else if let Some(error) = m.items.iter().find_map(forbidden_core_item) {
+        } else if let Some(error) = m
+            .items
+            .iter()
+            .find_map(|item| forbidden_core_item(item, m.path[0].name == "std"))
+        {
             diags.push(error);
         }
     }
@@ -938,7 +981,8 @@ fn wasm_intrinsic(k: crate::intrinsics::IntrinsicKind) -> bool {
         | K::GpuBlockIdX
         | K::GpuBlockDimX
         | K::GpuGridDimX => true,
-        K::WasiClockTimeGet
+        K::SecureZero
+        | K::WasiClockTimeGet
         | K::WasiRandomGet
         | K::WasiFdRead
         | K::WasiFdWrite

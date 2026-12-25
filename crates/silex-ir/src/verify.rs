@@ -44,7 +44,11 @@ impl IrInst {
             | Self::WasiFdWriteHandle(a, b, c, d, _)
             | Self::WasiFdWrite(a, b, c, d)
             | Self::CtEqBytes(a, b, c, d) => vec![*a, *b, *c, *d],
-            Self::CtEq(x, y)
+            Self::SecureZero {
+                ptr: x,
+                len_bytes: y,
+            }
+            | Self::CtEq(x, y)
             | Self::Binary(_, x, y)
             | Self::Compare(_, x, y)
             | Self::Checked(_, x, y)
@@ -228,6 +232,14 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
                 && matches!(a.space, Host | Enclave)
                 && i.kind.inputs().iter().all(|v| cpu(*v, a.space == Enclave))
                 && i.outputs.iter().all(|v| v.space == a.space)
+        }
+        I::SecureZero { ptr, len_bytes } => {
+            !kernel && matches!(ptr.space, Host | Enclave) && cpu(*len_bytes, ptr.space == Enclave)
+        }
+        I::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, _, args) => {
+            !kernel
+                && matches!(args.as_slice(),[fd,ptr,len,out] if fd.space==Host && ptr.space==Enclave && len.space==Enclave && out.space==Host)
+                && i.outputs.iter().all(|v| v.space == Host)
         }
         I::ThreadSpawn { .. }
         | I::ThreadJoin { .. }
@@ -498,12 +510,15 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
                 && op.socket().is_some() == socket.is_some()
                 && socket.as_ref().is_none_or(|p| p.native_net().is_some())
         }
+        IrInst::SecureZero { ptr, len_bytes } => {
+            ptr.ty == program.word() && len_bytes.ty == program.word() && results.is_empty()
+        }
         IrInst::Fs(op, policy, args) => {
             use crate::I32;
             use silex_typeck::intrinsics::FsOp::{Close, Open, Pread, Pwrite, Read, Sync, Write};
             let abi: &[_] = match op {
                 Open => &[I32, I64, I64, I64, I64, I64, I64, I32, I64],
-                Read | Write => &[I32, I64, I64, I64],
+                Read | silex_typeck::intrinsics::FsOp::ReadEnclave | Write => &[I32, I64, I64, I64],
                 Pread | Pwrite => &[I32, I64, I64, I64, I64],
                 Sync | Close => &[I32],
             };
@@ -748,7 +763,12 @@ fn check(
                 return Err("unknown kernel address provenance");
             }
             if !kernel
-                && !matches!(i.kind, IrInst::DeclassifyBarrier { .. } | IrInst::Call(..))
+                && !matches!(
+                    i.kind,
+                    IrInst::DeclassifyBarrier { .. }
+                        | IrInst::Call(..)
+                        | IrInst::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, ..)
+                )
                 && i.outputs.iter().any(|v| v.space != MemorySpace::Enclave)
                 && i.kind
                     .inputs()
@@ -939,7 +959,8 @@ fn check(
             available.extend(i.outputs.iter().map(|v| v.id));
             // A write through an alias or a call may repopulate a wiped slot.
             match i.kind {
-                IrInst::Store(..)
+                IrInst::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, ..)
+                | IrInst::Store(..)
                 | IrInst::AtomicStore(..)
                 | IrInst::AtomicFetchAdd(..)
                 | IrInst::ThreadJoin { .. }
@@ -1032,6 +1053,7 @@ fn check(
                 | IrInst::Store(..)
                 | IrInst::Move(..)
                 | IrInst::Call(..)
+                | IrInst::SecureZero { .. }
                 | IrInst::VolatileZeroize { .. }
                 | IrInst::DmaCopyFrom { .. }
                 | IrInst::DmaCopyTo { .. }
@@ -1142,6 +1164,7 @@ pub fn verify_ir(program: &IrProgram) -> Result<(), Vec<String>> {
                     | IrInst::InitArena(..)
                     | IrInst::EndArena(..)
                     | IrInst::Call(..)
+                    | IrInst::SecureZero { .. }
                     | IrInst::VolatileZeroize { .. }
                     | IrInst::DmaCopyFrom { .. }
                     | IrInst::DmaCopyTo { .. }
@@ -1251,6 +1274,7 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::InitArena(..)
             | Op::EndArena(..)
             | Op::Call(..)
+            | Op::SecureZero { .. }
             | Op::VolatileZeroize { .. }
             | Op::BoundsCheck { .. }
             | Op::TrapIf { .. } => false,
@@ -1559,6 +1583,15 @@ mod tests {
                                 kind: IrInst::VolatileZeroize { ptr: slot, len: 8 },
                             },
                             dirty_inst,
+                            // A slice wipe can cover only part of the slot.
+                            Instruction {
+                                span: dummy,
+                                outputs: vec![],
+                                kind: IrInst::SecureZero {
+                                    ptr: slot,
+                                    len_bytes: val,
+                                },
+                            },
                             Instruction {
                                 span: dummy,
                                 outputs: vec![],

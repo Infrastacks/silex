@@ -347,8 +347,13 @@ pub fn compile(
                         b.call_memset(module.target_config(), args[0], byte, size);
                         continue;
                     }
+                    Op::SecureZero { .. } => {
+                        wipe(&mut b, args[0], args[1]);
+                        continue;
+                    }
                     Op::VolatileZeroize { len, .. } => {
-                        wipe(&mut b, args[0], i64::try_from(*len)?);
+                        let size = b.ins().iconst(I64, i64::try_from(*len)?);
+                        wipe(&mut b, args[0], size);
                         continue;
                     }
                     Op::GpuLaunch { .. }
@@ -515,13 +520,15 @@ fn checked(b: &mut FunctionBuilder<'_>, op: &str, x: Value, y: Value) -> (Value,
         _ => unreachable!(),
     }
 }
-fn wipe(b: &mut FunctionBuilder<'_>, ptr: Value, len: i64) {
+fn wipe(b: &mut FunctionBuilder<'_>, ptr: Value, len: Value) {
     let body = b.create_block();
     let end = b.create_block();
     let i = b.append_block_param(body, I64);
-    let last = b.ins().iadd_imm(ptr, len - 1);
+    let limit = b.ins().iadd(ptr, len);
+    let last = b.ins().iadd_imm(limit, -1);
     let byte = b.ins().iconst(I8, 0);
-    b.ins().jump(body, &[last]);
+    let empty = b.ins().icmp_imm(C::Equal, len, 0);
+    b.ins().brif(empty, end, &[], body, &[last]);
     b.switch_to_block(body);
     b.ins().atomic_store(MemFlags::new(), byte, i);
     let more = b.ins().icmp(C::NotEqual, i, ptr);

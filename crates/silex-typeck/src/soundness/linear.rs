@@ -532,6 +532,7 @@ impl Graph<'_, '_> {
                 | K::ExtractProc
                 | K::ExtractFs
                 | K::Attenuate
+                | K::SecureZero
                 | K::Declassify
                 | K::GpuThreadIdX
                 | K::GpuBlockIdX
@@ -568,11 +569,20 @@ impl Graph<'_, '_> {
                 if let Ty::Cap(k) = e.ty.ty {
                     self.cx.grant(k, s);
                 }
-                if e.ty.space != MemorySpace::Host {
+                let expected = if i == 1
+                    && matches!(
+                        c,
+                        Callee::Intrinsic(K::Fs(crate::intrinsics::FsOp::ReadEnclave))
+                    ) {
+                    MemorySpace::Enclave
+                } else {
+                    MemorySpace::Host
+                };
+                if e.ty.space != expected {
                     self.cx.err(
                         silex_diag::ErrorCode::E0401_SPACE_MISMATCH,
                         e.span,
-                        "native I/O operands require host memory",
+                        "incorrect memory space for native I/O",
                     );
                 }
             }
@@ -642,11 +652,22 @@ impl Graph<'_, '_> {
             let mut uses = vec![];
             for node in &self.nodes[first..] {
                 if let Op::Use(p, m) = &node.op {
+                    // A plain scalar endpoint is read before the range loan.
+                    // Keep that read visible to competing writes (inout first).
+                    let endpoint = match &e.kind {
+                        E::Slice { start, end, .. } => start.iter().chain(end).any(|bound| {
+                            matches!(bound.kind, E::Local(id) if id == p.0)
+                                && matches!(bound.ty.ty, Ty::Prim(_))
+                                && bound.ty.space == MemorySpace::Host
+                                && bound.span == node.span
+                        }),
+                        _ => false,
+                    };
                     uses.push((
                         p.clone(),
                         !m.shared()
                             || a.mode == ParamMode::Sink
-                            || e.ty.ty.has_mut_view(&self.cx.env),
+                            || (!endpoint && e.ty.ty.has_mut_view(&self.cx.env)),
                     ));
                 }
             }

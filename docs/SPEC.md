@@ -49,7 +49,7 @@ The compiler and all ten Cargo workspace packages share version `2.0.0`. The CLI
 
 ### Embedded modules (M64)
 
-The compiler reserves `core` and `std` without regard to case. Both use the core package policy. Application and dependency modules can import either library. Core modules can import only core modules. Standard modules can import both. Import cycles are invalid. Embedded declarations, contracts and bodies cannot use capabilities, OS handles, C interfaces, `MmioRegion`, `mmio_*` calls or `gpu_launch`.
+The compiler reserves `core` and `std` without regard to case. Both use the core package policy. Application and dependency modules can import either library. Core modules can import only core modules. Standard modules can import both. Import cycles are invalid. Embedded declarations, contracts and bodies cannot use OS handles, C interfaces, `MmioRegion`, `mmio_*` calls or `gpu_launch`. An embedded module has no ambient capabilities. Only a top-level function in `std.*` can borrow a capability as a `let d: cap Declassify` parameter. It can call `declassify(value, d)` only with that parameter. The spelling `let _: cap Declassify` requires a token without binding a name. Each calling package must have the manifest grant and pass the token. The embedded package gets no grant.
 
 - `std.collections` provides a byte arena, a circular deque and a fixed map. Assign a distinct ID to each arena. Arena, mark and slice fields are private. Use read-only functions such as `byte_arena_offset`, `byte_arena_gen` and `arena_slice_len` to inspect them. A successful reset invalidates **all** earlier marks and slices from that arena, including those before the reset offset. A failed reset preserves the generation and offset.
 - `std.io` uses caller buffers. Frame lengths are unsigned 32-bit big-endian values. An incomplete frame reports the additional bytes needed for its prefix or payload.
@@ -164,6 +164,8 @@ On `wasm32-wasip1`, call `wasi_fd_read(fs, fd, inout buf)` with a host byte buff
 
 Raw `wasi_fd_read` and `wasi_fd_write` accept only stdio `0..=2`. For `fd >= 3`, both return `Err(8)` before a host call. Use `wasi_path_open_ro` with read authority or `wasi_path_open_create` with write authority to create or truncate a file. Each takes an Fs token, a preopened directory descriptor of at least 3 and a relative host byte path. If `dir_fd < 3`, both open operations return `Err(8)` (`EBADF`) before any preopen check. Reject empty paths, paths over 4096 bytes, NUL, backslash, colon and empty, dot or parent components. The final component cannot follow a symlink. The host confines intermediate components. A read-only open can return a directory.
 
+For a WASI module that imports `path_open` and has a page-aligned stack, the linker reserves one additional 64 KiB page. This keeps a stack path clear of the end of linear memory. The stack budget stays the same.
+
 On WASI, the root in a call must match the grant and parameter exactly. ReadWrite permits read access at the same root. For every `Fs` `Root(...)` policy on all targets, use an absolute path of at most 256 graphic ASCII bytes without backslashes, empty components, `.` or `..`. Only `/` can end in a slash. Raw stdio requires `Root("/")`. This root skips preopen name checks. For a narrow root such as `Root("/sandbox")`, both open operations check the guest preopen name byte for byte, including the leading slash. A failed check returns `Err(76)` before path validation or opening. Preopen names do not form a hierarchy. Pass a separate capability for each root.
 
 Both open operations with `cap Fs[Mode, Root(R)]` return `Result[WasiFd[Root(R)], u32]`. The linear type `WasiFd` means exactly `WasiFd[Root("/")]`. Even when the open skips the preopen name check, this type cannot stand for a narrow root. Each handle read, write and close requires the same root as the handle and the required access mode. The compiler preserves the root through wrappers and function calls. You cannot change the root or construct a handle from an integer. The root exists only at compile time. Each handle uses one 32-bit descriptor with no runtime tag.
@@ -172,15 +174,22 @@ For `silexc` output, `wasm_verify` checks each function’s lowered operation an
 
 The result holds a linear, host-only `WasiFd` or an errno. The compiler closes any returned stdio descriptor and reports `Err(8)`. Pass the handle by `inout` to `wasi_fd_read_handle` or `wasi_fd_write_handle` with the corresponding Fs authority. Call `wasi_fd_close(fs, sink fd)` with at least read authority. Close consumes the handle even on error. Never copy, overwrite or discard an open handle. The host controls guest linear memory. The guest checks faulty counts. It trusts the host to preserve memory integrity.
 
+### Explicit memory clearing and aggregate storage
+
+`secure_zero(inout buf)` returns `()` and needs no capability. Use an exclusive `MutSlice[T]` in host or enclave memory. The element type must be `u8`, `u16`, `u32`, `u64` or `usize`. The usual range, lifetime and mutable loan checks apply. The call overwrites every byte of the slice with zero before it returns. An empty slice causes no store. The compiler must retain these stores even for dead data. The call cannot clear copies or register spills outside the slice. Keep secrets in enclave storage. Each enclave slot still needs a full wipe on every exit.
+
+New host bindings and aggregate returns can use the final storage directly. A repeat evaluates its element once. A mutating assignment evaluates the right side before it changes the destination. Enclave aggregates keep separate initialization and full-slot cleanup.
+
 ### Native file access
 
 Declare the widest permitted root in the package manifest. For example, use `capabilities = ["Fs[ReadWrite, Root(\"/data\")]"]` under `[policy]`. A dependency needs both a local grant and a grant on its dependency edge. Extract a capability with `let fs: cap Fs[ReadOnly, Root("/data/input")] = cap_fs(root);`. Use `attenuate` to remove write permission or select a descendant by complete path components.
 
-`FileHandle[ReadOnly, Root("/data/input")]` and its `ReadWrite` form are linear. Each uses one host `i32` descriptor. Mode and root must match exactly. Transfer a handle with `sink` and close it exactly once on each path. A failed close also consumes it. Handles cannot cross the C ABI or appear in arrays or non-linear fields. All operands must be in host memory. Declassify enclave data before use.
+`FileHandle[ReadOnly, Root("/data/input")]` and its `ReadWrite` form are linear. Each uses one host `i32` descriptor. Mode and root must match exactly. Transfer a handle with `sink` and close it exactly once on each path. A failed close also consumes it. Handles cannot cross the C ABI or appear in arrays or non-linear fields. All operands must be in host memory except the destination of `fs_read_enclave`. Declassify enclave data before writing it to a file.
 
 | Operation | Success value |
 |---|---|
 | `fs_open(fs, path, flags)` | A handle with the capability's brand. The path is a relative byte slice. |
+| `fs_read_enclave(inout h, inout dst)` | Read directly into `MutSlice[u8]@enclave` with a ReadOnly or ReadWrite handle. The result is `Result[usize, i32]`. An error wipes the full destination before returning. A short successful read changes only the bytes read. |
 | `fs_read(inout h, inout buf)`, `fs_write(inout h, data)` | Byte count as `usize`. Check for short transfers. |
 | `fs_pread(inout h, offset, inout buf)`, `fs_pwrite(inout h, offset, data)` | Byte count at a `u64` offset. The file position does not change. |
 | `fs_sync(inout h)`, `fs_close(sink h)` | Unit. Sync uses full sync on macOS. |
@@ -267,9 +276,11 @@ Declare `capabilities = ["Sandbox"]` in the root manifest for computation withou
 
 Before calling Silex code, the entry point closes inherited descriptors above 2 and, by default, redirects standard input, output and error to `/dev/null`. Linux requires Landlock ABI 3 or later and a synchronized seccomp filter. File grants do not permit execution, links or special file creation. macOS uses a default-deny Seatbelt profile with the declared file subpaths, self process information and three system queries (`hw.ncpu`, `hw.pagesize`, `kern.osrelease`). Any startup failure exits with status 126 before `main` runs. This can occur inside an existing sandbox.
 
+After policy validation and descriptor cleanup, startup saves a private duplicate of open stderr. It closes the duplicate after confinement and before user code. A close failure stops startup. On failure, the runtime can send a fixed stage name and numeric error to the original stderr, for example `silex-sandbox: stage=seatbelt errno=1`. It omits policy paths and system error text. A readiness check skips full pipes. A timer limits a write if another writer fills the pipe after the check. Import checks apply to the executable as a whole.
+
 #### Standard streams in a sandbox
 
-Only the root package can declare `Stdio`. It also needs `Sandbox` and a hosted executable. With both grants, startup checks that descriptors 0 and 1 are FIFOs. A regular file, terminal, socket or missing descriptor causes exit 126. The runtime redirects descriptor 2 to `/dev/null`, closes higher descriptors and ignores SIGPIPE before it installs confinement.
+Only the root package can declare `Stdio`. It also needs `Sandbox` and a hosted executable. With both grants, startup checks that descriptors 0 and 1 are FIFOs. A regular file, terminal, socket or missing descriptor causes exit 126. The runtime ignores SIGPIPE and redirects descriptor 2 to `/dev/null` before it installs confinement.
 
 Use `let c: Cap[Stdio] = cap_stdio(root);` and `stdio_take(sink c)`. The call returns `Result[StdioPair, i32]`. An atomic latch permits only one successful call per process. Later calls return `Err(16)`, even after both streams close. Use `let StdioPair { stdin, stdout } = sink pair;` to obtain the linear handles.
 
@@ -433,7 +444,7 @@ Instead of Rust's lifetime-parameterized references (`&'a mut T`, `Pin<Box<T>>`)
 - **Linear (`linear struct`) types:** Must be consumed **exactly once** on every control-flow path (including error paths). Cannot be silently dropped, ignored, or duplicated. This enforces **Higher RAII** (e.g., an unconsumed `Nonce` or `Transaction` or `EnclaveSession` is a compile error).
 - **Zero implicit heap allocation:** There is no global `malloc`. Any function that allocates must accept `inout a: Arena` or `cap alloc: Alloc`. Arenas can be stack-backed, bump-allocated, or fixed-capacity pools (ideal for KV-cache slabs and zero-OOM enclave request handling).
 
-A call can pass a mutable range directly to an `inout MutSlice[T]` parameter. For example, `fill(inout buf[..])` and `fill(inout buf[lo..hi])` use the same bounds, memory space and loan checks as a named mutable view. The backing storage must allow mutation. The loan ends when the call returns. The compiler treats ranges of the same array as overlapping.
+A call can pass a mutable range directly to an `inout MutSlice[T]` parameter. For example, `fill(inout buf[..])` and `fill(inout buf[lo..hi])` use the same bounds, memory space and loan checks as a named mutable view. The backing storage must allow mutation. The loan ends when the call returns. The compiler treats ranges of the same array as overlapping. Plain scalar range endpoints are read before the call borrows the view. Two distinct arrays can use the same endpoints. Passing an endpoint itself for mutation still conflicts with its use in another argument.
 
 Calls evaluate arguments from left to right. An integer or Boolean local or field passed to a `copy` parameter keeps its value from before the call. Thus `read_tlv(c.end, inout c)` can read the old field value and then change `c`. This rule does not apply to GPU launches, borrowed arguments, aggregate copies or two exclusive accesses.
 

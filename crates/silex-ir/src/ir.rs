@@ -163,6 +163,10 @@ pub enum IrInst {
     InitArena(Value, u64),
     EndArena(Value),
     Call(usize, Vec<Value>),
+    SecureZero {
+        ptr: Value,
+        len_bytes: Value,
+    },
     VolatileZeroize {
         ptr: Value,
         len: u64,

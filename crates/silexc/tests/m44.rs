@@ -155,8 +155,9 @@ fn roots() {
 #[test]
 fn stack() {
     let d = temp();
-    // With live SSA spills, leave less than one aligned preopen buffer free.
-    let src = OPEN.replace("let r:", "var pad=[0u8;1720];pad[0]=1u8;let r:");
+    // The pad now occupies one slot. Leave less than one aligned
+    // preopen buffer free after the frame and live SSA spills.
+    let src = OPEN.replace("let r:", "var pad=[0u8;3440];pad[0]=1u8;let r:");
     for root in ["/", &format!("/{}", "a".repeat(255))] {
         d.grant(&RW.replace('/', root));
         d.source(&src.replace('/', root));

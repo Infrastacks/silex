@@ -193,8 +193,10 @@ fail:
 }
 #endif
 
-#ifdef SILEX_STDIO
+#include <poll.h>
 #include <signal.h>
+
+#ifdef SILEX_STDIO
 #include <stdatomic.h>
 
 static atomic_flag taken = ATOMIC_FLAG_INIT;
@@ -226,31 +228,87 @@ int __silex_stdin_close(int fd) { return fd != 0 || close(fd) ? SX_EIO : 0; }
 int __silex_stdout_close(int fd) { return fd != 1 || close(fd) ? SX_EIO : 0; }
 #endif
 
+// Use only fixed stage names. Never include a policy path or Seatbelt text.
+// Polling leaves the parent's open file description unchanged.
+static void diagnostic_timeout(int signo) {
+    (void)signo;
+    _exit(126);
+}
+
+static _Noreturn void fail_start(int fd, const char *stage, unsigned error) {
+    struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+    struct sigaction action = { .sa_handler = SIG_IGN };
+    if (fd >= 0 && poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLOUT) &&
+        !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+        !sigemptyset(&action.sa_mask) && !sigaction(SIGPIPE, &action, NULL)) {
+        char line[96] = "silex-sandbox: stage=";
+        size_t pos = sizeof "silex-sandbox: stage=" - 1;
+        while (*stage && pos < sizeof line - 20) line[pos++] = *stage++;
+        const char *label = " errno=";
+        while (*label) line[pos++] = *label++;
+        char digits[10];
+        unsigned count = 0;
+        do {
+            digits[count++] = '0' + error % 10;
+            error /= 10;
+        } while (error);
+        while (count) line[pos++] = digits[--count];
+        line[pos++] = '\n';
+        // A competing writer can consume POLLOUT after poll returns.
+        // Bound that race even if the parent blocked or ignored SIGALRM.
+        action.sa_handler = diagnostic_timeout;
+        sigset_t mask;
+        if (sigaction(SIGALRM, &action, NULL) || sigemptyset(&mask) ||
+            sigaddset(&mask, SIGALRM) || sigprocmask(SIG_UNBLOCK, &mask, NULL))
+            _exit(126);
+        alarm(1);
+        ssize_t ignored = write(fd, line, pos);
+        (void)ignored;
+    }
+    _exit(126);
+}
+
 int __silex_sandbox_init(const uint8_t *p, size_t n) {
     int e = validate(p, n);
-    if (e) return e;
+    if (e) fail_start(2, "policy", e);
     int streams = p[1] & 2;
 #ifdef SILEX_STDIO
-    if (!streams) return SX_EINVAL;
-    struct stat input, output;
-    if (fstat(0, &input) || !S_ISFIFO(input.st_mode) ||
-        fstat(1, &output) || !S_ISFIFO(output.st_mode)) _exit(126);
+    if (!streams) fail_start(2, "policy", EINVAL);
 #else
-    if (streams) return SX_EINVAL;
-    if (scrub()) return SX_EIO;
+    if (streams) fail_start(2, "policy", EINVAL);
+#endif
+    if (scrub()) fail_start(2, "scrub", errno ? errno : EIO);
+    int diag_fd = -1;
+    if (fcntl(2, F_GETFD) >= 0) {
+        diag_fd = fcntl(2, F_DUPFD_CLOEXEC, 3);
+        if (diag_fd < 0) fail_start(2, "duplicate", errno);
+    } else if (errno != EBADF) {
+        fail_start(2, "stderr", errno);
+    }
+#ifdef SILEX_STDIO
+    struct stat input, output;
+    if (fstat(0, &input) || fstat(1, &output)) fail_start(diag_fd, "fifo", errno);
+    if (!S_ISFIFO(input.st_mode) || !S_ISFIFO(output.st_mode))
+        fail_start(diag_fd, "fifo", EINVAL);
+    struct sigaction action = { .sa_handler = SIG_IGN };
+    if (sigemptyset(&action.sa_mask) || sigaction(SIGPIPE, &action, NULL))
+        fail_start(diag_fd, "signal", errno);
 #endif
 #ifdef __APPLE__
     int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
 #else
     int fd = checked_open(AT_FDCWD, "/dev/null", O_RDWR | O_CLOEXEC);
 #endif
-    if (fd < 0) return SX_EIO;
-    for (int i = streams ? 2 : 0; i < 3; ++i) if (dup2(fd, i) < 0) return SX_EIO;
-    if (fd > 2 && close(fd)) return SX_EIO;
-#ifdef SILEX_STDIO
-    if (scrub()) return SX_EIO;
-    struct sigaction action = { .sa_handler = SIG_IGN };
-    if (sigemptyset(&action.sa_mask) || sigaction(SIGPIPE, &action, NULL)) return SX_EIO;
+    if (fd < 0) fail_start(diag_fd, "null", errno);
+    for (int i = streams ? 2 : 0; i < 3; ++i)
+        if (dup2(fd, i) < 0) fail_start(diag_fd, "redirect", errno);
+    if (fd > 2 && close(fd)) fail_start(diag_fd, "redirect", errno);
+    e = confine(p);
+#ifdef __APPLE__
+    if (e) fail_start(diag_fd, "seatbelt", e);
+#else
+    if (e) fail_start(diag_fd, "confine", e);
 #endif
-    return confine(p);
+    if (diag_fd >= 0 && close(diag_fd)) fail_start(diag_fd, "close", errno);
+    return 0;
 }

@@ -12,7 +12,8 @@ mod verify;
 pub use ir::*;
 pub use layout::{Layout as IrLayout, layout};
 pub use stack_budget::{
-    FunctionStack, compute_stack_report, verify_measured_stack_budget, verify_stack_budget,
+    FunctionStack, compute_stack_report, report_host_stack, verify_measured_stack_budget,
+    verify_stack_budget,
 };
 pub use verify::verify_ir;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;

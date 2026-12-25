@@ -129,7 +129,19 @@ pub fn stdio_import(name: &str) -> bool {
 }
 pub fn sandbox_import(name: &str, target: &str) -> bool {
     common_import(name)
-        || matches!(name, "fstat" | "dup2" | "_exit")
+        || matches!(
+            name,
+            "fstat"
+                | "dup2"
+                | "_exit"
+                | "write"
+                | "poll"
+                | "sigaction"
+                | "sigemptyset"
+                | "sigaddset"
+                | "sigprocmask"
+                | "alarm"
+        )
         || target.ends_with("linux-gnu") && name == "prctl"
         || target.ends_with("darwin")
             && matches!(
@@ -534,10 +546,14 @@ pub fn authorized_expected(
             else {
                 return;
             };
-            if args
-                .iter()
-                .any(|a| a.expr.ty.space != silex_ast::MemorySpace::Host)
-            {
+            if args.iter().enumerate().any(|(i, a)| {
+                let space = if *op == FsOp::ReadEnclave && i == 1 {
+                    silex_ast::MemorySpace::Enclave
+                } else {
+                    silex_ast::MemorySpace::Host
+                };
+                a.expr.ty.space != space
+            }) {
                 return;
             }
             let id = match (op, args.first().map(|a| &a.expr.ty.ty)) {

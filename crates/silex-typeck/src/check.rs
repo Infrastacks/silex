@@ -139,7 +139,28 @@ pub(crate) fn check_with_tests(
         if !dispatch {
             f.trait_method = resolved.trait_origins.get(&f.origin_fn).copied();
         }
-        f.defining_package = owner(&resolved.function_scope(f.origin_fn).module_path);
+        let path = &resolved.function_scope(f.origin_fn).module_path;
+        f.defining_package = owner(path);
+        // A generic parameter instantiated with a capability is not an
+        // explicit declaration of authority in the embedded source.
+        if f.defining_package == PackageId::Core {
+            let sig = &resolved.fn_sigs[f.origin_fn.0 as usize];
+            for (i, id) in f.params.iter().enumerate() {
+                let l = &f.locals[id.0 as usize];
+                if matches!(l.ty.ty, Ty::Cap(_))
+                    && !(path.first().is_some_and(|s| s == "std")
+                        && sig.params.get(i).is_some_and(|p| {
+                            p.ty.ty == Ty::Cap(crate::types::CapPolicyId::DECLASSIFY)
+                        }))
+                {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0503_MANIFEST_CAP_DENIED,
+                        l.span,
+                        "embedded capability parameters must explicitly declare Declassify",
+                    ));
+                }
+            }
+        }
         if resolved.fn_sigs[f.origin_fn.0 as usize]
             .name
             .contains("$default")
@@ -3603,6 +3624,25 @@ impl FnChecker<'_, '_> {
             ));
         }
         let arity = args.len() + usize::from(receiver.is_some());
+        let embedded_token = resolved
+            .function_scope(fn_id)
+            .module_path
+            .first()
+            .is_some_and(|s| s == "std")
+            && sig
+                .params
+                .iter()
+                .any(|p| p.ty.ty == Ty::Cap(crate::types::CapPolicyId::DECLASSIFY));
+        if embedded_token && arity < sig.params.len() {
+            diags.push(
+                Diagnostic::error(
+                    ErrorCode::E0502_MISSING_CAP,
+                    span,
+                    "expected an explicit Declassify token",
+                )
+                .with_required_capability("Declassify"),
+            );
+        }
         if arity != sig.params.len() {
             diags.push(Diagnostic::error(
                 ErrorCode::E0215_ARG_COUNT_MISMATCH,
@@ -3698,6 +3738,19 @@ impl FnChecker<'_, '_> {
                 && matches!(expr.kind, ExprKind::Slice { .. });
             let exp_opt = (mutable_range || !pty.contains_type_param()).then_some(&pty);
             let a_hir = checked.unwrap_or_else(|| self.check_expr(expr, exp_opt, diags));
+            if embedded_token
+                && pty == Ty::Cap(crate::types::CapPolicyId::DECLASSIFY)
+                && a_hir.ty.ty != pty
+            {
+                diags.push(
+                    Diagnostic::error(
+                        ErrorCode::E0502_MISSING_CAP,
+                        arg_span,
+                        "expected a Declassify token",
+                    )
+                    .with_required_capability("Declassify"),
+                );
+            }
             if matches!(a_hir.ty.ty, Ty::Arena { .. })
                 && !matches!(a_hir.kind, HirExprKind::Local(_))
             {
@@ -4559,6 +4612,22 @@ impl FnChecker<'_, '_> {
                         "expected a matching network handle or policy with a valid endpoint",
                     ));
                 }
+            } else if kind == IntrinsicKind::SecureZero {
+                if !matches!(&a_hir.ty.ty,Ty::MutSlice(t) if matches!(**t,Ty::Prim(PrimType::Int(IntPrim::U8|IntPrim::U16|IntPrim::U32|IntPrim::U64|IntPrim::Usize))))
+                {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0202_TYPE_MISMATCH,
+                        arg.span,
+                        "secure_zero needs a mutable unsigned integer slice",
+                    ));
+                }
+                if !matches!(a_hir.ty.space, MemorySpace::Host | MemorySpace::Enclave) {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0401_SPACE_MISMATCH,
+                        arg.span,
+                        "secure_zero requires host or enclave storage",
+                    ));
+                }
             } else if let IntrinsicKind::Fs(op) = kind
                 && hir_args.is_empty()
             {
@@ -4680,6 +4749,7 @@ impl FnChecker<'_, '_> {
             | IntrinsicKind::DmaAtomicStore(..)
             | IntrinsicKind::DmaAtomicFetchAdd(..)
             | IntrinsicKind::DmaAtomicCas(..)
+            | IntrinsicKind::SecureZero
             | IntrinsicKind::ArenaReset => MemorySpace::Host,
             IntrinsicKind::GpuLaunch(_)
             | IntrinsicKind::CopyToGpu

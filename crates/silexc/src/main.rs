@@ -101,6 +101,7 @@ fn main() -> ExitCode {
     let mut cache_dir = None;
     let mut no_cache = false;
     let mut stats = false;
+    let mut verbose = false;
     let mut locked = false;
     let mut diag_fmt = if args.iter().any(|a| a == "--diag=sarif") {
         DiagFormat::Sarif
@@ -160,6 +161,10 @@ fn main() -> ExitCode {
         }
         if matches!(cmd, "check" | "build") {
             match arg.as_str() {
+                "--verbose" if cmd == "build" => {
+                    verbose = true;
+                    continue;
+                }
                 "--stats" => {
                     stats = true;
                     continue;
@@ -660,7 +665,19 @@ fn main() -> ExitCode {
             _ => (),
         }
     }
-    if diags.has_errors() || diag_fmt != DiagFormat::Human {
+    if verbose {
+        for entry in &diags.host_stack {
+            let bytes = entry
+                .max_call_chain_bytes
+                .map_or_else(|| "unbounded".into(), |n| format!("{n} bytes"));
+            eprintln!(
+                "host stack {} ({}): {bytes}",
+                entry.entry,
+                if entry.thread { "thread" } else { "main" }
+            );
+        }
+    }
+    if !diags.items().is_empty() || diag_fmt != DiagFormat::Human {
         emit_diagnostics(diag_fmt, &diags, &sources);
     }
     if diags.has_errors() {
@@ -1429,7 +1446,7 @@ fn print_usage() {
         "  silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc build <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
+        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
     println!(
         "  silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--release] [--gpu=sim] [--diag=human|json]"
@@ -1515,6 +1532,9 @@ fn generate(
     }
     let cpu = wants("obj") || wants("lib") || wants("exe");
     let ir = silex_ir::lower_with_budget(p, Some(proofs), d, budget)?;
+    if p.executable {
+        silex_ir::report_host_stack(&ir, d);
+    }
     let expected = native_verify::checked_expected(p, &ir, d)?;
     if cpu || wants("llvm-ir") {
         ir.require_cpu_dispatch(d)?;

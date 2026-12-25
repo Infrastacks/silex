@@ -325,6 +325,11 @@ pub fn link_wasm(
         .filter(|&n| n <= MAX_WASM_STACK_BYTES)
         .ok_or_else(|| Error::other("E0606_STACK_BUDGET_EXCEEDED: WASM stack exceeds 256 MiB"))?;
     let mut cmd = Command::new("wasm-ld");
+    // A path in the first stack local can end exactly at the memory
+    // boundary. Leave room for WASI hosts that inspect a trailing byte.
+    if imports.contains("path_open") && stack.is_multiple_of(65536) {
+        cmd.arg("--initial-heap=65536");
+    }
     cmd.args([
         "--no-entry",
         "--stack-first",

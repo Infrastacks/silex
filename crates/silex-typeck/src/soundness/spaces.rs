@@ -474,6 +474,12 @@ impl Context<'_> {
                         Callee::Intrinsic(IntrinsicKind::ArenaAlloc) if i == 1 => {
                             args[0].expr.ty.space
                         }
+                        Callee::Intrinsic(K::SecureZero) => v.ty.space,
+                        Callee::Intrinsic(K::Fs(crate::intrinsics::FsOp::ReadEnclave))
+                            if i == 1 =>
+                        {
+                            Enclave
+                        }
                         Callee::Intrinsic(IntrinsicKind::Declassify) => {
                             if i == 0
                                 && !(matches!(v.ty.ty, Ty::Prim(_))

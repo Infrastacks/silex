@@ -414,6 +414,25 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                             "\"llvm.intr.memmove\"({d}, {a}, {n}) {{isVolatile = false}} : (!llvm.ptr, !llvm.ptr, {word}) -> ()"
                         )
                     }
+                    Op::SecureZero { ptr, len_bytes } => {
+                        let addr = address(&mut text, &key, *ptr, 0, "!llvm.ptr");
+                        writeln!(text,r#"    {tmp}zero = arith.constant 0 : {word}
+    {tmp}one = arith.constant 1 : {word}
+    {tmp}z = arith.constant 0 : i8
+    {tmp}empty = arith.cmpi eq, {len_bytes}, {tmp}zero : {word}
+    cf.cond_br {tmp}empty, ^done{key}, ^wipe{key}({tmp}zero : {word})
+  ^wipe{key}({tmp}i : {word}):
+    {tmp}p = llvm.getelementptr {addr}[{tmp}i] : (!llvm.ptr, {word}) -> !llvm.ptr, i8
+    "llvm.intr.memset"({tmp}p, {tmp}z, {tmp}one) {{isVolatile = true, silex.space = "{}"}} : (!llvm.ptr, i8, {word}) -> ()
+    {tmp}next = arith.addi {tmp}i, {tmp}one : {word}
+    {tmp}end = arith.cmpi eq, {tmp}next, {len_bytes} : {word}
+    cf.cond_br {tmp}end, ^barrier{key}, ^wipe{key}({tmp}next : {word})
+  ^barrier{key}:
+    llvm.inline_asm has_side_effects "", "r,~{{memory}}" {addr} : (!llvm.ptr) -> ()
+    cf.br ^done{key}
+  ^done{key}:"# ,ptr.space.name()).unwrap();
+                        continue;
+                    }
                     Op::InitArena(ptr, len) | Op::VolatileZeroize { ptr, len } => {
                         let addr = address(&mut text, &key, *ptr, 0, "!llvm.ptr");
                         let wipe = matches!(inst.kind, Op::VolatileZeroize { .. });

@@ -193,7 +193,7 @@ pub fn compile(
         if !f.is_kernel {
             cx.b.fun.debug = crate::debug::describe(p, f, &cx.locals)?;
         }
-        let value = cx.lower_block(&f.body, true)?;
+        let value = cx.lower_block(&f.body, true, cx.sret)?;
         if f.body.ty.ty.is_never() {
             cx.b.trap();
         } else {
@@ -320,7 +320,11 @@ impl Builder<'_> {
     }
     fn one(&mut self, ty: Type, kind: IrInst) -> Value {
         let mut v = self.fresh(ty);
-        if matches!(kind, IrInst::DeclassifyBarrier { .. }) {
+        if matches!(
+            kind,
+            IrInst::DeclassifyBarrier { .. }
+                | IrInst::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, ..)
+        ) {
             v.space = MemorySpace::Host;
         } else if !matches!(kind, IrInst::Call(..))
             && kind
@@ -495,7 +499,7 @@ impl Cx<'_, '_> {
     fn put(&mut self, dst: Value, v: Value, l: &Layout) {
         if l.scalar.is_some() {
             self.b.store(v, dst, 0);
-        } else if l.size != 0 {
+        } else if l.size != 0 && dst != v {
             let n = self.b.iconst(self.word, i64::try_from(l.size).unwrap());
             self.b.effect(IrInst::Move(dst, v, n));
         }

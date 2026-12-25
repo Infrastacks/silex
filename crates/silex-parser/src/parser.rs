@@ -74,6 +74,7 @@ pub fn parse_tokens(tokens: Vec<Token>, diags: &mut DiagBag) -> Option<Module> {
 }
 fn parse_checked(tokens: Vec<Token>, diags: &mut DiagBag) -> Option<Module> {
     let mut parser = Parser {
+        standard_module: false,
         contract_post: None,
         depth: 0,
         tokens,
@@ -95,6 +96,7 @@ fn parse_checked(tokens: Vec<Token>, diags: &mut DiagBag) -> Option<Module> {
 }
 
 struct Parser<'a> {
+    standard_module: bool,
     contract_post: Option<bool>,
     depth: usize,
     dispatch: std::collections::BTreeMap<String, (usize, usize, Span)>,
@@ -311,6 +313,7 @@ impl Parser<'_> {
             Vec::new()
         };
 
+        self.standard_module = mod_path.first().is_some_and(|id| id.name == "std");
         let mut imports = Vec::new();
         while matches!(self.peek(), TokenKind::KwImport) {
             let before = self.pos;
@@ -1656,9 +1659,18 @@ impl Parser<'_> {
                     continue;
                 }
             };
-            let name = self
-                .expect_ident(ErrorCode::E0102_UNEXPECTED_TOKEN, "parameter name")
-                .unwrap_or_else(|| self.dummy_ident());
+            let name = if self.standard_module
+                && mode == ParamMode::Let
+                && matches!(self.peek(), TokenKind::Underscore)
+            {
+                Ident {
+                    name: "_".into(),
+                    span: self.bump().span,
+                }
+            } else {
+                self.expect_ident(ErrorCode::E0102_UNEXPECTED_TOKEN, "parameter name")
+                    .unwrap_or_else(|| self.dummy_ident())
+            };
             let ty = if name.name == "self" && method && params.is_empty() {
                 let span = name.span;
                 SpacedType {
@@ -1686,6 +1698,18 @@ impl Parser<'_> {
                 self.expect(&TokenKind::Colon, ErrorCode::E0102_UNEXPECTED_TOKEN);
                 self.parse_spaced_type()
             };
+            if name.name == "_"
+                && !matches!(
+                    ty.base.kind,
+                    BaseTypeKind::Cap(silex_ast::CapKind::Declassify)
+                )
+            {
+                self.error(
+                    ErrorCode::E0102_UNEXPECTED_TOKEN,
+                    name.span,
+                    "expected a named parameter",
+                );
+            }
             let span = p_start.merge(ty.span);
             params.push(Param {
                 id: self.ids.next_id(),

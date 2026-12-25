@@ -302,6 +302,7 @@ error_codes! {
     E0602_REPR_C_PADDING => "Make C layout padding explicit.",
     E0605_CODEGEN_ERROR => "Check GPU dispatch, target support and validator tools.",
     E0603_CODEGEN_ERROR => "Check the backend diagnostic and target configuration.",
+    W0601_LARGE_HOST_STACK => "The estimated call chain may exhaust the host stack. Reduce local storage or increase the stack available to this entry point.",
     E0606_STACK_BUDGET_EXCEEDED => "Thread arguments and results each permit 65536 bytes and 4096-byte alignment. Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Freestanding ELF builds also check each machine frame in .stack_sizes. Allow additional space for interrupts and runtime code.",
     E0607_BINARY_VERIFY_FAILED => "Native verification failed. Check the target, capability grants, symbols, archive index and executable loader. Only standard startup code is allowed. No artifacts were published.",
     E0608_NATIVE_RT_LINK_FAILED => "Check the native Clang toolchain, SDK and runtime link.",
@@ -336,7 +337,7 @@ fn unique_explained_codes() {
         let (number, _) = name.split_once('_').unwrap();
         assert!(
             number.len() == 5
-                && number.starts_with("E0")
+                && (number.starts_with("E0") || number.starts_with("W0"))
                 && number[2..].bytes().all(|b| b.is_ascii_digit())
         );
         assert!(names.insert(name) && numbers.insert(number), "{name}");
@@ -441,6 +442,7 @@ impl ErrorCode {
             Self::E0601_ABI_FORBIDDEN_TYPE
             | Self::E0602_REPR_C_PADDING
             | Self::E0605_CODEGEN_ERROR
+            | Self::W0601_LARGE_HOST_STACK
             | Self::E0606_STACK_BUDGET_EXCEEDED
             | Self::E0607_BINARY_VERIFY_FAILED
             | Self::E0608_NATIVE_RT_LINK_FAILED
@@ -530,10 +532,20 @@ impl Diagnostic {
     }
 }
 
+/// Pre-optimization stack estimate for a hosted entry point.
+#[derive(Debug, Clone)]
+pub struct HostStack {
+    pub entry: String,
+    pub thread: bool,
+    pub frame_bytes: Option<u64>,
+    pub max_call_chain_bytes: Option<u64>,
+}
+
 /// Accumulator for compiler diagnostics.
 #[derive(Debug, Default, Clone)]
 pub struct DiagBag {
     items: Vec<Diagnostic>,
+    pub host_stack: Vec<HostStack>,
 }
 
 impl DiagBag {
@@ -547,6 +559,7 @@ impl DiagBag {
 
     pub fn extend(&mut self, other: Self) {
         self.items.extend(other.items);
+        self.host_stack.extend(other.host_stack);
     }
 
     pub fn items(&self) -> &[Diagnostic] {
@@ -579,6 +592,28 @@ impl DiagBag {
         w.field_str("compiler_version", COMPILER_VERSION);
         w.field_usize("error_count", self.error_count());
         w.field_usize("warning_count", self.warning_count());
+        if !self.host_stack.is_empty() {
+            w.key("host_stack");
+            w.begin_array();
+            for entry in &self.host_stack {
+                w.begin_object();
+                w.field_str("entry", &entry.entry);
+                w.field_bool("thread", entry.thread);
+                for (key, value) in [
+                    ("frame_bytes", entry.frame_bytes),
+                    ("max_call_chain_bytes", entry.max_call_chain_bytes),
+                ] {
+                    w.key(key);
+                    if let Some(n) = value {
+                        w.u64_val(n);
+                    } else {
+                        w.str_val("unbounded");
+                    }
+                }
+                w.end_object();
+            }
+            w.end_array();
+        }
         w.key("diagnostics");
         w.begin_array();
         for d in &self.items {

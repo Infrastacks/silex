@@ -154,7 +154,7 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
             | IrInst::WasiFdClose(..)
             | IrInst::Move(..)
             | IrInst::InitArena(..)
-            | IrInst::VolatileZeroize { .. }
+            | IrInst::SecureZero { .. } | IrInst::VolatileZeroize { .. }
             | IrInst::CtEq(..)
             | IrInst::CtEqBytes(..)
             | IrInst::CtSelect(..)
@@ -375,6 +375,52 @@ pub fn verify_measured_stack_budget(
 pub struct FunctionStack {
     pub frame_bytes: Option<u64>,
     pub max_call_chain_bytes: Option<u64>,
+}
+
+/// Report host stacks separately: a spawned worker owns its own stack.
+pub fn report_host_stack(ir: &IrProgram, d: &mut DiagBag) {
+    let report = compute_stack_report(ir);
+    let mut entries = BTreeSet::new();
+    for (id, f) in ir.functions.iter().enumerate() {
+        if f.linkage == Linkage::Entry {
+            entries.insert((false, id, id));
+        }
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let IrInst::ThreadSpawn {
+                worker_idx,
+                trampoline_idx,
+                ..
+            } = inst.kind
+            {
+                entries.insert((true, worker_idx, trampoline_idx));
+            }
+        }
+    }
+    for (thread, id, start) in entries {
+        let f = &ir.functions[id];
+        let estimate = &report[start];
+        let limit = if thread { 1_572_864 } else { 6_291_456 };
+        if let Some(n) = estimate.max_call_chain_bytes
+            && n > limit
+        {
+            let mut warning = Diagnostic::error(
+                ErrorCode::W0601_LARGE_HOST_STACK,
+                f.span,
+                format!(
+                    "estimated stack for {} is {n} bytes (warning threshold {limit})",
+                    f.source_name
+                ),
+            );
+            warning.severity = silex_diag::Severity::Warning;
+            d.push(warning);
+        }
+        d.host_stack.push(silex_diag::HostStack {
+            entry: f.source_name.clone(),
+            thread,
+            frame_bytes: report[id].frame_bytes,
+            max_call_chain_bytes: estimate.max_call_chain_bytes,
+        });
+    }
 }
 
 /// Only propagate known totals. Cycles and callers of opaque functions never become ready.

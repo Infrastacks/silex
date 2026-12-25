@@ -187,6 +187,7 @@ impl Cx<'_, '_> {
         repr: &Layout,
         ret: &Ty,
         discard_result: bool,
+        destination: Option<Value>,
     ) -> Res<Value> {
         let discard_pod =
             discard_result && matches!(callee, Callee::Intrinsic(super::K::DmaReadPod));
@@ -194,7 +195,10 @@ impl Cx<'_, '_> {
         let mut values = vec![];
         let mut checks = vec![];
         let result = if repr.indirect() && !discard_pod {
-            self.slot(repr)?
+            match destination {
+                Some(dst) => dst,
+                None => self.slot(repr)?,
+            }
         } else {
             self.zero()
         };

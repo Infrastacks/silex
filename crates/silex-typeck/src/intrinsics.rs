@@ -45,6 +45,7 @@ impl Ordering {
 pub enum FsOp {
     Open,
     Read,
+    ReadEnclave,
     Write,
     Pread,
     Pwrite,
@@ -59,6 +60,7 @@ impl FsOp {
         match self {
             Self::Open => "__silex_fs_open",
             Self::Read => "__silex_fs_read",
+            Self::ReadEnclave => "__silex_fs_read_enclave",
             Self::Write => "__silex_fs_write",
             Self::Pread => "__silex_fs_pread",
             Self::Pwrite => "__silex_fs_pwrite",
@@ -330,6 +332,7 @@ pub enum IntrinsicKind {
     ExtractFs,
     Attenuate,
     // Memory-space & DMA intrinsics
+    SecureZero,
     Declassify,
     SpscNew,
     SpscSplit,
@@ -458,6 +461,8 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "wasi_path_open_ro" => return Some(IntrinsicKind::WasiPathOpenRo),
         "wasi_path_open_create" => return Some(IntrinsicKind::WasiPathOpenCreate),
         "fs_open" => return Some(IntrinsicKind::Fs(FsOp::Open)),
+        "secure_zero" => return Some(IntrinsicKind::SecureZero),
+        "fs_read_enclave" => return Some(IntrinsicKind::Fs(FsOp::ReadEnclave)),
         "fs_read" => return Some(IntrinsicKind::Fs(FsOp::Read)),
         "fs_write" => return Some(IntrinsicKind::Fs(FsOp::Write)),
         "fs_pread" => return Some(IntrinsicKind::Fs(FsOp::Pread)),
@@ -790,6 +795,13 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
                 },
             )
         }
+        K::SecureZero => sig(
+            vec![IntrinsicParam {
+                mode: ParamMode::Inout,
+                ty: SpacedTy::host(Ty::MutSlice(Box::new(Ty::TypeParam(0)))),
+            }],
+            Ty::Unit,
+        ),
         K::Fs(op) => {
             use FsOp::{Close, Open, Pread, Pwrite, Read, Sync, Write};
             let exclusive = |ty| IntrinsicParam {
@@ -810,6 +822,10 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
             }
             match op {
                 Open | Write | Pwrite => params.push(shared(Ty::Slice(Box::new(u8_ty)))),
+                FsOp::ReadEnclave => params.push(IntrinsicParam {
+                    mode: ParamMode::Inout,
+                    ty: SpacedTy::new(Ty::MutSlice(Box::new(u8_ty)), MemorySpace::Enclave),
+                }),
                 Read | Pread => params.push(exclusive(Ty::MutSlice(Box::new(u8_ty)))),
                 Sync | Close => {}
             }

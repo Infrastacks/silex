@@ -57,6 +57,7 @@ fn ptr(text: &mut String, key: &str, v: Value, off: i32) -> String {
     format!("{p}o")
 }
 const PRELUDE: &str = r"declare void @llvm.trap()
+declare i1 @llvm.is.constant.{word}({word})
 declare void @llvm.memset.p0.{word}(ptr, i8, {word}, i1 immarg)
 declare void @llvm.memmove.p0.p0.{word}(ptr, ptr, {word}, i1 immarg)
 ";
@@ -638,6 +639,40 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         format!(
                             "call void @llvm.memmove.p0.p0.{word}(ptr {dst}, ptr {src}, {word} {n}, i1 false)"
                         )
+                    }
+                    Op::SecureZero { ptr: a, len_bytes } => {
+                        let p = ptr(&mut text, &key, *a, 0);
+                        // LLVM can turn a variable-size volatile memset (or >16B on 32-bit
+                        // bare-metal targets like Cortex-M) into a libc/aeabi call. Keep
+                        // short constant fills inline and expand all other lengths into
+                        // one-byte volatile fills inline.
+                        let inline_limit = if word.to_string() == "i32" { 16 } else { 64 };
+                        writeln!(
+                            text,
+                            r#"  {tmp}empty = icmp eq {word} {len_bytes}, 0
+  br i1 {tmp}empty, label %done{key}, label %wipe{key}
+wipe{key}:
+  {tmp}constant = call i1 @llvm.is.constant.{word}({word} {len_bytes})
+  {tmp}small = icmp ule {word} {len_bytes}, {inline_limit}
+  {tmp}inline = and i1 {tmp}constant, {tmp}small
+  br i1 {tmp}inline, label %fill{key}, label %byte{key}
+fill{key}:
+  call void @llvm.memset.p0.{word}(ptr {p}, i8 0, {word} {len_bytes}, i1 true)
+  br label %barrier{key}
+byte{key}:
+  {tmp}i = phi {word} [0, %wipe{key}], [{tmp}next, %byte{key}]
+  {tmp}addr = getelementptr i8, ptr {p}, {word} {tmp}i
+  call void @llvm.memset.p0.{word}(ptr {tmp}addr, i8 0, {word} 1, i1 true)
+  {tmp}next = add {word} {tmp}i, 1
+  {tmp}end = icmp eq {word} {tmp}next, {len_bytes}
+  br i1 {tmp}end, label %barrier{key}, label %byte{key}
+barrier{key}:
+  call void asm sideeffect "", "r,~{{memory}}"(ptr {p})
+  br label %done{key}
+done{key}:"#
+                        )
+                        .unwrap();
+                        continue;
                     }
                     Op::InitArena(a, len) | Op::VolatileZeroize { ptr: a, len } => {
                         let p = ptr(&mut text, &key, *a, 0);

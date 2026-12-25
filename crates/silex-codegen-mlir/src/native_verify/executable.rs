@@ -198,10 +198,19 @@ fn verify_image(
         require(linked == authorized, "incorrect linked units")?;
     }
     let mut expected = if fs {
-        [Open, Read, Write, Pread, Pwrite, Sync, Close]
-            .map(silex_typeck::intrinsics::FsOp::symbol)
-            .into_iter()
-            .collect()
+        [
+            Open,
+            Read,
+            silex_typeck::intrinsics::FsOp::ReadEnclave,
+            Write,
+            Pread,
+            Pwrite,
+            Sync,
+            Close,
+        ]
+        .map(silex_typeck::intrinsics::FsOp::symbol)
+        .into_iter()
+        .collect()
     } else {
         BTreeSet::new()
     };

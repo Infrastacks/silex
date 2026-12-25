@@ -255,6 +255,17 @@ impl Context<'_> {
             for k in self.env.os_handle_brands(&l.ty.ty) {
                 self.grant(k, l.span);
             }
+            if self.f.defining_package == crate::PackageId::Core
+                && matches!(l.ty.ty, Ty::Cap(_))
+                && (l.param_mode != Some(ParamMode::Let)
+                    || l.ty.ty != Ty::Cap(crate::types::CapPolicyId::DECLASSIFY))
+            {
+                self.err(
+                    ErrorCode::E0503_MANIFEST_CAP_DENIED,
+                    l.span,
+                    "embedded capabilities must be explicit Declassify parameters",
+                );
+            }
             if let Ty::Cap(k) = l.ty.ty {
                 self.grant(k, l.span);
             }
@@ -327,6 +338,18 @@ fn grant_packages(
                     .with_required_capability(cap.as_str()),
                 );
             }
+            continue;
+        }
+        // Keep the requirement in the call graph. Only the embedded
+        // implementation borrowing the token has no manifest of its own.
+        if *owner == crate::PackageId::Core
+            && f.defining_package == crate::PackageId::Core
+            && k == crate::types::CapPolicyId::DECLASSIFY
+            && f.params.iter().any(|id| {
+                let param = &f.locals[id.0 as usize];
+                param.param_mode == Some(ParamMode::Let) && param.ty.ty == Ty::Cap(k)
+            })
+        {
             continue;
         }
         p.package_policies[owner].grant(cap, span, d);

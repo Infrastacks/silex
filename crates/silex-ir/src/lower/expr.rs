@@ -5,16 +5,27 @@ use super::{
 
 impl Cx<'_, '_> {
     fn block(&mut self, block: &HirBlock) -> Res<Value> {
-        self.lower_block(block, false)
+        self.lower_block(block, false, None)
     }
-    pub(super) fn lower_block(&mut self, block: &HirBlock, function_body: bool) -> Res<Value> {
+    pub(super) fn lower_block(
+        &mut self,
+        block: &HirBlock,
+        function_body: bool,
+        destination: Option<Value>,
+    ) -> Res<Value> {
         let previous = self.b.span;
         let depth = self.arenas.len();
         for stmt in &block.stmts {
             self.b.span = stmt.span;
             match &stmt.kind {
                 S::Let { pattern, init } => {
-                    let v = self.expr(init)?;
+                    // Keep pattern binding and its domain upgrade even if the
+                    // initializer can write directly to a fresh local.
+                    let destination = match pattern.kind {
+                        P::Binding(id) => Some(self.locals[id.0 as usize]),
+                        _ => None,
+                    };
+                    let v = self.expr_with_destination(init, destination)?;
                     if init.ty.ty.is_never() {
                         continue;
                     }
@@ -37,15 +48,11 @@ impl Cx<'_, '_> {
                         }
                         continue;
                     }
-                    let v = self.expr(init)?;
+                    let v = self.expr_with_destination(init, Some(self.locals[i]))?;
                     if init.ty.ty.is_never() {
                         continue;
                     }
-                    self.put(
-                        self.locals[local.0 as usize],
-                        v,
-                        &layout(self.p, &init.ty.ty)?,
-                    );
+                    self.put(self.locals[i], v, &layout(self.p, &init.ty.ty)?);
                 }
                 S::Assign { target, value } => {
                     let dst = self.place(target)?;
@@ -68,7 +75,7 @@ impl Cx<'_, '_> {
                 }
                 S::Return(e) => {
                     let v = if let Some(e) = e {
-                        self.expr(e)?
+                        self.expr_with_destination(e, self.sret)?
                     } else {
                         self.zero()
                     };
@@ -89,7 +96,7 @@ impl Cx<'_, '_> {
         }
         self.b.span = block.span;
         let v = if let Some(e) = &block.tail {
-            self.expr(e)?
+            self.expr_with_destination(e, destination)?
         } else {
             self.zero()
         };
@@ -325,18 +332,35 @@ impl Cx<'_, '_> {
         }
         Ok(())
     }
-    fn repeat(&mut self, repr: &Layout, value: &HirExpr, len: u64) -> Res<Value> {
-        let out = self.slot(repr)?;
-        let v = self.expr(value)?;
+    fn repeat(
+        &mut self,
+        repr: &Layout,
+        value: &HirExpr,
+        len: u64,
+        destination: Option<Value>,
+    ) -> Res<Value> {
+        let out = match destination {
+            Some(dst) => dst,
+            None => self.slot(repr)?,
+        };
+        // Evaluate once, even for a zero-sized repeat. The first element
+        // can serve as the source only in fresh host storage.
+        let first = repr.size != 0 && self.can_init(out, value)?;
+        let v = if first {
+            self.initialize(out, value)?;
+            out
+        } else {
+            self.expr(value)?
+        };
         let el = layout(self.p, &value.ty.ty)?;
-        if repr.size == 0 {
+        if repr.size == 0 || (first && len == 1) {
             return Ok(out);
         }
         let head = self.b.create_block();
         let end = self.b.create_block();
         let i = self.b.append_block_param(head, self.word);
-        let zero = self.zero();
-        self.b.jump(head, &[zero]);
+        let start = self.b.iconst(self.word, i64::from(first));
+        self.b.jump(head, &[start]);
         self.switch(head);
         let ptr = self.at(out, i, el.size);
         self.put(ptr, v, &el);
@@ -378,16 +402,50 @@ impl Cx<'_, '_> {
     pub(super) fn expr(&mut self, e: &HirExpr) -> Res<Value> {
         self.lower_expr(e, false)
     }
+    fn can_init(&self, dst: Value, e: &HirExpr) -> Res<bool> {
+        Ok(dst.space == super::MemorySpace::Host
+            && e.ty.space == silex_ast::MemorySpace::Host
+            && layout(self.p, &e.ty.ty)?.indirect())
+    }
+    fn initialize(&mut self, dst: Value, e: &HirExpr) -> Res<()> {
+        let v = self.expr_with_destination(e, Some(dst))?;
+        if !e.ty.ty.is_never() {
+            self.put(dst, v, &layout(self.p, &e.ty.ty)?);
+        }
+        Ok(())
+    }
+    fn expr_with_destination(&mut self, e: &HirExpr, destination: Option<Value>) -> Res<Value> {
+        if let Some(dst) = destination
+            && self.can_init(dst, e)?
+        {
+            self.lower_to(e, false, Some(dst))
+        } else {
+            self.expr(e)
+        }
+    }
     fn lower_expr(&mut self, e: &HirExpr, discard_result: bool) -> Res<Value> {
+        self.lower_to(e, discard_result, None)
+    }
+    fn lower_to(
+        &mut self,
+        e: &HirExpr,
+        discard_result: bool,
+        destination: Option<Value>,
+    ) -> Res<Value> {
         let old = self.b.space;
         self.b.space = e.ty.space.into();
         let previous = std::mem::replace(&mut self.b.span, e.span);
-        let result = self.expr_inner(e, discard_result);
+        let result = self.expr_inner(e, discard_result, destination);
         self.b.span = previous;
         self.b.space = old;
         result
     }
-    fn expr_inner(&mut self, e: &HirExpr, discard_result: bool) -> Res<Value> {
+    fn expr_inner(
+        &mut self,
+        e: &HirExpr,
+        discard_result: bool,
+        destination: Option<Value>,
+    ) -> Res<Value> {
         let ty = &e.ty.ty;
         let repr = layout(self.p, ty)?;
         Ok(match &e.kind {
@@ -418,9 +476,12 @@ impl Cx<'_, '_> {
                 let ptr = self.place(e)?;
                 self.load(ptr, &repr)
             }
-            E::ArrayRepeat { value, len } => self.repeat(&repr, value, *len)?,
+            E::ArrayRepeat { value, len } => self.repeat(&repr, value, *len, destination)?,
             E::ArrayLit(items) | E::StructLit { fields: items, .. } => {
-                let out = self.slot(&repr)?;
+                let out = match destination {
+                    Some(dst) => dst,
+                    None => self.slot(&repr)?,
+                };
                 // Field stores leave alignment gaps and trailing padding untouched.
                 if let Ty::Struct { id, .. } = ty
                     && self.p.structs[id.0 as usize].alignment.is_some()
@@ -432,7 +493,6 @@ impl Cx<'_, '_> {
                     });
                 }
                 for (i, item) in items.iter().enumerate() {
-                    let v = self.expr(item)?;
                     let el = layout(self.p, &item.ty.ty)?;
                     let off = if matches!(ty, Ty::Array { .. }) {
                         u64::try_from(i)? * el.size
@@ -440,7 +500,7 @@ impl Cx<'_, '_> {
                         repr.fields[i]
                     };
                     let ptr = self.offset(out, off);
-                    self.put(ptr, v, &el);
+                    self.initialize(ptr, item)?;
                 }
                 out
             }
@@ -484,7 +544,9 @@ impl Cx<'_, '_> {
             {
                 self.arena_call(*k, args, ty, &repr)?
             }
-            E::Call { callee, args } => self.call(callee, args, &repr, &e.ty.ty, discard_result)?,
+            E::Call { callee, args } => {
+                self.call(callee, args, &repr, &e.ty.ty, discard_result, destination)?
+            }
             E::SliceLen { base } => {
                 let v = self.expr(base)?;
                 self.parts(v, &base.ty.ty)?.1
@@ -519,29 +581,37 @@ impl Cx<'_, '_> {
                 )
             }
             E::Block(block) => {
-                let value = self.block(block)?;
-                self.snapshot(value, &repr)?
+                let value = self.lower_block(block, false, destination)?;
+                if let Some(dst) = destination {
+                    self.put(dst, value, &repr);
+                    dst
+                } else {
+                    self.snapshot(value, &repr)?
+                }
             }
             E::If {
                 cond,
                 then_block,
                 else_branch,
             } => {
-                let out = self.slot(&repr)?;
+                let out = match destination {
+                    Some(dst) => dst,
+                    None => self.slot(&repr)?,
+                };
                 let c = self.expr(cond)?;
                 let yes = self.b.create_block();
                 let no = self.b.create_block();
                 let end = self.b.create_block();
                 self.branch(c, yes, no);
                 self.switch(yes);
-                let v = self.block(then_block)?;
+                let v = self.lower_block(then_block, false, Some(out))?;
                 if !then_block.ty.ty.is_never() {
                     self.put(out, v, &repr);
                 }
                 self.jump(end);
                 self.switch(no);
                 if let Some(x) = else_branch {
-                    let v = self.expr(x)?;
+                    let v = self.expr_with_destination(x, Some(out))?;
                     if !x.ty.ty.is_never() {
                         self.put(out, v, &repr);
                     }
@@ -552,12 +622,15 @@ impl Cx<'_, '_> {
             }
             E::Match { scrutinee, arms } => {
                 let v = self.expr(scrutinee)?;
-                let out = self.slot(&repr)?;
+                let out = match destination {
+                    Some(dst) => dst,
+                    None => self.slot(&repr)?,
+                };
                 let end = self.b.create_block();
                 for arm in arms {
                     let next = self.b.create_block();
                     self.pattern(&arm.pattern, v, next)?;
-                    let value = self.expr(&arm.body)?;
+                    let value = self.expr_with_destination(&arm.body, Some(out))?;
                     if !arm.body.ty.ty.is_never() {
                         self.put(out, value, &repr);
                     }

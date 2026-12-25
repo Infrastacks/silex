@@ -65,6 +65,8 @@ On failure, `--json` returns `verified: false`, a short `error_code` and a `mess
 
 Run `silexc build --no-cache --emit=exe --out out m.sx` to create `out/m`. Add `--release` for LLVM. A package uses its package name. The target must match the host. Use one `fn main(sink root: RootCap)` with an `i32` or unit result. Unit returns exit status zero. The compiler supplies the root token and keeps other Silex functions local. User C imports are forbidden in executables.
 
+For hosted `build --emit=exe`, `--diag=json` includes a `host_stack` array. Each entry gives the source name (`entry`), a `thread` flag, `frame_bytes` and `max_call_chain_bytes`. Thread totals include the trampoline. A recursive chain is `"unbounded"`. Use `--verbose` to print the totals on stderr. These estimates use IR before optimization and exclude host library frames. The existing `--max-stack-bytes` option enforces a separate hard limit where supported.
+
 The compiler checks each native I/O operation and its policy against the source function, the package manifest and dependency grants before it combines modules. The executable link bypasses the object cache. The compiler links only the required runtime units. For `obj` and `lib`, the host supplies the matching [file](../crates/silex-codegen-mlir/src/silex_rt_fs.c), [network](../crates/silex-codegen-mlir/src/silex_rt_net.c) and [reactor](../crates/silex-codegen-mlir/src/silex_rt_reactor.c) objects. A user C export that replaces a runtime import gives `E0505`. Native I/O operations require a hosted target (`E0604`). They cannot use `--max-stack-bytes` because the compiler cannot measure host library frames (`E0606`).
 
 The final check requires a dynamic PIE with the system loader, approved libraries, startup code and imports. It rejects runtime search paths. It verifies the linked runtime class and the exact bytes published with mode `0755`. It does not inspect machine instructions or recover root strings from the executable. Source and IR checks enforce the root, mode and network policy. The pinned C code enforces path confinement and checks [network endpoints](SPEC.md#native-networking-and-reactor). See [native file access](SPEC.md#native-file-access).
@@ -119,7 +121,7 @@ Human diagnostics show a `help:` line when the JSON field `suggested_fix` has a 
 
 ## Error Code Reference (`E01xx`–`E09xx`)
 
-Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (103 codes). Run `silexc --explain <CODE>` to inspect any entry from the CLI.
+Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (104 codes). Run `silexc --explain <CODE>` to inspect any entry from the CLI.
 
 | Code | Obligation Kind | Explanation |
 |---|---|---|
@@ -204,6 +206,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (103 
 | `E0603_CODEGEN_ERROR` | `abi` | Check the backend diagnostic and target configuration. |
 | `E0604_UNSUPPORTED_TARGET` | `abi` | Select a supported target and compatible grants. Proc, Sandbox, Stdio and Thread require hosted executable output. |
 | `E0605_CODEGEN_ERROR` | `abi` | Check GPU dispatch, target support and validator tools. |
+| `W0601_LARGE_HOST_STACK` | `abi` | The estimated stack exceeds 6,291,456 bytes for main or 1,572,864 bytes for a spawned thread. This warning does not stop the build. Reduce local storage or increase the available stack. |
 | `E0606_STACK_BUDGET_EXCEEDED` | `abi` | The thread argument block and result each have limits of 65,536 bytes and 4,096-byte alignment. Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Freestanding ELF builds also check call chains with measured frames from `.stack_sizes` and stack realignment padding. Allow additional space for interrupts and runtime code. |
 | `E0607_BINARY_VERIFY_FAILED` | `abi` | Native verification failed. Check the target, capability grants, symbols, archive index and executable loader. Only standard startup code is allowed. No artifacts were published. |
 | `E0608_NATIVE_RT_LINK_FAILED` | `abi` | Check the native Clang toolchain, SDK and runtime link. |

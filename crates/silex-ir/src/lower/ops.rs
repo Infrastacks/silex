@@ -663,6 +663,19 @@ impl Cx<'_, '_> {
                     _ => self.b.one(ty, IrInst::DmaAtomicLoad(addr, order)),
                 }
             }
+            K::SecureZero => {
+                let Ty::MutSlice(elem) = &args[0].expr.ty.ty else {
+                    return Err("invalid wipe operand".into());
+                };
+                let width = layout(self.p, elem)?.size;
+                // Valid slices are bounded by their addressable backing allocation.
+                let len_bytes = self.b.imm("mul", input[1], i64::try_from(width)?);
+                self.b.effect(IrInst::SecureZero {
+                    ptr: input[0],
+                    len_bytes,
+                });
+                out
+            }
             K::DmaReadPod | K::DmaWritePod => return Err("missing DMA layout".into()),
             K::DmaRead(i) | K::DmaWrite(i) => {
                 // Slice arguments flatten to a pointer and a byte count.
