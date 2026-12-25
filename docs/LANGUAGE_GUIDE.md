@@ -1,6 +1,6 @@
 # Silex Language Guide
 
-This guide tours Silex (`v1.0.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
+This guide tours Silex (`v2.0.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
 
 ---
 
@@ -354,16 +354,15 @@ The root path exists only at compile time; at runtime the trusted WASI launcher 
 
 ---
 
-## 11. Known Limitations (`v1.0.0`)
+## 11. Known Limitations (`v2.0.0`)
 
-The following features are intentionally out of scope for `v1.0.0` and deferred to `v1.1+`:
+The following features are intentionally out of scope for `v2.0.0`:
 
-- **Dynamic dispatch (`dyn Trait` / vtables):** All trait dispatch is static via monomorphization.
+- **RFC 8446 TLS 1.3 (`std.tls`):** Planned for `v2.1.0` as a pure-Silex layer over `TcpStream`.
+- **Open-world dynamic dispatch (vtables):** Silex provides bounded closed-world `dyn Trait[T1, T2, ...]` (`1..=64` concrete types, zero heap) rather than open-world heap vtables.
 - **Existential quantifiers (`exists`):** Only single-view `@host` universal range contracts `(forall i in lo..hi: P)` are supported (no nested `forall`, no multi-array relational quantifiers, no non-`@host` quantifiers).
 - **ISR channels & `@enclave` CAS:** Standalone `--emit=exe` binaries support `cap Thread` (`thread_spawn`/`thread_join` with scoped `ThreadHandle[R]`), cross-thread `SpscChannel` handoff, and `@enclave` `AtomicU32`/`AtomicU64` (`new`/`load`/`store`/`fetch_add`); ISR `SpscChannel` handoff and `@enclave atomic_cas` remain out of scope.
 - **WASI preview2 / Component Model (`wit`):** WebAssembly support targets `wasm32-unknown-unknown` and `wasm32-wasip1` (`Clock`, `Rng`, `Fs` only; no WASI `cap Net`).
-- **Direct method calls on `T::X` values:** Pass `T::X` to a generic parameter bounded by `B` instead of invoking methods directly on `T::X`.
-- **Structural `Copy` trait bounds:** Silex has no built-in `Copy` trait; declaration bounds accept user-declared traits only.
 - **Mutual-recursion termination:** `decreases` on functions proves strict descent on direct self-calls only.
 - **Self-hosting:** `silexc` is implemented in Rust (`#![forbid(unsafe_code)]`).
 

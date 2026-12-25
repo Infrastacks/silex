@@ -2,7 +2,7 @@
 
 > Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
 
-**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`1.1.0`)
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.0.0`)
 
 The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
 
@@ -17,7 +17,8 @@ Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use th
 - [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
 - [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
 - [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
-- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v1.1.0`.
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.0.0`.
+- [Flagship Standalone Proof (`examples/silex-shell/`)](examples/silex-shell/README.md) — End-to-end capability-isolated proxy, kernel-confined worker, and pure-Silex RFC 8032 Ed25519 receipt signer.
 
 ## Highlights
 
@@ -65,7 +66,7 @@ Both native backends verify every object and archive before publication.
 The [TLV parser](benchmarks/systems/verified_slice_parser.sx) checks the
 header range at the C boundary. Its internal helper uses `requires` and
 `ensures`. The compiler proves all three header reads are in bounds.
-See the [measurements](docs/BENCHMARKS.md) and [v1.0 specification](docs/SPEC.md).
+See the [measurements](docs/BENCHMARKS.md) and [v2.0 specification](docs/SPEC.md).
 
 ```sh
 silexc check app.sx --target thumbv7em-none-eabihf

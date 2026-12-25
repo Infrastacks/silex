@@ -1,4 +1,4 @@
-# Silex Roadmap (`v1.1.0` & `v2.0.0`)
+# Silex Roadmap (`v2.0.0` & `v2.1.0`)
 
 Silex `v1.0.0` delivered the core language, proof engine, dual compiler backends (Cranelift + LLVM/MLIR), zero-unsafe compiler workspace (`#![forbid(unsafe_code)]`), binary verification (`native_verify` / `wasm_verify`), and embedded high-assurance core workflow.
 
@@ -36,8 +36,8 @@ This roadmap charts two clear releases:
 ## Release 2: `v2.0.0` — Standalone Agent-Authored Systems Runtime (Phases 14–16)
 
 ### Phase 14 — Capability-Gated Native Host I/O
-- **M60 — Native `cap Fs[Mode, Root]` Runtime:** Port `WasiFd[Root("...")]` confinement to native Linux/macOS via kernel-enforced `openat2` (`RESOLVE_BENEATH` / `O_NOFOLLOW`) with linear `FileHandle` (exact-once close).
-- **M61 — Native `cap Net[AllowHost]` Runtime:** Wire `NetAllowHost(host)` to native POSIX sockets and `epoll`/`kqueue` event loops. Phase 16 adds TLS 1.3 as a separate layer over `TcpStream`, outside `silex_rt_net.c`.
+- **M60 — Native `cap Fs[Mode, Root]` Runtime:** Port `WasiFd[Root("...")]` confinement to native Linux (`openat2` with `RESOLVE_BENEATH` / `O_NOFOLLOW`) and macOS (`O_NOFOLLOW` + per-component `fstat` confinement) with linear `FileHandle` (exact-once close).
+- **M61 — Native `cap Net[AllowHost]` Runtime:** Wire `NetAllowHost(host)` and `NetListen(addr)` to native POSIX sockets and `epoll`/`kqueue` event loops. Full RFC 8446 TLS 1.3 (`std.tls`) is planned for `v2.1.0` as a separate pure-Silex layer over `TcpStream`, outside `silex_rt_net.c`.
 
 ### Phase 15 — Process Isolation & Structured Concurrency
 - **M62 — [Native processes and startup confinement](SPEC.md#native-processes-and-startup-confinement)** provides pinned `Proc[Exec(...)]` grants, linear process and pipe handles, and root-only `Sandbox` startup. Linux uses Landlock and seccomp-bpf. macOS uses Seatbelt. Verify the Clang-built runtimes on Linux 6.2 or later before tagging v2.0.0.
@@ -47,4 +47,9 @@ This roadmap charts two clear releases:
 - **M64 — Zero-Ambient-Authority Standard Library:** Implemented fixed collections, byte cursors, JSON, deterministic CBOR and HTTP/1.1 in five embedded `std.*` modules. All use caller storage and the core package policy.
 - **M65 — [Offline executable verification](CLI_AND_DIAGNOSTICS.md#offline-executable-verification)** adds immutable package policies, optional SHA-256 pinning, sandboxed FIFO channels, timed reads and waits, wrapping multiplication and compile-time thread transfer limits.
 - **M66 — [Flagship Standalone Proof](../examples/silex-shell/README.md) (complete).** The Silex proxy authenticates loopback requests, runs a confined file worker and signs deterministic CBOR receipts with Ed25519. The integration test verifies both binaries, kernel confinement and receipt signatures.
-- **M67 — `v2.0.0` General Availability:** Dual cross-family adversarial soundness audits (`0 Critical / 0 High`), signed `v2.0.0` release, and public documentation launch.
+- **M67 — `v2.0.0` General Availability:** Version bump to `2.0.0`, cross-family release audit, Linux `x86_64` (kernel ≥ 6.2) + macOS `aarch64` dual-backend release gates (`needs: [test, build]`), signed `v2.0.0` release, and public documentation launch.
+
+---
+
+## Upcoming: `v2.1.0`
+- **`std.tls` (RFC 8446 TLS 1.3):** Pure-Silex constant-time TLS 1.3 over `TcpStream` (outside `silex_rt_net.c`), reusing the verified pure-Silex cryptographic primitives.

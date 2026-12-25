@@ -103,15 +103,16 @@ capabilities = ["Fs[ReadOnly, Root(\"/in\")]", "Fs[ReadWrite, Root(\"/out\")]"]
 - `silexc lock` writes `silex.lock` for offline flat vendored dependency graphs.
 - Pass `--locked` in CI and release builds to verify that `silex.lock` matches the sources on disk.
 
-## Stability Policy (`v1.x`)
+## Stability Policy (`v2.x`)
 
-- **Language syntax:** Core syntax for modules, MVS modes, linear types, memory spaces, capabilities, traits/associated types, refinements, `forall` range contracts, and `decreases` is stable across `v1.x`.
+- **Language syntax:** Core syntax for modules, MVS modes, linear types, memory spaces, capabilities, traits/associated types, refinements, `forall` range contracts, and `decreases` is stable across `v2.x`.
 - **Machine-readable schemas (`schema_version: 1`):**
   - `--diag=json` (diagnostics) — schema version `1`
   - `--diag=sarif` — SARIF `2.1.0` with UTF-16 columns
   - `inspect --json` — schema version `1`
+  - `verify --json` — schema version `1`
   - Test results & capability manifests — schema version `1`
-- **Error codes:** Numeric prefixes (`E0101`–`E0903`) and code identifiers are stable within `v1.x`. New checks add new codes rather than reusing retired numbers.
+- **Error codes:** Numeric prefixes (`E0101`–`E0903`) and code identifiers are stable within `v2.x`. New checks add new codes rather than reusing retired numbers.
 - **Rust MSRV:** `1.96` (edition 2024). Bumping MSRV is treated as a minor-or-major release note item.
 
 Human diagnostics show a `help:` line when the JSON field `suggested_fix` has a value. A mutable slice binding (`E0201`) suggests `let`. An unconsumed linear struct (`E0301`) suggests destructuring or transfer to a sink parameter. A move without `sink` (`E0112`) suggests the missing prefix.

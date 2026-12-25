@@ -2,6 +2,17 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.0.0]
+
+### Phases 14–16 — Standalone Agent-Authored Systems Runtime (M60–M67)
+- **Native host I/O & capability-confined runtime (M60–M61):** Added standalone `--emit=exe` native executables with kernel-enforced `cap Fs[Mode, Root]` (`openat2` `RESOLVE_BENEATH`/`O_NOFOLLOW` on Linux; `O_NOFOLLOW` + per-component `fstat` confinement on macOS) and linear `FileHandle`, plus `cap Net[AllowHost / Listen]` with native POSIX sockets, loopback/IPv4/IPv6 allowlists, and `epoll`/`kqueue` event loops.
+- **Process isolation & kernel-enforced startup confinement (M62):** Added pinned `cap Proc[Exec("<abs-path>")]`, linear `ProcHandle` / `PipeRead` / `PipeWrite` handles, and root-only `cap Sandbox` startup confinement via Landlock + seccomp-bpf on Linux (`x86_64`, kernel ≥ 6.2) and Seatbelt on macOS (`aarch64`). Enforces compile-time mutual exclusion preventing sandboxed executables from holding `Proc` or `Net` or combining `Proc` with `Fs[ReadWrite]`.
+- **Structured concurrency & enclave atomics (M63):** Added `cap Thread` with scoped `thread_spawn`/`thread_join` (`ThreadHandle[R]`), cross-thread `SpscChannel` endpoint transfer, and `@enclave` `AtomicU32`/`AtomicU64` (`new`/`load`/`store`/`fetch_add`).
+- **Embedded zero-ambient-authority standard library (M64):** Shipped five caller-storage `std.*` modules (`std.collections`, `std.io`, `std.json`, `std.cbor`, `std.http`) with zero hidden heap allocation and zero ambient authority.
+- **Offline executable verification & runtime hardening (M65):** Added `silexc verify <exe> --manifest <silex.toml> [--expected-sha256 <hex>] [--json]` verifying immutable embedded `silex_policy` descriptors against manifest grants, `cap Stdio` (`stdio_take`), timed pipe reads and process waits (`pipe_read_timeout`, `proc_wait_timeout` returning `ProcExit`), `wrapping_mul_u64`, and compile-time thread transfer limits.
+- **Flagship standalone proof (`examples/silex-shell/`, M66):** Added a complete multi-process standalone Silex application: a loopback HTTP proxy (`Net` + `Thread` only) delegating worker execution to a locked `approval` service (`Proc[Exec]`), delegating secret auth & RFC 8032 Ed25519 deterministic CBOR receipt signing to a locked `signer` service (`Fs[ReadOnly]` + `Declassify` + pure-Silex constant-time `ed25519`), and executing a kernel-confined `silex-shell-worker` (`Sandbox` + `Stdio` + `Fs[ReadOnly]` + `Thread`). Also added locked service grants (`pub fn(let root: RootCap, ...)`) with strict authority and `@enclave` non-interference isolation.
+- **Tier 1 native targets & release gates (M67):** Targets Linux `x86_64` (kernel ≥ 6.2) and macOS `aarch64` across both `Cranelift` (dev) and `LLVM/MLIR` (release) backends, gates signed release archives on both Linux and macOS test suites (`needs: [test, build]`) plus exact binary `--version` matching, and preserves `#![forbid(unsafe_code)]` across all 10 compiler crates with zero external dependency drift (`44` external crates). Full RFC 8446 TLS 1.3 (`std.tls`) is planned for `v2.1.0`.
+
 ## [1.1.0]
 
 ### Phase 13 — Embedded Scale, Ergonomics & Tooling (M56–M59)

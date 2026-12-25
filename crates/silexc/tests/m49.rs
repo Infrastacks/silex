@@ -215,7 +215,7 @@ fn external_lock_digest() {
         let name = field("name").unwrap();
         let version = field("version").unwrap();
         if local.remove(name) {
-            assert_eq!(version, "1.1.0");
+            assert_eq!(version, "2.0.0");
             assert!(field("source").is_none() && field("checksum").is_none());
         } else {
             let source = field("source").unwrap();
@@ -247,11 +247,11 @@ import json, subprocess, sys
 def report(*args):
     return json.loads(subprocess.check_output([sys.argv[1], *args, 'benchmarks/systems/verified_slice_parser.sx']))
 for doc in (report('check', '--no-cache', '--diag=json'), report('inspect', '--json')):
-    assert doc['schema_version'] == 1 and doc['compiler_version'] == '1.1.0'
+    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.0.0'
 sarif = report('check', '--no-cache', '--diag=sarif')
 assert sarif['version'] == '2.1.0'
 run, = sarif['runs']
-assert run['tool']['driver']['version'] == '1.1.0'
+assert run['tool']['driver']['version'] == '2.0.0'
 ", env!("CARGO_BIN_EXE_silexc")]).status().unwrap();
     assert!(status.success());
 }
@@ -282,10 +282,10 @@ fn ci_contract() {
     assert_eq!(release.matches("\non:").count(), 1);
     ci::check_security(release, true);
     let (build, sign) = release.split_once("\n  sign:\n").unwrap();
-    assert!(build.contains("\n  build:\n") && !build.contains("secrets"));
+    assert!(build.contains("\n  test:\n") && build.contains("\n  build:\n") && !build.contains("secrets"));
     assert!(build.contains("scripts/package-release.sh"));
     assert!(build.contains("refs/tags/v$version"));
-    assert!(sign.starts_with("    needs: build\n    if: startsWith(github.ref, 'refs/tags/v')\n    environment: release\n"));
+    assert!(sign.starts_with("    needs: [test, build]\n    if: startsWith(github.ref, 'refs/tags/v')\n    environment: release\n"));
     assert!(!sign.contains("cargo ") && !sign.contains("actions/checkout"));
     for required in [
         "actions/download-artifact@",
@@ -317,14 +317,14 @@ fn ci_contract() {
     );
     ci::check(ci);
     for field in ["compiler_version", "version"] {
-        assert!(ci.contains(&format!(r#"["{field}"] == "1.1.0""#)));
+        assert!(ci.contains(&format!(r#"["{field}"] == "2.0.0""#)));
     }
     for (job, required) in [
         ("wasm-strict-validation", &[44, 48][..]),
         (
             "native-macho",
             &[
-                42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 56, 57, 58, 60, 61, 62, 63, 64, 65,
+                42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 56, 57, 58, 60, 61, 62, 63, 64, 65, 66,
             ][..],
         ),
     ] {
