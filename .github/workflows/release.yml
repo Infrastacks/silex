@@ -33,15 +33,15 @@ jobs:
             cargo fetch --locked
             cargo clippy --offline --locked --all-targets -- -D warnings
             cargo test --offline --locked --all-targets
-            cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70
+            cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71
           else
             test "$(uname -m)" = arm64
             if [ -d /opt/homebrew/opt/openssl@3/bin ]; then
               export PATH="/opt/homebrew/opt/openssl@3/bin:$PATH"
             fi
             cargo fetch --locked
-            cargo test --offline --locked -p silexc --test m49 --test m51 --test m60 --test m61 --test m62 --test m63 --test m64 --test m65 --test m66 --test m68 --test m69 --test m70
-            cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70
+            cargo test --offline --locked -p silexc --test m49 --test m51 --test m60 --test m61 --test m62 --test m63 --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71
+            cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71
           fi
 
   build:

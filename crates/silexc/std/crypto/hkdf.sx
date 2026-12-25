@@ -1,0 +1,361 @@
+module std.crypto.hkdf
+import std.crypto.hash {
+    IV256,
+    IV384,
+    sha256_compress_enclave,
+    sha512_compress_enclave
+};
+
+// Hash the concatenation of a pad, secret input, public info and optional counter.
+fn digest256(
+    let pad: Slice[u8]@enclave,
+    let data: Slice[u8]@enclave,
+    let info: Slice[u8]@enclave,
+    copy counter: usize@enclave,
+    inout out: MutSlice[u8]@enclave
+) {
+    var h: [u32; 8]@enclave = IV256;
+    var b: [u8; 64]@enclave = [0u8; 64];
+    let end = pad.len + data.len;
+    var size = end + info.len;
+    if counter != 0usize {
+        size = size + 1;
+    }
+    let blocks = (size + 72) / 64;
+    let bits = to_be_bytes_u64((size as u64) << 3);
+    for k in 0..blocks {
+        for j in 0..64 {
+            let i = k * 64 + j;
+            b[j] = 0u8;
+            if i < pad.len {
+                b[j] = pad[i];
+            } else if i < end {
+                b[j] = data[i - pad.len];
+            } else if i < end + info.len {
+                b[j] = info[i - end];
+            } else if i < size {
+                b[j] = counter as u8;
+            } else if i == size {
+                b[j] = 128u8;
+            } else if i >= blocks * 64 - 8 {
+                b[j] = bits[j - 56];
+            }
+        }
+        sha256_compress_enclave(inout h, b);
+    }
+    for i in 0..8 {
+        var word = to_be_bytes_u32(h[i]);
+        for j in 0..4 {
+            out[i * 4 + j] = word[j];
+        }
+        secure_zero(inout word[..]);
+    }
+    secure_zero(inout h[..]);
+    secure_zero(inout b[..]);
+}
+
+fn mac256(
+    let key: Slice[u8]@enclave,
+    let data: Slice[u8]@enclave,
+    let info: Slice[u8]@enclave,
+    copy counter: usize@enclave,
+    inout out: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if !declassify(out.len == 32usize, d) {
+        if out.len > 0usize {
+            secure_zero(inout out);
+        }
+        return false;
+    }
+    var pad: [u8; 64]@enclave = [0u8; 64];
+    var inner: [u8; 32]@enclave = [0u8; 32];
+    if key.len > 64usize {
+        digest256(key[..0], key, info[..0], 0usize, inout pad[..32]);
+    } else {
+        for i in 0..key.len {
+            pad[i] = key[i];
+        }
+    }
+    for i in 0..64 {
+        pad[i] = pad[i] ^ 54u8;
+    }
+    digest256(pad[..], data, info, counter, inout inner[..]);
+    for i in 0..64 {
+        pad[i] = pad[i] ^ 106u8;
+    }
+    digest256(pad[..], inner[..], info[..0], 0usize, inout out);
+    secure_zero(inout pad[..]);
+    secure_zero(inout inner[..]);
+    true
+}
+
+pub fn hmac_sha256(
+    let key: Slice[u8]@enclave,
+    let msg: Slice[u8],
+    inout out: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    mac256(key, key[..0], msg, 0usize, inout out, d)
+}
+
+pub fn hkdf_extract_sha256(
+    let salt: Slice[u8]@enclave,
+    let ikm: Slice[u8]@enclave,
+    inout prk: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    let empty = [0u8; 1];
+    mac256(salt, ikm, empty[..0], 0usize, inout prk, d)
+}
+
+pub fn hkdf_expand_sha256(
+    let prk: Slice[u8]@enclave,
+    let info: Slice[u8],
+    inout okm: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    expand256(prk, info, inout okm, d)
+}
+
+fn expand256(
+    let prk: Slice[u8]@enclave,
+    let info: Slice[u8]@enclave,
+    inout okm: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if declassify(okm.len > 8160usize || prk.len < 32usize, d) {
+        if okm.len > 0usize {
+            secure_zero(inout okm);
+        }
+        return false;
+    }
+    var prev: [u8; 32]@enclave = [0u8; 32];
+    var next: [u8; 32]@enclave = [0u8; 32];
+    var used: usize@enclave = 0usize;
+    for k in 0..(okm.len + 31) / 32 {
+        let _ = mac256(prk, prev[..used], info, k + 1, inout next[..], d);
+        used = 32usize;
+        for j in 0..32 {
+            prev[j] = next[j];
+            let pos = k * 32 + j;
+            if pos < okm.len {
+                okm[pos] = next[j];
+            }
+        }
+    }
+    secure_zero(inout prev[..]);
+    secure_zero(inout next[..]);
+    true
+}
+
+pub fn hkdf_expand_label_sha256(
+    let secret: Slice[u8]@enclave,
+    let label: Slice[u8],
+    let context: Slice[u8],
+    inout okm: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if label.len == 0usize || label.len > 249usize || context.len > 255usize || declassify(okm.len > 8160usize, d) {
+        if okm.len > 0usize {
+            secure_zero(inout okm);
+        }
+        return false;
+    }
+    var info: [u8; 514]@enclave = [0u8; 514];
+    let prefix = b"tls13 ";
+    let size = to_be_bytes_u16(okm.len as u16);
+    info[0] = size[0];
+    info[1] = size[1];
+    info[2] = (6usize + label.len) as u8;
+    for i in 0..6 {
+        info[3 + i] = prefix[i];
+    }
+    for i in 0..label.len {
+        info[9 + i] = label[i];
+    }
+    info[9 + label.len] = context.len as u8;
+    for i in 0..context.len {
+        info[10 + label.len + i] = context[i];
+    }
+    let ok = expand256(secret, info[..10 + label.len + context.len], inout okm, d);
+    secure_zero(inout info[..]);
+    ok
+}
+
+// Hash the concatenation of a pad, secret input, public info and optional counter.
+fn digest384(
+    let pad: Slice[u8]@enclave,
+    let data: Slice[u8]@enclave,
+    let info: Slice[u8]@enclave,
+    copy counter: usize@enclave,
+    inout out: MutSlice[u8]@enclave
+) {
+    var h: [u64; 8]@enclave = IV384;
+    var b: [u8; 128]@enclave = [0u8; 128];
+    let end = pad.len + data.len;
+    var size = end + info.len;
+    if counter != 0usize {
+        size = size + 1;
+    }
+    let blocks = (size + 144) / 128;
+    let bits = to_be_bytes_u64((size as u64) << 3);
+    for k in 0..blocks {
+        for j in 0..128 {
+            let i = k * 128 + j;
+            b[j] = 0u8;
+            if i < pad.len {
+                b[j] = pad[i];
+            } else if i < end {
+                b[j] = data[i - pad.len];
+            } else if i < end + info.len {
+                b[j] = info[i - end];
+            } else if i < size {
+                b[j] = counter as u8;
+            } else if i == size {
+                b[j] = 128u8;
+            } else if i >= blocks * 128 - 8 {
+                b[j] = bits[j - 120];
+            }
+        }
+        sha512_compress_enclave(inout h, b);
+    }
+    for i in 0..6 {
+        var word = to_be_bytes_u64(h[i]);
+        for j in 0..8 {
+            out[i * 8 + j] = word[j];
+        }
+        secure_zero(inout word[..]);
+    }
+    secure_zero(inout h[..]);
+    secure_zero(inout b[..]);
+}
+
+fn mac384(
+    let key: Slice[u8]@enclave,
+    let data: Slice[u8]@enclave,
+    let info: Slice[u8]@enclave,
+    copy counter: usize@enclave,
+    inout out: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if !declassify(out.len == 48usize, d) {
+        if out.len > 0usize {
+            secure_zero(inout out);
+        }
+        return false;
+    }
+    var pad: [u8; 128]@enclave = [0u8; 128];
+    var inner: [u8; 48]@enclave = [0u8; 48];
+    if key.len > 128usize {
+        digest384(key[..0], key, info[..0], 0usize, inout pad[..48]);
+    } else {
+        for i in 0..key.len {
+            pad[i] = key[i];
+        }
+    }
+    for i in 0..128 {
+        pad[i] = pad[i] ^ 54u8;
+    }
+    digest384(pad[..], data, info, counter, inout inner[..]);
+    for i in 0..128 {
+        pad[i] = pad[i] ^ 106u8;
+    }
+    digest384(pad[..], inner[..], info[..0], 0usize, inout out);
+    secure_zero(inout pad[..]);
+    secure_zero(inout inner[..]);
+    true
+}
+
+pub fn hmac_sha384(
+    let key: Slice[u8]@enclave,
+    let msg: Slice[u8],
+    inout out: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    mac384(key, key[..0], msg, 0usize, inout out, d)
+}
+
+pub fn hkdf_extract_sha384(
+    let salt: Slice[u8]@enclave,
+    let ikm: Slice[u8]@enclave,
+    inout prk: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    let empty = [0u8; 1];
+    mac384(salt, ikm, empty[..0], 0usize, inout prk, d)
+}
+
+pub fn hkdf_expand_sha384(
+    let prk: Slice[u8]@enclave,
+    let info: Slice[u8],
+    inout okm: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    expand384(prk, info, inout okm, d)
+}
+
+fn expand384(
+    let prk: Slice[u8]@enclave,
+    let info: Slice[u8]@enclave,
+    inout okm: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if declassify(okm.len > 12240usize || prk.len < 48usize, d) {
+        if okm.len > 0usize {
+            secure_zero(inout okm);
+        }
+        return false;
+    }
+    var prev: [u8; 48]@enclave = [0u8; 48];
+    var next: [u8; 48]@enclave = [0u8; 48];
+    var used: usize@enclave = 0usize;
+    for k in 0..(okm.len + 47) / 48 {
+        let _ = mac384(prk, prev[..used], info, k + 1, inout next[..], d);
+        used = 48usize;
+        for j in 0..48 {
+            prev[j] = next[j];
+            let pos = k * 48 + j;
+            if pos < okm.len {
+                okm[pos] = next[j];
+            }
+        }
+    }
+    secure_zero(inout prev[..]);
+    secure_zero(inout next[..]);
+    true
+}
+
+pub fn hkdf_expand_label_sha384(
+    let secret: Slice[u8]@enclave,
+    let label: Slice[u8],
+    let context: Slice[u8],
+    inout okm: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if label.len == 0usize || label.len > 249usize || context.len > 255usize || declassify(okm.len > 12240usize, d) {
+        if okm.len > 0usize {
+            secure_zero(inout okm);
+        }
+        return false;
+    }
+    var info: [u8; 514]@enclave = [0u8; 514];
+    let prefix = b"tls13 ";
+    let size = to_be_bytes_u16(okm.len as u16);
+    info[0] = size[0];
+    info[1] = size[1];
+    info[2] = (6usize + label.len) as u8;
+    for i in 0..6 {
+        info[3 + i] = prefix[i];
+    }
+    for i in 0..label.len {
+        info[9 + i] = label[i];
+    }
+    info[9 + label.len] = context.len as u8;
+    for i in 0..context.len {
+        info[10 + label.len + i] = context[i];
+    }
+    let ok = expand384(secret, info[..10 + label.len + context.len], inout okm, d);
+    secure_zero(inout info[..]);
+    ok
+}

@@ -1,0 +1,892 @@
+module std.crypto.ed25519
+import std.crypto.hash {
+    IV512,
+    sha512_compress_enclave,
+    sha512_init,
+    sha512_update,
+    sha512_finalize
+};
+
+// Adapted from examples/silex-shell/ed25519. Signing and verification have
+// separate arithmetic because Silex tracks memory space on each operand.
+const BX: [u64; 17] = [
+    21786u64,
+    7755u64,
+    13698u64,
+    19121u64,
+    31532u64,
+    9396u64,
+    22565u64,
+    5731u64,
+    23657u64,
+    11704u64,
+    18423u64,
+    10001u64,
+    27658u64,
+    19071u64,
+    29531u64,
+    7017u64,
+    8553u64
+];
+const BY: [u64; 17] = [
+    26200u64,
+    19660u64,
+    6553u64,
+    13107u64,
+    26214u64,
+    19660u64,
+    6553u64,
+    13107u64,
+    26214u64,
+    19660u64,
+    6553u64,
+    13107u64,
+    26214u64,
+    19660u64,
+    6553u64,
+    13107u64,
+    26214u64
+];
+const BT: [u64; 17] = [
+    23971u64,
+    19311u64,
+    10958u64,
+    28404u64,
+    12118u64,
+    27178u64,
+    24605u64,
+    30799u64,
+    32032u64,
+    22470u64,
+    14738u64,
+    21108u64,
+    22126u64,
+    28364u64,
+    30178u64,
+    12167u64,
+    26503u64
+];
+const D: [u64; 17] = [
+    30883u64,
+    9906u64,
+    14120u64,
+    12122u64,
+    2743u64,
+    10299u64,
+    4944u64,
+    14341u64,
+    6144u64,
+    29649u64,
+    26077u64,
+    14851u64,
+    14540u64,
+    32718u64,
+    2779u64,
+    13943u64,
+    20995u64
+];
+const D2: [u64; 17] = [
+    29017u64,
+    19813u64,
+    28240u64,
+    24244u64,
+    5486u64,
+    20598u64,
+    9888u64,
+    28682u64,
+    12288u64,
+    26530u64,
+    19387u64,
+    29703u64,
+    29080u64,
+    32668u64,
+    5559u64,
+    27886u64,
+    9222u64
+];
+const SQRT_M1: [u64; 17] = [
+    8368u64,
+    5149u64,
+    27805u64,
+    10096u64,
+    18316u64,
+    9724u64,
+    427u64,
+    8588u64,
+    10031u64,
+    30639u64,
+    25847u64,
+    26628u64,
+    12980u64,
+    15329u64,
+    5104u64,
+    4672u64,
+    11139u64
+];
+const ORDER: [u8; 32] = [
+    0xedu8,
+    0xd3u8,
+    0xf5u8,
+    0x5cu8,
+    0x1au8,
+    0x63u8,
+    0x12u8,
+    0x58u8,
+    0xd6u8,
+    0x9cu8,
+    0xf7u8,
+    0xa2u8,
+    0xdeu8,
+    0xf9u8,
+    0xdeu8,
+    0x14u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x0u8,
+    0x10u8
+];
+const INVERSE: [u8; 32] = [
+    0xebu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0x7fu8
+];
+const SQRT_EXP: [u8; 32] = [
+    0xfeu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xfu8
+];
+
+// FIPS 180-4. Only public lengths and loop counters control padding.
+fn plus(copy a: u64@enclave, copy b: u64@enclave) -> u64@enclave {
+    wrapping_add_u64(a, b)
+}
+
+fn times(copy a: u64@enclave, copy b: u64@enclave) -> u64@enclave {
+    wrapping_mul_u64(a, b)
+}
+
+fn wide(copy a: u8@enclave) -> u64@enclave {
+    from_le_bytes_u64([a, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+}
+
+fn low(copy a: u64@enclave) -> u8@enclave {
+    let b = to_le_bytes_u64(a);
+    b[0]
+}
+
+fn sha512(let prefix: [u8; 64]@enclave, copy n: usize, let msg: Slice[u8]) -> [u8; 64]@enclave {
+    var state: [u64; 8]@enclave = IV512;
+    let size = n + msg.len;
+    let blocks = (size + 144) / 128;
+    let bits = to_be_bytes_u64((size as u64) * 8u64);
+    for block in 0..blocks {
+        var w: [u8; 128]@enclave = [0u8; 128];
+        for j in 0..128 {
+            let i = block * 128 + j;
+            var v: u8@enclave = 0u8;
+            if i < n {
+                v = prefix[i];
+            } else if i < size {
+                v = msg[i - n];
+            } else if i == size {
+                v = 128u8;
+            } else if i >= blocks * 128 - 8 {
+                v = bits[j - 120];
+            }
+            w[j] = v;
+        }
+        sha512_compress_enclave(inout state, w);
+        secure_zero(inout w[..]);
+    }
+    var out: [u8; 64]@enclave = [0u8; 64];
+    for i in 0..8 {
+        let v = to_be_bytes_u64(state[i]);
+        for j in 0..8 {
+            out[8 * i + j] = v[j];
+        }
+    }
+    secure_zero(inout state[..]);
+    out
+}
+
+// Radix 2^15, 17 limbs. Fold 2^255 to 19. Products fit below 2^39.
+// Three carry passes absorb the final wrap. Select x-p iff x+19 carries.
+const ZERO: [u64; 17] = [0u64; 17];
+
+fn one() -> [u64; 17] {
+    var v = ZERO;
+    v[0] = 1u64;
+    v
+}
+
+fn norm(inout v: [u64; 17]@enclave) {
+    for pass in 0..3 {
+        var carry: u64@enclave = 0u64;
+        for i in 0..17 {
+            let t = plus(v[i], carry);
+            v[i] = t & 32767u64;
+            carry = t >> 15;
+        }
+        v[0] = plus(v[0], times(carry, 19u64));
+    }
+    var c: u64@enclave = 19u64;
+    var reduced: [u64; 17]@enclave = ZERO;
+    for i in 0..17 {
+        let t = plus(v[i], c);
+        reduced[i] = t & 32767u64;
+        c = t >> 15;
+    }
+    for i in 0..17 {
+        v[i] = ct_select_u64(low(c), reduced[i], v[i]);
+    }
+    secure_zero(inout reduced[..]);
+}
+
+fn add(let a: [u64; 17]@enclave, let b: [u64; 17]@enclave) -> [u64; 17]@enclave {
+    var v: [u64; 17]@enclave = ZERO;
+    for i in 0..17 {
+        v[i] = plus(a[i], b[i]);
+    }
+    norm(inout v);
+    v
+}
+
+fn sub(let a: [u64; 17]@enclave, let b: [u64; 17]@enclave) -> [u64; 17]@enclave {
+    var v: [u64; 17]@enclave = ZERO;
+    for i in 0..17 {
+        v[i] = wrapping_sub_u64(plus(a[i], 65534u64), b[i]);
+    }
+    v[0] = wrapping_sub_u64(v[0], 36u64);
+    norm(inout v);
+    v
+}
+
+fn mul(let a: [u64; 17]@enclave, let b: [u64; 17]@enclave) -> [u64; 17]@enclave {
+    var v: [u64; 17]@enclave = ZERO;
+    for i in 0..17 {
+        for j in 0..17 - i {
+            v[i + j] = plus(v[i + j], times(a[i], b[j]));
+        }
+        let hi = times(a[i], 19u64);
+        for j in 17 - i..17 {
+            v[i + j - 17] = plus(v[i + j - 17], times(hi, b[j]));
+        }
+    }
+    norm(inout v);
+    v
+}
+
+fn power(let a: [u64; 17]@enclave, let exponent: [u8; 32]) -> [u64; 17]@enclave {
+    var v: [u64; 17]@enclave = one();
+    for j in 0..255 {
+        let i = 254usize - j;
+        v = mul(v, v);
+        if ((exponent[i / 8] >> ((i % 8) as u8)) & 1u8) != 0u8 {
+            v = mul(v, a);
+        }
+    }
+    v
+}
+
+struct Point {
+    x: [u64; 17],
+    y: [u64; 17],
+    z: [u64; 17],
+    t: [u64; 17]
+}
+
+fn base() -> Point {
+    Point {
+        x: BX,
+        y: BY,
+        z: one(),
+        t: BT
+    }
+}
+
+fn identity() -> Point {
+    Point {
+        x: ZERO,
+        y: one(),
+        z: one(),
+        t: ZERO
+    }
+}
+
+// Complete extended Edwards addition, RFC 8032 section 5.1.4.
+fn sum(let p: Point@enclave, let q: Point@enclave) -> Point@enclave {
+    let a = mul(sub(p.y, p.x), sub(q.y, q.x));
+    let b = mul(add(p.y, p.x), add(q.y, q.x));
+    let c = mul(mul(p.t, q.t), D2);
+    let zz = mul(p.z, q.z);
+    let d = add(zz, zz);
+    let e = sub(b, a);
+    let f = sub(d, c);
+    let g = add(d, c);
+    let h = add(b, a);
+    Point {
+        x: mul(e, f),
+        y: mul(g, h),
+        z: mul(f, g),
+        t: mul(e, h)
+    }
+}
+
+fn scale(let point: Point@enclave, let k: [u8; 32]@enclave) -> Point@enclave {
+    var p: Point@enclave = identity();
+    for j in 0..256 {
+        let i = 255usize - j;
+        let bit = (k[i / 8] >> ((i % 8) as u8)) & 1u8;
+        let a = sum(p, p);
+        let b = sum(a, point);
+        for l in 0..17 {
+            p.x[l] = ct_select_u64(bit, b.x[l], a.x[l]);
+            p.y[l] = ct_select_u64(bit, b.y[l], a.y[l]);
+            p.z[l] = ct_select_u64(bit, b.z[l], a.z[l]);
+            p.t[l] = ct_select_u64(bit, b.t[l], a.t[l]);
+        }
+    }
+    p
+}
+
+fn encode(let p: Point@enclave) -> [u8; 32]@enclave {
+    let inv = power(p.z, INVERSE);
+    let y = mul(p.y, inv);
+    let x = mul(p.x, inv);
+    var b: [u8; 32]@enclave = [0u8; 32];
+    for i in 0..255 {
+        b[i / 8] = b[i / 8] | ((low(y[i / 15] >> ((i % 15) as u64)) & 1u8) << ((i % 8) as u8));
+    }
+    b[31] = b[31] | ((low(x[0]) & 1u8) << 7);
+    b
+}
+
+// Long reduction modulo L. Each step starts below L, so one masked
+// subtraction suffices. No quotient or memory address depends on the input.
+fn reduce(let a: [u8; 64]@enclave) -> [u8; 32]@enclave {
+    var r: [u64; 32]@enclave = [0u64; 32];
+    var t: [u64; 32]@enclave = [0u64; 32];
+    for j in 0..512 {
+        let i = 511usize - j;
+        var c = wide((a[i / 8] >> ((i % 8) as u8)) & 1u8);
+        var borrow: u64@enclave = 0u64;
+        for l in 0..32 {
+            let u = plus(r[l] << 1, c);
+            r[l] = u & 255u64;
+            c = u >> 8;
+            let v = wrapping_sub_u64(r[l], plus(wide(ORDER[l]), borrow));
+            t[l] = v & 255u64;
+            borrow = v >> 63;
+        }
+        for l in 0..32 {
+            r[l] = ct_select_u64(low(borrow), r[l], t[l]);
+        }
+    }
+    var b: [u8; 32]@enclave = [0u8; 32];
+    for i in 0..32 {
+        b[i] = low(r[i]);
+    }
+    secure_zero(inout r[..]);
+    secure_zero(inout t[..]);
+    b
+}
+
+fn scalar_sum(
+    let r: [u8; 32]@enclave,
+    let h: [u8; 32]@enclave,
+    let a: [u8; 32]@enclave
+) -> [u8; 32]@enclave {
+    var t: [u64; 64]@enclave = [0u64; 64];
+    for i in 0..32 {
+        t[i] = plus(t[i], wide(r[i]));
+        for j in 0..32 {
+            t[i + j] = plus(t[i + j], times(wide(h[i]), wide(a[j])));
+        }
+    }
+    var b: [u8; 64]@enclave = [0u8; 64];
+    var c: u64@enclave = 0u64;
+    for i in 0..64 {
+        let v = plus(t[i], c);
+        b[i] = low(v);
+        c = v >> 8;
+    }
+    let result = reduce(b);
+    secure_zero(inout t[..]);
+    secure_zero(inout b[..]);
+    result
+}
+
+fn challenge(
+    let r: [u8; 32]@enclave,
+    let pk: [u8; 32]@enclave,
+    let msg: Slice[u8]
+) -> [u8; 32]@enclave {
+    var b: [u8; 64]@enclave = [0u8; 64];
+    for i in 0..32 {
+        b[i] = r[i];
+        b[32 + i] = pk[i];
+    }
+    reduce(sha512(b, 64usize, msg))
+}
+
+fn sign(let seed: [u8; 32]@enclave, let msg: Slice[u8]) -> [u8; 64]@enclave {
+    var buf: [u8; 64]@enclave = [0u8; 64];
+    for i in 0..32 {
+        buf[i] = seed[i];
+    }
+    var hash = sha512(buf, 32usize, msg[..0]);
+    var a: [u8; 32]@enclave = [0u8; 32];
+    for i in 0..32 {
+        a[i] = hash[i];
+        buf[i] = hash[32 + i];
+    }
+    a[0] = a[0] & 248u8;
+    a[31] = (a[31] & 63u8) | 64u8;
+    let pk = encode(scale(base(), a));
+    var digest = sha512(buf, 32usize, msg);
+    var r = reduce(digest);
+    secure_zero(inout digest[..]);
+    let point = encode(scale(base(), r));
+    let s = scalar_sum(r, challenge(point, pk, msg), a);
+    for i in 0..32 {
+        buf[i] = point[i];
+        buf[32 + i] = s[i];
+    }
+    secure_zero(inout hash[..]);
+    secure_zero(inout a[..]);
+    secure_zero(inout r[..]);
+    buf
+}
+
+fn public_plus(copy a: u64, copy b: u64) -> u64 {
+    wrapping_add_u64(a, b)
+}
+
+fn public_times(copy a: u64, copy b: u64) -> u64 {
+    wrapping_mul_u64(a, b)
+}
+
+fn public_wide(copy a: u8) -> u64 {
+    from_le_bytes_u64([a, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+}
+
+fn public_low(copy a: u64) -> u8 {
+    let b = to_le_bytes_u64(a);
+    b[0]
+}
+
+fn public_sha512(let prefix: [u8; 64], copy n: usize, let msg: Slice[u8]) -> [u8; 64] {
+    var st = sha512_init();
+    sha512_update(inout st, prefix[..n]);
+    sha512_update(inout st, msg);
+    sha512_finalize(st)
+}
+
+fn public_one() -> [u64; 17] {
+    var v = ZERO;
+    v[0] = 1u64;
+    v
+}
+
+fn public_norm(inout v: [u64; 17]) {
+    for pass in 0..3 {
+        var carry: u64 = 0u64;
+        for i in 0..17 {
+            let t = public_plus(v[i], carry);
+            v[i] = t & 32767u64;
+            carry = t >> 15;
+        }
+        v[0] = public_plus(v[0], public_times(carry, 19u64));
+    }
+    var c: u64 = 19u64;
+    var reduced: [u64; 17] = ZERO;
+    for i in 0..17 {
+        let t = public_plus(v[i], c);
+        reduced[i] = t & 32767u64;
+        c = t >> 15;
+    }
+    for i in 0..17 {
+        v[i] = ct_select_u64(public_low(c), reduced[i], v[i]);
+    }
+}
+
+fn public_add(let a: [u64; 17], let b: [u64; 17]) -> [u64; 17] {
+    var v: [u64; 17] = ZERO;
+    for i in 0..17 {
+        v[i] = public_plus(a[i], b[i]);
+    }
+    public_norm(inout v);
+    v
+}
+
+fn public_sub(let a: [u64; 17], let b: [u64; 17]) -> [u64; 17] {
+    var v: [u64; 17] = ZERO;
+    for i in 0..17 {
+        v[i] = wrapping_sub_u64(public_plus(a[i], 65534u64), b[i]);
+    }
+    v[0] = wrapping_sub_u64(v[0], 36u64);
+    public_norm(inout v);
+    v
+}
+
+fn public_mul(let a: [u64; 17], let b: [u64; 17]) -> [u64; 17] {
+    var v: [u64; 17] = ZERO;
+    for i in 0..17 {
+        for j in 0..17 - i {
+            v[i + j] = public_plus(v[i + j], public_times(a[i], b[j]));
+        }
+        let hi = public_times(a[i], 19u64);
+        for j in 17 - i..17 {
+            v[i + j - 17] = public_plus(v[i + j - 17], public_times(hi, b[j]));
+        }
+    }
+    public_norm(inout v);
+    v
+}
+
+fn public_power(let a: [u64; 17], let exponent: [u8; 32]) -> [u64; 17] {
+    var v: [u64; 17] = public_one();
+    for j in 0..255 {
+        let i = 254usize - j;
+        v = public_mul(v, v);
+        if ((exponent[i / 8] >> ((i % 8) as u8)) & 1u8) != 0u8 {
+            v = public_mul(v, a);
+        }
+    }
+    v
+}
+
+fn public_base() -> Point {
+    Point {
+        x: BX,
+        y: BY,
+        z: public_one(),
+        t: BT
+    }
+}
+
+fn public_identity() -> Point {
+    Point {
+        x: ZERO,
+        y: public_one(),
+        z: public_one(),
+        t: ZERO
+    }
+}
+
+// Complete extended Edwards addition, RFC 8032 section 5.1.4.
+fn public_sum(let p: Point, let q: Point) -> Point {
+    let a = public_mul(public_sub(p.y, p.x), public_sub(q.y, q.x));
+    let b = public_mul(public_add(p.y, p.x), public_add(q.y, q.x));
+    let c = public_mul(public_mul(p.t, q.t), D2);
+    let zz = public_mul(p.z, q.z);
+    let d = public_add(zz, zz);
+    let e = public_sub(b, a);
+    let f = public_sub(d, c);
+    let g = public_add(d, c);
+    let h = public_add(b, a);
+    Point {
+        x: public_mul(e, f),
+        y: public_mul(g, h),
+        z: public_mul(f, g),
+        t: public_mul(e, h)
+    }
+}
+
+fn public_scale(let point: Point, let k: [u8; 32]) -> Point {
+    var p: Point = public_identity();
+    for j in 0..256 {
+        let i = 255usize - j;
+        let bit = (k[i / 8] >> ((i % 8) as u8)) & 1u8;
+        let a = public_sum(p, p);
+        let b = public_sum(a, point);
+        for l in 0..17 {
+            p.x[l] = ct_select_u64(bit, b.x[l], a.x[l]);
+            p.y[l] = ct_select_u64(bit, b.y[l], a.y[l]);
+            p.z[l] = ct_select_u64(bit, b.z[l], a.z[l]);
+            p.t[l] = ct_select_u64(bit, b.t[l], a.t[l]);
+        }
+    }
+    p
+}
+
+fn public_encode(let p: Point) -> [u8; 32] {
+    let inv = public_power(p.z, INVERSE);
+    let y = public_mul(p.y, inv);
+    let x = public_mul(p.x, inv);
+    var b: [u8; 32] = [0u8; 32];
+    for i in 0..255 {
+        b[i / 8] = b[i / 8] | ((public_low(y[i / 15] >> ((i % 15) as u64)) & 1u8) << ((i % 8) as u8));
+    }
+    b[31] = b[31] | ((public_low(x[0]) & 1u8) << 7);
+    b
+}
+
+// Long reduction modulo L. Each step starts below L, so one masked
+// subtraction suffices. No quotient or memory address depends on the input.
+fn public_reduce(let a: [u8; 64]) -> [u8; 32] {
+    var r: [u64; 32] = [0u64; 32];
+    var t: [u64; 32] = [0u64; 32];
+    for j in 0..512 {
+        let i = 511usize - j;
+        var c = public_wide((a[i / 8] >> ((i % 8) as u8)) & 1u8);
+        var borrow: u64 = 0u64;
+        for l in 0..32 {
+            let u = public_plus(r[l] << 1, c);
+            r[l] = u & 255u64;
+            c = u >> 8;
+            let v = wrapping_sub_u64(r[l], public_plus(public_wide(ORDER[l]), borrow));
+            t[l] = v & 255u64;
+            borrow = v >> 63;
+        }
+        for l in 0..32 {
+            r[l] = ct_select_u64(public_low(borrow), r[l], t[l]);
+        }
+    }
+    var b: [u8; 32] = [0u8; 32];
+    for i in 0..32 {
+        b[i] = public_low(r[i]);
+    }
+    b
+}
+
+fn public_challenge(let r: [u8; 32], let pk: [u8; 32], let msg: Slice[u8]) -> [u8; 32] {
+    var b: [u8; 64] = [0u8; 64];
+    for i in 0..32 {
+        b[i] = r[i];
+        b[32 + i] = pk[i];
+    }
+    public_reduce(public_sha512(b, 64usize, msg))
+}
+
+// Verification inputs are public. Re-encode A for canonicality, require a
+// nonidentity prime-order key, and compare the canonical encoding of sB-hA.
+fn public_equal(let a: [u64; 17], let b: [u64; 17]) -> bool {
+    var v: u64 = 0u64;
+    for i in 0..17 {
+        v = v | (a[i] ^ b[i]);
+    }
+    v == 0u64
+}
+
+fn public_verify(let pk: [u8; 32], let msg: Slice[u8], let sig: [u8; 64]) -> bool {
+    var r: [u8; 32] = [0u8; 32];
+    var s: [u8; 32] = [0u8; 32];
+    var t: [u8; 64] = [0u8; 64];
+    for i in 0..32 {
+        r[i] = sig[i];
+        s[i] = sig[i + 32];
+        t[i] = s[i];
+    }
+    let canonical = public_reduce(t);
+    if ct_eq_bytes(s[..], canonical[..]) != 1u8 {
+        return false;
+    }
+    let neg = match negative_key(pk) {
+        Option::Some(a) => a,
+        Option::None => return false
+    };
+    let id = public_encode(public_identity());
+    if ct_eq_bytes(r[..], id[..]) == 1u8 {
+        return false;
+    }
+    let result = public_encode(public_sum(
+        public_scale(public_base(), s),
+        public_scale(neg, public_challenge(r, pk, msg))
+    ));
+    ct_eq_bytes(result[..], r[..]) == 1u8
+}
+
+pub fn ed25519_verify(let pubkey: Slice[u8], let msg: Slice[u8], let sig: Slice[u8]) -> bool {
+    if pubkey.len != 32usize || sig.len != 64usize {
+        return false;
+    }
+    var key = [0u8; 32];
+    var signature = [0u8; 64];
+    for i in 0..32 {
+        key[i] = pubkey[i];
+    }
+    for i in 0..64 {
+        signature[i] = sig[i];
+    }
+    public_verify(key, msg, signature)
+}
+
+pub fn ed25519_sign(
+    let seed: Slice[u8]@enclave,
+    let msg: Slice[u8],
+    inout sig_out: MutSlice[u8],
+    let d: cap Declassify
+) -> bool {
+    if !declassify(seed.len == 32usize, d) || sig_out.len != 64usize {
+        return false;
+    }
+    var key: [u8; 32]@enclave = [0u8; 32];
+    for i in 0..32 {
+        key[i] = seed[i];
+    }
+    var signature = sign(key, msg);
+    for i in 0..64 {
+        sig_out[i] = declassify(signature[i], d);
+    }
+    secure_zero(inout key[..]);
+    secure_zero(inout signature[..]);
+    true
+}
+
+pub fn ed25519_public_key(
+    let seed: Slice[u8]@enclave,
+    inout pubkey_out: MutSlice[u8],
+    let d: cap Declassify
+) -> bool {
+    if !declassify(seed.len == 32usize, d) || pubkey_out.len != 32usize {
+        return false;
+    }
+    var buf: [u8; 64]@enclave = [0u8; 64];
+    for i in 0..32 {
+        buf[i] = seed[i];
+    }
+    let empty = [0u8; 1];
+    var hash = sha512(buf, 32usize, empty[..0]);
+    var a: [u8; 32]@enclave = [0u8; 32];
+    for i in 0..32 {
+        a[i] = hash[i];
+    }
+    a[0] = a[0] & 248u8;
+    a[31] = (a[31] & 63u8) | 64u8;
+    var pk = encode(scale(base(), a));
+    for i in 0..32 {
+        pubkey_out[i] = declassify(pk[i], d);
+    }
+    secure_zero(inout a[..]);
+    secure_zero(inout buf[..]);
+    secure_zero(inout hash[..]);
+    secure_zero(inout pk[..]);
+    true
+}
+
+fn negative_key(let pk: [u8; 32]) -> Option[Point] {
+    var y: [u64; 17] = ZERO;
+    for i in 0..255 {
+        y[i / 15] = y[i / 15] | ((((pk[i / 8] >> ((i % 8) as u8)) & 1u8) as u64) << ((i % 15) as u64));
+    }
+    let yy = public_mul(y, y);
+    let xx = public_mul(
+        public_sub(yy, public_one()),
+        public_power(public_add(public_mul(D, yy), public_one()), INVERSE)
+    );
+    var x = public_power(xx, SQRT_EXP);
+    if !public_equal(public_mul(x, x), xx) {
+        x = public_mul(x, SQRT_M1);
+    }
+    if !public_equal(public_mul(x, x), xx) {
+        return Option::None;
+    }
+    if (public_low(x[0]) & 1u8) != (pk[31] >> 7) {
+        x = public_sub(ZERO, x);
+    }
+    let a = Point {
+        x: x,
+        y: y,
+        z: public_one(),
+        t: public_mul(x, y)
+    };
+    let enc = public_encode(a);
+    let id = public_encode(public_identity());
+    let check = public_encode(public_scale(a, ORDER));
+    if ct_eq_bytes(pk[..], enc[..]) != 1u8 || ct_eq_bytes(pk[..], id[..]) == 1u8 || ct_eq_bytes(check[..], id[..]) != 1u8 {
+        return Option::None;
+    }
+    let nx = public_sub(ZERO, x);
+    let neg = Point {
+        x: nx,
+        y: y,
+        z: public_one(),
+        t: public_mul(nx, y)
+    };
+    Option::Some(neg)
+}
+
+pub fn ed25519_key_valid(let key: Slice[u8]) -> bool {
+    if key.len != 32usize {
+        return false;
+    }
+    var pk = [0u8; 32];
+    for i in 0..32 {
+        pk[i] = key[i];
+    }
+    match negative_key(pk) {
+        Option::Some(_) => true,
+        Option::None => false
+    }
+}

@@ -868,5 +868,5 @@ pub fn is_embedded_module(name: &str) -> bool {
 
 pub fn embedded_source_path(path: &str) -> Option<String> {
     let name = path.strip_prefix('<')?.strip_suffix('>')?;
-    is_embedded_module(name).then(|| format!("{}.sx", name.replacen('.', "/", 1)))
+    is_embedded_module(name).then(|| format!("{}.sx", name.replace('.', "/")))
 }

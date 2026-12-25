@@ -1,0 +1,258 @@
+module std.crypto.x25519
+import std.crypto.hash {
+    ct_is_zero_enclave
+};
+const INVERSE: [u8; 32] = [
+    0xebu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0xffu8,
+    0x7fu8
+];
+
+fn plus(copy a: u64@enclave, copy b: u64@enclave) -> u64@enclave {
+    wrapping_add_u64(a, b)
+}
+
+fn times(copy a: u64@enclave, copy b: u64@enclave) -> u64@enclave {
+    wrapping_mul_u64(a, b)
+}
+
+fn wide(copy a: u8@enclave) -> u64@enclave {
+    from_le_bytes_u64([a, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+}
+
+fn low(copy a: u64@enclave) -> u8@enclave {
+    let b = to_le_bytes_u64(a);
+    b[0]
+}
+
+// Radix 2^15, 17 limbs. Fold 2^255 to 19. Products fit below 2^39.
+// Three carry passes absorb the final wrap. Select x-p iff x+19 carries.
+const ZERO: [u64; 17] = [0u64; 17];
+
+fn one() -> [u64; 17] {
+    var v = ZERO;
+    v[0] = 1u64;
+    v
+}
+
+fn norm(inout v: [u64; 17]@enclave) {
+    for pass in 0..3 {
+        var carry: u64@enclave = 0u64;
+        for i in 0..17 {
+            let t = plus(v[i], carry);
+            v[i] = t & 32767u64;
+            carry = t >> 15;
+        }
+        v[0] = plus(v[0], times(carry, 19u64));
+    }
+    var c: u64@enclave = 19u64;
+    var reduced: [u64; 17]@enclave = ZERO;
+    for i in 0..17 {
+        let t = plus(v[i], c);
+        reduced[i] = t & 32767u64;
+        c = t >> 15;
+    }
+    for i in 0..17 {
+        v[i] = ct_select_u64(low(c), reduced[i], v[i]);
+    }
+    secure_zero(inout reduced[..]);
+}
+
+fn add(let a: [u64; 17]@enclave, let b: [u64; 17]@enclave) -> [u64; 17]@enclave {
+    var v: [u64; 17]@enclave = ZERO;
+    for i in 0..17 {
+        v[i] = plus(a[i], b[i]);
+    }
+    norm(inout v);
+    v
+}
+
+fn sub(let a: [u64; 17]@enclave, let b: [u64; 17]@enclave) -> [u64; 17]@enclave {
+    var v: [u64; 17]@enclave = ZERO;
+    for i in 0..17 {
+        v[i] = wrapping_sub_u64(plus(a[i], 65534u64), b[i]);
+    }
+    v[0] = wrapping_sub_u64(v[0], 36u64);
+    norm(inout v);
+    v
+}
+
+fn mul(let a: [u64; 17]@enclave, let b: [u64; 17]@enclave) -> [u64; 17]@enclave {
+    var v: [u64; 17]@enclave = ZERO;
+    for i in 0..17 {
+        for j in 0..17 - i {
+            v[i + j] = plus(v[i + j], times(a[i], b[j]));
+        }
+        let hi = times(a[i], 19u64);
+        for j in 17 - i..17 {
+            v[i + j - 17] = plus(v[i + j - 17], times(hi, b[j]));
+        }
+    }
+    norm(inout v);
+    v
+}
+
+fn power(let a: [u64; 17]@enclave, let exponent: [u8; 32]) -> [u64; 17]@enclave {
+    var v: [u64; 17]@enclave = one();
+    for j in 0..255 {
+        let i = 254usize - j;
+        v = mul(v, v);
+        if ((exponent[i / 8] >> ((i % 8) as u8)) & 1u8) != 0u8 {
+            v = mul(v, a);
+        }
+    }
+    v
+}
+
+fn swap(
+    copy bit: u8@enclave,
+    inout a: [u64; 17]@enclave,
+    inout b: [u64; 17]@enclave
+) {
+    for i in 0..17 {
+        let v = ct_select_u64(bit, a[i] ^ b[i], 0u64);
+        a[i] = a[i] ^ v;
+        b[i] = b[i] ^ v;
+    }
+}
+
+fn ladder(
+    let secret: Slice[u8]@enclave,
+    let peer: Slice[u8],
+    inout out: MutSlice[u8]@enclave
+) {
+    var k: [u8; 32]@enclave = [0u8; 32];
+    for i in 0..32 {
+        k[i] = secret[i];
+    }
+    k[0] = k[0] & 248u8;
+    k[31] = (k[31] & 127u8) | 64u8;
+    var u = ZERO;
+    for i in 0..255 {
+        u[i / 15] = u[i / 15] | ((((peer[i / 8] >> ((i % 8) as u8)) & 1u8) as u64) << ((i % 15) as u64));
+    }
+    var a24 = ZERO;
+    a24[0] = 23361u64;
+    a24[1] = 3u64;
+    var x: [u64; 17]@enclave = one();
+    var z: [u64; 17]@enclave = ZERO;
+    var y: [u64; 17]@enclave = u;
+    var t: [u64; 17]@enclave = one();
+    var last: u8@enclave = 0u8;
+    for j in 0..255 {
+        let i = 254usize - j;
+        let bit = (k[i / 8] >> ((i % 8) as u8)) & 1u8;
+        swap(last ^ bit, inout x, inout y);
+        swap(last ^ bit, inout z, inout t);
+        last = bit;
+        var a = add(x, z);
+        var b = sub(x, z);
+        var aa = mul(a, a);
+        var bb = mul(b, b);
+        var e = sub(aa, bb);
+        var da = mul(sub(y, t), a);
+        var cb = mul(add(y, t), b);
+        var p = add(da, cb);
+        var q = sub(da, cb);
+        y = mul(p, p);
+        t = mul(u, mul(q, q));
+        x = mul(aa, bb);
+        z = mul(e, add(aa, mul(a24, e)));
+        secure_zero(inout a[..]);
+        secure_zero(inout b[..]);
+        secure_zero(inout aa[..]);
+        secure_zero(inout bb[..]);
+        secure_zero(inout e[..]);
+        secure_zero(inout da[..]);
+        secure_zero(inout cb[..]);
+        secure_zero(inout p[..]);
+        secure_zero(inout q[..]);
+    }
+    // The low scalar bit is clamped to zero, so the last swap is the identity.
+    var inv = power(z, INVERSE);
+    var value = mul(x, inv);
+    for i in 0..32 {
+        out[i] = 0u8;
+    }
+    for i in 0..255 {
+        out[i / 8] = out[i / 8] | ((low(value[i / 15] >> ((i % 15) as u64)) & 1u8) << ((i % 8) as u8));
+    }
+    secure_zero(inout x[..]);
+    secure_zero(inout z[..]);
+    secure_zero(inout y[..]);
+    secure_zero(inout t[..]);
+    secure_zero(inout inv[..]);
+    secure_zero(inout value[..]);
+    secure_zero(inout k[..]);
+}
+
+pub fn x25519_public_key(
+    let secret: Slice[u8]@enclave,
+    inout public_out: MutSlice[u8],
+    let d: cap Declassify
+) -> bool {
+    if !declassify(secret.len == 32usize, d) || public_out.len != 32usize {
+        if public_out.len > 0usize {
+            secure_zero(inout public_out);
+        }
+        return false;
+    }
+    var peer = [0u8; 32];
+    peer[0] = 9u8;
+    var pk: [u8; 32]@enclave = [0u8; 32];
+    ladder(secret, peer[..], inout pk[..]);
+    for i in 0..32 {
+        public_out[i] = declassify(pk[i], d);
+    }
+    secure_zero(inout pk[..]);
+    true
+}
+
+pub fn x25519_shared_secret(
+    let secret: Slice[u8]@enclave,
+    let peer_public: Slice[u8],
+    inout shared_out: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if !declassify(secret.len == 32usize && shared_out.len == 32usize, d) || peer_public.len != 32usize {
+        if shared_out.len > 0usize {
+            secure_zero(inout shared_out);
+        }
+        return false;
+    }
+    ladder(secret, peer_public, inout shared_out);
+    if ct_is_zero_enclave(shared_out[..], d) {
+        secure_zero(inout shared_out);
+        return false;
+    }
+    true
+}

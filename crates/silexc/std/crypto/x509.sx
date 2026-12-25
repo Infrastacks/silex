@@ -1,0 +1,1165 @@
+module std.crypto.x509
+import std.io {
+    ByteRange,
+    valid_utf8
+};
+
+import std.crypto.hash {
+    ct_eq
+};
+
+import std.crypto.ed25519 {
+    ed25519_verify,
+    ed25519_key_valid
+};
+
+import std.crypto.ecdsa {
+    ecdsa_p256_verify_der,
+    ecdsa_p384_verify_der,
+    ecdsa_key_valid
+};
+
+import std.crypto.rsa {
+    rsa_modulus_size,
+    rsa_pss_sha256_verify,
+    rsa_pss_sha384_verify,
+    rsa_pkcs1_sha256_verify,
+    rsa_pkcs1_sha384_verify
+};
+
+pub const X509_MAX_CHAIN_CERTS: usize = 4usize;
+
+pub const X509_MAX_CERT_BYTES: usize = 8192usize;
+
+pub const X509_MAX_CHAIN_BYTES: usize = 24576usize;
+
+pub enum X509Error {
+    Bounds,
+    Der,
+    Version,
+    Time,
+    Algorithm,
+    Key,
+    Extension,
+    Duplicate,
+    Unsupported,
+    Identity,
+    Usage,
+    Path,
+    Issuer,
+    Signature,
+    Untrusted
+}
+
+pub enum X509KeyType {
+    Ed25519,
+    EcdsaP256,
+    EcdsaP384,
+    Rsa
+}
+
+pub struct X509LeafKey {
+    pub kind: X509KeyType,
+    pub spki: ByteRange,
+    pub key: ByteRange
+}
+
+struct Tlv {
+    tag: u8,
+    start: usize,
+    off: usize,
+    end: usize
+}
+
+fn tlv(let b: Slice[u8], inout p: usize, copy limit: usize, copy tag: u8) -> Result[Tlv, X509Error] {
+    read_tlv(b, inout p, limit, tag, false)
+}
+
+// A pin may contain a legacy serial. Keep the enclosing DER lengths strict.
+fn read_tlv(
+    let b: Slice[u8],
+    inout p: usize,
+    copy limit: usize,
+    copy tag: u8,
+    copy legacy_serial: bool
+) -> Result[Tlv, X509Error] {
+    if limit > b.len || p > limit || limit - p < 2 {
+        return Result::Err(X509Error::Der);
+    }
+    let start = p;
+    let t = b[p];
+    var n = b[p + 1] as usize;
+    p = p + 2;
+    if (tag != 0u8 && tag != t) || t == 0u8 || (t & 31u8) == 31u8 {
+        return Result::Err(X509Error::Der);
+    }
+    if n >= 128usize {
+        let digits = n - 128;
+        if digits == 0usize || digits > 2usize || digits > limit - p || b[p] == 0u8 {
+            return Result::Err(X509Error::Der);
+        }
+        n = 0usize;
+        for i in 0..digits {
+            n = n * 256 + (b[p + i] as usize);
+        }
+        p = p + digits;
+        if n < 128usize {
+            return Result::Err(X509Error::Der);
+        }
+    }
+    if n > limit - p {
+        return Result::Err(X509Error::Der);
+    }
+    let off = p;
+    p = p + n;
+    if t == 1u8 && (n != 1usize || (b[off] != 0u8 && b[off] != 255u8)) {
+        return Result::Err(X509Error::Der);
+    }
+    if t == 2u8 && (n == 0usize || (!legacy_serial && (b[off] >= 128u8 || (n > 1usize && b[off] == 0u8 && b[off + 1] < 128u8)))) {
+        return Result::Err(X509Error::Der);
+    }
+    if t == 6u8 {
+        if n == 0usize || b[p - 1] >= 128u8 {
+            return Result::Err(X509Error::Der);
+        }
+        for i in off..p {
+            if b[i] == 128u8 && (i == off || b[i - 1] < 128u8) {
+                return Result::Err(X509Error::Der);
+            }
+        }
+    }
+    Result::Ok(Tlv {
+        tag: t,
+        start: start,
+        off: off,
+        end: p
+    })
+}
+
+fn exact(let b: Slice[u8], copy start: usize, copy end: usize, copy tag: u8) -> Result[Tlv, X509Error] {
+    var p = start;
+    let x = tlv(b, inout p, end, tag)?;
+    if p != end {
+        return Result::Err(X509Error::Der);
+    }
+    Result::Ok(x)
+}
+
+fn pair(let b: Slice[u8], copy i: usize) -> usize {
+    (b[i] as usize) * 10 + (b[i + 1] as usize) - 528
+}
+
+fn leap(copy y: usize) -> bool {
+    y % 4 == 0usize && (y % 100 != 0usize || y % 400 == 0usize)
+}
+
+// Compare in seconds from 0001-01-01 so pre-epoch dates remain ordered.
+fn time(let b: Slice[u8], let v: Tlv) -> Result[u64, X509Error] {
+    let n = v.end - v.off;
+    if !((v.tag == 23u8 && n == 13usize) || (v.tag == 24u8 && n == 15usize)) || b[v.end - 1] != 90u8 {
+        return Result::Err(X509Error::Time);
+    }
+    for i in v.off..v.end - 1 {
+        if b[i] < 48u8 || b[i] > 57u8 {
+            return Result::Err(X509Error::Time);
+        }
+    }
+    let p = v.end - 13;
+    var y = pair(b, p);
+    if n == 15usize {
+        y = y + pair(b, v.off) * 100;
+        if y < 2050usize {
+            return Result::Err(X509Error::Time);
+        }
+    } else if y < 50usize {
+        y = y + 2000;
+    } else {
+        y = y + 1900;
+    }
+    let month = pair(b, p + 2);
+    let day = pair(b, p + 4);
+    let h = pair(b, p + 6);
+    let m = pair(b, p + 8);
+    let s = pair(b, p + 10);
+    var months = [
+        31usize,
+        28usize,
+        31usize,
+        30usize,
+        31usize,
+        30usize,
+        31usize,
+        31usize,
+        30usize,
+        31usize,
+        30usize,
+        31usize
+    ];
+    if leap(y) {
+        months[1] = 29usize;
+    }
+    if month == 0usize || month > 12usize || day == 0usize || day > months[month - 1] || h > 23usize || m > 59usize || s > 59usize {
+        return Result::Err(X509Error::Time);
+    }
+    let a = y - 1;
+    var days = a * 365 + a / 4 - a / 100 + a / 400 + day - 1;
+    for i in 0..month - 1 {
+        days = days + months[i];
+    }
+    Result::Ok((days as u64) * 86400u64 + ((h * 3600 + m * 60 + s) as u64))
+}
+
+fn lower(copy c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        return c + 32u8;
+    }
+    c
+}
+
+fn dns(let s: Slice[u8], copy pattern: bool) -> bool {
+    if s.len == 0usize || s.len > 253usize {
+        return false;
+    }
+    var start = 0usize;
+    var dots = 0usize;
+    for i in 0..s.len {
+        let c = lower(s[i]);
+        if c == 46u8 {
+            if i == start || s[i - 1] == 45u8 {
+                return false;
+            }
+            start = i + 1;
+            dots = dots + 1;
+        } else if i - start >= 63usize || !((c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || (c == 45u8 && i > start) || (pattern && i == 0usize && c == 42u8 && s.len > 2usize && s[1] == 46u8)) {
+            return false;
+        }
+    }
+    if !pattern {
+        var numeric = true;
+        for i in start..s.len {
+            if s[i] < 48u8 || s[i] > 57u8 {
+                numeric = false;
+            }
+        }
+        if numeric {
+            return false;
+        }
+    }
+    start < s.len && s[s.len - 1] != 45u8 && (s[0] != 42u8 || dots >= 2usize)
+}
+
+fn matches(let name: Slice[u8], let host: Slice[u8]) -> bool {
+    var i = 0usize;
+    var j = 0usize;
+    if name[0] == 42u8 {
+        i = 1usize;
+        while j < host.len && host[j] != 46u8 {
+            j = j + 1;
+        }
+    }
+    if name.len - i != host.len - j {
+        return false;
+    }
+    for k in 0..name.len - i {
+        if lower(name[i + k]) != lower(host[j + k]) {
+            return false;
+        }
+    }
+    true
+}
+
+struct Policy {
+    basic: bool,
+    ca: bool,
+    path: usize,
+    usage: bool,
+    sign: bool,
+    cert_sign: bool,
+    server: bool,
+    san_critical: bool,
+    matched: bool
+}
+
+fn names(
+    let b: Slice[u8],
+    let seq: Tlv,
+    let host: Slice[u8],
+    copy ip: bool,
+    inout policy: Policy
+) -> Result[bool, X509Error] {
+    var p = seq.off;
+    if p == seq.end {
+        return Result::Err(X509Error::Extension);
+    }
+    while p < seq.end {
+        let n = tlv(b, inout p, seq.end, 0u8)?;
+        if n.tag == 130u8 {
+            if !dns(b[n.off..n.end], true) {
+                return Result::Err(X509Error::Extension);
+            }
+            if !ip && matches(b[n.off..n.end], host) {
+                policy.matched = true;
+            }
+        } else if n.tag == 135u8 {
+            if n.end - n.off != 4usize && n.end - n.off != 16usize {
+                return Result::Err(X509Error::Extension);
+            }
+            if ip && ct_eq(b[n.off..n.end], host) {
+                policy.matched = true;
+            }
+        } else {
+            return Result::Err(X509Error::Unsupported);
+        }
+    }
+    Result::Ok(true)
+}
+
+fn extensions(
+    let b: Slice[u8],
+    let wrapper: Tlv,
+    let host: Slice[u8],
+    copy ip: bool,
+    inout policy: Policy
+) -> Result[bool, X509Error] {
+    let seq = exact(b, wrapper.off, wrapper.end, 48u8)?;
+    var p = seq.off;
+    if p == seq.end {
+        return Result::Err(X509Error::Extension);
+    }
+    while p < seq.end {
+        let ext = tlv(b, inout p, seq.end, 48u8)?;
+        var q = ext.off;
+        let oid = tlv(b, inout q, ext.end, 6u8)?;
+        var prev = seq.off;
+        while prev < ext.start {
+            let other = tlv(b, inout prev, ext.start, 48u8)?;
+            var z = other.off;
+            let id = tlv(b, inout z, other.end, 6u8)?;
+            if ct_eq(b[id.off..id.end], b[oid.off..oid.end]) {
+                return Result::Err(X509Error::Duplicate);
+            }
+        }
+        var critical = false;
+        if q < ext.end && b[q] == 1u8 {
+            let flag = tlv(b, inout q, ext.end, 1u8)?;
+            if b[flag.off] != 255u8 {
+                return Result::Err(X509Error::Der);
+            }
+            critical = true;
+        }
+        let value = exact(b, q, ext.end, 4u8)?;
+        var kind = 0u8;
+        if oid.end - oid.off == 3usize && b[oid.off] == 85u8 && b[oid.off + 1] == 29u8 {
+            kind = b[oid.off + 2];
+        }
+        if kind == 30u8 {
+            return Result::Err(X509Error::Unsupported);
+        }
+        if kind == 19u8 {
+            let basic = exact(b, value.off, value.end, 48u8)?;
+            var i = basic.off;
+            policy.basic = true;
+            if i < basic.end {
+                let flag = tlv(b, inout i, basic.end, 1u8)?;
+                if b[flag.off] != 255u8 {
+                    return Result::Err(X509Error::Extension);
+                }
+                if !critical {
+                    return Result::Err(X509Error::Extension);
+                }
+                policy.ca = true;
+            }
+            if i < basic.end {
+                let path = exact(b, i, basic.end, 2u8)?;
+                policy.path = 0usize;
+                for j in path.off..path.end {
+                    if policy.path < 5usize {
+                        policy.path = policy.path * 256 + (b[j] as usize);
+                    }
+                }
+            }
+        } else if kind == 15u8 {
+            let bits = exact(b, value.off, value.end, 3u8)?;
+            let n = bits.end - bits.off;
+            if n < 2usize || n > 3usize || b[bits.off] > 7u8 {
+                return Result::Err(X509Error::Extension);
+            }
+            let unused = b[bits.off];
+            let last = b[bits.end - 1];
+            if (last & ((1u8 << unused) - 1u8)) != 0u8 || (last & (1u8 << unused)) == 0u8 || (n == 3usize && unused != 7u8) {
+                return Result::Err(X509Error::Extension);
+            }
+            let flags = b[bits.off + 1];
+            policy.usage = true;
+            policy.sign = (flags & 128u8) != 0u8;
+            policy.cert_sign = (flags & 4u8) != 0u8;
+            if ((flags & 1u8) != 0u8 || n == 3usize) && (flags & 8u8) == 0u8 {
+                return Result::Err(X509Error::Extension);
+            }
+        } else if kind == 37u8 {
+            let eku = exact(b, value.off, value.end, 48u8)?;
+            var i = eku.off;
+            if i == eku.end {
+                return Result::Err(X509Error::Extension);
+            }
+            policy.server = false;
+            let server = [43u8, 6u8, 1u8, 5u8, 5u8, 7u8, 3u8, 1u8];
+            while i < eku.end {
+                let id = tlv(b, inout i, eku.end, 6u8)?;
+                if ct_eq(b[id.off..id.end], server[..]) {
+                    policy.server = true;
+                }
+            }
+        } else if kind == 17u8 {
+            policy.san_critical = critical;
+            let san = exact(b, value.off, value.end, 48u8)?;
+            let _ = names(b, san, host, ip, inout policy)?;
+        } else if critical {
+            return Result::Err(X509Error::Unsupported);
+        }
+    }
+    Result::Ok(true)
+}
+
+fn signature_scheme(let b: Slice[u8]) -> Result[usize, X509Error] {
+    let id0 = [6u8, 3u8, 43u8, 101u8, 112u8];
+    if ct_eq(b, id0[..]) {
+        return Result::Ok(1usize);
+    }
+    let id1 = [6u8, 8u8, 42u8, 134u8, 72u8, 206u8, 61u8, 4u8, 3u8, 2u8];
+    if ct_eq(b, id1[..]) {
+        return Result::Ok(2usize);
+    }
+    let id2 = [6u8, 8u8, 42u8, 134u8, 72u8, 206u8, 61u8, 4u8, 3u8, 3u8];
+    if ct_eq(b, id2[..]) {
+        return Result::Ok(3usize);
+    }
+    let id3 = [
+        6u8,
+        9u8,
+        42u8,
+        134u8,
+        72u8,
+        134u8,
+        247u8,
+        13u8,
+        1u8,
+        1u8,
+        11u8,
+        5u8,
+        0u8
+    ];
+    if ct_eq(b, id3[..]) {
+        return Result::Ok(4usize);
+    }
+    let id4 = [
+        6u8,
+        9u8,
+        42u8,
+        134u8,
+        72u8,
+        134u8,
+        247u8,
+        13u8,
+        1u8,
+        1u8,
+        12u8,
+        5u8,
+        0u8
+    ];
+    if ct_eq(b, id4[..]) {
+        return Result::Ok(5usize);
+    }
+    let id5 = [
+        6u8,
+        9u8,
+        42u8,
+        134u8,
+        72u8,
+        134u8,
+        247u8,
+        13u8,
+        1u8,
+        1u8,
+        10u8,
+        48u8,
+        52u8,
+        160u8,
+        15u8,
+        48u8,
+        13u8,
+        6u8,
+        9u8,
+        96u8,
+        134u8,
+        72u8,
+        1u8,
+        101u8,
+        3u8,
+        4u8,
+        2u8,
+        1u8,
+        5u8,
+        0u8,
+        161u8,
+        28u8,
+        48u8,
+        26u8,
+        6u8,
+        9u8,
+        42u8,
+        134u8,
+        72u8,
+        134u8,
+        247u8,
+        13u8,
+        1u8,
+        1u8,
+        8u8,
+        48u8,
+        13u8,
+        6u8,
+        9u8,
+        96u8,
+        134u8,
+        72u8,
+        1u8,
+        101u8,
+        3u8,
+        4u8,
+        2u8,
+        1u8,
+        5u8,
+        0u8,
+        162u8,
+        3u8,
+        2u8,
+        1u8,
+        32u8
+    ];
+    if ct_eq(b, id5[..]) {
+        return Result::Ok(6usize);
+    }
+    let id6 = [
+        6u8,
+        9u8,
+        42u8,
+        134u8,
+        72u8,
+        134u8,
+        247u8,
+        13u8,
+        1u8,
+        1u8,
+        10u8,
+        48u8,
+        52u8,
+        160u8,
+        15u8,
+        48u8,
+        13u8,
+        6u8,
+        9u8,
+        96u8,
+        134u8,
+        72u8,
+        1u8,
+        101u8,
+        3u8,
+        4u8,
+        2u8,
+        2u8,
+        5u8,
+        0u8,
+        161u8,
+        28u8,
+        48u8,
+        26u8,
+        6u8,
+        9u8,
+        42u8,
+        134u8,
+        72u8,
+        134u8,
+        247u8,
+        13u8,
+        1u8,
+        1u8,
+        8u8,
+        48u8,
+        13u8,
+        6u8,
+        9u8,
+        96u8,
+        134u8,
+        72u8,
+        1u8,
+        101u8,
+        3u8,
+        4u8,
+        2u8,
+        2u8,
+        5u8,
+        0u8,
+        162u8,
+        3u8,
+        2u8,
+        1u8,
+        48u8
+    ];
+    if ct_eq(b, id6[..]) {
+        return Result::Ok(7usize);
+    }
+    Result::Err(X509Error::Algorithm)
+}
+
+fn key_type(let b: Slice[u8]) -> Result[usize, X509Error] {
+    let id0 = [6u8, 3u8, 43u8, 101u8, 112u8];
+    if ct_eq(b, id0[..]) {
+        return Result::Ok(1usize);
+    }
+    let id1 = [
+        6u8,
+        7u8,
+        42u8,
+        134u8,
+        72u8,
+        206u8,
+        61u8,
+        2u8,
+        1u8,
+        6u8,
+        8u8,
+        42u8,
+        134u8,
+        72u8,
+        206u8,
+        61u8,
+        3u8,
+        1u8,
+        7u8
+    ];
+    if ct_eq(b, id1[..]) {
+        return Result::Ok(2usize);
+    }
+    let id2 = [
+        6u8,
+        7u8,
+        42u8,
+        134u8,
+        72u8,
+        206u8,
+        61u8,
+        2u8,
+        1u8,
+        6u8,
+        5u8,
+        43u8,
+        129u8,
+        4u8,
+        0u8,
+        34u8
+    ];
+    if ct_eq(b, id2[..]) {
+        return Result::Ok(3usize);
+    }
+    let id3 = [
+        6u8,
+        9u8,
+        42u8,
+        134u8,
+        72u8,
+        134u8,
+        247u8,
+        13u8,
+        1u8,
+        1u8,
+        1u8,
+        5u8,
+        0u8
+    ];
+    if ct_eq(b, id3[..]) {
+        return Result::Ok(4usize);
+    }
+    Result::Err(X509Error::Algorithm)
+}
+
+fn ordered(let a: Slice[u8], let b: Slice[u8]) -> bool {
+    for i in 0..a.len {
+        if i >= b.len {
+            return false;
+        }
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    true
+}
+
+fn printable(copy c: u8) -> bool {
+    let l = lower(c);
+    return (l >= 97u8 && l <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 32u8 || (c >= 39u8 && c <= 41u8) || (c >= 43u8 && c <= 47u8) || c == 58u8 || c == 61u8 || c == 63u8;
+}
+
+fn name(let b: Slice[u8], let seq: Tlv) -> Result[bool, X509Error] {
+    var i = seq.off;
+    while i < seq.end {
+        let set = tlv(b, inout i, seq.end, 49u8)?;
+        var j = set.off;
+        if j == set.end {
+            return Result::Err(X509Error::Der);
+        }
+        var last = j;
+        while j < set.end {
+            let at = tlv(b, inout j, set.end, 48u8)?;
+            if !ordered(b[last..at.start], b[at.start..at.end]) {
+                return Result::Err(X509Error::Der);
+            }
+            last = at.start;
+            var k = at.off;
+            let _ = tlv(b, inout k, at.end, 6u8)?;
+            let v = exact(b, k, at.end, 0u8)?;
+            for z in v.off..v.end {
+                if (v.tag == 19u8 && !printable(b[z])) || (v.tag == 22u8 && b[z] > 127u8) {
+                    return Result::Err(X509Error::Der);
+                }
+            }
+            if v.off == v.end || (v.tag != 12u8 && v.tag != 19u8 && v.tag != 22u8) || !valid_utf8(b[v.off..v.end]) {
+                return Result::Err(X509Error::Der);
+            }
+        }
+    }
+    Result::Ok(true)
+}
+
+struct Cert {
+    tbs: Tlv,
+    issuer: Tlv,
+    subject: Tlv,
+    spki: Tlv,
+    key: Tlv,
+    kind: usize,
+    scheme: usize,
+    sig: Tlv,
+    policy: Policy,
+    v3: bool
+}
+
+fn parse(
+    let b: Slice[u8],
+    let host: Slice[u8],
+    copy ip: bool,
+    copy now: u64,
+    copy anchor: bool
+) -> Result[Cert, X509Error] {
+    let cert = exact(b, 0usize, b.len, 48u8)?;
+    var p = cert.off;
+    let tbs = tlv(b, inout p, cert.end, 48u8)?;
+    let outer = tlv(b, inout p, cert.end, 48u8)?;
+    let sig = exact(b, p, cert.end, 3u8)?;
+    if sig.end - sig.off < 2usize || b[sig.off] != 0u8 {
+        return Result::Err(X509Error::Der);
+    }
+    var i = tbs.off;
+    var v3 = false;
+    if i < tbs.end && b[i] == 160u8 {
+        let version = tlv(b, inout i, tbs.end, 160u8)?;
+        let v = exact(b, version.off, version.end, 2u8)?;
+        if v.end - v.off != 1usize || (b[v.off] != 2u8 && b[v.off] != 1u8) {
+            return Result::Err(X509Error::Version);
+        }
+        v3 = b[v.off] == 2u8;
+    }
+    if !anchor && !v3 {
+        return Result::Err(X509Error::Version);
+    }
+    let serial = read_tlv(b, inout i, tbs.end, 2u8, anchor)?;
+    if !anchor && (serial.end - serial.off > 20usize || (serial.end - serial.off == 1usize && b[serial.off] == 0u8)) {
+        return Result::Err(X509Error::Der);
+    }
+    let inner = tlv(b, inout i, tbs.end, 48u8)?;
+    if !ct_eq(b[inner.start..inner.end], b[outer.start..outer.end]) {
+        return Result::Err(X509Error::Algorithm);
+    }
+    var scheme = 0usize;
+    if anchor {
+        var pos = inner.off;
+        let _ = tlv(b, inout pos, inner.end, 6u8)?;
+        if pos < inner.end {
+            let param = exact(b, pos, inner.end, 0u8)?;
+            if param.tag == 5u8 && param.off != param.end {
+                return Result::Err(X509Error::Der);
+            }
+        }
+    } else {
+        scheme = signature_scheme(b[inner.off..inner.end])?;
+    }
+    let issuer = tlv(b, inout i, tbs.end, 48u8)?;
+    let _ = name(b, issuer)?;
+    if issuer.off == issuer.end {
+        return Result::Err(X509Error::Issuer);
+    }
+    let validity = tlv(b, inout i, tbs.end, 48u8)?;
+    var j = validity.off;
+    let begin = tlv(b, inout j, validity.end, 0u8)?;
+    let end = exact(b, j, validity.end, 0u8)?;
+    let before = time(b, begin)?;
+    let after = time(b, end)?;
+    if now < before || now > after {
+        return Result::Err(X509Error::Time);
+    }
+    let subject = tlv(b, inout i, tbs.end, 48u8)?;
+    let _ = name(b, subject)?;
+    let spki = tlv(b, inout i, tbs.end, 48u8)?;
+    var k = spki.off;
+    let alg = tlv(b, inout k, spki.end, 48u8)?;
+    let kind = key_type(b[alg.off..alg.end])?;
+    var key = exact(b, k, spki.end, 3u8)?;
+    if key.end - key.off < 2usize || b[key.off] != 0u8 {
+        return Result::Err(X509Error::Key);
+    }
+    key.off = key.off + 1;
+    let size = key.end - key.off;
+    if (kind == 1usize && !ed25519_key_valid(b[key.off..key.end])) || (kind == 2usize && size != 65usize) || (kind == 3usize && size != 97usize) || ((kind == 2usize || kind == 3usize) && !ecdsa_key_valid(b[key.off..key.end])) || (kind == 4usize && rsa_modulus_size(b[key.off..key.end]) == 0usize) {
+        return Result::Err(X509Error::Key);
+    }
+    var policy = Policy {
+        basic: false,
+        ca: false,
+        path: 5usize,
+        usage: false,
+        sign: false,
+        cert_sign: false,
+        server: true,
+        san_critical: false,
+        matched: false
+    };
+    if i < tbs.end {
+        if !v3 {
+            return Result::Err(X509Error::Version);
+        }
+        let ext = exact(b, i, tbs.end, 163u8)?;
+        let _ = extensions(b, ext, host, ip, inout policy)?;
+    }
+    if subject.off == subject.end && (!policy.san_critical || policy.ca) {
+        return Result::Err(X509Error::Extension);
+    }
+    Result::Ok(Cert {
+        tbs: tbs,
+        issuer: issuer,
+        subject: subject,
+        spki: spki,
+        key: key,
+        kind: kind,
+        scheme: scheme,
+        sig: sig,
+        policy: policy,
+        v3: v3
+    })
+}
+
+fn signature(
+    copy scheme: usize,
+    copy kind: usize,
+    let key: Slice[u8],
+    let msg: Slice[u8],
+    let sig: Slice[u8]
+) -> bool {
+    if scheme == 1usize {
+        return kind == 1usize && ed25519_verify(key, msg, sig);
+    }
+    if scheme == 2usize {
+        return kind == 2usize && ecdsa_p256_verify_der(key, msg, sig);
+    }
+    if scheme == 3usize {
+        return kind == 3usize && ecdsa_p384_verify_der(key, msg, sig);
+    }
+    if kind != 4usize {
+        return false;
+    }
+    let size = rsa_modulus_size(key);
+    if size == 0usize {
+        return false;
+    }
+    let end = 9usize + size;
+    var e = end + 2;
+    if key[e] == 0u8 {
+        e = e + 1;
+    }
+    if scheme == 4usize {
+        return rsa_pkcs1_sha256_verify(key[9..end], key[e..], msg, sig);
+    }
+    if scheme == 5usize {
+        return rsa_pkcs1_sha384_verify(key[9..end], key[e..], msg, sig);
+    }
+    if scheme == 6usize {
+        return rsa_pss_sha256_verify(key[9..end], key[e..], msg, sig);
+    }
+    scheme == 7usize && rsa_pss_sha384_verify(key[9..end], key[e..], msg, sig)
+}
+
+fn link(
+    let b: Slice[u8],
+    let cert: Cert,
+    let parent: Slice[u8],
+    let ca: Cert
+) -> bool {
+    ct_eq(
+        b[cert.issuer.start..cert.issuer.end],
+        parent[ca.subject.start..ca.subject.end]
+    ) && signature(
+        cert.scheme,
+        ca.kind,
+        parent[ca.key.off..ca.key.end],
+        b[cert.tbs.start..cert.tbs.end],
+        b[cert.sig.off + 1..cert.sig.end]
+    )
+}
+
+fn bounded(let b: Slice[u8], let lengths: Slice[usize]) -> bool {
+    var p = 0usize;
+    for i in 0..lengths.len {
+        let n = lengths[i];
+        if n == 0usize || n > X509_MAX_CERT_BYTES || n > b.len - p {
+            return false;
+        }
+        p = p + n;
+    }
+    p == b.len
+}
+
+// Skip unrelated pins without decoding their keys or extensions.
+fn issuer_matches(let b: Slice[u8], let issuer: Slice[u8]) -> Result[bool, X509Error] {
+    let cert = exact(b, 0usize, b.len, 48u8)?;
+    var p = cert.off;
+    let tbs = tlv(b, inout p, cert.end, 48u8)?;
+    var i = tbs.off;
+    if i < tbs.end && b[i] == 160u8 {
+        let _ = tlv(b, inout i, tbs.end, 160u8)?;
+    }
+    let _ = read_tlv(b, inout i, tbs.end, 2u8, true)?;
+    let _ = tlv(b, inout i, tbs.end, 48u8)?;
+    let _ = tlv(b, inout i, tbs.end, 48u8)?;
+    let _ = tlv(b, inout i, tbs.end, 48u8)?;
+    let subject = tlv(b, inout i, tbs.end, 48u8)?;
+    Result::Ok(ct_eq(b[subject.start..subject.end], issuer))
+}
+
+fn anchor_ok(let ca: Cert, copy below: usize) -> bool {
+    let policy = ca.policy;
+    (!ca.v3 || policy.ca || policy.cert_sign) && (!policy.basic || policy.ca) && (!policy.usage || policy.cert_sign) && policy.path >= below && policy.server
+}
+
+fn leaf_key(let current: Cert) -> Result[X509LeafKey, X509Error] {
+    if !current.policy.matched {
+        return Result::Err(X509Error::Identity);
+    }
+    if !current.policy.server || (current.policy.usage && !current.policy.sign) || current.policy.ca || current.policy.cert_sign {
+        return Result::Err(X509Error::Usage);
+    }
+    var kind = X509KeyType::Ed25519;
+    if current.kind == 2usize {
+        kind = X509KeyType::EcdsaP256;
+    } else if current.kind == 3usize {
+        kind = X509KeyType::EcdsaP384;
+    } else if current.kind == 4usize {
+        kind = X509KeyType::Rsa;
+    }
+    let leaf = X509LeafKey {
+        kind: kind,
+        spki: ByteRange {
+            offset: current.spki.start,
+            len: current.spki.end - current.spki.start
+        },
+        key: ByteRange {
+            offset: current.key.off,
+            len: current.key.end - current.key.off
+        }
+    };
+    Result::Ok(leaf)
+}
+
+pub enum X509Step {
+    Continue,
+    Verified(X509LeafKey),
+    Err(X509Error)
+}
+
+pub struct X509ChainVerifier {
+    current: Option[Cert],
+    leaf: Option[X509LeafKey],
+    index: usize,
+    start: usize,
+    below: usize,
+    pin: usize,
+    offset: usize,
+    done: bool
+}
+
+pub fn x509_verify_init() -> X509ChainVerifier {
+    X509ChainVerifier {
+        current: Option::None,
+        leaf: Option::None,
+        index: 0usize,
+        start: 0usize,
+        below: 0usize,
+        pin: 0usize,
+        offset: 0usize,
+        done: false
+    }
+}
+
+fn advance(
+    inout state: X509ChainVerifier,
+    let chain: Slice[u8],
+    let lengths: Slice[usize],
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    let host: Slice[u8],
+    copy ip: bool,
+    copy now_utc_secs: u64
+) -> Result[X509Step, X509Error] {
+    if lengths.len == 0usize || lengths.len > X509_MAX_CHAIN_CERTS || chain.len > X509_MAX_CHAIN_BYTES || !bounded(chain, lengths) || !bounded(anchors, anchor_lengths) {
+        return Result::Err(X509Error::Bounds);
+    }
+    if (ip && host.len != 4usize && host.len != 16usize) || (!ip && !dns(host, false)) {
+        return Result::Err(X509Error::Identity);
+    }
+    if now_utc_secs > 253402300799u64 {
+        return Result::Err(X509Error::Time);
+    }
+    let now = now_utc_secs + 62135596800u64;
+    let start = state.start;
+    let end = start + lengths[state.index];
+    let b = chain[start..end];
+    let current = match state.current {
+        Option::Some(c) => c,
+        Option::None => parse(b, host, ip, now, false)?
+    };
+    let leaf = match state.leaf {
+        Option::Some(k) => k,
+        Option::None => leaf_key(current)?
+    };
+    state.current = Option::Some(current);
+    state.leaf = Option::Some(leaf);
+    let issuer = b[current.issuer.start..current.issuer.end];
+    var count = state.below;
+    if state.index > 0usize && !ct_eq(issuer, b[current.subject.start..current.subject.end]) {
+        count = count + 1;
+    }
+    for i in state.pin..anchor_lengths.len {
+        let p = state.offset;
+        state.offset = p + anchor_lengths[i];
+        state.pin = i + 1;
+        let pin = anchors[p..state.offset];
+        if ct_eq(b, pin) && (state.index == 0usize || anchor_ok(current, state.below)) {
+            return Result::Ok(X509Step::Verified(leaf));
+        }
+        let candidate = match issuer_matches(pin, issuer) {
+            Ok(same) => same,
+            Err(_) => false
+        };
+        if candidate {
+            match parse(pin, host, ip, now, true) {
+                Ok(ca) => {
+                    if anchor_ok(ca, count) {
+                        if link(b, current, pin, ca) {
+                            return Result::Ok(X509Step::Verified(leaf));
+                        }
+                        return Result::Ok(X509Step::Continue);
+                    }
+                },
+                Err(_) => {}
+            }
+        }
+    }
+    let next = state.index + 1;
+    if next == lengths.len {
+        return Result::Err(X509Error::Untrusted);
+    }
+    let parent = chain[end..end + lengths[next]];
+    let ca = parse(parent, host, ip, now, false)?;
+    if !ca.policy.ca || !ca.policy.cert_sign || ca.policy.path < count || !ca.policy.server {
+        return Result::Err(X509Error::Path);
+    }
+    if !link(b, current, parent, ca) {
+        return Result::Err(X509Error::Signature);
+    }
+    state.current = Option::Some(ca);
+    state.index = next;
+    state.start = end;
+    state.below = count;
+    state.pin = 0usize;
+    state.offset = 0usize;
+    Result::Ok(X509Step::Continue)
+}
+
+// Supply the same immutable inputs until a terminal result. Each step tries at most one signature.
+pub fn x509_verify_step(
+    inout state: X509ChainVerifier,
+    let chain: Slice[u8],
+    let lengths: Slice[usize],
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    let host: Slice[u8],
+    copy ip: bool,
+    copy now_utc_secs: u64
+) -> X509Step {
+    if state.done {
+        return X509Step::Err(X509Error::Path);
+    }
+    match advance(
+        inout state,
+        chain,
+        lengths,
+        anchors,
+        anchor_lengths,
+        host,
+        ip,
+        now_utc_secs
+    ) {
+        Ok(step) => match step {
+            X509Step::Continue => X509Step::Continue,
+            X509Step::Verified(key) => {
+                state.done = true;
+                X509Step::Verified(key)
+            },
+            X509Step::Err(e) => {
+                state.done = true;
+                X509Step::Err(e)
+            }
+        },
+        Err(e) => {
+            state.done = true;
+            X509Step::Err(e)
+        }
+    }
+}
+
+pub fn x509_verify_chain(
+    let chain: Slice[u8],
+    let lengths: Slice[usize],
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    let host: Slice[u8],
+    copy ip: bool,
+    copy now_utc_secs: u64
+) -> Result[X509LeafKey, X509Error] {
+    var state = x509_verify_init();
+    loop {
+        match x509_verify_step(
+            inout state,
+            chain,
+            lengths,
+            anchors,
+            anchor_lengths,
+            host,
+            ip,
+            now_utc_secs
+        ) {
+            X509Step::Continue => {},
+            X509Step::Verified(key) => return Result::Ok(key),
+            X509Step::Err(e) => return Result::Err(e)
+        }
+    }
+}

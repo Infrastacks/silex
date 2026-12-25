@@ -1,0 +1,319 @@
+module std.crypto.rsa
+import std.crypto.hash {
+    sha256,
+    sha384,
+    ct_eq
+};
+
+// Little-endian radix 2^32. Each product plus limb and carry fits u64.
+struct Modulus {
+    n: [u64; 128],
+    count: usize,
+    factor: u64,
+    unit: [u64; 128],
+    squared: [u64; 128]
+}
+
+const ZERO: [u64; 128] = [0u64; 128];
+
+fn read_num(let b: Slice[u8]) -> [u64; 128] {
+    var a = ZERO;
+    for i in 0..b.len {
+        a[i / 4] = a[i / 4] | ((b[b.len - 1 - i] as u64) << (((i % 4) * 8) as u64));
+    }
+    a
+}
+
+fn cmp(let a: [u64; 128], let b: [u64; 128]) -> i32 {
+    for i in 0..128 {
+        let j = 128usize - 1 - i;
+        if a[j] < b[j] {
+            return -1i32;
+        }
+        if a[j] > b[j] {
+            return 1i32;
+        }
+    }
+    0i32
+}
+
+fn minus(let a: [u64; 128], let b: [u64; 128], copy count: usize) -> [u64; 128] {
+    var v = ZERO;
+    var borrow = 0u64;
+    for i in 0..count {
+        let x = wrapping_sub_u64(a[i], b[i] + borrow);
+        v[i] = x & 4294967295u64;
+        borrow = x >> 63;
+    }
+    v
+}
+
+fn add(let a: [u64; 128], let b: [u64; 128], let m: Modulus) -> [u64; 128] {
+    var v = ZERO;
+    var c = 0u64;
+    for i in 0..m.count {
+        let x = a[i] + b[i] + c;
+        v[i] = x & 4294967295u64;
+        c = x >> 32;
+    }
+    if c != 0u64 || cmp(v, m.n) >= 0i32 {
+        return minus(v, m.n, m.count);
+    }
+    v
+}
+
+fn modulus(let n: [u64; 128], copy count: usize) -> Modulus {
+    var f = 1u64;
+    for i in 0..5 {
+        f = wrapping_mul_u64(f, wrapping_sub_u64(2u64, wrapping_mul_u64(n[0], f)));
+    }
+    var m = Modulus {
+        n: n,
+        count: count,
+        factor: wrapping_sub_u64(0u64, f) & 4294967295u64,
+        unit: ZERO,
+        squared: ZERO
+    };
+    var v = ZERO;
+    v[0] = 1u64;
+    for i in 0..count * 32 {
+        v = add(v, v, m);
+    }
+    m.unit = v;
+    for i in 0..count * 32 {
+        v = add(v, v, m);
+    }
+    m.squared = v;
+    m
+}
+
+// Coarsely integrated operand scanning Montgomery product.
+fn mul(let a: [u64; 128], let b: [u64; 128], let m: Modulus) -> [u64; 128] {
+    var t = ZERO;
+    var high = 0u64;
+    for i in 0..m.count {
+        var c = 0u64;
+        for j in 0..m.count {
+            let v = a[j] * b[i] + t[j] + c;
+            t[j] = v & 4294967295u64;
+            c = v >> 32;
+        }
+        high = high + c;
+        let q = (t[0] * m.factor) & 4294967295u64;
+        c = 0u64;
+        for j in 0..m.count {
+            let v = m.n[j] * q + t[j] + c;
+            if j > 0usize {
+                t[j - 1] = v & 4294967295u64;
+            }
+            c = v >> 32;
+        }
+        high = high + c;
+        t[m.count - 1] = high & 4294967295u64;
+        high = high >> 32;
+    }
+    if high != 0u64 || cmp(t, m.n) >= 0i32 {
+        return minus(t, m.n, m.count);
+    }
+    t
+}
+
+fn normal(let a: [u64; 128], let m: Modulus) -> [u64; 128] {
+    var one = ZERO;
+    one[0] = 1u64;
+    mul(a, one, m)
+}
+
+pub fn rsa_key_valid(let n: Slice[u8], let e: Slice[u8]) -> bool {
+    if (n.len != 256usize && n.len != 384usize && n.len != 512usize) || n[0] < 128u8 || (n[n.len - 1] & 1u8) == 0u8 || e.len < 3usize || e.len > 4usize || e[0] == 0u8 || (e[e.len - 1] & 1u8) == 0u8 {
+        return false;
+    }
+    true
+}
+
+// Canonical RSAPublicKey. All supported moduli need a sign octet and two length octets.
+pub fn rsa_modulus_size(let der: Slice[u8]) -> usize {
+    if der.len < 12usize || der[0] != 48u8 || der[1] != 130u8 || der[4] != 2u8 || der[5] != 130u8 || der[8] != 0u8 {
+        return 0usize;
+    }
+    let total = (der[2] as usize) * 256 + (der[3] as usize);
+    let length = (der[6] as usize) * 256 + (der[7] as usize);
+    let end = 8usize + length;
+    if total + 4 != der.len || length < 257usize || end + 2 > der.len || der[end] != 2u8 || end + 2 + (der[end + 1] as usize) != der.len {
+        return 0usize;
+    }
+    var pos = end + 2;
+    if pos == der.len {
+        return 0usize;
+    }
+    if der[pos] == 0u8 {
+        pos = pos + 1;
+        if pos == der.len || der[pos] < 128u8 {
+            return 0usize;
+        }
+    } else if der[pos] >= 128u8 {
+        return 0usize;
+    }
+    if !rsa_key_valid(der[9..end], der[pos..]) {
+        return 0usize;
+    }
+    length - 1
+}
+
+fn digest(let msg: Slice[u8], copy size: usize) -> [u8; 48] {
+    if size == 48usize {
+        return sha384(msg);
+    }
+    let h = sha256(msg);
+    var out = [0u8; 48];
+    for i in 0..32 {
+        out[i] = h[i];
+    }
+    out
+}
+
+fn pss(let em: Slice[u8], let hash: [u8; 48], copy size: usize) -> bool {
+    let n = em.len - size - 1;
+    if em[0] >= 128u8 || em[em.len - 1] != 188u8 {
+        return false;
+    }
+    var b = [0u8; 52];
+    var db = [0u8; 512];
+    for i in 0..size {
+        b[i] = em[n + i];
+    }
+    for i in 0..(n + size - 1) / size {
+        b[size + 3] = i as u8;
+        let mask = digest(b[..size + 4], size);
+        for j in 0..size {
+            let k = i * size + j;
+            if k < n {
+                db[k] = em[k] ^ mask[j];
+            }
+        }
+    }
+    db[0] = db[0] & 127u8;
+    for i in 0..n - size - 1 {
+        if db[i] != 0u8 {
+            return false;
+        }
+    }
+    if db[n - size - 1] != 1u8 {
+        return false;
+    }
+    var input = [0u8; 104];
+    for i in 0..size {
+        input[8 + i] = hash[i];
+        input[8 + size + i] = db[n - size + i];
+    }
+    let expected = digest(input[..8 + size * 2], size);
+    ct_eq(expected[..size], em[n..n + size])
+}
+
+fn verify(
+    let n: Slice[u8],
+    let e: Slice[u8],
+    let msg: Slice[u8],
+    let sig: Slice[u8],
+    copy size: usize,
+    copy use_pss: bool
+) -> bool {
+    if !rsa_key_valid(n, e) || sig.len != n.len {
+        return false;
+    }
+    let s = read_num(sig);
+    let modulus_n = read_num(n);
+    if cmp(s, modulus_n) >= 0i32 {
+        return false;
+    }
+    let m = modulus(modulus_n, n.len / 4);
+    let base = mul(s, m.squared, m);
+    var x = m.unit;
+    for i in 0..e.len * 8 {
+        x = mul(x, x, m);
+        if ((e[i / 8] >> ((7usize - i % 8) as u8)) & 1u8) != 0u8 {
+            x = mul(x, base, m);
+        }
+    }
+    let value = normal(x, m);
+    var em = [0u8; 512];
+    for i in 0..n.len {
+        em[n.len - 1 - i] = ((value[i / 4] >> (((i % 4) * 8) as u64)) & 255u64) as u8;
+    }
+    let hash = digest(msg, size);
+    if use_pss {
+        return pss(em[..n.len], hash, size);
+    }
+    var prefix = [
+        48u8,
+        49u8,
+        48u8,
+        13u8,
+        6u8,
+        9u8,
+        96u8,
+        134u8,
+        72u8,
+        1u8,
+        101u8,
+        3u8,
+        4u8,
+        2u8,
+        1u8,
+        5u8,
+        0u8,
+        4u8,
+        32u8
+    ];
+    if size == 48usize {
+        prefix[1] = 65u8;
+        prefix[14] = 2u8;
+        prefix[18] = 48u8;
+    }
+    let start = n.len - size - 19;
+    if em[0] != 0u8 || em[1] != 1u8 || em[start - 1] != 0u8 {
+        return false;
+    }
+    for i in 2..start - 1 {
+        if em[i] != 255u8 {
+            return false;
+        }
+    }
+    ct_eq(em[start..start + 19], prefix[..]) && ct_eq(em[start + 19..n.len], hash[..size])
+}
+
+pub fn rsa_pss_sha256_verify(
+    let n_be: Slice[u8],
+    let e_be: Slice[u8],
+    let msg: Slice[u8],
+    let sig: Slice[u8]
+) -> bool {
+    verify(n_be, e_be, msg, sig, 32usize, true)
+}
+
+pub fn rsa_pkcs1_sha256_verify(
+    let n_be: Slice[u8],
+    let e_be: Slice[u8],
+    let msg: Slice[u8],
+    let sig: Slice[u8]
+) -> bool {
+    verify(n_be, e_be, msg, sig, 32usize, false)
+}
+
+pub fn rsa_pss_sha384_verify(
+    let n_be: Slice[u8],
+    let e_be: Slice[u8],
+    let msg: Slice[u8],
+    let sig: Slice[u8]
+) -> bool {
+    verify(n_be, e_be, msg, sig, 48usize, true)
+}
+
+pub fn rsa_pkcs1_sha384_verify(
+    let n_be: Slice[u8],
+    let e_be: Slice[u8],
+    let msg: Slice[u8],
+    let sig: Slice[u8]
+) -> bool {
+    verify(n_be, e_be, msg, sig, 48usize, false)
+}

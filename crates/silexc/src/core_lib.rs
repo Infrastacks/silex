@@ -2,6 +2,17 @@ use super::{BuildPolicy, DiagBag, Module, SourceMap, TypedProgram};
 use std::collections::BTreeSet;
 
 pub(super) const LIBRARY: &[(&str, &str)] = &[
+    ("std.crypto.hash", include_str!("../std/crypto/hash.sx")),
+    ("std.crypto.hkdf", include_str!("../std/crypto/hkdf.sx")),
+    ("std.crypto.aead", include_str!("../std/crypto/aead.sx")),
+    ("std.crypto.x25519", include_str!("../std/crypto/x25519.sx")),
+    (
+        "std.crypto.ed25519",
+        include_str!("../std/crypto/ed25519.sx"),
+    ),
+    ("std.crypto.ecdsa", include_str!("../std/crypto/ecdsa.sx")),
+    ("std.crypto.rsa", include_str!("../std/crypto/rsa.sx")),
+    ("std.crypto.x509", include_str!("../std/crypto/x509.sx")),
     ("std.collections", include_str!("../std/collections.sx")),
     ("std.io", include_str!("../std/io.sx")),
     ("std.json", include_str!("../std/json.sx")),

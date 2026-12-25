@@ -1,0 +1,559 @@
+module std.crypto.aead
+import std.crypto.hash {
+    ct_eq_enclave
+};
+
+// Each bit plane holds one bit from each of the sixteen state bytes.
+fn product(let x: [u16; 8]@enclave, let y: [u16; 8]@enclave) -> [u16; 8]@enclave {
+    var t: [u16; 15]@enclave = [0u16; 15];
+    for i in 0..8 {
+        for j in 0..8 {
+            t[i + j] = t[i + j] ^ (x[i] & y[j]);
+        }
+    }
+    for i in 0..7 {
+        let k = 6usize - i;
+        let c = t[k + 8];
+        t[k] = t[k] ^ c;
+        t[k + 1] = t[k + 1] ^ c;
+        t[k + 3] = t[k + 3] ^ c;
+        t[k + 4] = t[k + 4] ^ c;
+    }
+    var r: [u16; 8]@enclave = [0u16; 8];
+    for i in 0..8 {
+        r[i] = t[i];
+    }
+    secure_zero(inout t[..]);
+    r
+}
+
+fn sub_bytes(inout state: [u8; 16]@enclave) {
+    var x: [u16; 8]@enclave = [0u16; 8];
+    for i in 0..16 {
+        for j in 0..8 {
+            x[j] = x[j] | (from_le_bytes_u16([(state[i] >> (j as u8)) & 1u8, 0u8]) << (i as u16));
+        }
+    }
+    // x^254, including the zero input.
+    var y = x;
+    for i in 0..6 {
+        y = product(product(y, y), x);
+    }
+    y = product(y, y);
+    for i in 0..16 {
+        var b: u8@enclave = 99u8;
+        for j in 0..8 {
+            let v = y[j] ^ y[(j + 4) % 8] ^ y[(j + 5) % 8] ^ y[(j + 6) % 8] ^ y[(j + 7) % 8];
+            let pair = to_le_bytes_u16(v >> (i as u16));
+            b = b ^ ((pair[0] & 1u8) << (j as u8));
+        }
+        state[i] = b;
+    }
+    secure_zero(inout x[..]);
+    secure_zero(inout y[..]);
+}
+
+fn xtime(copy x: u8@enclave) -> u8@enclave {
+    (x << 1) ^ (wrapping_sub_u8(0u8, x >> 7) & 27u8)
+}
+
+fn schedule(
+    let key: Slice[u8]@enclave,
+    copy size: usize,
+    copy rounds: usize,
+    inout keys: [u8; 240]@enclave
+) {
+    for i in 0..size {
+        keys[i] = key[i];
+    }
+    var rc: u8@enclave = 1u8;
+    var w: [u8; 16]@enclave = [0u8; 16];
+    for i in size / 4..(rounds + 1) * 4 {
+        let pos = i * 4;
+        for j in 0..4 {
+            w[j] = keys[pos - 4 + j];
+        }
+        if pos % size == 0usize {
+            let a = w[0];
+            w[0] = w[1];
+            w[1] = w[2];
+            w[2] = w[3];
+            w[3] = a;
+            sub_bytes(inout w);
+            w[0] = w[0] ^ rc;
+            rc = xtime(rc);
+        } else if pos % size == 16usize {
+            sub_bytes(inout w);
+        }
+        for j in 0..4 {
+            keys[pos + j] = keys[pos - size + j] ^ w[j];
+        }
+    }
+    secure_zero(inout w[..]);
+}
+
+fn aes(
+    let keys: [u8; 240]@enclave,
+    copy rounds: usize,
+    inout s: [u8; 16]@enclave
+) {
+    var t: [u8; 16]@enclave = [0u8; 16];
+    for i in 0..16 {
+        s[i] = s[i] ^ keys[i];
+    }
+    for r in 1..rounds + 1 {
+        sub_bytes(inout s);
+        for i in 0..16 {
+            t[i] = s[(i + (i % 4) * 4) % 16];
+        }
+        for i in 0..16 {
+            let j = i - i % 4;
+            var v = t[i];
+            if r < rounds {
+                v = v ^ t[j] ^ t[j + 1] ^ t[j + 2] ^ t[j + 3] ^ xtime(t[i] ^ t[j + (i + 1) % 4]);
+            }
+            s[i] = v ^ keys[r * 16 + i];
+        }
+    }
+    secure_zero(inout t[..]);
+}
+
+fn gmul(inout x: [u8; 16]@enclave, let h: [u8; 16]@enclave) {
+    var v: [u8; 16]@enclave = h;
+    var z: [u8; 16]@enclave = [0u8; 16];
+    for i in 0..128 {
+        // The selects block loop unswitching. Bound each result before the checked cast.
+        let bit = (x[i / 8] << ((i % 8) as u8)) >> 7;
+        let mask = (ct_select_u64(bit, 255u64, 0u64) & 255u64) as u8;
+        let red = (ct_select_u64(v[15] & 1u8, 225u64, 0u64) & 255u64) as u8;
+        var carry: u8@enclave = 0u8;
+        for j in 0..16 {
+            z[j] = z[j] ^ (v[j] & mask);
+            let a = v[j];
+            v[j] = (a >> 1) | carry;
+            carry = a << 7;
+        }
+        v[0] = v[0] ^ red;
+    }
+    for i in 0..16 {
+        x[i] = z[i];
+    }
+    secure_zero(inout v[..]);
+    secure_zero(inout z[..]);
+}
+
+fn gfeed(
+    inout x: [u8; 16]@enclave,
+    let h: [u8; 16]@enclave,
+    let data: Slice[u8]
+) {
+    for i in 0..(data.len + 15) / 16 {
+        for j in 0..16 {
+            let k = i * 16 + j;
+            if k < data.len {
+                x[j] = x[j] ^ data[k];
+            }
+        }
+        gmul(inout x, h);
+    }
+}
+
+fn counter(let nonce: Slice[u8], copy n: usize) -> [u8; 16] {
+    var b = [0u8; 16];
+    for i in 0..12 {
+        b[i] = nonce[i];
+    }
+    let c = to_be_bytes_u32(n as u32);
+    for i in 0..4 {
+        b[12 + i] = c[i];
+    }
+    b
+}
+
+fn gtag(
+    let keys: [u8; 240]@enclave,
+    copy rounds: usize,
+    let nonce: Slice[u8],
+    let aad: Slice[u8],
+    let src: Slice[u8],
+    inout tag: [u8; 16]@enclave
+) {
+    var h: [u8; 16]@enclave = [0u8; 16];
+    aes(keys, rounds, inout h);
+    var b: [u8; 16]@enclave = counter(nonce, 1usize);
+    aes(keys, rounds, inout b);
+    gfeed(inout tag, h, aad);
+    gfeed(inout tag, h, src);
+    let a = to_be_bytes_u64((aad.len as u64) << 3);
+    let c = to_be_bytes_u64((src.len as u64) << 3);
+    for i in 0..8 {
+        tag[i] = tag[i] ^ a[i];
+        tag[8 + i] = tag[8 + i] ^ c[i];
+    }
+    gmul(inout tag, h);
+    for i in 0..16 {
+        tag[i] = tag[i] ^ b[i];
+    }
+    secure_zero(inout h[..]);
+    secure_zero(inout b[..]);
+}
+
+fn gcrypt(
+    let keys: [u8; 240]@enclave,
+    copy rounds: usize,
+    let nonce: Slice[u8],
+    let src: Slice[u8],
+    inout dst: MutSlice[u8],
+    let d: cap Declassify
+) {
+    for k in 0..(src.len + 15) / 16 {
+        var b: [u8; 16]@enclave = counter(nonce, k + 2);
+        aes(keys, rounds, inout b);
+        for i in 0..16 {
+            let pos = k * 16 + i;
+            if pos < src.len {
+                dst[pos] = declassify(src[pos] ^ b[i], d);
+            }
+        }
+        secure_zero(inout b[..]);
+    }
+}
+
+fn quarter(
+    inout x: [u32; 16]@enclave,
+    copy a: usize,
+    copy b: usize,
+    copy c: usize,
+    copy d: usize
+) {
+    x[a] = wrapping_add_u32(x[a], x[b]);
+    let p = x[d] ^ x[a];
+    x[d] = (p << 16) | (p >> 16);
+    x[c] = wrapping_add_u32(x[c], x[d]);
+    let q = x[b] ^ x[c];
+    x[b] = (q << 12) | (q >> 20);
+    x[a] = wrapping_add_u32(x[a], x[b]);
+    let r = x[d] ^ x[a];
+    x[d] = (r << 8) | (r >> 24);
+    x[c] = wrapping_add_u32(x[c], x[d]);
+    let s = x[b] ^ x[c];
+    x[b] = (s << 7) | (s >> 25);
+}
+
+fn chacha(
+    let key: Slice[u8]@enclave,
+    let nonce: Slice[u8],
+    copy count: u32,
+    inout out: [u8; 64]@enclave
+) {
+    var x: [u32; 16]@enclave = [0u32; 16];
+    x[0] = 0x61707865u32;
+    x[1] = 0x3320646eu32;
+    x[2] = 0x79622d32u32;
+    x[3] = 0x6b206574u32;
+    for i in 0..8 {
+        let j = i * 4;
+        x[4 + i] = from_le_bytes_u32([key[j], key[j + 1], key[j + 2], key[j + 3]]);
+    }
+    x[12] = count;
+    for i in 0..3 {
+        let j = i * 4;
+        x[13 + i] = from_le_bytes_u32([nonce[j], nonce[j + 1], nonce[j + 2], nonce[j + 3]]);
+    }
+    var initial = x;
+    for r in 0..10 {
+        for i in 0..4 {
+            quarter(inout x, i, i + 4, i + 8, i + 12);
+        }
+        for i in 0..4 {
+            quarter(
+                inout x,
+                i,
+                4usize + (i + 1) % 4,
+                8usize + (i + 2) % 4,
+                12usize + (i + 3) % 4
+            );
+        }
+    }
+    for i in 0..16 {
+        var b = to_le_bytes_u32(wrapping_add_u32(x[i], initial[i]));
+        for j in 0..4 {
+            out[i * 4 + j] = b[j];
+        }
+        secure_zero(inout b[..]);
+    }
+    secure_zero(inout x[..]);
+    secure_zero(inout initial[..]);
+}
+
+fn ccrypt(
+    let key: Slice[u8]@enclave,
+    let nonce: Slice[u8],
+    let src: Slice[u8],
+    inout dst: MutSlice[u8],
+    let d: cap Declassify
+) {
+    var block: [u8; 64]@enclave = [0u8; 64];
+    for k in 0..(src.len + 63) / 64 {
+        chacha(key, nonce, (k + 1) as u32, inout block);
+        for i in 0..64 {
+            let pos = k * 64 + i;
+            if pos < src.len {
+                dst[pos] = declassify(src[pos] ^ block[i], d);
+            }
+        }
+    }
+    secure_zero(inout block[..]);
+}
+
+fn widen(copy v: u8@enclave) -> u64@enclave {
+    from_le_bytes_u64([v, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+}
+
+// Radix 2^13. A product crossing limb ten has weight five.
+fn poly(
+    inout h: [u64; 10]@enclave,
+    let r: [u64; 10]@enclave,
+    let data: Slice[u8]
+) {
+    for k in 0..(data.len + 15) / 16 {
+        for i in 0..128 {
+            let pos = k * 16 + i / 8;
+            if pos < data.len {
+                h[i / 13] = wrapping_add_u64(
+                    h[i / 13],
+                    (((data[pos] >> ((i % 8) as u8)) & 1u8) as u64) << ((i % 13) as u64)
+                );
+            }
+        }
+        h[9] = wrapping_add_u64(h[9], 2048u64);
+        var t: [u64; 10]@enclave = [0u64; 10];
+        for i in 0..10 {
+            for j in 0..10 {
+                var v = wrapping_mul_u64(h[i], r[j]);
+                if i + j >= 10usize {
+                    v = wrapping_mul_u64(v, 5u64);
+                }
+                let p = (i + j) % 10;
+                t[p] = wrapping_add_u64(t[p], v);
+            }
+        }
+        for pass in 0..3 {
+            var c: u64@enclave = 0u64;
+            for i in 0..10 {
+                let a = wrapping_add_u64(t[i], c);
+                t[i] = a & 8191u64;
+                c = a >> 13;
+            }
+            t[0] = wrapping_add_u64(t[0], wrapping_mul_u64(c, 5u64));
+        }
+        for i in 0..10 {
+            h[i] = t[i];
+        }
+        secure_zero(inout t[..]);
+    }
+}
+
+fn ctag(
+    let key: Slice[u8]@enclave,
+    let nonce: Slice[u8],
+    let aad: Slice[u8],
+    let src: Slice[u8],
+    inout tag: [u8; 16]@enclave
+) {
+    var b: [u8; 64]@enclave = [0u8; 64];
+    chacha(key, nonce, 0u32, inout b);
+    for i in 0..4 {
+        b[i * 4 + 3] = b[i * 4 + 3] & 15u8;
+        if i > 0usize {
+            b[i * 4] = b[i * 4] & 252u8;
+        }
+    }
+    var r: [u64; 10]@enclave = [0u64; 10];
+    var h: [u64; 10]@enclave = [0u64; 10];
+    for i in 0..128 {
+        r[i / 13] = r[i / 13] | (widen((b[i / 8] >> ((i % 8) as u8)) & 1u8) << ((i % 13) as u64));
+    }
+    var lengths = [0u8; 16];
+    let a = to_le_bytes_u64(aad.len as u64);
+    let m = to_le_bytes_u64(src.len as u64);
+    for i in 0..8 {
+        lengths[i] = a[i];
+        lengths[i + 8] = m[i];
+    }
+    poly(inout h, r, aad);
+    poly(inout h, r, src);
+    poly(inout h, r, lengths[..]);
+    var c: u64@enclave = 5u64;
+    for i in 0..10 {
+        let v = wrapping_add_u64(h[i], c);
+        r[i] = v & 8191u64;
+        c = v >> 13;
+    }
+    let carry = to_le_bytes_u64(c);
+    for i in 0..10 {
+        h[i] = ct_select_u64(carry[0], r[i], h[i]);
+    }
+    c = 0u64;
+    for i in 0..16 {
+        var byte: u64@enclave = 0u64;
+        for j in 0..8 {
+            let pos = i * 8 + j;
+            byte = byte | (((h[pos / 13] >> ((pos % 13) as u64)) & 1u64) << (j as u64));
+        }
+        let sum = wrapping_add_u64(wrapping_add_u64(byte, widen(b[16 + i])), c);
+        let v = to_le_bytes_u64(sum);
+        tag[i] = v[0];
+        c = sum >> 8;
+    }
+    secure_zero(inout b[..]);
+    secure_zero(inout r[..]);
+    secure_zero(inout h[..]);
+}
+
+pub fn aes128_gcm_open(
+    let key: Slice[u8]@enclave,
+    let nonce: Slice[u8],
+    let aad: Slice[u8],
+    let ciphertext: Slice[u8],
+    let tag: Slice[u8],
+    inout plaintext: MutSlice[u8],
+    let d: cap Declassify
+) -> bool {
+    if !declassify(key.len == 16usize, d) || nonce.len != 12usize || tag.len != 16usize || plaintext.len != ciphertext.len || (ciphertext.len as u64) > 68719476704u64 || (aad.len as u64) > 2305843009213693951u64 {
+        return false;
+    }
+    var expected: [u8; 16]@enclave = [0u8; 16];
+    var keys: [u8; 240]@enclave = [0u8; 240];
+    schedule(key, 16usize, 10usize, inout keys);
+    gtag(keys, 10usize, nonce, aad, ciphertext[..], inout expected);
+    let ok = ct_eq_enclave(expected[..], tag, d);
+    if ok {
+        gcrypt(keys, 10usize, nonce, ciphertext, inout plaintext, d);
+    }
+    secure_zero(inout keys[..]);
+    secure_zero(inout expected[..]);
+    ok
+}
+
+pub fn aes128_gcm_seal(
+    let key: Slice[u8]@enclave,
+    let nonce: Slice[u8],
+    let aad: Slice[u8],
+    let plaintext: Slice[u8],
+    inout ciphertext: MutSlice[u8],
+    inout tag: MutSlice[u8],
+    let d: cap Declassify
+) -> bool {
+    if !declassify(key.len == 16usize, d) || nonce.len != 12usize || tag.len != 16usize || plaintext.len != ciphertext.len || (ciphertext.len as u64) > 68719476704u64 || (aad.len as u64) > 2305843009213693951u64 {
+        return false;
+    }
+    var expected: [u8; 16]@enclave = [0u8; 16];
+    var keys: [u8; 240]@enclave = [0u8; 240];
+    schedule(key, 16usize, 10usize, inout keys);
+    gcrypt(keys, 10usize, nonce, plaintext, inout ciphertext, d);
+    gtag(keys, 10usize, nonce, aad, ciphertext[..], inout expected);
+    for i in 0..16 {
+        tag[i] = declassify(expected[i], d);
+    }
+    let ok = true;
+    secure_zero(inout keys[..]);
+    secure_zero(inout expected[..]);
+    ok
+}
+
+pub fn aes256_gcm_open(
+    let key: Slice[u8]@enclave,
+    let nonce: Slice[u8],
+    let aad: Slice[u8],
+    let ciphertext: Slice[u8],
+    let tag: Slice[u8],
+    inout plaintext: MutSlice[u8],
+    let d: cap Declassify
+) -> bool {
+    if !declassify(key.len == 32usize, d) || nonce.len != 12usize || tag.len != 16usize || plaintext.len != ciphertext.len || (ciphertext.len as u64) > 68719476704u64 || (aad.len as u64) > 2305843009213693951u64 {
+        return false;
+    }
+    var expected: [u8; 16]@enclave = [0u8; 16];
+    var keys: [u8; 240]@enclave = [0u8; 240];
+    schedule(key, 32usize, 14usize, inout keys);
+    gtag(keys, 14usize, nonce, aad, ciphertext[..], inout expected);
+    let ok = ct_eq_enclave(expected[..], tag, d);
+    if ok {
+        gcrypt(keys, 14usize, nonce, ciphertext, inout plaintext, d);
+    }
+    secure_zero(inout keys[..]);
+    secure_zero(inout expected[..]);
+    ok
+}
+
+pub fn aes256_gcm_seal(
+    let key: Slice[u8]@enclave,
+    let nonce: Slice[u8],
+    let aad: Slice[u8],
+    let plaintext: Slice[u8],
+    inout ciphertext: MutSlice[u8],
+    inout tag: MutSlice[u8],
+    let d: cap Declassify
+) -> bool {
+    if !declassify(key.len == 32usize, d) || nonce.len != 12usize || tag.len != 16usize || plaintext.len != ciphertext.len || (ciphertext.len as u64) > 68719476704u64 || (aad.len as u64) > 2305843009213693951u64 {
+        return false;
+    }
+    var expected: [u8; 16]@enclave = [0u8; 16];
+    var keys: [u8; 240]@enclave = [0u8; 240];
+    schedule(key, 32usize, 14usize, inout keys);
+    gcrypt(keys, 14usize, nonce, plaintext, inout ciphertext, d);
+    gtag(keys, 14usize, nonce, aad, ciphertext[..], inout expected);
+    for i in 0..16 {
+        tag[i] = declassify(expected[i], d);
+    }
+    let ok = true;
+    secure_zero(inout keys[..]);
+    secure_zero(inout expected[..]);
+    ok
+}
+
+pub fn chacha20_poly1305_open(
+    let key: Slice[u8]@enclave,
+    let nonce: Slice[u8],
+    let aad: Slice[u8],
+    let ciphertext: Slice[u8],
+    let tag: Slice[u8],
+    inout plaintext: MutSlice[u8],
+    let d: cap Declassify
+) -> bool {
+    if !declassify(key.len == 32usize, d) || nonce.len != 12usize || tag.len != 16usize || plaintext.len != ciphertext.len || (ciphertext.len as u64) > 274877906880u64 || (aad.len as u64) > 2305843009213693951u64 {
+        return false;
+    }
+    var expected: [u8; 16]@enclave = [0u8; 16];
+    ctag(key, nonce, aad, ciphertext[..], inout expected);
+    let ok = ct_eq_enclave(expected[..], tag, d);
+    if ok {
+        ccrypt(key, nonce, ciphertext, inout plaintext, d);
+    }
+    secure_zero(inout expected[..]);
+    ok
+}
+
+pub fn chacha20_poly1305_seal(
+    let key: Slice[u8]@enclave,
+    let nonce: Slice[u8],
+    let aad: Slice[u8],
+    let plaintext: Slice[u8],
+    inout ciphertext: MutSlice[u8],
+    inout tag: MutSlice[u8],
+    let d: cap Declassify
+) -> bool {
+    if !declassify(key.len == 32usize, d) || nonce.len != 12usize || tag.len != 16usize || plaintext.len != ciphertext.len || (ciphertext.len as u64) > 274877906880u64 || (aad.len as u64) > 2305843009213693951u64 {
+        return false;
+    }
+    var expected: [u8; 16]@enclave = [0u8; 16];
+    ccrypt(key, nonce, plaintext, inout ciphertext, d);
+    ctag(key, nonce, aad, ciphertext[..], inout expected);
+    for i in 0..16 {
+        tag[i] = declassify(expected[i], d);
+    }
+    let ok = true;
+    secure_zero(inout expected[..]);
+    ok
+}

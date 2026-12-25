@@ -1,0 +1,507 @@
+module std.crypto.ecdsa
+import std.crypto.hash {
+    sha256,
+    sha384,
+    ct_eq
+};
+
+// Little-endian radix 2^32. Each product plus limb and carry fits u64.
+struct Modulus {
+    n: [u64; 12],
+    count: usize,
+    factor: u64,
+    unit: [u64; 12],
+    squared: [u64; 12]
+}
+
+const ZERO: [u64; 12] = [0u64; 12];
+
+fn read_num(let b: Slice[u8]) -> [u64; 12] {
+    var a = ZERO;
+    for i in 0..b.len {
+        a[i / 4] = a[i / 4] | ((b[b.len - 1 - i] as u64) << (((i % 4) * 8) as u64));
+    }
+    a
+}
+
+fn cmp(let a: [u64; 12], let b: [u64; 12]) -> i32 {
+    for i in 0..12 {
+        let j = 12usize - 1 - i;
+        if a[j] < b[j] {
+            return -1i32;
+        }
+        if a[j] > b[j] {
+            return 1i32;
+        }
+    }
+    0i32
+}
+
+fn minus(let a: [u64; 12], let b: [u64; 12], copy count: usize) -> [u64; 12] {
+    var v = ZERO;
+    var borrow = 0u64;
+    for i in 0..count {
+        let x = wrapping_sub_u64(a[i], b[i] + borrow);
+        v[i] = x & 4294967295u64;
+        borrow = x >> 63;
+    }
+    v
+}
+
+fn add(let a: [u64; 12], let b: [u64; 12], let m: Modulus) -> [u64; 12] {
+    var v = ZERO;
+    var c = 0u64;
+    for i in 0..m.count {
+        let x = a[i] + b[i] + c;
+        v[i] = x & 4294967295u64;
+        c = x >> 32;
+    }
+    if c != 0u64 || cmp(v, m.n) >= 0i32 {
+        return minus(v, m.n, m.count);
+    }
+    v
+}
+
+fn modulus(let n: [u64; 12], copy count: usize) -> Modulus {
+    var f = 1u64;
+    for i in 0..5 {
+        f = wrapping_mul_u64(f, wrapping_sub_u64(2u64, wrapping_mul_u64(n[0], f)));
+    }
+    var m = Modulus {
+        n: n,
+        count: count,
+        factor: wrapping_sub_u64(0u64, f) & 4294967295u64,
+        unit: ZERO,
+        squared: ZERO
+    };
+    var v = ZERO;
+    v[0] = 1u64;
+    for i in 0..count * 32 {
+        v = add(v, v, m);
+    }
+    m.unit = v;
+    for i in 0..count * 32 {
+        v = add(v, v, m);
+    }
+    m.squared = v;
+    m
+}
+
+// Coarsely integrated operand scanning Montgomery product.
+fn mul(let a: [u64; 12], let b: [u64; 12], let m: Modulus) -> [u64; 12] {
+    var t = ZERO;
+    var high = 0u64;
+    for i in 0..m.count {
+        var c = 0u64;
+        for j in 0..m.count {
+            let v = a[j] * b[i] + t[j] + c;
+            t[j] = v & 4294967295u64;
+            c = v >> 32;
+        }
+        high = high + c;
+        let q = (t[0] * m.factor) & 4294967295u64;
+        c = 0u64;
+        for j in 0..m.count {
+            let v = m.n[j] * q + t[j] + c;
+            if j > 0usize {
+                t[j - 1] = v & 4294967295u64;
+            }
+            c = v >> 32;
+        }
+        high = high + c;
+        t[m.count - 1] = high & 4294967295u64;
+        high = high >> 32;
+    }
+    if high != 0u64 || cmp(t, m.n) >= 0i32 {
+        return minus(t, m.n, m.count);
+    }
+    t
+}
+
+fn normal(let a: [u64; 12], let m: Modulus) -> [u64; 12] {
+    var one = ZERO;
+    one[0] = 1u64;
+    mul(a, one, m)
+}
+
+struct Curve {
+    p: [u64; 12],
+    n: [u64; 12],
+    b: [u64; 12],
+    gx: [u64; 12],
+    gy: [u64; 12],
+    size: usize
+}
+
+fn curve256() -> Curve {
+    Curve {
+        p: [
+            4294967295u64,
+            4294967295u64,
+            4294967295u64,
+            0u64,
+            0u64,
+            0u64,
+            1u64,
+            4294967295u64,
+            0u64,
+            0u64,
+            0u64,
+            0u64
+        ],
+        n: [
+            4234356049u64,
+            4089039554u64,
+            2803342980u64,
+            3169254061u64,
+            4294967295u64,
+            4294967295u64,
+            0u64,
+            4294967295u64,
+            0u64,
+            0u64,
+            0u64,
+            0u64
+        ],
+        b: [
+            668098635u64,
+            1003371582u64,
+            3428036854u64,
+            1696401072u64,
+            1989707452u64,
+            3018571093u64,
+            2855965671u64,
+            1522939352u64,
+            0u64,
+            0u64,
+            0u64,
+            0u64
+        ],
+        gx: [
+            3633889942u64,
+            4104206661u64,
+            770388896u64,
+            1996717441u64,
+            1671708914u64,
+            4173129445u64,
+            3777774151u64,
+            1796723186u64,
+            0u64,
+            0u64,
+            0u64,
+            0u64
+        ],
+        gy: [
+            935285237u64,
+            3417718888u64,
+            1798397646u64,
+            734933847u64,
+            2081398294u64,
+            2397563722u64,
+            4263149467u64,
+            1340293858u64,
+            0u64,
+            0u64,
+            0u64,
+            0u64
+        ],
+        size: 32usize
+    }
+}
+
+fn curve384() -> Curve {
+    Curve {
+        p: [
+            4294967295u64,
+            0u64,
+            0u64,
+            4294967295u64,
+            4294967294u64,
+            4294967295u64,
+            4294967295u64,
+            4294967295u64,
+            4294967295u64,
+            4294967295u64,
+            4294967295u64,
+            4294967295u64
+        ],
+        n: [
+            3435473267u64,
+            3974895978u64,
+            1219536762u64,
+            1478102450u64,
+            4097256927u64,
+            3345173889u64,
+            4294967295u64,
+            4294967295u64,
+            4294967295u64,
+            4294967295u64,
+            4294967295u64,
+            4294967295u64
+        ],
+        b: [
+            3555470063u64,
+            713410797u64,
+            2318324125u64,
+            3327539597u64,
+            1343457114u64,
+            51644559u64,
+            4269883666u64,
+            404593774u64,
+            3824692505u64,
+            2559444331u64,
+            3795773412u64,
+            3006345127u64
+        ],
+        gx: [
+            1920338615u64,
+            978607672u64,
+            3210029420u64,
+            1426256477u64,
+            2186553912u64,
+            1509376480u64,
+            2343017368u64,
+            1847409506u64,
+            4079005044u64,
+            2394015518u64,
+            3196781879u64,
+            2861025826u64
+        ],
+        gy: [
+            2431258207u64,
+            2051218812u64,
+            494829981u64,
+            174109134u64,
+            3052452032u64,
+            3923390739u64,
+            681186428u64,
+            4176747965u64,
+            2459098153u64,
+            1570674879u64,
+            2519084143u64,
+            907533898u64
+        ],
+        size: 48usize
+    }
+}
+
+fn sub(let a: [u64; 12], let b: [u64; 12], let m: Modulus) -> [u64; 12] {
+    if cmp(a, b) < 0i32 {
+        return minus(m.n, minus(b, a, m.count), m.count);
+    }
+    minus(a, b, m.count)
+}
+
+fn bit(let a: [u64; 12], copy i: usize) -> bool {
+    ((a[i / 32] >> ((i % 32) as u64)) & 1u64) != 0u64
+}
+
+fn inverse(let x: [u64; 12], let m: Modulus) -> [u64; 12] {
+    var e = m.n;
+    e[0] = e[0] - 2u64;
+    var v = m.unit;
+    for j in 0..m.count * 32 {
+        v = mul(v, v, m);
+        if bit(e, m.count * 32 - 1 - j) {
+            v = mul(v, x, m);
+        }
+    }
+    v
+}
+
+struct Point {
+    x: [u64; 12],
+    y: [u64; 12],
+    z: [u64; 12]
+}
+
+fn infinity() -> Point {
+    Point {
+        x: ZERO,
+        y: ZERO,
+        z: ZERO
+    }
+}
+
+fn twice(let a: [u64; 12], let m: Modulus) -> [u64; 12] {
+    add(a, a, m)
+}
+
+// Jacobian coordinates, a = -3. Affine inputs have Z = 1.
+fn double_point(let p: Point, let m: Modulus) -> Point {
+    if cmp(p.z, ZERO) == 0i32 || cmp(p.y, ZERO) == 0i32 {
+        return infinity();
+    }
+    let zz = mul(p.z, p.z, m);
+    let yy = mul(p.y, p.y, m);
+    let t = mul(sub(p.x, zz, m), add(p.x, zz, m), m);
+    let slope = add(t, twice(t, m), m);
+    let s = twice(twice(mul(p.x, yy, m), m), m);
+    let x = sub(mul(slope, slope, m), twice(s, m), m);
+    let y = sub(
+        mul(slope, sub(s, x, m), m),
+        twice(twice(twice(mul(yy, yy, m), m), m), m),
+        m
+    );
+    Point {
+        x: x,
+        y: y,
+        z: twice(mul(p.y, p.z, m), m)
+    }
+}
+
+fn mixed(let p: Point, let q: Point, let m: Modulus) -> Point {
+    if cmp(p.z, ZERO) == 0i32 {
+        return q;
+    }
+    let zz = mul(p.z, p.z, m);
+    let h = sub(mul(q.x, zz, m), p.x, m);
+    let r = sub(mul(q.y, mul(zz, p.z, m), m), p.y, m);
+    if cmp(h, ZERO) == 0i32 {
+        if cmp(r, ZERO) == 0i32 {
+            return double_point(p, m);
+        }
+        return infinity();
+    }
+    let hh = mul(h, h, m);
+    let hhh = mul(h, hh, m);
+    let v = mul(p.x, hh, m);
+    let x = sub(sub(mul(r, r, m), hhh, m), twice(v, m), m);
+    Point {
+        x: x,
+        y: sub(mul(r, sub(v, x, m), m), mul(p.y, hhh, m), m),
+        z: mul(p.z, h, m)
+    }
+}
+
+fn decode(let key: Slice[u8], let curve: Curve, let m: Modulus) -> Point {
+    if key.len != curve.size * 2 + 1 || key[0] != 4u8 {
+        return infinity();
+    }
+    let a = read_num(key[1..1 + curve.size]);
+    let b = read_num(key[1 + curve.size..]);
+    if cmp(a, m.n) >= 0i32 || cmp(b, m.n) >= 0i32 {
+        return infinity();
+    }
+    let x = mul(a, m.squared, m);
+    let y = mul(b, m.squared, m);
+    let rhs = add(
+        sub(mul(mul(x, x, m), x, m), add(x, twice(x, m), m), m),
+        mul(curve.b, m.squared, m),
+        m
+    );
+    if cmp(mul(y, y, m), rhs) != 0i32 {
+        return infinity();
+    }
+    Point {
+        x: x,
+        y: y,
+        z: m.unit
+    }
+}
+
+pub fn ecdsa_key_valid(let key: Slice[u8]) -> bool {
+    var curve = curve256();
+    if key.len == 97usize {
+        curve = curve384();
+    }
+    let p = decode(key, curve, modulus(curve.p, curve.size / 4));
+    cmp(p.z, ZERO) != 0i32
+}
+
+fn integer(let der: Slice[u8], inout pos: usize, copy size: usize) -> [u64; 12] {
+    if pos + 2 > der.len || der[pos] != 2u8 {
+        return ZERO;
+    }
+    let len = der[pos + 1] as usize;
+    pos = pos + 2;
+    let end = pos + len;
+    if len == 0usize || end > der.len || der[pos] >= 128u8 {
+        return ZERO;
+    }
+    if der[pos] == 0u8 {
+        pos = pos + 1;
+        if pos == end || der[pos] < 128u8 {
+            return ZERO;
+        }
+    }
+    if end - pos > size {
+        return ZERO;
+    }
+    let value = read_num(der[pos..end]);
+    pos = end;
+    value
+}
+
+fn verify(
+    let key: Slice[u8],
+    let hash: Slice[u8],
+    let der: Slice[u8],
+    let curve: Curve
+) -> bool {
+    if der.len < 8usize || der.len > 8usize + curve.size * 2 || der[0] != 48u8 || (der[1] as usize) != der.len - 2 {
+        return false;
+    }
+    var pos = 2usize;
+    let r = integer(der, inout pos, curve.size);
+    let s = integer(der, inout pos, curve.size);
+    if pos != der.len || cmp(r, ZERO) == 0i32 || cmp(s, ZERO) == 0i32 || cmp(r, curve.n) >= 0i32 || cmp(s, curve.n) >= 0i32 {
+        return false;
+    }
+    let m = modulus(curve.p, curve.size / 4);
+    let q = decode(key, curve, m);
+    if cmp(q.z, ZERO) == 0i32 {
+        return false;
+    }
+    let n = modulus(curve.n, curve.size / 4);
+    let w = inverse(mul(s, n.squared, n), n);
+    var h = read_num(hash);
+    if cmp(h, n.n) >= 0i32 {
+        h = minus(h, n.n, n.count);
+    }
+    let u = mul(h, w, n);
+    let v = mul(r, w, n);
+    let g = Point {
+        x: mul(curve.gx, m.squared, m),
+        y: mul(curve.gy, m.squared, m),
+        z: m.unit
+    };
+    var p = infinity();
+    for j in 0..curve.size * 8 {
+        let i = curve.size * 8 - 1 - j;
+        p = double_point(p, m);
+        if bit(u, i) {
+            p = mixed(p, g, m);
+        }
+        if bit(v, i) {
+            p = mixed(p, q, m);
+        }
+    }
+    if cmp(p.z, ZERO) == 0i32 {
+        return false;
+    }
+    let inv = inverse(p.z, m);
+    var x = normal(mul(p.x, mul(inv, inv, m), m), m);
+    if cmp(x, n.n) >= 0i32 {
+        x = minus(x, n.n, n.count);
+    }
+    cmp(x, r) == 0i32
+}
+
+pub fn ecdsa_p256_verify_der(
+    let pubkey_sec1: Slice[u8],
+    let msg: Slice[u8],
+    let sig_der: Slice[u8]
+) -> bool {
+    let h = sha256(msg);
+    verify(pubkey_sec1, h[..], sig_der, curve256())
+}
+
+pub fn ecdsa_p384_verify_der(
+    let pubkey_sec1: Slice[u8],
+    let msg: Slice[u8],
+    let sig_der: Slice[u8]
+) -> bool {
+    let h = sha384(msg);
+    verify(pubkey_sec1, h[..], sig_der, curve384())
+}
