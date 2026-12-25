@@ -385,3 +385,11 @@ Use `std.collections` for fixed storage. Give each byte arena a unique ID. Disca
 Use `json_validate` or `cbor_validate` to check a complete document. The writers emit individual tokens. Supply the object keys in canonical order and the correct container counts. JSON string lookup takes a decoded UTF-8 key and returns the number of bytes written.
 
 For `std.http`, put each header in caller storage as `name:value` without CRLF. A `Header` gives the start, colon and exclusive end offsets. Supply a matching Content-Length for a nonempty body. Advance the input by `HttpMessage.consumed` after a successful parse.
+
+For streaming HTTP, call `http_parse_request_head` or `http_parse_response_head`. Pass the request method for a response. Retry an incomplete head with all prior bytes. Close the connection on invalid input. Start the body at `header_end` and follow `BodyFraming`. Read exactly the specified length for `ContentLength`. For `CloseDelimited`, read to EOF and do not reuse the connection.
+
+For `Chunked`, use `chunk_decoder_new` with a total byte limit. Call `chunk_decode_step` with each input slice and an output buffer. Advance by `consumed` and use only `written` output bytes. On `OutputFull`, supply more output space. Keep any input after `Done` for the next message.
+
+For server-sent events, use `sse_parser_new` with a line limit. Set `data_len` to zero and keep the same data buffer across calls to `sse_parse_step`. Advance by `consumed`. Read the first `n` bytes on `Event(n)` before the next call. The parser joins data lines with LF and resets `data_len`. Discard an incomplete event at EOF.
+
+For JSON, `json_cursor_new` validates the whole document with your byte and member limits. Keep the input unchanged. Use `json_peek_kind` to select a reader. Pair `json_enter_object` with `json_exit_object` and `json_enter_array` with `json_exit_array`. Call `json_next_field` or `json_next_elem` before each value. Compare quoted key ranges with `json_key_eq`. Read the value, decode a string into caller storage with `json_decode_string`, or call `json_skip_value`. After a writer overflow or invalid UTF-8, discard the output and start a new writer.

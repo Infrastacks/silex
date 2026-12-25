@@ -43,7 +43,7 @@ jobs:
         run: cargo test --offline --locked --all-targets
 
       - name: Verify embedded std, native executables, FIFO workers, and silex-shell in release mode
-        run: cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66
+        run: cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70
 
       - name: Build release silexc (offline, locked)
         run: cargo build --offline --locked --release -p silexc
@@ -213,8 +213,8 @@ jobs:
             export PATH="/opt/homebrew/opt/openssl@3/bin:$PATH"
           fi
           cargo fetch --locked
-          cargo test --offline --locked -p silexc --test m26 --test m29 --test m30 --test m31 --test m33 --test m37 --test m38 --test m39 --test m40 --test m41 --test m42 --test m43 --test m44 --test m45 --test m46 --test m47 --test m48 --test m49 --test m50 --test m51 --test m52 --test m56 --test m57 --test m58 --test m60 --test m61 --test m62 --test m63 --test m64 --test m65 --test m66 --test m68 --test m69
-          cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69
+          cargo test --offline --locked -p silexc --test m26 --test m29 --test m30 --test m31 --test m33 --test m37 --test m38 --test m39 --test m40 --test m41 --test m42 --test m43 --test m44 --test m45 --test m46 --test m47 --test m48 --test m49 --test m50 --test m51 --test m52 --test m56 --test m57 --test m58 --test m60 --test m61 --test m62 --test m63 --test m64 --test m65 --test m66 --test m68 --test m69 --test m70
+          cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70
           cargo build --offline --locked --release -p silexc
           python3 benchmarks/run_benchmarks.py aarch64-apple-darwin
           for profile in dev release; do

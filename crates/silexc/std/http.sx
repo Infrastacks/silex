@@ -32,7 +32,39 @@ pub struct Header {
     pub end: usize
 }
 
+pub enum HttpRequestMethod {
+    Head,
+    Connect,
+    Other
+}
+
+pub enum BodyFraming {
+    None,
+    ContentLength(usize),
+    Chunked,
+    CloseDelimited
+}
+
+pub struct HttpHead {
+    pub method: ByteRange,
+    pub target: ByteRange,
+    pub headers: [Header; 32],
+    pub header_end: usize,
+    pub header_count: usize,
+    pub status: usize,
+    pub framing: BodyFraming
+}
+
+pub enum HttpHeadResult {
+    Complete(HttpHead),
+    Incomplete,
+    Invalid
+}
+
+pub const HTTP_MAX_HEAD: usize = 65536usize;
+
 struct Framing {
+    chunked: bool,
     host: bool,
     length: bool,
     size: usize
@@ -112,43 +144,175 @@ fn target_ok(let b: Slice[u8]) -> bool {
     true
 }
 
+// An IPv4 suffix occupies the last two groups of an IPv6 literal.
+fn ipv4_suffix(let b: Slice[u8]) -> bool {
+    var p = 0usize;
+    for j in 0..4 {
+        if j > 0 {
+            if p >= b.len || b[p] != 46u8 {
+                return false;
+            }
+            p = p + 1;
+        }
+        let start = p;
+        var n = 0usize;
+        while p < b.len && decimal(b[p]) {
+            if p - start >= 3 || (p > start && b[start] == 48u8) {
+                return false;
+            }
+            n = n * 10 + ((b[p] - 48u8) as usize);
+            p = p + 1;
+        }
+        if p == start || n > 255 {
+            return false;
+        }
+    }
+    p == b.len
+}
+
+fn ipv6_literal(let b: Slice[u8]) -> bool {
+    var p = 0usize;
+    var groups = 0usize;
+    var compressed = false;
+    if b.len >= 2 && b[0] == 58u8 && b[1] == 58u8 {
+        compressed = true;
+        p = 2usize;
+    }
+    while p < b.len {
+        let start = p;
+        while p < b.len && hex(b[p]) {
+            p = p + 1;
+        }
+        if p == start || p - start > 4 {
+            return false;
+        }
+        if p < b.len && b[p] == 46u8 {
+            if !ipv4_suffix(b[start..]) {
+                return false;
+            }
+            groups = groups + 2;
+            break;
+        }
+        groups = groups + 1;
+        if p == b.len {
+            break;
+        }
+        if b[p] != 58u8 || p + 1 == b.len {
+            return false;
+        }
+        p = p + 1;
+        if b[p] == 58u8 {
+            if compressed {
+                return false;
+            }
+            compressed = true;
+            p = p + 1;
+        }
+    }
+    if compressed {
+        groups < 8
+    } else {
+        groups == 8
+    }
+}
+
+fn host_ok(let b: Slice[u8]) -> bool {
+    if b.len == 0 {
+        return false;
+    }
+    var p = 0usize;
+    if b[0] == 91u8 {
+        while p < b.len && b[p] != 93u8 {
+            p = p + 1;
+        }
+        if p == b.len || !ipv6_literal(b[1..p]) {
+            return false;
+        }
+        p = p + 1;
+    } else {
+        while p < b.len && b[p] != 58u8 {
+            let c = b[p];
+            let x = lower(c);
+            if c == 37u8 {
+                if b.len - p < 3 || !hex(b[p + 1]) || !hex(b[p + 2]) {
+                    return false;
+                }
+                p = p + 2;
+            } else if !decimal(c) && !(x >= 97u8 && x <= 122u8) && c != 45u8 && c != 46u8 && c != 95u8 && c != 126u8 && c != 33u8 && c != 36u8 && c != 38u8 && c != 39u8 && c != 40u8 && c != 41u8 && c != 42u8 && c != 43u8 && c != 59u8 && c != 61u8 {
+                return false;
+            }
+            p = p + 1;
+        }
+        if p == 0 {
+            return false;
+        }
+    }
+    if p == b.len {
+        return true;
+    }
+    if b[p] != 58u8 || p + 1 == b.len {
+        return false;
+    }
+    var port = 0usize;
+    for i in p + 1..b.len {
+        if !decimal(b[i]) {
+            return false;
+        }
+        port = port * 10 + ((b[i] - 48u8) as usize);
+        if port > 65535 {
+            return false;
+        }
+    }
+    true
+}
+
 fn field(
     inout f: Framing,
     let name: Slice[u8],
     let value: Slice[u8],
     copy limit: usize
 ) -> bool {
-    if !token(name) || !visible(value) {
+    if !token(name) {
         return false;
     }
     let transfer = b"transfer-encoding";
     let host = b"host";
     let length = b"content-length";
-    if same(name, transfer[..]) {
-        return false;
-    }
     var p = 0usize;
-    while p < value.len && value[p] == 32u8 {
+    var end = value.len;
+    while p < end && ows(value[p]) {
         p = p + 1;
     }
-    if same(name, host[..]) {
-        if f.host || p == value.len {
+    while end > p && ows(value[end - 1]) {
+        end = end - 1;
+    }
+    if !visible(value[p..end]) {
+        return false;
+    }
+    if same(name, transfer[..]) {
+        let coding = b"chunked";
+        if f.length || f.chunked || end - p != coding.len {
             return false;
         }
-        while p < value.len {
-            if value[p] == 32u8 || value[p] == 44u8 {
+        for i in 0..coding.len {
+            if value[p + i] != coding[i] {
                 return false;
             }
-            p = p + 1;
+        }
+        f.chunked = true;
+    }
+    if same(name, host[..]) {
+        if f.host || !host_ok(value[p..end]) {
+            return false;
         }
         f.host = true;
     }
     if same(name, length[..]) {
-        if f.length || p == value.len {
+        if f.chunked || f.length || p == end {
             return false;
         }
         var n = 0usize;
-        while p < value.len {
+        while p < end {
             let c = value[p];
             if !decimal(c) {
                 return false;
@@ -166,6 +330,10 @@ fn field(
     true
 }
 
+fn ows(copy c: u8) -> bool {
+    c == 32u8 || c == 9u8
+}
+
 enum Line {
     End(usize),
     Incomplete,
@@ -175,6 +343,9 @@ enum Line {
 fn line_end(let b: Slice[u8], copy start: usize) -> Line {
     var i = start;
     while i < b.len {
+        if i >= HTTP_MAX_HEAD - 1 {
+            return Line::Invalid;
+        }
         let c = b[i];
         if c == 13u8 {
             if b.len - i == 1 {
@@ -185,10 +356,13 @@ fn line_end(let b: Slice[u8], copy start: usize) -> Line {
             }
             return Line::Invalid;
         }
-        if c < 32u8 || c == 127u8 || i - start == HTTP_MAX_LINE {
+        if (c < 32u8 && (start == 0 || c != 9u8)) || c == 127u8 || i - start == HTTP_MAX_LINE {
             return Line::Invalid;
         }
         i = i + 1;
+    }
+    if i >= HTTP_MAX_HEAD - 1 {
+        return Line::Invalid;
     }
     Line::Incomplete
 }
@@ -207,7 +381,7 @@ fn version(let b: Slice[u8]) -> bool {
 }
 
 // Status zero denotes a request. This profile has no close-delimited bodies.
-fn framing_ok(let f: Framing, copy status: usize) -> bool {
+fn writer_framing_ok(let f: Framing, copy status: usize) -> bool {
     if status == 0 {
         return f.host;
     }
@@ -217,16 +391,16 @@ fn framing_ok(let f: Framing, copy status: usize) -> bool {
     f.length
 }
 
-fn parse(
+fn parse_head(
     let b: Slice[u8],
     copy limit: usize,
     copy request: bool,
     copy head: bool
-) -> HttpResult {
+) -> HttpHeadResult {
     let end = match line_end(b, 0usize) {
         Line::End(x) => x,
-        Line::Incomplete => return HttpResult::Incomplete,
-        Line::Invalid => return HttpResult::Invalid
+        Line::Incomplete => return HttpHeadResult::Incomplete,
+        Line::Invalid => return HttpHeadResult::Invalid
     };
     var method = ByteRange {
         offset: 0usize,
@@ -240,23 +414,27 @@ fn parse(
             i = i + 1;
         }
         if i >= end || end - i < 11 || !token(b[0..i]) || b[end - 9] != 32u8 || !version(b[end - 8..end]) || !target_ok(b[i + 1..end - 9]) {
-            return HttpResult::Invalid;
+            return HttpHeadResult::Invalid;
+        }
+        let connect_method = b"CONNECT";
+        if same(b[0..i], connect_method[..]) {
+            return HttpHeadResult::Invalid;
         }
         method.len = i;
         target.offset = i + 1;
         target.len = end - i - 10;
     } else {
         if end < 13 || !version(b[0..8]) || b[8] != 32u8 || b[12] != 32u8 {
-            return HttpResult::Invalid;
+            return HttpHeadResult::Invalid;
         }
         for j in 9..12 {
             if !decimal(b[j]) {
-                return HttpResult::Invalid;
+                return HttpHeadResult::Invalid;
             }
             status = status * 10 + ((b[j] - 48u8) as usize);
         }
         if status < 100 || status > 599 {
-            return HttpResult::Invalid;
+            return HttpHeadResult::Invalid;
         }
     }
     var p = end + 2;
@@ -268,29 +446,33 @@ fn parse(
     var headers = [empty; 32];
     var count = 0usize;
     var f = Framing {
+        chunked: false,
         host: false,
         length: false,
         size: 0usize
     };
     loop {
+        if p < b.len && (ows(b[p]) || (count == HTTP_MAX_HEADERS && b[p] != 13u8)) {
+            return HttpHeadResult::Invalid;
+        }
         let stop = match line_end(b, p) {
             Line::End(x) => x,
-            Line::Incomplete => return HttpResult::Incomplete,
-            Line::Invalid => return HttpResult::Invalid
+            Line::Incomplete => return HttpHeadResult::Incomplete,
+            Line::Invalid => return HttpHeadResult::Invalid
         };
         if stop == p {
             p = p + 2;
             break;
         }
         if count >= HTTP_MAX_HEADERS {
-            return HttpResult::Invalid;
+            return HttpHeadResult::Invalid;
         }
         var colon = p;
         while colon < stop && b[colon] != 58u8 {
             colon = colon + 1;
         }
         if colon == stop || !field(inout f, b[p..colon], b[colon + 1..stop], limit) {
-            return HttpResult::Invalid;
+            return HttpHeadResult::Invalid;
         }
         headers[count] = Header {
             start: p,
@@ -300,26 +482,84 @@ fn parse(
         count = count + 1;
         p = stop + 2;
     }
-    if !framing_ok(f, status) {
-        return HttpResult::Invalid;
+    let forbidden = !request && (status < 200 || status == 204 || status == 304);
+    if (request && !f.host) || (forbidden && (f.length || f.chunked)) {
+        return HttpHeadResult::Invalid;
     }
-    let size = if head {
-        0usize
+    let framing = if forbidden || head {
+        BodyFraming::None
+    } else if f.chunked {
+        BodyFraming::Chunked
+    } else if f.length {
+        BodyFraming::ContentLength(f.size)
+    } else if request {
+        BodyFraming::None
     } else {
-        f.size
+        BodyFraming::CloseDelimited
     };
-    if size > b.len - p {
-        return HttpResult::Incomplete;
-    }
-    HttpResult::Complete(HttpMessage {
+    HttpHeadResult::Complete(HttpHead {
         method: method,
         target: target,
         headers: headers,
         header_end: p,
-        content_length: f.size,
-        consumed: p + size,
         header_count: count,
-        status: status
+        status: status,
+        framing: framing
+    })
+}
+
+pub fn http_parse_request_head(let b: Slice[u8], copy max_body_len: usize) -> HttpHeadResult {
+    parse_head(b, max_body_len, true, false)
+}
+
+pub fn http_parse_response_head(
+    let b: Slice[u8],
+    copy req_method: HttpRequestMethod,
+    copy max_body_len: usize
+) -> HttpHeadResult {
+    let head = match req_method {
+        HttpRequestMethod::Connect => return HttpHeadResult::Invalid,
+        HttpRequestMethod::Head => true,
+        HttpRequestMethod::Other => false
+    };
+    parse_head(b, max_body_len, false, head)
+}
+
+// Buffered HEAD preserves the advertised length and requires legacy framing.
+fn parse(
+    let b: Slice[u8],
+    copy limit: usize,
+    copy request: bool,
+    copy head: bool
+) -> HttpResult {
+    let h = match parse_head(b, limit, request, false) {
+        HttpHeadResult::Complete(x) => x,
+        HttpHeadResult::Invalid => return HttpResult::Invalid,
+        HttpHeadResult::Incomplete => return HttpResult::Incomplete
+    };
+    let length = match h.framing {
+        BodyFraming::None => 0usize,
+        BodyFraming::ContentLength(n) => n,
+        BodyFraming::Chunked => return HttpResult::Invalid,
+        BodyFraming::CloseDelimited => return HttpResult::Invalid
+    };
+    let size = if head {
+        0usize
+    } else {
+        length
+    };
+    if size > b.len - h.header_end {
+        return HttpResult::Incomplete;
+    }
+    HttpResult::Complete(HttpMessage {
+        method: h.method,
+        target: h.target,
+        headers: h.headers,
+        header_end: h.header_end,
+        content_length: length,
+        consumed: h.header_end + size,
+        header_count: h.header_count,
+        status: h.status
     })
 }
 
@@ -336,12 +576,26 @@ pub fn http_parse_head_response(let b: Slice[u8], copy max_body_len: usize) -> H
 }
 
 pub fn http_find_header(let b: Slice[u8], let m: HttpMessage, let name: Slice[u8]) -> Option[Header] {
-    if m.header_count > HTTP_MAX_HEADERS || m.header_end > b.len {
+    find_header(b, m.headers[..], m.header_count, m.header_end, name)
+}
+
+pub fn http_head_find_header(let b: Slice[u8], let h: HttpHead, let name: Slice[u8]) -> Option[Header] {
+    find_header(b, h.headers[..], h.header_count, h.header_end, name)
+}
+
+fn find_header(
+    let b: Slice[u8],
+    let headers: Slice[Header],
+    copy count: usize,
+    copy end: usize,
+    let name: Slice[u8]
+) -> Option[Header] {
+    if count > headers.len || end > b.len {
         return Option::None;
     }
-    for i in 0..m.header_count {
-        let h = m.headers[i];
-        if h.start >= h.colon || h.colon >= h.end || h.end > m.header_end || b[h.colon] != 58u8 {
+    for i in 0..count {
+        let h = headers[i];
+        if h.start >= h.colon || h.colon >= h.end || h.end > end || b[h.colon] != 58u8 {
             return Option::None;
         }
         if same(b[h.start..h.colon], name) {
@@ -380,6 +634,7 @@ fn finish(
         return Option::None;
     }
     var f = Framing {
+        chunked: false,
         host: false,
         length: false,
         size: 0usize
@@ -395,7 +650,7 @@ fn finish(
             storage[h.start..h.colon],
             storage[h.colon + 1..h.end],
             body.len
-        ) {
+        ) || f.chunked {
             return Option::None;
         }
         // Emit a single canonical length after validating all response headers.
@@ -413,7 +668,7 @@ fn finish(
         f.length = true;
         f.size = body.len;
     }
-    if !framing_ok(f, status) || f.size != body.len || !(inout w).write_bytes(crlf[..]) || !(inout w).write_bytes(body) {
+    if w.off > HTTP_MAX_HEAD - 2 || !writer_framing_ok(f, status) || f.size != body.len || !(inout w).write_bytes(crlf[..]) || !(inout w).write_bytes(body) {
         return Option::None;
     }
     Option::Some(w.off)
@@ -475,4 +730,397 @@ pub fn http_write_response(
         return Option::None;
     }
     finish(inout w, storage, headers, body, status)
+}
+
+pub enum ChunkStatus {
+    NeedMore,
+    OutputFull,
+    Done,
+    Invalid
+}
+
+pub struct ChunkStep {
+    pub status: ChunkStatus,
+    pub consumed: usize,
+    pub written: usize
+}
+
+enum ChunkPhase {
+    Size,
+    SizeLf,
+    Data,
+    DataCr,
+    DataLf,
+    Trailer,
+    TrailerLf,
+    Done,
+    Failed
+}
+
+pub struct ChunkDecoder {
+    phase: ChunkPhase,
+    budget: usize,
+    remaining: usize,
+    digits: usize,
+    trailers: bool,
+    count: usize,
+    line: [u8; 4096],
+    used: usize
+}
+
+pub fn chunk_decoder_new(copy max_body_bytes: usize) -> ChunkDecoder {
+    chunk_decoder_new_with_trailers(max_body_bytes, false)
+}
+
+pub fn chunk_decoder_new_with_trailers(copy max_body_bytes: usize, copy allow_trailers: bool) -> ChunkDecoder {
+    ChunkDecoder {
+        phase: ChunkPhase::Size,
+        budget: max_body_bytes,
+        remaining: 0usize,
+        digits: 0usize,
+        trailers: allow_trailers,
+        count: 0usize,
+        line: [0u8; 4096],
+        used: 0usize
+    }
+}
+
+fn trailer_ok(let line: Slice[u8]) -> bool {
+    var i = 0usize;
+    while i < line.len && line[i] != 58u8 {
+        i = i + 1;
+    }
+    if i == line.len || !token(line[0..i]) || !visible(line[i + 1..]) {
+        return false;
+    }
+    let length = b"content-length";
+    let transfer = b"transfer-encoding";
+    let host = b"host";
+    let connection = b"connection";
+    let trailer = b"trailer";
+    let upgrade = b"upgrade";
+    !same(line[0..i], length[..]) && !same(line[0..i], transfer[..]) && !same(line[0..i], host[..]) && !same(line[0..i], connection[..]) && !same(line[0..i], trailer[..]) && !same(line[0..i], upgrade[..])
+}
+
+// Consume a framing byte. Data bytes are handled separately for backpressure.
+fn chunk_control(inout d: ChunkDecoder, copy c: u8) -> bool {
+    match d.phase {
+        ChunkPhase::Size => {
+            if c == 13u8 && d.digits > 0 {
+                d.phase = ChunkPhase::SizeLf;
+            } else {
+                if !hex(c) || d.digits >= 8 {
+                    return false;
+                }
+                let digit = if decimal(c) {
+                    c - 48u8
+                } else {
+                    lower(c) - 87u8
+                };
+                let x = digit as usize;
+                if x > d.budget || d.remaining > (d.budget - x) / 16 {
+                    return false;
+                }
+                d.remaining = d.remaining * 16 + x;
+                d.digits = d.digits + 1;
+            }
+        },
+        ChunkPhase::SizeLf => {
+            if c != 10u8 {
+                return false;
+            }
+            d.budget = d.budget - d.remaining;
+            d.phase = if d.remaining == 0 {
+                ChunkPhase::Trailer
+            } else {
+                ChunkPhase::Data
+            };
+        },
+        ChunkPhase::DataCr => {
+            if c != 13u8 {
+                return false;
+            }
+            d.phase = ChunkPhase::DataLf;
+        },
+        ChunkPhase::DataLf => {
+            if c != 10u8 {
+                return false;
+            }
+            d.digits = 0usize;
+            d.phase = ChunkPhase::Size;
+        },
+        ChunkPhase::Trailer => {
+            if c == 13u8 {
+                if d.used > 0 && !trailer_ok(d.line[0..d.used]) {
+                    return false;
+                }
+                d.phase = ChunkPhase::TrailerLf;
+            } else {
+                if !d.trailers || d.count >= HTTP_MAX_HEADERS || d.used >= HTTP_MAX_LINE || c < 32u8 || c == 127u8 {
+                    return false;
+                }
+                d.line[d.used] = c;
+                d.used = d.used + 1;
+            }
+        },
+        ChunkPhase::TrailerLf => {
+            if c != 10u8 {
+                return false;
+            }
+            if d.used == 0 {
+                d.phase = ChunkPhase::Done;
+            } else {
+                d.count = d.count + 1;
+                d.used = 0usize;
+                d.phase = ChunkPhase::Trailer;
+            }
+        },
+        ChunkPhase::Data => return false,
+        ChunkPhase::Done => return false,
+        ChunkPhase::Failed => return false
+    };
+    true
+}
+
+pub fn chunk_decode_step(inout dec: ChunkDecoder, let src: Slice[u8], inout dst: MutSlice[u8]) -> ChunkStep {
+    var step = ChunkStep {
+        status: ChunkStatus::NeedMore,
+        consumed: 0usize,
+        written: 0usize
+    };
+    loop {
+        let data = match dec.phase {
+            ChunkPhase::Done => {
+                step.status = ChunkStatus::Done;
+                return step;
+            },
+            ChunkPhase::Failed => {
+                step.status = ChunkStatus::Invalid;
+                return step;
+            },
+            ChunkPhase::Data => true,
+            ChunkPhase::Size => false,
+            ChunkPhase::SizeLf => false,
+            ChunkPhase::DataCr => false,
+            ChunkPhase::DataLf => false,
+            ChunkPhase::Trailer => false,
+            ChunkPhase::TrailerLf => false
+        };
+        if step.consumed == src.len {
+            return step;
+        }
+        let c = src[step.consumed];
+        if data {
+            if step.written == dst.len {
+                step.status = ChunkStatus::OutputFull;
+                return step;
+            }
+            dst[step.written] = c;
+            step.written = step.written + 1;
+            dec.remaining = dec.remaining - 1;
+            if dec.remaining == 0 {
+                dec.phase = ChunkPhase::DataCr;
+            }
+        } else if !chunk_control(inout dec, c) {
+            dec.phase = ChunkPhase::Failed;
+        }
+        step.consumed = step.consumed + 1;
+    }
+}
+
+pub enum SseStatus {
+    NeedMore,
+    Event(usize),
+    Invalid,
+    TooLong
+}
+
+pub struct SseStep {
+    pub status: SseStatus,
+    pub consumed: usize
+}
+
+pub struct SseParser {
+    limit: usize,
+    line: usize,
+    bom: bool,
+    pending_cr: bool,
+    prefix: bool,
+    payload: bool,
+    has_data: bool,
+    continuation: usize,
+    low: u8,
+    high: u8,
+    failed: bool,
+    too_long: bool
+}
+
+pub fn sse_parser_new(copy max_line_len: usize) -> SseParser {
+    SseParser {
+        limit: max_line_len,
+        line: 0usize,
+        bom: true,
+        pending_cr: false,
+        prefix: true,
+        payload: false,
+        has_data: false,
+        continuation: 0usize,
+        low: 128u8,
+        high: 191u8,
+        failed: false,
+        too_long: false
+    }
+}
+
+// Restrict the first continuation byte to exclude overlong encodings,
+// surrogate code points and scalars greater than U+10FFFF.
+fn sse_utf8(inout p: SseParser, copy c: u8) -> bool {
+    if p.continuation > 0 {
+        if c < p.low || c > p.high {
+            return false;
+        }
+        p.continuation = p.continuation - 1;
+        p.low = 128u8;
+        p.high = 191u8;
+        return true;
+    }
+    if c < 128u8 {
+        return true;
+    }
+    if c < 194u8 || c > 244u8 {
+        return false;
+    }
+    p.continuation = 1usize;
+    if c >= 224u8 {
+        p.continuation = 2usize;
+    }
+    if c >= 240u8 {
+        p.continuation = 3usize;
+    }
+    if c == 224u8 {
+        p.low = 160u8;
+    }
+    if c == 237u8 {
+        p.high = 159u8;
+    }
+    if c == 240u8 {
+        p.low = 144u8;
+    }
+    if c == 244u8 {
+        p.high = 143u8;
+    }
+    true
+}
+
+fn sse_start_data(inout p: SseParser, inout buf: MutSlice[u8], inout n: usize) -> bool {
+    if p.has_data {
+        if n >= buf.len {
+            return false;
+        }
+        buf[n] = 10u8;
+        n = n + 1;
+    }
+    p.has_data = true;
+    true
+}
+
+pub fn sse_parse_step(
+    inout p: SseParser,
+    let src: Slice[u8],
+    inout data_buf: MutSlice[u8],
+    inout data_len: usize
+) -> SseStep {
+    var i = 0usize;
+    let name = b"data";
+    let mark = [239u8, 187u8, 191u8];
+    if data_len > data_buf.len {
+        p.too_long = true;
+    }
+    while !p.failed && !p.too_long && i < src.len {
+        let c = src[i];
+        i = i + 1;
+        if !sse_utf8(inout p, c) {
+            p.failed = true;
+            break;
+        }
+        // Defer charging a possible BOM until it differs from the signature.
+        if p.bom {
+            if p.line < 3 && c == mark[p.line] {
+                p.line = p.line + 1;
+                if p.line == 3 {
+                    p.line = 0usize;
+                    p.bom = false;
+                }
+                continue;
+            }
+            p.bom = false;
+            if p.line > 0 {
+                p.prefix = false;
+            }
+        }
+        if p.pending_cr {
+            p.pending_cr = false;
+            if c == 10u8 {
+                continue;
+            }
+        }
+        if c == 13u8 || c == 10u8 {
+            p.pending_cr = c == 13u8;
+            if p.line == 0 && p.has_data {
+                if p.pending_cr && i < src.len && src[i] == 10u8 {
+                    i = i + 1;
+                    p.pending_cr = false;
+                }
+                p.has_data = false;
+                let n = data_len;
+                data_len = 0usize;
+                return SseStep {
+                    status: SseStatus::Event(n),
+                    consumed: i
+                };
+            }
+            if p.line == 4 && p.prefix && !sse_start_data(inout p, inout data_buf, inout data_len) {
+                p.too_long = true;
+                break;
+            }
+            p.line = 0usize;
+            p.prefix = true;
+            p.payload = false;
+            continue;
+        }
+        if p.line >= p.limit {
+            p.too_long = true;
+            break;
+        }
+        if p.line < 4 {
+            if c != name[p.line] {
+                p.prefix = false;
+            }
+        } else if p.line == 4 && p.prefix && c == 58u8 {
+            p.payload = true;
+            if !sse_start_data(inout p, inout data_buf, inout data_len) {
+                p.too_long = true;
+                break;
+            }
+        } else if p.payload && !(p.line == 5 && c == 32u8) {
+            if data_len >= data_buf.len {
+                p.too_long = true;
+                break;
+            }
+            data_buf[data_len] = c;
+            data_len = data_len + 1;
+        }
+        p.line = p.line + 1;
+    }
+    let status = if p.failed {
+        SseStatus::Invalid
+    } else if p.too_long {
+        SseStatus::TooLong
+    } else {
+        SseStatus::NeedMore
+    };
+    SseStep {
+        status: status,
+        consumed: i
+    }
 }

@@ -1,5 +1,6 @@
 module std.json
 import std.io {
+    ByteRange,
     valid_utf8,
     utf8_scalar
 };
@@ -7,6 +8,10 @@ import std.io {
 pub const JSON_MAX_INPUT: usize = 65536usize;
 
 pub const JSON_MAX_DEPTH: usize = 32usize;
+
+pub const JSON_DEFAULT_MAX_MEMBERS: usize = 256usize;
+
+pub const JSON_MAX_DUP_SCAN_BYTES: usize = 1048576usize;
 
 pub enum JsonError {
     Invalid,
@@ -122,7 +127,7 @@ fn equal_key(
 ) -> bool {
     var p = start + 1;
     var q = at;
-    while b[p] != 34u8 {
+    while p < b.len && b[p] != 34u8 {
         if q >= key.len || (quoted && key[q] == 34u8) {
             return false;
         }
@@ -144,6 +149,9 @@ fn equal_key(
             Option::None => return false
         };
     }
+    if p >= b.len {
+        return false;
+    }
     if quoted {
         q < key.len && key[q] == 34u8
     } else {
@@ -151,29 +159,38 @@ fn equal_key(
     }
 }
 
-// Rescan only the already validated prefix of this object, skipping nested keys.
-fn duplicate(let b: Slice[u8], copy start: usize, copy key: usize) -> bool {
-    var i = start;
-    var nesting = 0usize;
-    while i < key {
-        let c = b[i];
-        if c == 34u8 {
-            let end = space(b, string_end(b, i));
-            if nesting == 0 && b[end] == 58u8 && equal_key(b, i, b, key + 1, true) {
-                return true;
-            }
-            i = end;
-        } else {
-            if c == 91u8 || c == 123u8 {
-                nesting = nesting + 1;
-            }
-            if c == 93u8 || c == 125u8 {
-                nesting = nesting - 1;
-            }
-            i = i + 1;
+fn equal_key_budgeted(
+    let b: Slice[u8],
+    copy start: usize,
+    copy at: usize,
+    inout budget: usize
+) -> Result[bool, JsonError] {
+    var p = start + 1;
+    var q = at;
+    while p < b.len && b[p] != 34u8 {
+        if budget == 0 {
+            return Result::Err(JsonError::TooLong);
+        }
+        budget = budget - 1;
+        if q >= b.len || b[q] == 34u8 {
+            return Result::Ok(false);
+        }
+        let x = match scalar(b, inout p) {
+            Option::Some(v) => v,
+            Option::None => return Result::Ok(false)
+        };
+        let y = match scalar(b, inout q) {
+            Option::Some(v) => v,
+            Option::None => return Result::Ok(false)
+        };
+        if x != y {
+            return Result::Ok(false);
         }
     }
-    false
+    if p >= b.len {
+        return Result::Ok(false);
+    }
+    Result::Ok(q < b.len && b[q] == 34u8)
 }
 
 fn digit(copy c: u8) -> bool {
@@ -241,8 +258,17 @@ fn token_end(let b: Slice[u8], copy p: usize) -> usize {
 }
 
 // Record a candidate value, but expose it only after consuming the complete document.
-fn parse_json(let b: Slice[u8], let key: Slice[u8], copy search: bool) -> Result[usize, JsonError] {
-    if b.len > JSON_MAX_INPUT {
+fn parse_json(
+    let b: Slice[u8],
+    let key: Slice[u8],
+    copy search: bool,
+    copy max_bytes: usize,
+    copy max_members: usize
+) -> Result[usize, JsonError] {
+    if max_members > JSON_DEFAULT_MAX_MEMBERS {
+        return Result::Err(JsonError::Invalid);
+    }
+    if b.len > max_bytes {
         return Result::Err(JsonError::TooLong);
     }
     if !valid_utf8(b) {
@@ -252,7 +278,11 @@ fn parse_json(let b: Slice[u8], let key: Slice[u8], copy search: bool) -> Result
     var p = space(b, 0usize);
     var depth = 0usize;
     var closing = [0u8; 33];
-    var starts = [0usize; 33];
+    // Active-key stack across open ancestor objects (256 slots fits 32-bit/wasm default stack).
+    var keys = [0usize; 256];
+    var bases = [0u16; 33];
+    var key_top = 0usize;
+    var dup_budget = JSON_MAX_DUP_SCAN_BYTES;
     while p < b.len {
         if closing[depth] == 125u8 {
             if b[p] != 34u8 {
@@ -266,9 +296,18 @@ fn parse_json(let b: Slice[u8], let key: Slice[u8], copy search: bool) -> Result
             if colon >= b.len || b[colon] != 58u8 {
                 return Result::Err(JsonError::Invalid);
             }
-            if duplicate(b, starts[depth], p) {
-                return Result::Err(JsonError::DuplicateKey);
+            let base = bases[depth] as usize;
+            let count = key_top - base;
+            if count >= max_members || key_top >= JSON_DEFAULT_MAX_MEMBERS {
+                return Result::Err(JsonError::TooLong);
             }
+            for i in 0..count {
+                if equal_key_budgeted(b, keys[base + i], p + 1, inout dup_budget)? {
+                    return Result::Err(JsonError::DuplicateKey);
+                }
+            }
+            keys[key_top] = p;
+            key_top = key_top + 1;
             let value = space(b, colon + 1);
             if search && depth == 1 && equal_key(b, p, key, 0usize, false) {
                 found = value;
@@ -286,7 +325,7 @@ fn parse_json(let b: Slice[u8], let key: Slice[u8], copy search: bool) -> Result
             depth = depth + 1;
             closing[depth] = c + 2u8;
             p = space(b, p + 1);
-            starts[depth] = p;
+            bases[depth] = key_top as u16;
             if p >= b.len || b[p] != closing[depth] {
                 continue;
             }
@@ -300,6 +339,9 @@ fn parse_json(let b: Slice[u8], let key: Slice[u8], copy search: bool) -> Result
         }
         p = space(b, p);
         while depth > 0 && p < b.len && b[p] == closing[depth] {
+            if closing[depth] == 125u8 {
+                key_top = bases[depth] as usize;
+            }
             depth = depth - 1;
             p = space(b, p + 1);
         }
@@ -318,12 +360,16 @@ fn parse_json(let b: Slice[u8], let key: Slice[u8], copy search: bool) -> Result
 }
 
 pub fn json_validate(let b: Slice[u8]) -> Result[(), JsonError] {
-    let n = parse_json(b, b, false)?;
+    json_validate_with_limit(b, JSON_MAX_INPUT, JSON_DEFAULT_MAX_MEMBERS)
+}
+
+pub fn json_validate_with_limit(let b: Slice[u8], copy max_bytes: usize, copy max_members: usize) -> Result[(), JsonError] {
+    let n = parse_json(b, b, false, max_bytes, max_members)?;
     Result::Ok(())
 }
 
 pub fn json_object_get_u64(let b: Slice[u8], let key: Slice[u8]) -> Option[u64] {
-    var p = match parse_json(b, key, true) {
+    var p = match parse_json(b, key, true, JSON_MAX_INPUT, JSON_DEFAULT_MAX_MEMBERS) {
         Result::Ok(i) => i,
         Result::Err(e) => return Option::None
     };
@@ -346,17 +392,27 @@ pub fn json_object_get_u64(let b: Slice[u8], let key: Slice[u8]) -> Option[u64] 
 }
 
 pub fn json_object_get_string(let b: Slice[u8], let key: Slice[u8], inout dst: MutSlice[u8]) -> Option[usize] {
-    var p = match parse_json(b, key, true) {
+    var p = match parse_json(b, key, true, JSON_MAX_INPUT, JSON_DEFAULT_MAX_MEMBERS) {
         Result::Ok(i) => i,
         Result::Err(e) => return Option::None
     };
     if p >= b.len || b[p] != 34u8 {
         return Option::None;
     }
-    p = p + 1;
+    match decode(b, p, inout dst) {
+        Result::Ok(n) => Option::Some(n),
+        Result::Err(e) => Option::None
+    }
+}
+
+fn decode(let b: Slice[u8], copy start: usize, inout dst: MutSlice[u8]) -> Result[usize, JsonError] {
+    var p = start + 1;
     var n = 0usize;
-    while b[p] != 34u8 {
-        var x = scalar(b, inout p)?;
+    while p < b.len && b[p] != 34u8 {
+        var x = match scalar(b, inout p) {
+            Option::Some(v) => v,
+            Option::None => return Result::Err(JsonError::Invalid)
+        };
         var size = 1usize;
         var lead = 0u8;
         if x >= 128u32 {
@@ -372,7 +428,7 @@ pub fn json_object_get_string(let b: Slice[u8], let key: Slice[u8], inout dst: M
             lead = 240u8;
         }
         if size > dst.len - n {
-            return Option::None;
+            return Result::Err(JsonError::TooLong);
         }
         for j in 1..size {
             dst[n + size - j] = 128u8 + ((x % 64u32) as u8);
@@ -381,7 +437,10 @@ pub fn json_object_get_string(let b: Slice[u8], let key: Slice[u8], inout dst: M
         dst[n] = lead + (x as u8);
         n = n + size;
     }
-    Option::Some(n)
+    if p >= b.len {
+        return Result::Err(JsonError::Invalid);
+    }
+    Result::Ok(n)
 }
 
 fn hex_digit(copy x: u8) -> u8 {
@@ -423,6 +482,7 @@ impl JsonWriter {
     fn emit(inout self, let b: Slice[u8]) -> bool {
         let p = self.off;
         if p > self.buf.len || b.len > self.buf.len - p {
+            self.off = self.buf.len + 1;
             return false;
         }
         for i in 0..b.len {
@@ -433,6 +493,7 @@ impl JsonWriter {
     }
     pub fn punctuation(inout self, copy c: u8) -> bool {
         if c != 123u8 && c != 125u8 && c != 91u8 && c != 93u8 && c != 44u8 && c != 58u8 {
+            self.off = self.buf.len + 1;
             return false;
         }
         let token = [c];
@@ -467,6 +528,8 @@ impl JsonWriter {
     }
     pub fn string(inout self, let b: Slice[u8]) -> bool {
         var p = self.off;
+        // Commit the valid offset only after writing the closing quote.
+        self.off = self.buf.len + 1;
         if p >= self.buf.len || !valid_utf8(b) {
             return false;
         }
@@ -508,4 +571,314 @@ impl JsonWriter {
         self.off = p + 1;
         true
     }
+}
+
+pub enum JsonKind {
+    Object,
+    Array,
+    String,
+    Number,
+    Bool,
+    Null
+}
+
+// A parent always has a pending value while its child frame is open.
+pub struct JsonCursor {
+    pos: usize,
+    len: usize,
+    depth: usize,
+    closing: [u8; 32],
+    pending: bool
+}
+
+pub fn json_cursor_new(let b: Slice[u8], copy max_bytes: usize, copy max_members: usize) -> Result[JsonCursor, JsonError] {
+    json_validate_with_limit(b, max_bytes, max_members)?;
+    Result::Ok(JsonCursor {
+        pos: space(b, 0usize),
+        len: b.len,
+        depth: 0usize,
+        closing: [0u8; 32],
+        pending: true
+    })
+}
+
+fn positioned(let b: Slice[u8], let cur: JsonCursor) -> bool {
+    b.len == cur.len && cur.pos < b.len && cur.depth <= JSON_MAX_DEPTH
+}
+
+fn value_at(let b: Slice[u8], let cur: JsonCursor) -> bool {
+    positioned(b, cur) && cur.pending
+}
+
+pub fn json_peek_kind(let b: Slice[u8], let cur: JsonCursor) -> Result[JsonKind, JsonError] {
+    if !value_at(b, cur) {
+        return Result::Err(JsonError::Invalid);
+    }
+    let c = b[cur.pos];
+    if c == 123u8 {
+        return Result::Ok(JsonKind::Object);
+    }
+    if c == 91u8 {
+        return Result::Ok(JsonKind::Array);
+    }
+    if c == 34u8 {
+        return Result::Ok(JsonKind::String);
+    }
+    if c == 116u8 || c == 102u8 {
+        return Result::Ok(JsonKind::Bool);
+    }
+    if c == 110u8 {
+        return Result::Ok(JsonKind::Null);
+    }
+    if c == 45u8 || digit(c) {
+        return Result::Ok(JsonKind::Number);
+    }
+    Result::Err(JsonError::Invalid)
+}
+
+fn enter_container(let b: Slice[u8], inout cur: JsonCursor, copy open: u8) -> Result[(), JsonError] {
+    if !value_at(b, cur) || cur.depth >= JSON_MAX_DEPTH || b[cur.pos] != open {
+        return Result::Err(JsonError::Invalid);
+    }
+    let next = space(b, cur.pos + 1);
+    if next >= b.len {
+        return Result::Err(JsonError::Invalid);
+    }
+    cur.closing[cur.depth] = open + 2u8;
+    cur.depth = cur.depth + 1;
+    cur.pos = next;
+    cur.pending = false;
+    Result::Ok(())
+}
+
+pub fn json_enter_object(let b: Slice[u8], inout cur: JsonCursor) -> Result[(), JsonError] {
+    enter_container(b, inout cur, 123u8)
+}
+
+pub fn json_enter_array(let b: Slice[u8], inout cur: JsonCursor) -> Result[(), JsonError] {
+    enter_container(b, inout cur, 91u8)
+}
+
+fn in_container(let b: Slice[u8], let cur: JsonCursor, copy close: u8) -> bool {
+    positioned(b, cur) && !cur.pending && cur.depth > 0 && cur.closing[cur.depth - 1] == close
+}
+
+// The key range includes both quotes in the original, unchanged document.
+pub fn json_next_field(let b: Slice[u8], inout cur: JsonCursor) -> Result[Option[ByteRange], JsonError] {
+    if !in_container(b, cur, 125u8) {
+        return Result::Err(JsonError::Invalid);
+    }
+    let start = cur.pos;
+    if b[start] == 125u8 {
+        return Result::Ok(Option::None);
+    }
+    if b[start] != 34u8 {
+        return Result::Err(JsonError::Invalid);
+    }
+    let end = string_end(b, start);
+    let colon = space(b, end);
+    if end == 0 || colon >= b.len || b[colon] != 58u8 {
+        return Result::Err(JsonError::Invalid);
+    }
+    let next = space(b, colon + 1);
+    if next >= b.len {
+        return Result::Err(JsonError::Invalid);
+    }
+    cur.pos = next;
+    cur.pending = true;
+    Result::Ok(Option::Some(ByteRange {
+        offset: start,
+        len: end - start
+    }))
+}
+
+pub fn json_key_eq(let b: Slice[u8], copy key: ByteRange, let expected: Slice[u8]) -> Result[bool, JsonError] {
+    let p = key.offset;
+    if p >= b.len || key.len < 2 || key.len > b.len - p || b[p] != 34u8 || string_end(b, p) != p + key.len || !valid_utf8(expected) {
+        return Result::Err(JsonError::Invalid);
+    }
+    Result::Ok(equal_key(b, p, expected, 0usize, false))
+}
+
+pub fn json_next_elem(let b: Slice[u8], inout cur: JsonCursor) -> Result[bool, JsonError] {
+    if !in_container(b, cur, 93u8) {
+        return Result::Err(JsonError::Invalid);
+    }
+    if b[cur.pos] == 93u8 {
+        return Result::Ok(false);
+    }
+    cur.pending = true;
+    Result::Ok(true)
+}
+
+// Validate the parent delimiter before committing any cursor movement.
+fn advance(
+    let b: Slice[u8],
+    inout cur: JsonCursor,
+    copy end: usize,
+    copy depth: usize
+) -> Result[(), JsonError] {
+    if end == 0 || end > b.len || depth > JSON_MAX_DEPTH {
+        return Result::Err(JsonError::Invalid);
+    }
+    var next = space(b, end);
+    if depth == 0 {
+        if next != b.len {
+            return Result::Err(JsonError::Invalid);
+        }
+    } else {
+        if next >= b.len {
+            return Result::Err(JsonError::Invalid);
+        }
+        if b[next] == 44u8 {
+            next = space(b, next + 1);
+            if next >= b.len || b[next] == cur.closing[depth - 1] {
+                return Result::Err(JsonError::Invalid);
+            }
+        } else if b[next] != cur.closing[depth - 1] {
+            return Result::Err(JsonError::Invalid);
+        }
+    }
+    cur.pos = next;
+    cur.depth = depth;
+    cur.pending = false;
+    Result::Ok(())
+}
+
+fn exit_container(let b: Slice[u8], inout cur: JsonCursor, copy close: u8) -> Result[(), JsonError] {
+    if !in_container(b, cur, close) || b[cur.pos] != close {
+        return Result::Err(JsonError::Invalid);
+    }
+    let end = cur.pos + 1;
+    let depth = cur.depth - 1;
+    advance(b, inout cur, end, depth)
+}
+
+pub fn json_exit_object(let b: Slice[u8], inout cur: JsonCursor) -> Result[(), JsonError] {
+    exit_container(b, inout cur, 125u8)
+}
+
+pub fn json_exit_array(let b: Slice[u8], inout cur: JsonCursor) -> Result[(), JsonError] {
+    exit_container(b, inout cur, 93u8)
+}
+
+pub fn json_skip_value(let b: Slice[u8], inout cur: JsonCursor) -> Result[(), JsonError] {
+    if !value_at(b, cur) {
+        return Result::Err(JsonError::Invalid);
+    }
+    let depth = cur.depth;
+    var p = cur.pos;
+    if b[p] != 91u8 && b[p] != 123u8 {
+        let end = token_end(b, p);
+        return advance(b, inout cur, end, depth);
+    }
+    // The document is validated. Skip quoted spans so braces in strings
+    // cannot change nesting.
+    var stack = [0u8; 32];
+    var n = 0usize;
+    while p < b.len {
+        let c = b[p];
+        if c == 34u8 {
+            p = string_end(b, p);
+            if p == 0 {
+                return Result::Err(JsonError::Invalid);
+            }
+            continue;
+        }
+        if c == 91u8 || c == 123u8 {
+            if n >= JSON_MAX_DEPTH - depth {
+                return Result::Err(JsonError::Invalid);
+            }
+            stack[n] = c + 2u8;
+            n = n + 1;
+        } else if c == 93u8 || c == 125u8 {
+            if n == 0 || stack[n - 1] != c {
+                return Result::Err(JsonError::Invalid);
+            }
+            n = n - 1;
+            if n == 0 {
+                return advance(b, inout cur, p + 1, depth);
+            }
+        }
+        p = p + 1;
+    }
+    Result::Err(JsonError::Invalid)
+}
+
+pub fn json_decode_string(let b: Slice[u8], inout cur: JsonCursor, inout dst: MutSlice[u8]) -> Result[usize, JsonError] {
+    if !value_at(b, cur) || b[cur.pos] != 34u8 {
+        return Result::Err(JsonError::Invalid);
+    }
+    let end = string_end(b, cur.pos);
+    if end == 0 {
+        return Result::Err(JsonError::Invalid);
+    }
+    let n = decode(b, cur.pos, inout dst)?;
+    let depth = cur.depth;
+    advance(b, inout cur, end, depth)?;
+    Result::Ok(n)
+}
+
+fn magnitude(
+    let b: Slice[u8],
+    inout cur: JsonCursor,
+    copy start: usize,
+    copy limit: u64
+) -> Result[u64, JsonError] {
+    if start >= b.len || !digit(b[start]) {
+        return Result::Err(JsonError::Invalid);
+    }
+    var p = start;
+    var v = 0u64;
+    while p < b.len && digit(b[p]) {
+        let d = (b[p] - 48u8) as u64;
+        if v > (limit - d) / 10u64 {
+            return Result::Err(JsonError::Invalid);
+        }
+        v = v * 10u64 + d;
+        p = p + 1;
+    }
+    let depth = cur.depth;
+    advance(b, inout cur, p, depth)?;
+    Result::Ok(v)
+}
+
+pub fn json_read_u64(let b: Slice[u8], inout cur: JsonCursor) -> Result[u64, JsonError] {
+    if !value_at(b, cur) {
+        return Result::Err(JsonError::Invalid);
+    }
+    let start = cur.pos;
+    magnitude(b, inout cur, start, 18446744073709551615u64)
+}
+
+pub fn json_read_i64(let b: Slice[u8], inout cur: JsonCursor) -> Result[i64, JsonError] {
+    if !value_at(b, cur) {
+        return Result::Err(JsonError::Invalid);
+    }
+    let start = cur.pos;
+    if b[start] == 45u8 {
+        let n = magnitude(b, inout cur, start + 1, 9223372036854775808u64)?;
+        if n == 9223372036854775808u64 {
+            return Result::Ok(0i64 - 9223372036854775807i64 - 1i64);
+        }
+        return Result::Ok(0i64 - (n as i64));
+    }
+    let n = magnitude(b, inout cur, start, 9223372036854775807u64)?;
+    Result::Ok(n as i64)
+}
+
+pub fn json_read_bool(let b: Slice[u8], inout cur: JsonCursor) -> Result[bool, JsonError] {
+    if !value_at(b, cur) || (b[cur.pos] != 116u8 && b[cur.pos] != 102u8) {
+        return Result::Err(JsonError::Invalid);
+    }
+    let v = b[cur.pos] == 116u8;
+    json_skip_value(b, inout cur)?;
+    Result::Ok(v)
+}
+
+pub fn json_read_null(let b: Slice[u8], inout cur: JsonCursor) -> Result[(), JsonError] {
+    if !value_at(b, cur) || b[cur.pos] != 110u8 {
+        return Result::Err(JsonError::Invalid);
+    }
+    json_skip_value(b, inout cur)
 }

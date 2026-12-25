@@ -2,9 +2,11 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
-## Unreleased (M69)
+## Unreleased (M69–M70)
 
-- **Breaking change.** `silexc build --emit=exe --name my-app` now writes `my-app`. Update scripts that expect `my_app`. Library and C header names still use underscores. JSON and verbose output report the executable path.
+- **Breaking change (M70):** `std.json` (`json_validate`, `json_object_get_*`, `json_validate_with_limit`) now enforces a fail-closed default cap of `256` active keys across open ancestor objects (`max_members <= 256`) and a `1,048,576`-scalar duplicate-key comparison budget (`JSON_MAX_DUP_SCAN_BYTES`) to prevent quadratic/amplification DoS while keeping `std.json` within default bare-metal and wasm32 stack budgets.
+- Added unified streaming `std.http` (`http_parse_request_head`, `http_parse_response_head` rejecting `CONNECT` fail-closed, incremental `ChunkDecoder`, incremental WHATWG `SseParser`) and validated index-only `std.json` `JsonCursor` + fail-closed `JsonWriter`.
+- **Breaking change (M69):** `silexc build --emit=exe --name my-app` now writes `my-app`. Update scripts that expect `my_app`. Library and C header names still use underscores. JSON and verbose output report the executable path.
 - Added explicit Clock and Rng calls, enclave random fill, sandbox policy version 2 and a bounded Linux seccomp filter.
 - Each flat vendor edge must now grant the capabilities its child declares. Add explicit grants on intermediate edges. Root settings, forwarded aliases, multiline arrays and opt-in hosted test capabilities are available.
 

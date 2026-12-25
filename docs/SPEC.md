@@ -53,17 +53,25 @@ The compiler reserves `core` and `std` without regard to case. Both use the core
 
 - `std.collections` provides a byte arena, a circular deque and a fixed map. Assign a distinct ID to each arena. Arena, mark and slice fields are private. Use read-only functions such as `byte_arena_offset`, `byte_arena_gen` and `arena_slice_len` to inspect them. A successful reset invalidates **all** earlier marks and slices from that arena, including those before the reset offset. A failed reset preserves the generation and offset.
 - `std.io` uses caller buffers. Frame lengths are unsigned 32-bit big-endian values. An incomplete frame reports the additional bytes needed for its prefix or payload.
-- `std.json` accepts at most 65,536 bytes and 32 nested containers. It checks UTF-8, escapes, numbers and decoded key uniqueness before returning a lookup result.
+- `std.json` checks UTF-8, escape and surrogate pairs, number syntax, unique decoded keys and the end of the document. The default limits are 65,536 bytes, 32 nested containers, 256 active keys across open ancestor objects (`max_members <= 256`), and a `1,048,576`-scalar duplicate-key comparison budget (`JSON_MAX_DUP_SCAN_BYTES`). `json_validate_with_limit` and `json_cursor_new` take a byte limit and a member limit. A member limit above 256 is invalid. On 32-bit/wasm32 targets, pass `--max-stack-bytes=8192` when calling `std.json` validators.
 - `std.cbor` accepts at most 32 nested containers. It requires shortest encodings, definite lengths and strictly increasing encoded keys in bytewise lexicographic order. Tags, floats and simple values other than false, true and null are invalid.
-- `std.http` accepts up to 32 headers and 4,096 bytes per line before CRLF. Requests require one nonempty `Host`. After optional leading spaces, its value cannot contain whitespace or commas. Request targets cannot contain a literal `#`. The profile forbids `Transfer-Encoding` and duplicate `Content-Length` fields.
+- `std.http` accepts up to 32 headers, 4,096 bytes per line before CRLF and 65,536 bytes per head including CRLF. A request needs one `Host` with a registered name or bracketed IPv6 address and an optional decimal port from 0 to 65535. Empty ports and IPvFuture literals are invalid. Request targets cannot contain a literal `#`.
 
 #### HTTP framing and parsing
 
-A request without `Content-Length` has no body. Responses with status 1xx, 204 or 304 must have no body and no `Content-Length`. All other responses require a decimal `Content-Length`, including zero for an empty body. The parser rejects close-delimited responses. The response writer checks any supplied length against the body and emits one length where required. The generated field counts toward the 32-header limit.
+All parsers reject folded lines, whitespace before a colon, duplicate framing fields and the combination of `Content-Length` and `Transfer-Encoding`. The only accepted transfer coding is lowercase `chunked` after trimming spaces and horizontal tabs. Status codes 1xx, 204 and 304 forbid both fields.
+
+`http_parse_request_head` and `http_parse_response_head` return `HttpHeadResult`. A complete head gives the body offset in `header_end`. Use `http_head_find_header` on the original buffer. A request without framing has no body; `CONNECT` requests are rejected fail-closed. A response without framing normally ends at connection close; a `101` response ends HTTP/1.1 framing. A HEAD response has no body even with a framing field. The response parser rejects `HttpRequestMethod::Connect`. Buffered parsers and writers reject chunked and close-delimited bodies. The response writer emits one matching length when required. This field counts toward the header limit.
 
 `http_parse_request`, `http_parse_response` and `http_parse_head_response` return `HttpResult`. Retry `Incomplete` with the original bytes and more input. Reject `Invalid`. For `Complete(HttpMessage)`, advance by `consumed` bytes and keep any subsequent bytes. The HEAD parser checks the declared length against the same limit and records it in `content_length`, but consumes only the headers.
 
 The request `method` and `target` are byte ranges in the original buffer. Both ranges are empty for responses. Only the first `header_count` entries of `headers` are valid. Each entry gives the start, colon and exclusive end offsets of a header. Use `http_find_header(buffer, message, name)` with the unchanged buffer to get the first ASCII case-insensitive match. Check for duplicates separately when a field must be unique.
+
+The chunk decoder accepts one to eight hex digits per size and checks the cumulative body limit. It rejects extensions. Nonempty trailers require explicit opt-in and must meet the header count and line limits. Framing and routing fields are forbidden. A completed or failed decoder consumes no further input. The SSE parser checks UTF-8 across calls and limits each line and the combined event data. Errors are terminal.
+
+#### JSON traversal
+
+A `JsonCursor` stores offsets and container state. Pass the same unchanged bytes to each operation. A length mismatch or invalid traversal returns `JsonError::Invalid`. Consume or skip each value before requesting another. Key ranges include both quotes. `json_key_eq` compares decoded scalars with raw UTF-8. A failed string decode leaves the cursor at the value. Writer overflow or invalid UTF-8 sets `off` past the buffer and prevents further writes.
 
 ### Loop proofs
 
