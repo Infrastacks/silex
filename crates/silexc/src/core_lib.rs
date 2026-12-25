@@ -13,6 +13,7 @@ pub(super) const LIBRARY: &[(&str, &str)] = &[
     ("std.crypto.ecdsa", include_str!("../std/crypto/ecdsa.sx")),
     ("std.crypto.rsa", include_str!("../std/crypto/rsa.sx")),
     ("std.crypto.x509", include_str!("../std/crypto/x509.sx")),
+    ("std.tls", include_str!("../std/tls.sx")),
     ("std.collections", include_str!("../std/collections.sx")),
     ("std.io", include_str!("../std/io.sx")),
     ("std.json", include_str!("../std/json.sx")),

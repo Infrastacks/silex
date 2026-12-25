@@ -2,7 +2,9 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
-## Unreleased (M69–M71)
+## Unreleased (2.1.0, M69–M72)
+
+- Added `std.tls` (M72), a pure Silex TLS 1.3 client and Ed25519 server. Callers supply the transport and entropy. The module supports X25519, all three standard TLS 1.3 AEAD suites, incremental X.509 verification, short writes, independent key updates and authenticated shutdown.
 
 - Added pure-Silex constant-time `std.crypto.*` (`hash`, `hkdf`, `aead`, `x25519`, `ed25519`, `ecdsa`, `rsa`, `x509`): streaming SHA-256/384/512, HMAC/HKDF-Expand-Label, verify-before-decrypt ChaCha20-Poly1305 & bitsliced AES-128/256-GCM with constant-time GHASH, X25519, Ed25519 sign/verify, verify-only ECDSA P-256/P-384 & RSA-PSS/PKCS#1 v1.5 (2048–4096-bit), and strict resumable X.509v3 chain verification with early trust-anchor matching.
 - **Breaking change (M70):** `std.json` (`json_validate`, `json_object_get_*`, `json_validate_with_limit`) now enforces a fail-closed default cap of `256` active keys across open ancestor objects (`max_members <= 256`) and a `1,048,576`-scalar duplicate-key comparison budget (`JSON_MAX_DUP_SCAN_BYTES`) to prevent quadratic/amplification DoS while keeping `std.json` within default bare-metal and wasm32 stack budgets.

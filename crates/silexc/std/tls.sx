@@ -1,0 +1,1868 @@
+module std.tls
+import std.crypto.hash {
+    ct_eq,
+    ct_is_zero_enclave,
+    ct_eq_enclave,
+    Sha256State,
+    Sha384State,
+    sha256_init,
+    sha384_init,
+    sha256_update,
+    sha384_update,
+    sha256_finalize,
+    sha384_finalize
+};
+
+import std.crypto.hkdf {
+    hkdf_extract_sha256,
+    hkdf_extract_sha384,
+    hkdf_expand_label_sha256,
+    hkdf_expand_label_sha384,
+    hmac_sha256,
+    hmac_sha384
+};
+
+import std.crypto.aead {
+    aes128_gcm_open,
+    aes128_gcm_seal,
+    aes256_gcm_open,
+    aes256_gcm_seal,
+    chacha20_poly1305_open,
+    chacha20_poly1305_seal
+};
+
+import std.crypto.x25519 {
+    x25519_public_key,
+    x25519_shared_secret
+};
+
+import std.crypto.ed25519 {
+    ed25519_sign,
+    ed25519_verify
+};
+
+import std.crypto.ecdsa {
+    ecdsa_p256_verify_der,
+    ecdsa_p384_verify_der
+};
+
+import std.crypto.rsa {
+    rsa_modulus_size,
+    rsa_pss_sha256_verify,
+    rsa_pss_sha384_verify
+};
+
+import std.crypto.x509 {
+    X509ChainVerifier,
+    X509LeafKey,
+    X509KeyType,
+    X509Step,
+    x509_verify_init,
+    x509_verify_step
+};
+
+pub enum TlsError {
+    Entropy,
+    Protocol,
+    Authentication,
+    Limit,
+    UnexpectedEof,
+    State
+}
+
+pub enum TlsStep {
+    Continue,
+    NeedInput,
+    NeedOutput,
+    Connected,
+    Data(usize),
+    PeerClosed,
+    Closed,
+    Failed(TlsError)
+}
+
+// Each direction contains traffic secret [0,48), key [48,80), IV [80,92).
+pub linear struct TlsSecrets {
+    send_seq: [u64; 1],
+    recv_seq: [u64; 1],
+    scalar: [u8; 32],
+    master: [u8; 48],
+    send: [u8; 92],
+    recv: [u8; 92]
+}
+
+pub fn tls_secrets() -> TlsSecrets {
+    TlsSecrets {
+        send_seq: [0u64; 1],
+        recv_seq: [0u64; 1],
+        scalar: [0u8; 32],
+        master: [0u8; 48],
+        send: [0u8; 92],
+        recv: [0u8; 92]
+    }
+}
+
+const START: usize = 1usize;
+const HELLO: usize = 2usize;
+const SERVER_HELLO: usize = 3usize;
+const EXCHANGE: usize = 4usize;
+const EXTENSIONS: usize = 5usize;
+const CERT: usize = 6usize;
+const VERIFY_CHAIN: usize = 7usize;
+const SIGNATURE: usize = 8usize;
+const FINISH: usize = 9usize;
+const CLIENT_FINISH: usize = 10usize;
+const OPEN: usize = 11usize;
+const CLOSED: usize = 12usize;
+const FAILED: usize = 13usize;
+
+pub struct TlsWireBuf {
+    server: bool,
+    phase: usize,
+    suite: usize,
+    random: [u8; 32],
+    peer: [u8; 32],
+    sid: [u8; 32],
+    sid_len: usize,
+    h: Sha256State,
+    g: Sha384State,
+    app_hash: [u8; 48],
+    verifier: X509ChainVerifier,
+    leaf: Option[X509LeafKey],
+    chain: [u8; 24576],
+    lengths: [usize; 4],
+    count: usize,
+    total: usize,
+    rx: [u8; 16645],
+    used: usize,
+    plain: [u8; 16640],
+    pos: usize,
+    end: usize,
+    msg: [u8; 32768],
+    have: usize,
+    fragment: usize,
+    pub tx_record: [u8; 16645],
+    pub tx_start: usize,
+    pub tx_end: usize,
+    sent_updates: usize,
+    ccs: usize,
+    tickets: usize,
+    updates: usize,
+    empty: usize,
+    pending_key_update_reply: bool,
+    sent_close: bool,
+    got_close: bool
+}
+
+pub fn tls_wire() -> TlsWireBuf {
+    TlsWireBuf {
+        server: false,
+        phase: 0usize,
+        suite: 0usize,
+        random: [0u8; 32],
+        peer: [0u8; 32],
+        sid: [0u8; 32],
+        sid_len: 0usize,
+        h: sha256_init(),
+        g: sha384_init(),
+        app_hash: [0u8; 48],
+        verifier: x509_verify_init(),
+        leaf: Option::None,
+        chain: [0u8; 24576],
+        lengths: [0usize; 4],
+        count: 0usize,
+        total: 0usize,
+        rx: [0u8; 16645],
+        used: 0usize,
+        plain: [0u8; 16640],
+        pos: 0usize,
+        end: 0usize,
+        msg: [0u8; 32768],
+        have: 0usize,
+        fragment: 0usize,
+        tx_record: [0u8; 16645],
+        tx_start: 0usize,
+        tx_end: 0usize,
+        sent_updates: 0usize,
+        ccs: 0usize,
+        tickets: 0usize,
+        updates: 0usize,
+        empty: 0usize,
+        pending_key_update_reply: false,
+        sent_close: false,
+        got_close: false
+    }
+}
+
+fn wipe(inout s: TlsSecrets@enclave) {
+    secure_zero(inout s.send_seq[..]);
+    secure_zero(inout s.recv_seq[..]);
+    secure_zero(inout s.scalar[..]);
+    secure_zero(inout s.master[..]);
+    secure_zero(inout s.send[..]);
+    secure_zero(inout s.recv[..]);
+}
+
+pub fn tls_secrets_wipe(inout s: TlsSecrets@enclave) {
+    wipe(inout s);
+}
+
+pub fn tls_secrets_drop(sink s: TlsSecrets@enclave) {
+    var owned: TlsSecrets@enclave = sink s;
+    wipe(inout owned);
+    let TlsSecrets {
+        send_seq,
+        recv_seq,
+        scalar,
+        master,
+        send,
+        recv
+    }
+    = sink owned;
+}
+
+fn fail(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    copy err: TlsError,
+    copy description: u8,
+    let d: cap Declassify
+) -> TlsStep {
+    if w.phase != FAILED && !w.sent_close {
+        if w.tx_end == 0usize && w.phase >= EXTENSIONS && w.phase <= OPEN && description != 0u8 {
+            let alert = [2u8, description];
+            let _ = seal(inout w, inout s, alert[..], 21u8, d);
+        } else {
+            w.tx_start = 0usize;
+            w.tx_end = 0usize;
+        }
+    }
+    secure_zero(inout w.plain[..]);
+    wipe(inout s);
+    w.phase = FAILED;
+    TlsStep::Failed(err)
+}
+
+fn init(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    inout entropy: [u8; 64]@enclave,
+    copy server: bool,
+    let d: cap Declassify
+) -> TlsStep {
+    if w.phase == FAILED && w.tx_end != 0usize {
+        secure_zero(inout entropy[..]);
+        return TlsStep::Failed(TlsError::State);
+    }
+    wipe(inout s);
+    secure_zero(inout w.plain[..]);
+    let a = ct_is_zero_enclave(entropy[..32], d);
+    let b = ct_is_zero_enclave(entropy[32..], d);
+    if a || b {
+        secure_zero(inout entropy[..]);
+        return fail(inout w, inout s, TlsError::Entropy, 0u8, d);
+    }
+    for i in 0..32 {
+        w.random[i] = declassify(entropy[i], d);
+        s.scalar[i] = entropy[i + 32];
+    }
+    secure_zero(inout entropy[..]);
+    w.server = server;
+    w.phase = START;
+    w.suite = 0usize;
+    w.sid_len = 0usize;
+    w.h = sha256_init();
+    w.g = sha384_init();
+    w.verifier = x509_verify_init();
+    w.leaf = Option::None;
+    w.used = 0usize;
+    w.pos = 0usize;
+    w.end = 0usize;
+    w.have = 0usize;
+    w.fragment = 0usize;
+    w.tx_start = 0usize;
+    w.tx_end = 0usize;
+    w.sent_updates = 0usize;
+    w.ccs = 0usize;
+    w.tickets = 0usize;
+    w.updates = 0usize;
+    w.empty = 0usize;
+    w.pending_key_update_reply = false;
+    w.sent_close = false;
+    w.got_close = false;
+    TlsStep::Continue
+}
+
+pub fn tls_client_init(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    inout entropy: [u8; 64]@enclave,
+    let d: cap Declassify
+) -> TlsStep {
+    init(inout w, inout s, inout entropy, false, d)
+}
+
+pub fn tls_server_init(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    inout entropy: [u8; 64]@enclave,
+    let d: cap Declassify
+) -> TlsStep {
+    init(inout w, inout s, inout entropy, true, d)
+}
+
+fn hash_len(copy suite: usize) -> usize {
+    if suite == 4866usize {
+        return 48usize;
+    }
+    32usize
+}
+
+fn digest(let w: TlsWireBuf, inout out: [u8; 48]) {
+    if w.suite == 4866usize {
+        out = sha384_finalize(w.g);
+    } else {
+        let h = sha256_finalize(w.h);
+        for i in 0..32 {
+            out[i] = h[i];
+        }
+    }
+}
+
+fn expand(
+    copy suite: usize,
+    let key: Slice[u8]@enclave,
+    let label: Slice[u8],
+    let ctx: Slice[u8],
+    inout out: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if suite == 4866usize {
+        return hkdf_expand_label_sha384(key, label, ctx, inout out, d);
+    }
+    hkdf_expand_label_sha256(key, label, ctx, inout out, d)
+}
+
+fn extract(
+    copy suite: usize,
+    let salt: Slice[u8]@enclave,
+    let input: Slice[u8]@enclave,
+    inout out: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if suite == 4866usize {
+        return hkdf_extract_sha384(salt, input, inout out, d);
+    }
+    hkdf_extract_sha256(salt, input, inout out, d)
+}
+
+fn install(
+    copy suite: usize,
+    inout dir: [u8; 92]@enclave,
+    let base: Slice[u8]@enclave,
+    let label: Slice[u8],
+    let ctx: Slice[u8],
+    let d: cap Declassify
+) -> bool {
+    let n = hash_len(suite);
+    var k = 32usize;
+    if suite == 4865usize {
+        k = 16usize;
+    }
+    let key = b"key";
+    let iv = b"iv";
+    var next: [u8; 48]@enclave = [0u8; 48];
+    let ok = expand(suite, base, label, ctx, inout next[..n], d);
+    secure_zero(inout dir[..]);
+    for i in 0..n {
+        dir[i] = next[i];
+    }
+    let done = ok && expand(
+        suite,
+        next[..n],
+        key[..],
+        ctx[..0],
+        inout dir[48..48 + k],
+        d
+    ) && expand(suite, next[..n], iv[..], ctx[..0], inout dir[80..], d);
+    secure_zero(inout next[..]);
+    done
+}
+
+fn rotate(copy suite: usize, inout dir: [u8; 92]@enclave, let d: cap Declassify) -> bool {
+    let label = b"traffic upd";
+    let n = hash_len(suite);
+    var old: [u8; 48]@enclave = [0u8; 48];
+    for i in 0..n {
+        old[i] = dir[i];
+    }
+    let ok = install(suite, inout dir, old[..n], label[..], label[..0], d);
+    secure_zero(inout old[..]);
+    ok
+}
+
+// Derive handshake traffic keys and retain only the master for the next epoch.
+fn exchange(inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let d: cap Declassify) -> bool {
+    let suite = w.suite;
+    let n = hash_len(suite);
+    var shared: [u8; 32]@enclave = [0u8; 32];
+    var zero: [u8; 48]@enclave = [0u8; 48];
+    var base: [u8; 48]@enclave = [0u8; 48];
+    var salt: [u8; 48]@enclave = [0u8; 48];
+    let derived = b"derived";
+    let c = b"c hs traffic";
+    let v = b"s hs traffic";
+    var empty = [0u8; 48];
+    var ctx = [0u8; 48];
+    digest(w, inout ctx);
+    if n == 48usize {
+        empty = sha384_finalize(sha384_init());
+    } else {
+        let h = sha256_finalize(sha256_init());
+        for i in 0..32 {
+            empty[i] = h[i];
+        }
+    }
+    var ok = x25519_shared_secret(s.scalar[..], w.peer[..], inout shared[..], d);
+    secure_zero(inout s.scalar[..]);
+    ok = ok && extract(suite, zero[..n], zero[..n], inout base[..n], d) && expand(suite, base[..n], derived[..], empty[..n], inout salt[..n], d);
+    secure_zero(inout base[..]);
+    ok = ok && extract(suite, salt[..n], shared[..], inout base[..n], d);
+    secure_zero(inout shared[..]);
+    secure_zero(inout salt[..]);
+    if w.server {
+        ok = ok && install(suite, inout s.send, base[..n], v[..], ctx[..n], d) && install(suite, inout s.recv, base[..n], c[..], ctx[..n], d);
+    } else {
+        ok = ok && install(suite, inout s.send, base[..n], c[..], ctx[..n], d) && install(suite, inout s.recv, base[..n], v[..], ctx[..n], d);
+    }
+    ok = ok && expand(suite, base[..n], derived[..], empty[..n], inout salt[..n], d) && extract(suite, salt[..n], zero[..n], inout s.master[..n], d);
+    secure_zero(inout base[..]);
+    secure_zero(inout salt[..]);
+    secure_zero(inout zero[..]);
+    ok
+}
+
+fn application(inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let d: cap Declassify) -> bool {
+    let n = hash_len(w.suite);
+    let c = b"c ap traffic";
+    let v = b"s ap traffic";
+    var ok = false;
+    if w.server {
+        ok = install(
+            w.suite,
+            inout s.recv,
+            s.master[..n],
+            c[..],
+            w.app_hash[..n],
+            d
+        );
+    } else {
+        ok = install(
+            w.suite,
+            inout s.send,
+            s.master[..n],
+            c[..],
+            w.app_hash[..n],
+            d
+        ) && install(
+            w.suite,
+            inout s.recv,
+            s.master[..n],
+            v[..],
+            w.app_hash[..n],
+            d
+        );
+    }
+    secure_zero(inout s.master[..]);
+    s.send_seq[0] = 0u64;
+    s.recv_seq[0] = 0u64;
+    w.phase = OPEN;
+    ok
+}
+
+fn finished(
+    let w: TlsWireBuf,
+    let dir: [u8; 92]@enclave,
+    inout out: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    let label = b"finished";
+    let n = hash_len(w.suite);
+    var ctx = [0u8; 48];
+    digest(w, inout ctx);
+    var key: [u8; 48]@enclave = [0u8; 48];
+    var ok = expand(w.suite, dir[..n], label[..], label[..0], inout key[..n], d);
+    if n == 48usize {
+        ok = ok && hmac_sha384(key[..n], ctx[..n], inout out, d);
+    } else {
+        ok = ok && hmac_sha256(key[..n], ctx[..n], inout out, d);
+    }
+    secure_zero(inout key[..]);
+    ok
+}
+
+fn word(let b: Slice[u8], copy p: usize) -> usize {
+    (b[p] as usize) * 256 + (b[p + 1] as usize)
+}
+
+fn triple(let b: Slice[u8], copy p: usize) -> usize {
+    (b[p] as usize) * 65536 + word(b, p + 1)
+}
+
+fn put(inout b: MutSlice[u8], copy p: usize, copy x: usize) {
+    b[p] = (x >> 8) as u8;
+    b[p + 1] = (x & 255usize) as u8;
+}
+
+fn move_bytes(inout b: MutSlice[u8], let a: Slice[u8]) {
+    for i in 0..a.len {
+        b[i] = a[i];
+    }
+}
+
+pub fn tls_sent(inout w: TlsWireBuf, copy n: usize) -> bool {
+    if n > w.tx_end - w.tx_start || w.tx_end == 0usize {
+        return false;
+    }
+    w.tx_start = w.tx_start + n;
+    if w.tx_start == w.tx_end {
+        w.tx_start = 0usize;
+        w.tx_end = 0usize;
+    }
+    true
+}
+
+pub fn tls_feed(inout w: TlsWireBuf, let input: Slice[u8]) -> usize {
+    if w.phase == 0usize || w.phase >= CLOSED || w.got_close || (!w.server && w.phase == HELLO && w.tx_end != 0usize) {
+        return 0usize;
+    }
+    var i = 0usize;
+    while i < input.len {
+        if w.used >= 5usize {
+            let n = word(w.rx[..], 3usize);
+            if n > 16401usize || w.used == 5 + n || (w.rx[0] != 23u8 && n > 16384usize) {
+                break;
+            }
+        }
+        w.rx[w.used] = input[i];
+        w.used = w.used + 1;
+        i = i + 1;
+    }
+    i
+}
+
+// The M71 AEAD interface takes a public nonce. Release only the
+// sequence-adjusted nonce. The traffic secret and key stay in the enclave.
+fn nonce(let dir: [u8; 92]@enclave, copy seq: u64, let d: cap Declassify) -> [u8; 12] {
+    let bytes = to_be_bytes_u64(seq);
+    var v = [0u8; 12];
+    for i in 0..12 {
+        var mask = 0u8;
+        if i >= 4usize {
+            mask = bytes[i - 4];
+        }
+        v[i] = declassify(dir[80 + i] ^ mask, d);
+    }
+    v
+}
+
+fn seal(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    let data: Slice[u8],
+    copy kind: u8,
+    let d: cap Declassify
+) -> bool {
+    if w.tx_end != 0usize || data.len > 16384usize || declassify(s.send_seq[0], d) >= 16777216u64 {
+        return false;
+    }
+    var inner = [0u8; 16385];
+    move_bytes(inout inner[..], data);
+    inner[data.len] = kind;
+    let n = data.len + 1;
+    let iv = nonce(s.send, declassify(s.send_seq[0], d), d);
+    var head = [23u8, 3u8, 3u8, 0u8, 0u8];
+    put(inout head[..], 3usize, n + 16);
+    var cipher = [0u8; 16385];
+    var tag = [0u8; 16];
+    var ok = false;
+    if w.suite == 4865usize {
+        ok = aes128_gcm_seal(
+            s.send[48..64],
+            iv[..],
+            head[..],
+            inner[..n],
+            inout cipher[..n],
+            inout tag[..],
+            d
+        );
+    } else if w.suite == 4866usize {
+        ok = aes256_gcm_seal(
+            s.send[48..80],
+            iv[..],
+            head[..],
+            inner[..n],
+            inout cipher[..n],
+            inout tag[..],
+            d
+        );
+    } else if w.suite == 4867usize {
+        ok = chacha20_poly1305_seal(
+            s.send[48..80],
+            iv[..],
+            head[..],
+            inner[..n],
+            inout cipher[..n],
+            inout tag[..],
+            d
+        );
+    }
+    secure_zero(inout inner[..]);
+    if !ok {
+        return false;
+    }
+    move_bytes(inout w.tx_record[5..], cipher[..n]);
+    move_bytes(inout w.tx_record[..5], head[..]);
+    move_bytes(inout w.tx_record[5 + n..], tag[..]);
+    w.tx_end = n + 21;
+    s.send_seq[0] = s.send_seq[0] + 1u64;
+    true
+}
+
+fn decrypt(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    copy n: usize,
+    let d: cap Declassify
+) -> bool {
+    if declassify(s.recv_seq[0], d) >= 16777216u64 {
+        return false;
+    }
+    let iv = nonce(s.recv, declassify(s.recv_seq[0], d), d);
+    let p = n + 5;
+    var ok = false;
+    if w.suite == 4865usize {
+        ok = aes128_gcm_open(
+            s.recv[48..64],
+            iv[..],
+            w.rx[..5],
+            w.rx[5..p],
+            w.rx[p..p + 16],
+            inout w.plain[..n],
+            d
+        );
+    } else if w.suite == 4866usize {
+        ok = aes256_gcm_open(
+            s.recv[48..80],
+            iv[..],
+            w.rx[..5],
+            w.rx[5..p],
+            w.rx[p..p + 16],
+            inout w.plain[..n],
+            d
+        );
+    } else if w.suite == 4867usize {
+        ok = chacha20_poly1305_open(
+            s.recv[48..80],
+            iv[..],
+            w.rx[..5],
+            w.rx[5..p],
+            w.rx[p..p + 16],
+            inout w.plain[..n],
+            d
+        );
+    }
+    if ok {
+        s.recv_seq[0] = s.recv_seq[0] + 1u64;
+    }
+    ok
+}
+
+// Internal results: 0 invalid, 1 incomplete, 2 compatibility CCS, 3 overflow.
+// 20, 50 and 70 are fatal alert descriptions. Other results are content types.
+fn record(inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let d: cap Declassify) -> u8 {
+    if w.used < 5usize {
+        return 1u8;
+    }
+    let n = word(w.rx[..], 3usize);
+    let t = w.rx[0];
+    if n > 16401usize || (t != 23u8 && n > 16384usize) {
+        return 3u8;
+    }
+    if w.rx[1] != 3u8 || (w.rx[2] != 3u8 && !(w.server && w.phase == HELLO && w.rx[2] == 1u8)) {
+        return 70u8;
+    }
+    if w.used < 5 + n {
+        return 1u8;
+    }
+    w.used = 0usize;
+    w.pos = 0usize;
+    w.end = 0usize;
+    if t == 20u8 {
+        if w.ccs >= 4usize || w.have != 0usize || w.phase >= CLIENT_FINISH && !w.server || w.phase >= OPEN || w.server && w.phase == HELLO || n != 1usize || w.rx[5] != 1u8 {
+            return 0u8;
+        }
+        w.ccs = w.ccs + 1;
+        return 2u8;
+    }
+    if w.phase == HELLO {
+        if t != 22u8 || n == 0usize {
+            return 0u8;
+        }
+        move_bytes(inout w.plain[..], w.rx[5..5 + n]);
+        w.end = n;
+        return 22u8;
+    }
+    if t != 23u8 {
+        return 0u8;
+    }
+    if n < 17usize {
+        return 50u8;
+    }
+    if !decrypt(inout w, inout s, n - 16, d) {
+        return 20u8;
+    }
+    var p = n - 16;
+    while p > 0usize && w.plain[p - 1] == 0u8 {
+        p = p - 1;
+    }
+    if p == 0usize {
+        return 0u8;
+    }
+    w.end = p - 1;
+    let kind = w.plain[w.end];
+    secure_zero(inout w.plain[w.end..n - 16]);
+    if kind == 22u8 && w.end > 0usize {
+        return kind;
+    }
+    if w.have == 0usize && (kind == 21u8 || kind == 23u8) {
+        return kind;
+    }
+    0u8
+}
+
+// Consume at most one handshake message. Leave coalesced messages in plain.
+fn assemble(inout w: TlsWireBuf) -> bool {
+    let start = w.pos;
+    while w.pos < w.end {
+        w.msg[w.have] = w.plain[w.pos];
+        w.have = w.have + 1;
+        w.pos = w.pos + 1;
+        if w.have >= 4usize {
+            let size = 4usize + triple(w.msg[..], 1usize);
+            if size > 32768usize {
+                return false;
+            }
+            if w.have == size {
+                break;
+            }
+        }
+    }
+    secure_zero(inout w.plain[start..w.pos]);
+    true
+}
+
+fn complete(let w: TlsWireBuf) -> bool {
+    w.have >= 4usize && w.have == 4 + triple(w.msg[..], 1usize)
+}
+
+fn remember(inout w: TlsWireBuf) {
+    sha256_update(inout w.h, w.msg[..w.have]);
+    sha384_update(inout w.g, w.msg[..w.have]);
+}
+
+fn header(inout w: TlsWireBuf, copy kind: u8, copy n: usize) {
+    w.msg[0] = kind;
+    w.msg[1] = 0u8;
+    put(inout w.msg[..], 2usize, n - 4);
+    w.have = n;
+}
+
+fn hello(
+    inout w: TlsWireBuf,
+    let s: TlsSecrets@enclave,
+    let host: Slice[u8],
+    copy ip: bool,
+    let d: cap Declassify
+) -> bool {
+    w.msg[4] = 3u8;
+    w.msg[5] = 3u8;
+    move_bytes(inout w.msg[6..], w.random[..]);
+    w.msg[38] = w.sid_len as u8;
+    move_bytes(inout w.msg[39..], w.sid[..w.sid_len]);
+    var p = 39usize + w.sid_len;
+    if w.server {
+        put(inout w.msg[..], p, w.suite);
+        w.msg[p + 2] = 0u8;
+        p = p + 3;
+        let extensions = [
+            0u8,
+            46u8,
+            0u8,
+            43u8,
+            0u8,
+            2u8,
+            3u8,
+            4u8,
+            0u8,
+            51u8,
+            0u8,
+            36u8,
+            0u8,
+            29u8,
+            0u8,
+            32u8
+        ];
+        move_bytes(inout w.msg[p..], extensions[..]);
+        p = p + extensions.len;
+        header(inout w, 2u8, p + 32);
+    } else {
+        let suites = [0u8, 6u8, 19u8, 1u8, 19u8, 2u8, 19u8, 3u8, 1u8, 0u8];
+        move_bytes(inout w.msg[p..], suites[..]);
+        p = p + suites.len;
+        let start = p;
+        p = p + 2;
+        if !ip {
+            if host.len == 0usize || host.len > 253usize {
+                return false;
+            }
+            put(inout w.msg[..], p, 0usize);
+            put(inout w.msg[..], p + 2, host.len + 5);
+            put(inout w.msg[..], p + 4, host.len + 3);
+            w.msg[p + 6] = 0u8;
+            put(inout w.msg[..], p + 7, host.len);
+            move_bytes(inout w.msg[p + 9..], host);
+            p = p + 9 + host.len;
+        }
+        // Offer only PSK-DHE mode so peers can issue tickets. Never offer
+        // a PSK identity or early data. Discard all received tickets.
+        let modes = [0u8, 45u8, 0u8, 2u8, 1u8, 1u8];
+        move_bytes(inout w.msg[p..], modes[..]);
+        p = p + modes.len;
+        // supported_versions, supported_groups, signature_algorithms,
+        // signature_algorithms_cert and the X25519 key_share prefix.
+        let extensions = [
+            0u8,
+            43u8,
+            0u8,
+            3u8,
+            2u8,
+            3u8,
+            4u8,
+            0u8,
+            10u8,
+            0u8,
+            4u8,
+            0u8,
+            2u8,
+            0u8,
+            29u8,
+            0u8,
+            13u8,
+            0u8,
+            12u8,
+            0u8,
+            10u8,
+            8u8,
+            7u8,
+            4u8,
+            3u8,
+            5u8,
+            3u8,
+            8u8,
+            4u8,
+            8u8,
+            5u8,
+            0u8,
+            50u8,
+            0u8,
+            16u8,
+            0u8,
+            14u8,
+            8u8,
+            7u8,
+            4u8,
+            3u8,
+            5u8,
+            3u8,
+            8u8,
+            4u8,
+            8u8,
+            5u8,
+            4u8,
+            1u8,
+            5u8,
+            1u8,
+            0u8,
+            51u8,
+            0u8,
+            38u8,
+            0u8,
+            36u8,
+            0u8,
+            29u8,
+            0u8,
+            32u8
+        ];
+        move_bytes(inout w.msg[p..], extensions[..]);
+        p = p + extensions.len;
+        put(inout w.msg[..], start, p + 32 - start - 2);
+        header(inout w, 1u8, p + 32);
+    }
+    if !x25519_public_key(s.scalar[..], inout w.msg[p..p + 32], d) {
+        return false;
+    }
+    remember(inout w);
+    w.tx_record[0] = 22u8;
+    w.tx_record[1] = 3u8;
+    w.tx_record[2] = 3u8;
+    put(inout w.tx_record[..], 3usize, w.have);
+    move_bytes(inout w.tx_record[5..], w.msg[..w.have]);
+    w.tx_end = w.have + 5;
+    w.have = 0usize;
+    true
+}
+
+fn forbidden_random(let random: Slice[u8]) -> bool {
+    let retry = [
+        207u8,
+        33u8,
+        173u8,
+        116u8,
+        229u8,
+        154u8,
+        97u8,
+        17u8,
+        190u8,
+        29u8,
+        140u8,
+        2u8,
+        30u8,
+        101u8,
+        184u8,
+        145u8,
+        194u8,
+        162u8,
+        17u8,
+        22u8,
+        122u8,
+        187u8,
+        140u8,
+        94u8,
+        7u8,
+        158u8,
+        9u8,
+        226u8,
+        200u8,
+        168u8,
+        51u8,
+        156u8
+    ];
+    let down = b"DOWNGRD";
+    ct_eq(random, retry[..]) || (ct_eq(random[24..31], down[..]) && random[31] <= 1u8)
+}
+
+fn offers(let list: Slice[u8], copy code: usize) -> bool {
+    if list.len < 4usize || list.len % 2 != 0usize || word(list, 0usize) != list.len - 2 {
+        return false;
+    }
+    var p = 2usize;
+    while p < list.len {
+        if word(list, p) == code {
+            return true;
+        }
+        p = p + 2;
+    }
+    false
+}
+
+// One bit per possible 16-bit ID. Bound work even for long vectors.
+fn mark(inout seen: [u8; 8192], copy id: usize) -> bool {
+    let i = id / 8;
+    let bit = 1u8 << ((id % 8) as u8);
+    if (seen[i] & bit) != 0u8 {
+        return false;
+    }
+    seen[i] = seen[i] | bit;
+    true
+}
+
+fn shares(inout w: TlsWireBuf, let b: Slice[u8]) -> bool {
+    var p = 0usize;
+    if w.server {
+        if b.len < 2usize || word(b, 0usize) != b.len - 2 {
+            return false;
+        }
+        p = 2usize;
+    }
+    var seen = [0u8; 8192];
+    var found = false;
+    while p < b.len {
+        if b.len - p < 4usize {
+            return false;
+        }
+        let group = word(b, p);
+        let n = word(b, p + 2);
+        p = p + 4;
+        if n == 0usize || n > b.len - p || !mark(inout seen, group) {
+            return false;
+        }
+        if group == 29usize {
+            if n != 32usize {
+                return false;
+            }
+            move_bytes(inout w.peer[..], b[p..p + n]);
+            found = true;
+        } else if !w.server {
+            return false;
+        }
+        p = p + n;
+    }
+    found
+}
+
+fn versions(let b: Slice[u8]) -> bool {
+    if b.len < 3usize || b.len % 2 != 1usize || (b[0] as usize) != b.len - 1 {
+        return false;
+    }
+    var p = 1usize;
+    while p < b.len {
+        if word(b, p) == 772usize {
+            return true;
+        }
+        p = p + 2;
+    }
+    false
+}
+
+fn parse_hello(inout w: TlsWireBuf, let b: Slice[u8]) -> bool {
+    if b.len < 44usize || word(b, 4usize) != 771usize || b[38] > 32u8 {
+        return false;
+    }
+    let sid = b[38] as usize;
+    var p = 39usize + sid;
+    if p + 5 > b.len {
+        return false;
+    }
+    if w.server {
+        if b[0] != 1u8 {
+            return false;
+        }
+        w.sid_len = sid;
+        move_bytes(inout w.sid[..], b[39..p]);
+        let n = word(b, p);
+        p = p + 2;
+        if n % 2 != 0usize || p + n + 4 > b.len {
+            return false;
+        }
+        let stop = p + n;
+        while p < stop {
+            let suite = word(b, p);
+            if suite >= 4865usize && suite <= 4867usize && w.suite == 0usize {
+                w.suite = suite;
+            }
+            p = p + 2;
+        }
+        if w.suite == 0usize || word(b, p) != 256usize {
+            return false;
+        }
+        p = p + 2;
+    } else {
+        if b[0] != 2u8 || sid != 0usize || forbidden_random(b[6..38]) || b[p + 2] != 0u8 {
+            return false;
+        }
+        w.suite = word(b, p);
+        if w.suite < 4865usize || w.suite > 4867usize {
+            return false;
+        }
+        p = p + 3;
+    }
+    if word(b, p) != b.len - p - 2 {
+        return false;
+    }
+    p = p + 2;
+    var seen = [0usize; 32];
+    var count = 0usize;
+    var version = false;
+    var share = false;
+    var groups = false;
+    var signature = false;
+    while p < b.len {
+        if b.len - p < 4usize || count == seen.len {
+            return false;
+        }
+        let t = word(b, p);
+        let n = word(b, p + 2);
+        p = p + 4;
+        if n > b.len - p {
+            return false;
+        }
+        for i in 0..count {
+            if seen[i] == t {
+                return false;
+            }
+        }
+        seen[count] = t;
+        count = count + 1;
+        if t == 43usize {
+            if w.server {
+                version = versions(b[p..p + n]);
+            } else {
+                version = n == 2usize && word(b, p) == 772usize;
+            }
+        } else if t == 51usize {
+            share = shares(inout w, b[p..p + n]);
+        } else if !w.server || t == 42usize {
+            return false;
+        } else if t == 65281usize {
+            if n != 1usize || b[p] != 0u8 {
+                return false;
+            }
+        } else if t == 10usize {
+            groups = offers(b[p..p + n], 29usize);
+        } else if t == 13usize || t == 50usize {
+            if t == 13usize {
+                signature = true;
+            }
+            if !offers(b[p..p + n], 2055usize) {
+                return false;
+            }
+        } else if t == 0usize {
+            if n < 6usize || word(b, p) != n - 2 || b[p + 2] != 0u8 || word(b, p + 3) != n - 5 {
+                return false;
+            }
+        } else if t == 45usize {
+            if n != 2usize || word(b, p) != 257usize {
+                return false;
+            }
+        } else if t == 11usize {
+            if n < 2usize || (b[p] as usize) != n - 1 {
+                return false;
+            }
+        } else if t == 22usize || t == 23usize || t == 35usize || t == 49usize {
+            if n != 0usize {
+                return false;
+            }
+        }
+        p = p + n;
+    }
+    version && share && (!w.server || (groups && signature))
+}
+
+fn encrypted_extensions(let b: Slice[u8], copy ip: bool) -> bool {
+    var name = false;
+    var groups = false;
+    var p = 0usize;
+    while p < b.len {
+        if b.len - p < 4usize {
+            return false;
+        }
+        let t = word(b, p);
+        let n = word(b, p + 2);
+        p = p + 4;
+        if n > b.len - p {
+            return false;
+        }
+        if t == 0usize && !ip && !name && n == 0usize {
+            name = true;
+        } else if t == 10usize && !groups && n >= 4usize && n % 2 == 0usize && word(b, p) == n - 2 {
+            groups = true;
+        } else {
+            return false;
+        }
+        p = p + n;
+    }
+    true
+}
+
+fn certificates(inout w: TlsWireBuf) -> bool {
+    if w.have < 8usize || w.msg[0] != 11u8 || w.msg[4] != 0u8 || triple(w.msg[..], 5usize) != w.have - 8 {
+        return false;
+    }
+    var p = 8usize;
+    w.count = 0usize;
+    w.total = 0usize;
+    while p < w.have {
+        if w.count == 4usize || w.have - p < 5usize {
+            return false;
+        }
+        let n = triple(w.msg[..], p);
+        p = p + 3;
+        if n == 0usize || n > 8192usize || n + w.total > 24576usize || p + n + 2 > w.have || word(w.msg[..], p + n) != 0usize {
+            return false;
+        }
+        move_bytes(inout w.chain[w.total..], w.msg[p..p + n]);
+        w.lengths[w.count] = n;
+        w.count = w.count + 1;
+        w.total = w.total + n;
+        p = p + n + 2;
+    }
+    w.count != 0usize
+}
+
+fn make_chain(inout w: TlsWireBuf, let chain: Slice[u8], let lengths: Slice[usize]) -> bool {
+    if lengths.len == 0usize || lengths.len > 4usize || chain.len > 24576usize {
+        return false;
+    }
+    var p = 8usize;
+    var start = 0usize;
+    for i in 0..lengths.len {
+        let n = lengths[i];
+        if n == 0usize || n > 8192usize || start + n > chain.len {
+            return false;
+        }
+        w.msg[p] = 0u8;
+        put(inout w.msg[..], p + 1, n);
+        move_bytes(inout w.msg[p + 3..], chain[start..start + n]);
+        put(inout w.msg[..], p + 3 + n, 0usize);
+        start = start + n;
+        p = p + n + 5;
+    }
+    w.msg[4] = 0u8;
+    w.msg[5] = 0u8;
+    put(inout w.msg[..], 6usize, p - 8);
+    header(inout w, 11u8, p);
+    start == chain.len
+}
+
+fn context(let w: TlsWireBuf, inout out: [u8; 146]) -> usize {
+    let name = b"TLS 1.3, server CertificateVerify";
+    var h = [0u8; 48];
+    digest(w, inout h);
+    for i in 0..64 {
+        out[i] = 32u8;
+    }
+    move_bytes(inout out[64..], name[..]);
+    out[97] = 0u8;
+    move_bytes(inout out[98..], h[..]);
+    98usize + hash_len(w.suite)
+}
+
+fn verify_signature(
+    let leaf: X509LeafKey,
+    let chain: Slice[u8],
+    let b: Slice[u8],
+    let msg: Slice[u8]
+) -> bool {
+    if b.len < 9usize || b[0] != 15u8 || word(b, 6usize) != b.len - 8 {
+        return false;
+    }
+    let alg = word(b, 4usize);
+    let k = leaf.key.offset;
+    let key = chain[k..k + leaf.key.len];
+    let sig = b[8..];
+    match leaf.kind {
+        X509KeyType::Ed25519 => alg == 2055usize && ed25519_verify(key, msg, sig),
+        X509KeyType::EcdsaP256 => alg == 1027usize && ecdsa_p256_verify_der(key, msg, sig),
+        X509KeyType::EcdsaP384 => alg == 1283usize && ecdsa_p384_verify_der(key, msg, sig),
+        X509KeyType::Rsa => {
+            if alg != 2052usize && alg != 2053usize {
+                return false;
+            }
+            let size = rsa_modulus_size(key);
+            if size == 0usize {
+                return false;
+            }
+            let end = 9usize + size;
+            var e = end + 2;
+            if key[e] == 0u8 {
+                e = e + 1;
+            }
+            if alg == 2052usize {
+                return rsa_pss_sha256_verify(key[9..end], key[e..], msg, sig);
+            }
+            rsa_pss_sha384_verify(key[9..end], key[e..], msg, sig)
+        }
+    }
+}
+
+fn check_finished(let w: TlsWireBuf, let s: TlsSecrets@enclave, let d: cap Declassify) -> bool {
+    let n = hash_len(w.suite);
+    if w.msg[0] != 20u8 || w.have != n + 4 || w.pos != w.end {
+        return false;
+    }
+    var mac: [u8; 48]@enclave = [0u8; 48];
+    var peer: [u8; 48]@enclave = [0u8; 48];
+    for i in 0..n {
+        peer[i] = w.msg[i + 4];
+    }
+    let ok = finished(w, s.recv, inout mac[..n], d) && ct_eq_enclave(mac[..n], peer[..n], d);
+    secure_zero(inout peer[..]);
+    secure_zero(inout mac[..]);
+    ok
+}
+
+fn make_finished(inout w: TlsWireBuf, let s: TlsSecrets@enclave, let d: cap Declassify) -> bool {
+    let n = hash_len(w.suite);
+    var mac: [u8; 48]@enclave = [0u8; 48];
+    let ok = finished(w, s.send, inout mac[..n], d);
+    header(inout w, 20u8, n + 4);
+    for i in 0..n {
+        w.msg[4 + i] = declassify(mac[i], d);
+    }
+    secure_zero(inout mac[..]);
+    ok
+}
+
+fn save_hash(inout w: TlsWireBuf) {
+    var h = [0u8; 48];
+    digest(w, inout h);
+    w.app_hash = h;
+}
+
+fn flight(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    let chain: Slice[u8],
+    let lengths: Slice[usize],
+    let seed: [u8; 32]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if w.fragment == 0usize {
+        if w.phase == EXTENSIONS {
+            header(inout w, 8u8, 6usize);
+            put(inout w.msg[..], 4usize, 0usize);
+        } else if w.phase == CERT {
+            if !make_chain(inout w, chain, lengths) {
+                return false;
+            }
+        } else if w.phase == SIGNATURE {
+            var ctx = [0u8; 146];
+            let n = context(w, inout ctx);
+            header(inout w, 15u8, 72usize);
+            put(inout w.msg[..], 4usize, 2055usize);
+            put(inout w.msg[..], 6usize, 64usize);
+            if !ed25519_sign(seed[..], ctx[..n], inout w.msg[8..72], d) {
+                return false;
+            }
+        } else if !make_finished(inout w, s, d) {
+            return false;
+        }
+        remember(inout w);
+    }
+    send_fragment(inout w, inout s, d)
+}
+
+fn send_fragment(inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let d: cap Declassify) -> bool {
+    var size = w.have - w.fragment;
+    if size > 16384usize {
+        size = 16384usize;
+    }
+    var part = [0u8; 16384];
+    move_bytes(inout part[..], w.msg[w.fragment..w.fragment + size]);
+    if !seal(inout w, inout s, part[..size], 22u8, d) {
+        return false;
+    }
+    w.fragment = w.fragment + size;
+    if w.fragment == w.have {
+        w.have = 0usize;
+        w.fragment = 0usize;
+        if w.phase == CERT {
+            w.phase = SIGNATURE;
+        } else if w.phase == FINISH {
+            save_hash(inout w);
+            let label = b"s ap traffic";
+            let n = hash_len(w.suite);
+            if !install(
+                w.suite,
+                inout s.send,
+                s.master[..n],
+                label[..],
+                w.app_hash[..n],
+                d
+            ) {
+                return false;
+            }
+            s.send_seq[0] = 0u64;
+            w.phase = CLIENT_FINISH;
+        } else if w.phase == CLIENT_FINISH {
+            return application(inout w, inout s, d);
+        } else {
+            w.phase = w.phase + 1;
+        }
+    }
+    true
+}
+
+fn consume(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    copy ip: bool,
+    let d: cap Declassify
+) -> bool {
+    if w.phase == HELLO {
+        if w.pos != w.end {
+            return false;
+        }
+        let b = w.msg;
+        let n = w.have;
+        if !parse_hello(inout w, b[..n]) {
+            return false;
+        }
+        if w.server {
+            w.phase = SERVER_HELLO;
+        } else {
+            w.phase = EXCHANGE;
+        }
+    } else if w.phase == EXTENSIONS {
+        if w.msg[0] != 8u8 || w.have < 6usize || word(w.msg[..], 4usize) != w.have - 6 {
+            return false;
+        }
+        if !encrypted_extensions(w.msg[6..w.have], ip) {
+            return false;
+        }
+        w.phase = CERT;
+    } else if w.phase == CERT {
+        if !certificates(inout w) {
+            return false;
+        }
+        w.phase = VERIFY_CHAIN;
+    } else if w.phase == SIGNATURE {
+        var ctx = [0u8; 146];
+        let n = context(w, inout ctx);
+        match w.leaf {
+            Option::Some(key) => {
+                if !verify_signature(key, w.chain[..w.total], w.msg[..w.have], ctx[..n]) {
+                    return false;
+                }
+            },
+            Option::None => return false
+        }
+        w.phase = FINISH;
+    } else {
+        if !check_finished(w, s, d) {
+            return false;
+        }
+        if w.server {
+            w.have = 0usize;
+            return application(inout w, inout s, d);
+        }
+        w.phase = CLIENT_FINISH;
+    }
+    remember(inout w);
+    w.have = 0usize;
+    if w.phase == CLIENT_FINISH {
+        save_hash(inout w);
+    }
+    true
+}
+
+// Invalid records carry an alert description. Do not echo a peer fatal alert.
+fn record_alert(copy t: u8, let w: TlsWireBuf) -> u8 {
+    if t == 3u8 {
+        return 22u8;
+    }
+    if t == 20u8 || t == 50u8 || t == 70u8 {
+        return t;
+    }
+    if t == 21u8 {
+        if w.end != 2usize {
+            return 50u8;
+        }
+        if w.plain[0] == 2u8 {
+            return 0u8;
+        }
+    }
+    10u8
+}
+
+fn handshake_alert(let w: TlsWireBuf) -> u8 {
+    let kind = w.msg[0];
+    if w.phase == EXTENSIONS && kind == 8u8 {
+        if w.have < 6usize || word(w.msg[..], 4usize) != w.have - 6 {
+            return 50u8;
+        }
+        return 47u8;
+    }
+    if w.phase == CERT && kind == 11u8 {
+        return 50u8;
+    }
+    if w.phase == SIGNATURE && kind == 15u8 {
+        if w.have < 9usize || word(w.msg[..], 6usize) != w.have - 8 {
+            return 50u8;
+        }
+        return 51u8;
+    }
+    if (w.phase == FINISH || w.phase == CLIENT_FINISH) && kind == 20u8 {
+        if w.have != hash_len(w.suite) + 4 {
+            return 50u8;
+        }
+        if w.pos != w.end {
+            return 10u8;
+        }
+        return 51u8;
+    }
+    if w.phase == OPEN {
+        return 80u8;
+    }
+    10u8
+}
+
+fn receive(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    copy ip: bool,
+    let d: cap Declassify
+) -> TlsStep {
+    if w.pos == w.end {
+        let t = record(inout w, inout s, d);
+        if t == 1u8 {
+            return TlsStep::NeedInput;
+        }
+        if t == 2u8 {
+            return TlsStep::Continue;
+        }
+        if t != 22u8 {
+            let code = record_alert(t, w);
+            return fail(inout w, inout s, TlsError::Protocol, code, d);
+        }
+    }
+    if !assemble(inout w) {
+        return fail(inout w, inout s, TlsError::Limit, 50u8, d);
+    }
+    if complete(w) && !consume(inout w, inout s, ip, d) {
+        let code = handshake_alert(w);
+        return fail(inout w, inout s, TlsError::Authentication, code, d);
+    }
+    TlsStep::Continue
+}
+
+// Keep trust, identity and time fixed across all polls. Each VERIFY_CHAIN
+// poll delegates exactly one step (at most one signature check) to M71.
+pub fn tls_client_step(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    let host: Slice[u8],
+    copy ip: bool,
+    copy now_utc_secs: u64,
+    let d: cap Declassify
+) -> TlsStep {
+    if w.server || w.phase == 0usize || w.phase >= CLOSED {
+        return fail(inout w, inout s, TlsError::State, 80u8, d);
+    }
+    if w.tx_end != 0usize {
+        return TlsStep::NeedOutput;
+    }
+    if w.phase == OPEN {
+        return TlsStep::Connected;
+    }
+    if w.phase == START {
+        if w.used != 0usize || !hello(inout w, s, host, ip, d) {
+            return fail(inout w, inout s, TlsError::Protocol, 10u8, d);
+        }
+        w.phase = HELLO;
+    } else if w.phase == EXCHANGE {
+        if !exchange(inout w, inout s, d) {
+            return fail(inout w, inout s, TlsError::Authentication, 80u8, d);
+        }
+        w.phase = EXTENSIONS;
+    } else if w.phase == VERIFY_CHAIN {
+        match x509_verify_step(
+            inout w.verifier,
+            w.chain[..w.total],
+            w.lengths[..w.count],
+            anchors,
+            anchor_lengths,
+            host,
+            ip,
+            now_utc_secs
+        ) {
+            X509Step::Continue => {},
+            X509Step::Verified(key) => {
+                w.leaf = Option::Some(key);
+                w.phase = SIGNATURE;
+            },
+            X509Step::Err(_) => return fail(inout w, inout s, TlsError::Authentication, 42u8, d)
+        }
+    } else if w.phase == CLIENT_FINISH {
+        if !make_finished(inout w, s, d) || !send_fragment(inout w, inout s, d) {
+            return fail(inout w, inout s, TlsError::Authentication, 80u8, d);
+        }
+    } else {
+        return receive(inout w, inout s, ip, d);
+    }
+    TlsStep::Continue
+}
+
+pub fn tls_server_step(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    let chain: Slice[u8],
+    let lengths: Slice[usize],
+    let seed: [u8; 32]@enclave,
+    let d: cap Declassify
+) -> TlsStep {
+    if !w.server || w.phase == 0usize || w.phase >= CLOSED {
+        return fail(inout w, inout s, TlsError::State, 80u8, d);
+    }
+    if w.tx_end != 0usize {
+        return TlsStep::NeedOutput;
+    }
+    if w.phase == OPEN {
+        return TlsStep::Connected;
+    }
+    if w.phase == START {
+        w.phase = HELLO;
+    }
+    if w.phase == HELLO || w.phase == CLIENT_FINISH {
+        return receive(inout w, inout s, false, d);
+    }
+    if w.phase == SERVER_HELLO {
+        if !hello(inout w, s, chain, false, d) {
+            return fail(inout w, inout s, TlsError::Protocol, 10u8, d);
+        }
+        w.phase = EXCHANGE;
+    } else if w.phase == EXCHANGE {
+        if !exchange(inout w, inout s, d) {
+            return fail(inout w, inout s, TlsError::Authentication, 80u8, d);
+        }
+        w.phase = EXTENSIONS;
+    } else if !flight(inout w, inout s, chain, lengths, seed, d) {
+        return fail(inout w, inout s, TlsError::Authentication, 80u8, d);
+    }
+    TlsStep::Continue
+}
+
+fn ticket(let b: Slice[u8]) -> bool {
+    if b.len < 18usize || b[4] != 0u8 || triple(b, 5usize) > 604800usize {
+        return false;
+    }
+    var p = 13usize + (b[12] as usize);
+    if p + 4 > b.len {
+        return false;
+    }
+    let n = word(b, p);
+    if n == 0usize || p + n + 4 > b.len {
+        return false;
+    }
+    p = p + n + 2;
+    if word(b, p) != b.len - p - 2 {
+        return false;
+    }
+    p = p + 2;
+    var seen = [0u8; 8192];
+    while p < b.len {
+        if b.len - p < 4usize {
+            return false;
+        }
+        let t = word(b, p);
+        let size = word(b, p + 2);
+        p = p + 4;
+        if size > b.len - p || !mark(inout seen, t) || (t == 42usize && size != 4usize) {
+            return false;
+        }
+        p = p + size;
+    }
+    true
+}
+
+pub fn tls_key_update(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    copy request: bool,
+    let d: cap Declassify
+) -> TlsStep {
+    if w.phase != OPEN || w.sent_close {
+        return fail(inout w, inout s, TlsError::State, 80u8, d);
+    }
+    if w.tx_end != 0usize {
+        return TlsStep::NeedOutput;
+    }
+    if w.sent_updates >= 8usize || declassify(s.send_seq[0], d) >= 16777215u64 {
+        return fail(inout w, inout s, TlsError::Limit, 80u8, d);
+    }
+    var msg = [24u8, 0u8, 0u8, 1u8, 0u8];
+    if request && !w.got_close && !w.pending_key_update_reply {
+        msg[4] = 1u8;
+    }
+    if !seal(inout w, inout s, msg[..], 22u8, d) || !rotate(w.suite, inout s.send, d) {
+        return fail(inout w, inout s, TlsError::Limit, 80u8, d);
+    }
+    w.sent_updates = w.sent_updates + 1;
+    s.send_seq[0] = 0u64;
+    w.pending_key_update_reply = false;
+    TlsStep::NeedOutput
+}
+
+pub fn tls_flush(inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let d: cap Declassify) -> TlsStep {
+    if w.tx_end != 0usize {
+        return TlsStep::NeedOutput;
+    }
+    if w.phase == CLOSED {
+        return TlsStep::Closed;
+    }
+    if w.phase != OPEN {
+        return fail(inout w, inout s, TlsError::State, 80u8, d);
+    }
+    if w.pending_key_update_reply {
+        return tls_key_update(inout w, inout s, false, d);
+    }
+    if w.got_close {
+        return TlsStep::PeerClosed;
+    }
+    TlsStep::Continue
+}
+
+pub fn tls_write(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    let data: Slice[u8],
+    let d: cap Declassify
+) -> TlsStep {
+    if w.phase != OPEN || w.sent_close {
+        return fail(inout w, inout s, TlsError::State, 80u8, d);
+    }
+    if w.tx_end != 0usize || w.pending_key_update_reply {
+        return tls_flush(inout w, inout s, d);
+    }
+    if declassify(s.send_seq[0], d) >= 16777152u64 {
+        return tls_key_update(inout w, inout s, false, d);
+    }
+    if !seal(inout w, inout s, data, 23u8, d) {
+        return fail(inout w, inout s, TlsError::Limit, 80u8, d);
+    }
+    TlsStep::Data(data.len)
+}
+
+fn post(inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let d: cap Declassify) -> TlsStep {
+    let first = w.pos == 0usize;
+    if !assemble(inout w) {
+        return fail(inout w, inout s, TlsError::Limit, 50u8, d);
+    }
+    if w.msg[0] == 24u8 && (!first || !complete(w) || w.pos != w.end) {
+        return fail(inout w, inout s, TlsError::Protocol, 10u8, d);
+    }
+    if !complete(w) {
+        return TlsStep::Continue;
+    }
+    let n = w.have;
+    w.have = 0usize;
+    if w.msg[0] == 4u8 && !w.server && w.tickets < 4usize {
+        if !ticket(w.msg[..n]) {
+            return fail(inout w, inout s, TlsError::Protocol, 50u8, d);
+        }
+        w.tickets = w.tickets + 1;
+        return TlsStep::Continue;
+    }
+    if w.msg[0] != 24u8 || w.updates >= 8usize {
+        return fail(inout w, inout s, TlsError::Protocol, 10u8, d);
+    }
+    if n != 5usize {
+        return fail(inout w, inout s, TlsError::Protocol, 50u8, d);
+    }
+    if w.msg[4] > 1u8 {
+        return fail(inout w, inout s, TlsError::Protocol, 47u8, d);
+    }
+    w.updates = w.updates + 1;
+    if !rotate(w.suite, inout s.recv, d) {
+        return fail(inout w, inout s, TlsError::Limit, 80u8, d);
+    }
+    s.recv_seq[0] = 0u64;
+    if w.msg[4] == 1u8 && !w.sent_close {
+        w.pending_key_update_reply = true;
+    }
+    tls_flush(inout w, inout s, d)
+}
+
+fn close_state(inout w: TlsWireBuf, inout s: TlsSecrets@enclave) -> TlsStep {
+    if w.got_close {
+        secure_zero(inout w.plain[..]);
+    }
+    if w.sent_close && w.got_close {
+        wipe(inout s);
+        w.phase = CLOSED;
+        return TlsStep::Closed;
+    }
+    TlsStep::PeerClosed
+}
+
+pub fn tls_close(inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let d: cap Declassify) -> TlsStep {
+    if w.phase == CLOSED {
+        return tls_flush(inout w, inout s, d);
+    }
+    if w.phase != OPEN {
+        return fail(inout w, inout s, TlsError::State, 80u8, d);
+    }
+    if w.tx_end != 0usize || w.pending_key_update_reply {
+        return tls_flush(inout w, inout s, d);
+    }
+    if w.sent_close {
+        return TlsStep::NeedInput;
+    }
+    let alert = [1u8, 0u8];
+    if !seal(inout w, inout s, alert[..], 21u8, d) {
+        return fail(inout w, inout s, TlsError::Limit, 80u8, d);
+    }
+    secure_zero(inout s.send[..]);
+    w.sent_close = true;
+    let _ = close_state(inout w, inout s);
+    TlsStep::NeedOutput
+}
+
+pub fn tls_eof(inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let d: cap Declassify) -> TlsStep {
+    if w.got_close && w.phase != FAILED {
+        return close_state(inout w, inout s);
+    }
+    fail(inout w, inout s, TlsError::UnexpectedEof, 50u8, d)
+}
+
+pub fn tls_read(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    inout out: MutSlice[u8],
+    let d: cap Declassify
+) -> TlsStep {
+    if w.phase == OPEN && w.got_close {
+        return TlsStep::PeerClosed;
+    }
+    if w.phase != OPEN {
+        return fail(inout w, inout s, TlsError::State, 80u8, d);
+    }
+    if w.pos < w.end {
+        return post(inout w, inout s, d);
+    }
+    if declassify(s.recv_seq[0], d) >= 16777216u64 {
+        return fail(inout w, inout s, TlsError::Limit, 80u8, d);
+    }
+    let t = record(inout w, inout s, d);
+    if t == 1u8 {
+        if w.pending_key_update_reply {
+            return tls_flush(inout w, inout s, d);
+        }
+        return TlsStep::NeedInput;
+    }
+    if t != 23u8 {
+        w.empty = 0usize;
+    }
+    if t == 22u8 {
+        return post(inout w, inout s, d);
+    }
+    if t == 21u8 && w.end == 2usize && w.plain[0] == 1u8 && w.plain[1] == 0u8 {
+        secure_zero(inout s.recv[..]);
+        w.got_close = true;
+        w.pending_key_update_reply = false;
+        w.pos = w.end;
+        return close_state(inout w, inout s);
+    }
+    if t != 23u8 || w.end > out.len {
+        var code = record_alert(t, w);
+        if t == 23u8 {
+            code = 80u8;
+        }
+        return fail(inout w, inout s, TlsError::Protocol, code, d);
+    }
+    w.pos = w.end;
+    if w.end == 0usize {
+        w.empty = w.empty + 1;
+        if w.empty > 16usize {
+            return fail(inout w, inout s, TlsError::Limit, 80u8, d);
+        }
+    } else {
+        w.empty = 0usize;
+    }
+    move_bytes(inout out, w.plain[..w.end]);
+    secure_zero(inout w.plain[..w.end]);
+    TlsStep::Data(w.end)
+}
