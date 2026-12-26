@@ -1,8 +1,8 @@
-# Silex language specification v2.1.0
+# Silex language specification v2.2.0
 
-## v2.1 Implementation Parity Matrix
+## v2.2 Implementation Parity Matrix
 
-The compiler and all ten Cargo workspace packages share version `2.1.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
+The compiler and all ten Cargo workspace packages share version `2.2.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
 
 | Area | Implemented in silexc | Deferred or limited |
 |---|---|---|
@@ -45,7 +45,10 @@ The compiler and all ten Cargo workspace packages share version `2.1.0`. The CLI
 | Hardening and assoc-type bounds (M50) | Linux CI disassembler fix, tool-hash sidecar fast-path, `type Item: Bound;` declaration bounds | See M57 for marker bounds and method calls |
 | Large-codebase types (M57) | Projection chains, direct calls, `Copy` and closed `dyn` dispatch | Up to 16 projections and 64 members |
 | Structured concurrency (M63) | Scoped threads, host SPSC transfer and enclave atomics | Hosted executables for threads |
-| Embedded standard library (M64) | Fixed collections, byte streams, JSON, deterministic CBOR and HTTP/1.1 | Caller storage and no ambient authority |
+| Embedded standard library (M64, M70–M72, M76) | Fixed collections, byte streams, bounded JSON, deterministic CBOR, streaming HTTP/1.1 & SSE, pure-Silex `std.crypto.*` (`sha256_wipe`/`sha512_wipe`, `x509_parse_cert`), and sans-I/O RFC 8446 TLS 1.3 (`tls_client_init_pinned`) | Caller storage and no ambient authority |
+| Floating-point & portable SIMD (M74) | `f32`/`f64`, storage-only `f16`/`bf16`, `v4f32`/`v8f32`/`v8f16`/`v16i8`/`v4i32`, zero-`libm` deterministic activations, unfused `simd_mul_add_*`, `simd_dot_i8x16`/`simd_dot_q4x16`, NaN-safe refinements, DMA SIMD taint, enclave temp wiping | `riscv32imac` and `thumbv7em` `f64`/math reject upfront with `E0604` |
+| GPU `@gpu_shared` & race checking (M75) | Workgroup `@gpu_shared` SRAM (`E0238`, entry/exit zeroing), `gpu_barrier()`, `gpu_warp_shuffle_xor_f32`, `gpu_mma_f16_f32`, IR divergence analysis (`E0237`), static race checking (`E0219`), lockstep `--gpu=sim` race detection | Driver/runtime must clear residual SRAM on hardware fault or host cancellation |
+| Freestanding micro-VM boot harness (M76) | Pure-Rust ELF64 PVH/Multiboot2 image builder (`--boot-format=pvh\|multiboot2`, `E0609`), 4 KiB hardware `W^X` paging + unmapped stack guard page, SSE/MXCSR/IDTR init, `examples/freestanding_vm/main.sx` (12 KiB PVH) | `x86_64-unknown-none-elf` `--freestanding --release --emit=exe` only |
 
 ### Embedded modules (M64)
 

@@ -1,12 +1,13 @@
-# Silex Roadmap (`v1.1.0`, `v2.0.0` & `v2.1.0`)
+# Silex Roadmap (`v1.1.0`, `v2.0.0`, `v2.1.0` & `v2.2.0`)
 
 Silex `v1.0.0` delivered the core language, proof engine, dual compiler backends (Cranelift + LLVM/MLIR), zero-unsafe compiler workspace (`#![forbid(unsafe_code)]`), binary verification (`native_verify` / `wasm_verify`), and embedded high-assurance core workflow.
 
-This roadmap charts three releases:
+This roadmap charts four releases:
 
 - **`v1.1.0` (Phase 13, M56–M59):** Backward-compatible compiler ergonomics, precision, debugging, and distribution driven directly by real-world dogfooding (`silex-verify`).
 - **`v2.0.0` (Phases 14–16, M60–M67):** Capability-gated native OS I/O, process/sandbox isolation, structured concurrency, and a zero-ambient-authority standard library — enabling full standalone agent-authored security runtimes in pure Silex.
 - **`v2.1.0` (M68–M73):** Compiler & enclave hardening, native `cap Clock`/`cap Rng`, streaming `std.http` & bounded `std.json`, pure-Silex `std.crypto.*`, and sans-I/O RFC 8446 TLS 1.3 (`std.tls`).
+- **`v2.2.0` (M74–M77):** Deterministic floating-point & portable SIMD/quantized math, GPU `@gpu_shared` tiling with barrier/race checking, freestanding PVH/Multiboot2 micro-VM boot harness, and empirical `silex-infer v0.2.0` friction fixes (`F-017`–`F-020`).
 
 ---
 
@@ -63,6 +64,15 @@ This roadmap charts three releases:
 
 ---
 
-## Upcoming: `v2.2.0`
+## Release 4: `v2.2.0` — Inference-Class Systems Primitives & Micro-VM Boot Harness (M74–M77)
+
+- **M74 — Deterministic Floating-Point & Portable SIMD / Quantized Math:** `f32`/`f64`, storage-only `f16`/`bf16`, bit-conversion weight loaders, saturating `f32_to_i32_sat`, fixed-width portable SIMD (`v4f32`, `v8f32`, `v8f16`, `v16i8`, `v4i32`), zero-`libm` deterministic activations (`f32_sqrt`, `f32_rsqrt`, `f32_exp`, `f32_sin`, `f32_cos`), unfused `simd_mul_add_*`, quantized dot products (`simd_dot_i8x16`, `simd_dot_q4x16`), NaN-safe refinement soundness, DMA taint propagation on SIMD stores, enclave temporary wiping, and `benchmarks/systems/q8_matmul.sx`.
+- **M75 — GPU `@gpu_shared` Tiling, Uniform Barriers & Static/Sim Race Checking:** Workgroup-local `@gpu_shared` SRAM (`E0238_GPU_SHARED_BUDGET`, mandatory entry/exit zeroing), `gpu_barrier()`, `gpu_warp_shuffle_xor_f32`, `gpu_mma_f16_f32`, IR-level joint data+control-dependence barrier divergence checking (`E0237_GPU_BARRIER_DIVERGENCE`), launch-wide `@gpu` + barrier-epoch `@gpu_shared` static data-race checking (`E0219_GPU_DATA_RACE`), typed PTX/SPIR-V lowering, phase-lockstep `--gpu=sim` race detection, and `F-020` (`net_tcp_shutdown_write`).
+- **M76 — Freestanding Micro-VM Boot Harness & `F-017`–`F-019`:** Pure-Rust ELF64 PVH/Multiboot2 image builder (`--boot-format=pvh|multiboot2`, `E0609_BOOT_IMAGE_LINK_FAILED`) with single 32-bit `_start32` entry, 4 KiB hardware `W^X` paging + unmapped 4 KiB stack guard page, SSE/MXCSR/IDTR init, `examples/freestanding_vm/main.sx` (12 KiB PVH image), `sha256_wipe`/`sha512_wipe` (`F-017`), `x509_parse_cert` (`F-018`), and `tls_client_init_pinned` (`F-019`).
+- **M77 — `v2.2.0` General Availability:** Version bump to `2.2.0`, zero external `Cargo.lock` drift (`44` external / `54` total crates), `#![forbid(unsafe_code)]` across all 10 compiler crates, full dual-backend M74–M76 release gate, and cross-family `Claude Opus 5.6` soundness audits.
+
+---
+
+## Upcoming: `v2.3.0`
 - **TLS mTLS & P-256 server signing:** Client certificate authentication and constant-time P-256 signing.
 - **Workspace manifests & bounded `cap Args`:** Multi-package `[workspace]` tables and capability-gated CLI argument access.
