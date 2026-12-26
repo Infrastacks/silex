@@ -1,6 +1,32 @@
-# Silex v1.0.0 benchmarks
+# Silex benchmarks
 
-## Native object cache
+## Silex v2.2.0 SIMD & Freestanding Micro-VM Benchmarks
+
+Measured on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.2.0`), `rustc 1.96.1`, and Apple Clang 21.0.0 using [`benchmarks/run_v2_2_benchmarks.py`](../benchmarks/run_v2_2_benchmarks.py) (`SILEX_CACHE_DIR=""`, `--no-cache`, bit-exact output parity verified against C/Rust reference implementations):
+
+### 1. Quantized `Q8_0` Matrix Multiply (`benchmarks/systems/q8_matmul.sx`)
+
+| Implementation | Matrix (`M×N×K`) | Compile (median of 5) | Stripped `.o` | Latency (p50 / p99) | Throughput |
+|---|---|---:|---:|---:|---:|
+| Silex `--dev` (Cranelift) | `64×64×1024` | 13.90 ms | 2,240 B | 2,900.00 / 4,876.00 µs | 2.89 GOPS |
+| Silex `--release` (LLVM `-O3`) | `64×64×1024` | 50.81 ms | 984 B | 499.00 / 582.00 µs | 16.81 GOPS |
+| Rust (`-C opt-level=3`) | `64×64×1024` | — | — | 169.00 / 192.00 µs | 49.64 GOPS |
+| Clang C (`-O3`) | `64×64×1024` | — | — | 100.00 / 114.00 µs | 83.89 GOPS |
+| Silex `--release` (LLVM `-O3`) | `128×128×1024` | 50.81 ms | 984 B | 1,116.00 / 1,257.00 µs | 30.07 GOPS |
+| Rust (`-C opt-level=3`) | `128×128×1024` | — | — | 477.00 / 594.00 µs | 70.34 GOPS |
+| Clang C (`-O3`) | `128×128×1024` | — | — | 296.00 / 327.00 µs | 113.36 GOPS |
+
+**Empirical disassembly findings feeding `v2.3.0`:** On `arm64`, `silexc --release` already lowers `simd_dot_i8x16` to hardware NEON `sdot.4s`. The gap vs. Clang `-O3` (`30.07` vs. `113.36` GOPS) comes from two concrete compiler opportunities: (1) `simd_dot_i8x16` reduces to a scalar `i32` (`addv.4s` + `fmov` to GPR) on every 16-byte block instead of accumulating in a `v4i32` vector register across the `k` loop and reducing once; and (2) `simd_load_i8x16` does not yet elide inner-loop slice/pointer bounds checks when proven by `requires` contracts. Both are targeted for `v2.3.0`.
+
+### 2. Freestanding x86-64 PVH Micro-VM Image (`examples/freestanding_vm/main.sx`)
+
+| Target & Format | Compile (median of 5, `--no-cache`) | Final Bootable Image Size | Notes |
+|---|---:|---:|---|
+| `x86_64-unknown-none-elf` `--freestanding --release --emit=exe --boot-format=pvh` | 42.87 ms | **12,288 B (12 KiB)** | Pure-Rust ELF64 builder, zero external linker, 4 KiB hardware `W^X` paging + unmapped stack guard page |
+
+---
+
+## Historical v1.0.0 benchmarks — Native object cache
 
 These are local wall times on Apple Silicon (arm64 Darwin 27.3.0) with rustc 1.96.1, Apple Clang 21.0.0, LLD 22.1.2 and Node v24.15.0. All runs used `target/release/silexc`. See [GETTING_STARTED.md](GETTING_STARTED.md) for reproduction prerequisites.
 
