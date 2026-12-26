@@ -276,6 +276,20 @@ impl std::fmt::Debug for Value {
 }
 
 impl IrInst {
+    /// Group four signed byte products per i32 lane. The accumulator is
+    /// represented by the following wrapping vector add in binary SSA.
+    pub const SIMD_DOT_ACC_I8X16: &'static str = "SimdDotAccI8x16";
+
+    /// A proven SIMD window uses this width-tagged subtraction between
+    /// its two `BoundsCheck` nodes. The verifier checks the complete triple.
+    pub fn window_width(&self) -> Option<i64> {
+        match self {
+            Self::Binary("remaining4", ..) => Some(4),
+            Self::Binary("remaining8", ..) => Some(8),
+            Self::Binary("remaining16", ..) => Some(16),
+            _ => None,
+        }
+    }
     pub fn native_call(&self) -> Option<(&'static str, &[Value])> {
         match self {
             Self::Proc(op, _, args) => Some((op.symbol(), args)),
@@ -325,6 +339,35 @@ fn scalarize_from<'a>(
             let kind = match i.kind {
                 Load(ptr, o) => Load(ptr, o + off),
                 Store(val, ptr, o) => Store(lane(val)?, ptr, o + off),
+                Binary(IrInst::SIMD_DOT_ACC_I8X16, left, right) => {
+                    let mut emit = |kind| {
+                        let result = Value {
+                            id: *next,
+                            ty: I32,
+                            space: v.space,
+                        };
+                        *next -= 1;
+                        code.push(Instruction {
+                            span: i.span,
+                            kind,
+                            outputs: vec![result],
+                        });
+                        result
+                    };
+                    let mut product = |r| {
+                        let mut widen = |x: Value| {
+                            let byte = *lanes.get(&(x.id, j * 4 + r)).ok_or("missing dot lane")?;
+                            Ok::<_, &'static str>(emit(Cast("sext", byte)))
+                        };
+                        let x = widen(left)?;
+                        let y = widen(right)?;
+                        Ok::<_, &'static str>(emit(Binary("mul", x, y)))
+                    };
+                    let [p0, p1, p2, p3] = [product(0)?, product(1)?, product(2)?, product(3)?];
+                    let lo = emit(Binary("add", p0, p1));
+                    let hi = emit(Binary("add", p2, p3));
+                    Binary("add", lo, hi)
+                }
                 Binary(op, a, b) => Binary(op, lane(a)?, lane(b)?),
                 Cast("splat", x) => {
                     lanes.insert((v.id, j), x);
@@ -371,18 +414,34 @@ impl IrFunction {
             .max()
             .unwrap_or(0);
         for b in &self.blocks {
+            // Each of four groups needs eight extensions, four products and
+            // two partial sums in addition to the usual output lane.
+            for i in &b.insts {
+                if matches!(i.kind, IrInst::Binary(IrInst::SIMD_DOT_ACC_I8X16, ..)) {
+                    next = next.checked_add(4 * 14).ok_or("vector ID overflow")?;
+                }
+            }
             for v in b
                 .insts
                 .iter()
                 .flat_map(|i| &i.outputs)
                 .filter(|v| v.ty.vector())
             {
-                next += usize::from(v.ty.bytes() / v.ty.element().bytes());
+                next = next
+                    .checked_add(usize::from(v.ty.bytes() / v.ty.element().bytes()))
+                    .ok_or("vector ID overflow")?;
             }
         }
         for b in &mut f.blocks {
             if let std::borrow::Cow::Owned(code) = scalarize_from(&b.insts, &mut next)? {
                 b.insts = code;
+            }
+            for i in &mut b.insts {
+                if i.kind.window_width().is_some()
+                    && let IrInst::Binary(op, ..) = &mut i.kind
+                {
+                    *op = "sub";
+                }
             }
         }
         Ok(f)

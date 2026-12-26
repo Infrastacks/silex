@@ -268,6 +268,13 @@ fn matches(let name: Slice[u8], let host: Slice[u8]) -> bool {
     true
 }
 
+pub const X509_MAX_SANS: usize = 128usize;
+
+pub enum X509Purpose {
+    Server,
+    Client
+}
+
 struct Policy {
     basic: bool,
     ca: bool,
@@ -275,7 +282,7 @@ struct Policy {
     usage: bool,
     sign: bool,
     cert_sign: bool,
-    server: bool,
+    permitted: bool,
     san_critical: bool,
     matched: bool
 }
@@ -285,7 +292,7 @@ fn names(
     let seq: Tlv,
     let host: Slice[u8],
     copy ip: bool,
-    copy limit_sans: bool,
+    copy client: bool,
     inout policy: Policy
 ) -> Result[bool, X509Error] {
     var p = seq.off;
@@ -294,7 +301,7 @@ fn names(
     }
     var count = 0usize;
     while p < seq.end {
-        if limit_sans && count >= 128usize {
+        if count >= X509_MAX_SANS {
             return Result::Err(X509Error::Bounds);
         }
         count = count + 1;
@@ -303,14 +310,14 @@ fn names(
             if !dns(b[n.off..n.end], true) {
                 return Result::Err(X509Error::Extension);
             }
-            if !ip && matches(b[n.off..n.end], host) {
+            if !client && !ip && matches(b[n.off..n.end], host) {
                 policy.matched = true;
             }
         } else if n.tag == 135u8 {
             if n.end - n.off != 4usize && n.end - n.off != 16usize {
                 return Result::Err(X509Error::Extension);
             }
-            if ip && ct_eq(b[n.off..n.end], host) {
+            if !client && ip && ct_eq(b[n.off..n.end], host) {
                 policy.matched = true;
             }
         } else {
@@ -325,7 +332,7 @@ fn extensions(
     let wrapper: Tlv,
     let host: Slice[u8],
     copy ip: bool,
-    copy limit_sans: bool,
+    copy client: bool,
     inout policy: Policy
 ) -> Result[bool, X509Error] {
     let seq = exact(b, wrapper.off, wrapper.end, 48u8)?;
@@ -409,23 +416,54 @@ fn extensions(
             if i == eku.end {
                 return Result::Err(X509Error::Extension);
             }
-            policy.server = false;
-            let server = [43u8, 6u8, 1u8, 5u8, 5u8, 7u8, 3u8, 1u8];
+            policy.permitted = false;
+            var required = [43u8, 6u8, 1u8, 5u8, 5u8, 7u8, 3u8, 1u8];
+            if client {
+                required[7] = 2u8;
+            }
             while i < eku.end {
                 let id = tlv(b, inout i, eku.end, 6u8)?;
-                if ct_eq(b[id.off..id.end], server[..]) {
-                    policy.server = true;
+                if ct_eq(b[id.off..id.end], required[..]) {
+                    policy.permitted = true;
                 }
             }
         } else if kind == 17u8 {
             policy.san_critical = critical;
             let san = exact(b, value.off, value.end, 48u8)?;
-            let _ = names(b, san, host, ip, limit_sans, inout policy)?;
+            let _ = names(b, san, host, ip, client, inout policy)?;
         } else if critical {
             return Result::Err(X509Error::Unsupported);
         }
     }
     Result::Ok(true)
+}
+
+// Read only the outer algorithm for TLS certificate selection. This does
+// not authenticate the certificate or perform a public-key operation.
+pub fn x509_signature_algorithm(let der: Slice[u8]) -> Result[usize, X509Error] {
+    if der.len == 0usize || der.len > X509_MAX_CERT_BYTES {
+        return Result::Err(X509Error::Bounds);
+    }
+    let cert = exact(der, 0usize, der.len, 48u8)?;
+    var p = cert.off;
+    let _ = tlv(der, inout p, cert.end, 48u8)?;
+    let alg = tlv(der, inout p, cert.end, 48u8)?;
+    let id = signature_scheme(der[alg.off..alg.end])?;
+    Result::Ok(tls_scheme(id))
+}
+
+fn tls_scheme(copy id: usize) -> usize {
+    let schemes = [
+        0usize,
+        2055usize,
+        1027usize,
+        1283usize,
+        1025usize,
+        1281usize,
+        2052usize,
+        2053usize
+    ];
+    schemes[id]
 }
 
 fn signature_scheme(let b: Slice[u8]) -> Result[usize, X509Error] {
@@ -740,6 +778,8 @@ fn name(let b: Slice[u8], let seq: Tlv) -> Result[bool, X509Error] {
 }
 
 struct Cert {
+    before: i64,
+    after: i64,
     tbs: Tlv,
     issuer: Tlv,
     subject: Tlv,
@@ -758,7 +798,8 @@ fn parse(
     copy ip: bool,
     copy now: u64,
     copy anchor: bool,
-    copy verify_chain: bool
+    copy verify_chain: bool,
+    copy client: bool
 ) -> Result[Cert, X509Error] {
     let cert = exact(b, 0usize, b.len, 48u8)?;
     var p = cert.off;
@@ -838,21 +879,23 @@ fn parse(
         usage: false,
         sign: false,
         cert_sign: false,
-        server: true,
+        permitted: true,
         san_critical: false,
-        matched: false
+        matched: client
     };
     if i < tbs.end {
         if !v3 {
             return Result::Err(X509Error::Version);
         }
         let ext = exact(b, i, tbs.end, 163u8)?;
-        let _ = extensions(b, ext, host, ip, !verify_chain, inout policy)?;
+        let _ = extensions(b, ext, host, ip, client, inout policy)?;
     }
     if subject.off == subject.end && (!policy.san_critical || policy.ca) {
         return Result::Err(X509Error::Extension);
     }
     Result::Ok(Cert {
+        before: (before as i64) - 62135596800i64,
+        after: (after as i64) - 62135596800i64,
         tbs: tbs,
         issuer: issuer,
         subject: subject,
@@ -955,7 +998,7 @@ fn issuer_matches(let b: Slice[u8], let issuer: Slice[u8]) -> Result[bool, X509E
 
 fn anchor_ok(let ca: Cert, copy below: usize) -> bool {
     let policy = ca.policy;
-    (!ca.v3 || policy.ca || policy.cert_sign) && (!policy.basic || policy.ca) && (!policy.usage || policy.cert_sign) && policy.path >= below && policy.server
+    (!ca.v3 || policy.ca || policy.cert_sign) && (!policy.basic || policy.ca) && (!policy.usage || policy.cert_sign) && policy.path >= below && policy.permitted
 }
 
 fn parsed_kind(let current: Cert) -> X509KeyType {
@@ -973,6 +1016,8 @@ fn parsed_kind(let current: Cert) -> X509KeyType {
 // Ranges refer to the original DER. No issuer, signature, identity or
 // current-time verification has been performed.
 pub struct X509UnverifiedCert {
+    pub not_before_utc: i64,
+    pub not_after_utc: i64,
     pub kind: X509KeyType,
     pub tbs: ByteRange,
     pub issuer: ByteRange,
@@ -989,12 +1034,45 @@ fn encoded_range(let item: Tlv) -> ByteRange {
     }
 }
 
+pub fn x509_cert_valid_at(let cert: X509UnverifiedCert, copy now_utc_secs: i64) -> bool {
+    cert.not_before_utc <= now_utc_secs && now_utc_secs <= cert.not_after_utc
+}
+
+// Validate local DER without establishing trust. A final self-issued
+// certificate can use a legacy self-signature under the anchor rules.
+pub fn x509_local_signature_algorithm(let der: Slice[u8], copy last: bool) -> Result[usize, X509Error] {
+    if der.len == 0usize || der.len > X509_MAX_CERT_BYTES {
+        return Result::Err(X509Error::Bounds);
+    }
+    let cert = match parse(der, der[..0], false, 0u64, false, false, false) {
+        Ok(c) => c,
+        Err(e) => {
+            if !last {
+                return Result::Err(e);
+            }
+            parse(der, der[..0], false, 0u64, true, false, false)?
+        }
+    };
+    if last && ct_eq(
+        der[cert.issuer.start..cert.issuer.end],
+        der[cert.subject.start..cert.subject.end]
+    ) {
+        return Result::Ok(0usize);
+    }
+    if cert.scheme == 0usize {
+        return Result::Err(X509Error::Algorithm);
+    }
+    Result::Ok(tls_scheme(cert.scheme))
+}
+
 pub fn x509_parse_cert(let der: Slice[u8]) -> Result[X509UnverifiedCert, X509Error] {
     if der.len == 0usize || der.len > X509_MAX_CERT_BYTES {
         return Result::Err(X509Error::Bounds);
     }
-    let cert = parse(der, der[..0], false, 0u64, false, false)?;
+    let cert = parse(der, der[..0], false, 0u64, false, false, false)?;
     Result::Ok(X509UnverifiedCert {
+        not_before_utc: cert.before,
+        not_after_utc: cert.after,
         kind: parsed_kind(cert),
         tbs: encoded_range(cert.tbs),
         issuer: encoded_range(cert.issuer),
@@ -1015,7 +1093,7 @@ fn leaf_key(let current: Cert) -> Result[X509LeafKey, X509Error] {
     if !current.policy.matched {
         return Result::Err(X509Error::Identity);
     }
-    if !current.policy.server || (current.policy.usage && !current.policy.sign) || current.policy.ca || current.policy.cert_sign {
+    if !current.policy.permitted || (current.policy.usage && !current.policy.sign) || current.policy.ca || current.policy.cert_sign {
         return Result::Err(X509Error::Usage);
     }
     let kind = parsed_kind(current);
@@ -1047,6 +1125,7 @@ pub struct X509ChainVerifier {
     below: usize,
     pin: usize,
     offset: usize,
+    client: bool,
     done: bool
 }
 
@@ -1059,6 +1138,7 @@ pub fn x509_verify_init() -> X509ChainVerifier {
         below: 0usize,
         pin: 0usize,
         offset: 0usize,
+        client: false,
         done: false
     }
 }
@@ -1069,6 +1149,7 @@ fn advance(
     let lengths: Slice[usize],
     let anchors: Slice[u8],
     let anchor_lengths: Slice[usize],
+    copy client: bool,
     let host: Slice[u8],
     copy ip: bool,
     copy now_utc_secs: u64
@@ -1076,7 +1157,7 @@ fn advance(
     if lengths.len == 0usize || lengths.len > X509_MAX_CHAIN_CERTS || chain.len > X509_MAX_CHAIN_BYTES || !bounded(chain, lengths) || !bounded(anchors, anchor_lengths) {
         return Result::Err(X509Error::Bounds);
     }
-    if (ip && host.len != 4usize && host.len != 16usize) || (!ip && !dns(host, false)) {
+    if !client && ((ip && host.len != 4usize && host.len != 16usize) || (!ip && !dns(host, false))) {
         return Result::Err(X509Error::Identity);
     }
     if now_utc_secs > 253402300799u64 {
@@ -1088,7 +1169,7 @@ fn advance(
     let b = chain[start..end];
     let current = match state.current {
         Option::Some(c) => c,
-        Option::None => parse(b, host, ip, now, false, true)?
+        Option::None => parse(b, host, ip, now, false, true, client)?
     };
     let leaf = match state.leaf {
         Option::Some(k) => k,
@@ -1114,7 +1195,7 @@ fn advance(
             Err(_) => false
         };
         if candidate {
-            match parse(pin, host, ip, now, true, true) {
+            match parse(pin, host, ip, now, true, true, client) {
                 Ok(ca) => {
                     if anchor_ok(ca, count) {
                         if link(b, current, pin, ca) {
@@ -1132,8 +1213,8 @@ fn advance(
         return Result::Err(X509Error::Untrusted);
     }
     let parent = chain[end..end + lengths[next]];
-    let ca = parse(parent, host, ip, now, false, true)?;
-    if !ca.policy.ca || !ca.policy.cert_sign || ca.policy.path < count || !ca.policy.server {
+    let ca = parse(parent, host, ip, now, false, true, client)?;
+    if !ca.policy.ca || !ca.policy.cert_sign || ca.policy.path < count || !ca.policy.permitted {
         return Result::Err(X509Error::Path);
     }
     if !link(b, current, parent, ca) {
@@ -1159,6 +1240,40 @@ pub fn x509_verify_step(
     copy ip: bool,
     copy now_utc_secs: u64
 ) -> X509Step {
+    x509_verify_step_purpose(
+        inout state,
+        chain,
+        lengths,
+        anchors,
+        anchor_lengths,
+        X509Purpose::Server,
+        host,
+        ip,
+        now_utc_secs
+    )
+}
+
+pub fn x509_verify_step_purpose(
+    inout state: X509ChainVerifier,
+    let chain: Slice[u8],
+    let lengths: Slice[usize],
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    copy purpose: X509Purpose,
+    let host: Slice[u8],
+    copy ip: bool,
+    copy now_utc_secs: u64
+) -> X509Step {
+    let client = match purpose {
+        X509Purpose::Client => true,
+        X509Purpose::Server => false
+    };
+    if state.index != 0usize || state.pin != 0usize {
+        if state.client != client {
+            state.done = true;
+        }
+    }
+    state.client = client;
     if state.done {
         return X509Step::Err(X509Error::Path);
     }
@@ -1168,6 +1283,7 @@ pub fn x509_verify_step(
         lengths,
         anchors,
         anchor_lengths,
+        client,
         host,
         ip,
         now_utc_secs

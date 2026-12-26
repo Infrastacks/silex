@@ -84,20 +84,44 @@ impl Builder<'_> {
         let a = self.binary("or", a, sign);
         self.cv("trunc", t, a)
     }
-    fn endpoint(&mut self, index: Value, len: Value) {
+    fn endpoint(&mut self, index: Value, len: Value, elidable: bool) {
         self.effect(IrInst::BoundsCheck {
             index,
             len,
-            elidable: false,
+            elidable,
         });
+        if elidable {
+            return;
+        }
         let bad = self.icmp("ugt", index, len);
         self.guard(bad, TrapReason::Bounds);
     }
-    fn window(&mut self, p: Value, len: Value, index: Value, count: i64, size: i64) -> Value {
-        self.endpoint(index, len);
-        let left = self.binary("sub", len, index);
+    fn window(
+        &mut self,
+        args: &[Value],
+        count: i64,
+        size: i64,
+        proven: bool,
+        kernel: bool,
+    ) -> Value {
+        let (p, len, index) = (args[0], args[1], args[2]);
+        self.endpoint(index, len, proven);
+        let remaining = match (proven, count) {
+            (false, _) => "sub",
+            (true, 4) => "remaining4",
+            (true, 8) => "remaining8",
+            (true, 16) => "remaining16",
+            _ => unreachable!("invalid SIMD width"),
+        };
+        let left = self.binary(remaining, len, index);
         let n = self.iconst(len.ty, count);
-        self.endpoint(n, left);
+        self.endpoint(n, left, proven);
+        // Native slices originate in checked ABI ranges or Silex storage.
+        // Device entry points do not validate the header.
+        if proven && !kernel {
+            let bytes = self.imm("mul", index, size);
+            return self.binary("add", p, bytes);
+        }
         // Ensure the last byte of the window fits even for forged lengths.
         let limit = if len.ty == I64 {
             u64::MAX
@@ -106,7 +130,7 @@ impl Builder<'_> {
         };
         let last = limit / (size.cast_unsigned()) - (count.cast_unsigned() - 1);
         let max = self.iconst(len.ty, last.cast_signed());
-        self.endpoint(index, max);
+        self.endpoint(index, max, false);
         let bytes = self.imm("mul", index, size);
         let (addr, overflow) = self.checked("uadd", p, bytes);
         self.guard(overflow, TrapReason::AddressOverflow);
@@ -150,12 +174,18 @@ impl Cx<'_, '_> {
         &mut self,
         op: Numeric,
         args: &[Value],
+        source: &[super::HirCallArg],
         out: Value,
         repr: &Layout,
-    ) -> Value {
+    ) -> super::Res<Value> {
+        let proven = op.window_width().is_some_and(|width| {
+            self.proofs.is_some_and(|pr| {
+                pr.window_elidable(self.p, self.f.id, &source[0].expr, &source[1].expr, width)
+            })
+        });
         let b = &mut self.b;
         let x = args.first().copied().unwrap_or(out);
-        match op {
+        Ok(match op {
             GpuBarrier => {
                 b.effect(IrInst::GpuBarrier);
                 out
@@ -190,9 +220,46 @@ impl Cx<'_, '_> {
                 b.binary("fdiv", one, s)
             }
             F32Exp | F32Sin | F32Cos => b.transcendental(op, x),
+            SimdHaddI32x4 => {
+                let mut sum = b.load(I32, x, 0);
+                for lane in 1..4 {
+                    let v = b.load(I32, x, 4 * lane);
+                    sum = b.binary("add", sum, v);
+                }
+                sum
+            }
+            SimdDotAccI8x16 | SimdDotAccQ4x16 => {
+                let (a, y) = if op == SimdDotAccQ4x16 {
+                    let w = b.window(args, 8, 1, proven, self.f.is_kernel);
+                    // Match the i8 vector operand so SPIR-V sees only byte accesses.
+                    let unpacked = self.slot(&super::layout(self.p, &source[2].expr.ty.ty)?)?;
+                    let b = &mut self.b;
+                    for j in 0..8 {
+                        let byte = b.load(I8, w, j);
+                        let lo = b.imm("and", byte, 15);
+                        let hi = b.imm("lshr", byte, 4);
+                        for (offset, nibble) in [(0, lo), (1, hi)] {
+                            let value = b.imm("sub", nibble, 8);
+                            b.store(value, unpacked, 2 * j + offset);
+                        }
+                    }
+                    (unpacked, args[3])
+                } else {
+                    (x, args[1])
+                };
+                // Enclave cleanup can split the block at the window guard.
+                let b = &mut self.b;
+                let acc = b.load(V4I32, *args.last().unwrap(), 0);
+                let a = b.load(V16I8, a, 0);
+                let y = b.load(V16I8, y, 0);
+                let dot = b.one(V4I32, IrInst::Binary(IrInst::SIMD_DOT_ACC_I8X16, a, y));
+                let result = b.binary("add", dot, acc);
+                b.store(result, out, 0);
+                out
+            }
             SimdDotI8x16 => b.dot(x, args[1], args[2], false),
             SimdDotQ4x16 => {
-                let w = b.window(x, args[1], args[2], 8, 1);
+                let w = b.window(args, 8, 1, proven, self.f.is_kernel);
                 b.dot(w, args[3], args[4], true)
             }
             SimdLoadF32x4 | SimdLoadF32x8 | SimdLoadF16x8 | SimdLoadI8x16 | SimdStoreF32x4
@@ -204,7 +271,13 @@ impl Cx<'_, '_> {
                     _ => V16I8,
                 };
                 let size = i64::from(t.element().bytes());
-                let p = b.window(x, args[1], args[2], i64::from(t.bytes()) / size, size);
+                let p = b.window(
+                    args,
+                    i64::from(op.window_width().unwrap()),
+                    size,
+                    proven,
+                    self.f.is_kernel,
+                );
                 let (src, dst) = if op.store() { (args[3], p) } else { (p, out) };
                 let v = b.load(t, src, 0);
                 b.store(v, dst, 0);
@@ -266,7 +339,7 @@ impl Cx<'_, '_> {
                 b.store(v, out, 0);
                 out
             }
-        }
+        })
     }
 }
 

@@ -264,6 +264,8 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
             writeln!(text, "declare {t} @llvm.bswap.{t}({t})").unwrap();
         }
     }
+    let apple_dot = triple == "aarch64-apple-darwin";
+    let sdot = "llvm.aarch64.neon.sdot.v4i32.v16i8";
     let mut declared = std::collections::BTreeSet::new();
     for inst in ir
         .functions
@@ -271,6 +273,16 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.insts)
     {
+        if apple_dot
+            && matches!(inst.kind, Op::Binary(Op::SIMD_DOT_ACC_I8X16, ..))
+            && declared.insert(sdot)
+        {
+            writeln!(
+                text,
+                "declare <4 x i32> @{sdot}(<4 x i32>, <16 x i8>, <16 x i8>)"
+            )
+            .unwrap();
+        }
         if matches!(inst.kind, Op::ThreadSpawn { .. }) && declared.insert("__silex_thread_spawn") {
             writeln!(
                 text,
@@ -631,6 +643,33 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                             .unwrap();
                         }
                         format!("ptrtoint ptr {g} to {word}")
+                    }
+                    // Verification pairs the dot with exactly one adjacent add.
+                    Op::Binary(Op::SIMD_DOT_ACC_I8X16, ..) if apple_dot => continue,
+                    Op::Binary("add", _, acc)
+                        if apple_dot
+                            && ordinal > 0
+                            && let Op::Binary(Op::SIMD_DOT_ACC_I8X16, x, y) =
+                                block.insts[ordinal - 1].kind =>
+                    {
+                        format!(
+                            "call <4 x i32> @{sdot}(<4 x i32> {acc}, <16 x i8> {x}, <16 x i8> {y})"
+                        )
+                    }
+                    Op::Binary(Op::SIMD_DOT_ACC_I8X16, x, y) => {
+                        for (name, v) in [("a", x), ("b", y)] {
+                            writeln!(text, "  {tmp}{name} = sext <16 x i8> {v} to <16 x i32>")
+                                .unwrap();
+                        }
+                        writeln!(text, "  {tmp}p = mul <16 x i32> {tmp}a, {tmp}b").unwrap();
+                        for r in 0..4 {
+                            writeln!(text,"  {tmp}r{r} = shufflevector <16 x i32> {tmp}p, <16 x i32> poison, <4 x i32> <i32 {r}, i32 {}, i32 {}, i32 {}>",r+4,r+8,r+12).unwrap();
+                        }
+                        writeln!(text,"  {tmp}lo = add <4 x i32> {tmp}r0, {tmp}r1\n  {tmp}hi = add <4 x i32> {tmp}r2, {tmp}r3").unwrap();
+                        format!("add <4 x i32> {tmp}lo, {tmp}hi")
+                    }
+                    Op::Binary(_, x, y) if inst.kind.window_width().is_some() => {
+                        format!("sub {} {x}, {y}", x.ty)
                     }
                     Op::Binary(op, x, y) => format!("{op} {} {x}, {y}", x.ty),
                     Op::Compare(op, x, y) => {

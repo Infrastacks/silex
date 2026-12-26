@@ -445,6 +445,24 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                             .unwrap();
                         format!("llvm.ptrtoint {tmp} : !llvm.ptr to {word}")
                     }
+                    Op::Binary(Op::SIMD_DOT_ACC_I8X16, x, y) => {
+                        for (name, v) in [("a", x), ("b", y)] {
+                            writeln!(text,"    {tmp}{name} = arith.extsi {v} : vector<16xi8> to vector<16xi32>").unwrap();
+                        }
+                        writeln!(
+                            text,
+                            "    {tmp}p = arith.muli {tmp}a, {tmp}b : vector<16xi32>"
+                        )
+                        .unwrap();
+                        for r in 0..4 {
+                            writeln!(text,"    {tmp}r{r} = vector.shuffle {tmp}p, {tmp}p [{r}, {}, {}, {}] : vector<16xi32>, vector<16xi32>",r+4,r+8,r+12).unwrap();
+                        }
+                        writeln!(text,"    {tmp}lo = arith.addi {tmp}r0, {tmp}r1 : vector<4xi32>\n    {tmp}hi = arith.addi {tmp}r2, {tmp}r3 : vector<4xi32>").unwrap();
+                        format!("arith.addi {tmp}lo, {tmp}hi : vector<4xi32>")
+                    }
+                    Op::Binary(_, x, y) if inst.kind.window_width().is_some() => {
+                        format!("arith.subi {x}, {y} : {}", mlty(x.ty))
+                    }
                     Op::Binary(op, x, y) => {
                         format!("arith.{} {x}, {y} : {}", arithmetic(op), mlty(x.ty))
                     }

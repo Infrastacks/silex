@@ -134,6 +134,8 @@ pub struct RefinementProofs<'a> {
     forall: BTreeMap<MonoFnId, Vec<ForallProof>>,
     loops: BTreeMap<MonoFnId, Vec<LoopProof>>,
     sites: BTreeMap<Key, &'a HirExpr>,
+    windows: BTreeMap<Key, (&'a HirExpr, &'a HirExpr, u8)>,
+    products: BTreeMap<Key, (&'a HirExpr, &'a HirExpr)>,
 }
 impl RefinementProofs<'_> {
     pub fn recursion_descent_proven(&self, id: MonoFnId) -> bool {
@@ -152,11 +154,40 @@ impl RefinementProofs<'_> {
                 .get(&key(id, e.span))
                 .is_some_and(|x| std::ptr::eq(*x, e))
     }
+    pub fn nonwrapping_product(
+        &self,
+        p: &TypedProgram,
+        id: MonoFnId,
+        lhs: &HirExpr,
+        rhs: &HirExpr,
+    ) -> bool {
+        std::ptr::eq(p, self.program)
+            && self
+                .products
+                .get(&key(id, lhs.span))
+                .is_some_and(|&(a, b)| std::ptr::eq(a, lhs) && std::ptr::eq(b, rhs))
+    }
+    pub fn window_elidable(
+        &self,
+        p: &TypedProgram,
+        id: MonoFnId,
+        slice: &HirExpr,
+        index: &HirExpr,
+        width: u8,
+    ) -> bool {
+        std::ptr::eq(p, self.program)
+            && self
+                .windows
+                .get(&key(id, index.span))
+                .is_some_and(|&(s, i, w)| {
+                    std::ptr::eq(s, slice) && std::ptr::eq(i, index) && width == w
+                })
+    }
     pub fn program(&self) -> &TypedProgram {
         self.program
     }
     pub fn count(&self) -> usize {
-        self.sites.len()
+        self.sites.len() + self.windows.len()
     }
 }
 // Use resolved edges, including calls in unreachable branches. Const expansion
@@ -258,6 +289,8 @@ pub fn verify_program_with_budget<'a>(
         recursion: BTreeSet::new(),
         program: p,
         sites: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        products: BTreeMap::new(),
         forall: BTreeMap::new(),
         loops: BTreeMap::new(),
     };
@@ -962,6 +995,39 @@ impl<'a> Verifier<'a, '_> {
                     let mut v = self.value(&arg.expr);
                     v.view = self.view(&arg.expr);
                     values.push(v);
+                    // Later arguments may have effects or establish new facts.
+                    // Prove the index before evaluating any of them.
+                    if values.len() == 2
+                        && !self.state.dead
+                        && let Callee::Intrinsic(silex_typeck::intrinsics::IntrinsicKind::Numeric(
+                            op,
+                        )) = callee
+                        && let Some(width) = op.window_width()
+                        && !self.poisoned
+                        && let Ok(Some(scaled)) = self.solver.window(
+                            &self.state.facts,
+                            values[0].id,
+                            values[1].id,
+                            width,
+                            domain(&args[1].expr.ty.ty, self.p.target_layout),
+                        )
+                    {
+                        if scaled == solver::WindowProof::Scaled
+                            && let E::Binary {
+                                op: BinOp::Mul,
+                                lhs,
+                                rhs,
+                            } = &args[1].expr.kind
+                        {
+                            self.proofs
+                                .products
+                                .insert(key(self.f.id, lhs.span), (lhs, rhs));
+                        }
+                        self.proofs.windows.insert(
+                            key(self.f.id, args[1].expr.span),
+                            (&args[0].expr, &args[1].expr, width),
+                        );
+                    }
                 }
                 // Use the evaluated arguments before installing any callee facts.
                 if matches!(callee,Callee::MonoFn(id) if *id==self.f.id)

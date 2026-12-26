@@ -1,5 +1,15 @@
 module systems.q8_matmul
 
+fn dot_row(let a_row: Slice[i8], let b_row: Slice[i8], let blocks: usize) -> i32 requires blocks <= 1152921504606846975usize && blocks * 16 <= a_row.len && blocks * 16 <= b_row.len {
+    var acc = simd_splat_i32x4(0i32);
+    for k in 0..blocks {
+        let x = simd_load_i8x16(a_row, k * 16);
+        let y = simd_load_i8x16(b_row, k * 16);
+        acc = simd_dot_acc_i8x16(x, y, acc);
+    }
+    simd_hadd_i32x4(acc)
+}
+
 // Multiply rows of A by rows of transposed B. Each row has blocks * 16
 // signed bytes. The caller supplies row-major output storage.
 export "C" fn q8_matmul(
@@ -10,15 +20,28 @@ export "C" fn q8_matmul(
     let cols: usize,
     let blocks: usize
 ) {
+    if blocks > 1152921504606846975usize {
+        trap();
+    }
+    let row_bytes = blocks * 16;
+    // Division bounds the products before any multiplication can wrap.
+    if row_bytes != 0 && (rows > a.len / row_bytes || cols > bt.len / row_bytes) {
+        trap();
+    }
+    if cols != 0 && rows > out.len / cols {
+        trap();
+    }
+    if cols == 0 {
+        return;
+    }
     for i in 0..rows {
+        let a_row = a[i * row_bytes..(i + 1) * row_bytes];
         for j in 0..cols {
-            var acc = 0i32;
-            for k in 0..blocks {
-                let x = simd_load_i8x16(a, (i * blocks + k) * 16);
-                let y = simd_load_i8x16(bt, (j * blocks + k) * 16);
-                acc = simd_dot_i8x16(x, y, acc);
+            let b_row = bt[j * row_bytes..(j + 1) * row_bytes];
+            if blocks * 16 > a_row.len || blocks * 16 > b_row.len {
+                trap();
             }
-            out[i * cols + j] = acc;
+            out[i * cols + j] = dot_row(a_row, b_row, blocks);
         }
     }
 }

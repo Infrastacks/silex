@@ -97,6 +97,12 @@ pub struct Solver {
     contract_steps: usize,
     join_steps: usize,
     witness_steps: usize,
+    window_steps: usize,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum WindowProof {
+    Endpoints,
+    Scaled,
 }
 pub enum Answer {
     Proven,
@@ -117,6 +123,7 @@ impl Solver {
             contract_steps: steps,
             join_steps: steps,
             witness_steps: steps,
+            window_steps: steps,
         }
     }
     pub(super) fn check_contract_budget(&self) -> Checked<()> {
@@ -400,6 +407,83 @@ impl Solver {
     }
     pub fn test(&mut self, op: &'static str, x: Id, y: Id) -> Id {
         self.op(op, x, y, BOOL)
+    }
+    // Only the two ordered endpoints describe a window in wrapping arithmetic.
+    pub(super) fn window(
+        &mut self,
+        facts: &[(Id, bool)],
+        len: Id,
+        idx: Id,
+        width: u8,
+        word: Range,
+    ) -> Checked<Option<WindowProof>> {
+        // Interning normally charges both general and contract fuel. Keep
+        // window-only nodes out of subsequent table scans as well.
+        if self.window_steps == 0 || self.join_depth != 0 {
+            return Err(Timeout);
+        }
+        let base = self.nodes.len();
+        let contracts = std::mem::take(&mut self.contract_steps);
+        std::mem::swap(&mut self.steps, &mut self.window_steps);
+        let result = self.prove_window(facts, len, idx, width, word);
+        std::mem::swap(&mut self.steps, &mut self.window_steps);
+        self.contract_steps = contracts;
+        for node in self.nodes.drain(base..) {
+            self.index.remove(&node);
+        }
+        self.has_shift.truncate(base);
+        result
+    }
+
+    fn prove_window(
+        &mut self,
+        facts: &[(Id, bool)],
+        len: Id,
+        idx: Id,
+        width: u8,
+        word: Range,
+    ) -> Checked<Option<WindowProof>> {
+        let count = self.lit(i128::from(width));
+        let start = self.test("<=", idx, len);
+        let left = self.op("-", len, idx, word);
+        let fits = self.test("<=", count, left);
+        let goal = self.test("&&", start, fits);
+        if [len, idx, count, start, left, fits, goal].contains(&0) {
+            return Err(Timeout);
+        }
+        if let (Node::Op("*", k, c), d) = self.nodes[idx]
+            && let Node::Lit(scale) = self.nodes[c].0
+            && scale > 0
+        {
+            // k < n and n <= MAX/c put both products in the mathematical
+            // unsigned range. Therefore L - k*c >= (n-k)*c >= width.
+            if d != word || scale < i128::from(width) || self.nodes[k].1.0 < 0 {
+                return Ok(None);
+            }
+            let max = self.lit(word.1 / scale);
+            for &(fact, true_fact) in facts {
+                self.tick()?;
+                if !true_fact {
+                    continue;
+                }
+                if let Node::Op("<", x, n) = self.nodes[fact].0
+                    && x == k
+                    && self.nodes[n].1.0 >= 0
+                {
+                    let product = self.op("*", n, c, word);
+                    let limit = self.test("<=", n, max);
+                    let extent = self.test("<=", product, len);
+                    if matches!(self.query(facts, limit, false)?, Answer::Proven)
+                        && matches!(self.query(facts, extent, false)?, Answer::Proven)
+                    {
+                        return Ok(Some(WindowProof::Scaled));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        Ok(matches!(self.query(facts, goal, false)?, Answer::Proven)
+            .then_some(WindowProof::Endpoints))
     }
     // A shift is a partial operation. Prove its domain before using
     // the result, including when the surrounding comparison is tautological.
@@ -909,6 +993,49 @@ impl Solver {
 mod tests {
     use super::{Answer, Solver, exact, range};
     use super::{strict_decrement, strict_increment};
+    #[test]
+    fn window_preserves_mandatory_fuel() {
+        let mut s = Solver::new(1000);
+        let len = s.lit(16);
+        let idx = s.lit(0);
+        let fuel = (s.steps, s.contract_steps);
+        let nodes = s.nodes.clone();
+        assert!(matches!(s.window(&[], len, idx, 16, (0, 255)), Ok(Some(_))));
+        assert!(s.window_steps < 1000);
+        s.window_steps = 1;
+        assert!(s.window(&[], len, idx, 16, (0, 255)).is_err());
+        assert_eq!(s.window_steps, 0);
+        assert!(s.nodes == nodes);
+        assert_eq!(fuel, (s.steps, s.contract_steps));
+    }
+    #[test]
+    fn scaled_window_uses_target_limit() {
+        for bits in [32, 64] {
+            let word = (0, (1i128 << bits) - 1);
+            for extra in [0, 1] {
+                let mut s = Solver::new(100_000);
+                let k = s.var("k".into(), word);
+                let n = s.var("n".into(), word);
+                let len = s.var("len".into(), word);
+                let c = s.lit(16);
+                let cap = s.lit(word.1 / 16 + extra);
+                let idx = s.op("*", k, c, word);
+                let extent = s.op("*", n, c, word);
+                let facts = [
+                    (s.test("<", k, n), true),
+                    (s.test("<=", n, cap), true),
+                    (s.test("<=", extent, len), true),
+                ];
+                assert_eq!(
+                    s.window(&facts, len, idx, 16, word)
+                        .ok()
+                        .flatten()
+                        .is_some(),
+                    extra == 0
+                );
+            }
+        }
+    }
     #[test]
     fn unsigned_descent_all_byte_pairs() {
         let mut s = Solver::new(1000);

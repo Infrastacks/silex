@@ -237,7 +237,7 @@ fn unverified_der() {
     run(&src);
 }
 #[test]
-fn san_limit_only_applies_to_unverified_parser() {
+fn san_limit_applies_to_parser_and_verifier() {
     let d = wasi::temp();
     let root = cert(&d, "root", "ed25519");
     let a = cert_with_sans(&d, "a", "ed25519", 128);
@@ -252,9 +252,10 @@ fn main(sink root:RootCap)->i32{{
  let a={};let b={};let ca={};let host=b"example.org";
  match x509_parse_cert(a[..]){{Result::Ok(_)=>{{}},_=>return 1i32}}
  match x509_parse_cert(b[..]){{Result::Err(X509Error::Bounds)=>{{}},_=>return 2i32}}
- let lens=[b.len];let pins=[ca.len];
+ let lens=[b.len];let pins=[ca.len];let valid=[a.len];
+ match x509_verify_chain(a[..],valid[..],ca[..],pins[..],host[..],false,{now}u64){{Result::Ok(_)=>{{}},_=>return 4i32}}
  match x509_verify_chain(b[..],lens[..],ca[..],pins[..],host[..],false,{now}u64){{
- Result::Ok(_)=>0i32,_=>3i32}}
+ Result::Err(X509Error::Bounds)=>0i32,_=>3i32}}
 }}"#,
         bytes(&a),
         bytes(&b),

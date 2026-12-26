@@ -322,6 +322,9 @@ pub fn compile(
                         let gv = module.declare_data_in_func(data_id, b.func);
                         b.ins().global_value(I64, gv)
                     }
+                    Op::Binary(..) if inst.kind.window_width().is_some() => {
+                        b.ins().isub(args[0], args[1])
+                    }
                     Op::Binary(op, ..) => binary(&mut b, op, args[0], args[1]),
                     Op::Checked(op, ..) => {
                         let (value, flag) = checked(&mut b, op, args[0], args[1]);

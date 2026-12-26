@@ -423,6 +423,13 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
             && (-(1_i128 << (ty.bits()-1))..(1_i128 << ty.bits())).contains(&i128::from(*n)))
         }
         IrInst::Bytes(id) => *id < program.rodata.len() && results == [program.word()],
+        IrInst::Binary(IrInst::SIMD_DOT_ACC_I8X16, a, b) => {
+            a.ty == IrType::V16I8 && b.ty == a.ty && results == [IrType::V4I32]
+        }
+        IrInst::Binary("add", a, b) if a.ty == IrType::V4I32 => b.ty == a.ty && results == [a.ty],
+        IrInst::Binary(_, len, index) if i.kind.window_width().is_some() => {
+            len.ty == program.word() && index.ty == len.ty && results == [len.ty]
+        }
         IrInst::Binary(op, a, b) if a.ty.element().float() => {
             matches!(*op, "fadd" | "fsub" | "fmul" | "fdiv") && a.ty == b.ty && results == [a.ty]
         }
@@ -662,7 +669,9 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::Call(id, args) => program.functions.get(*id).is_some_and(|function| {
             types(args) == types(&function.params) && results == function.ret.as_slice()
         }),
-        IrInst::BoundsCheck { index, len, .. } => index.ty == len.ty && results.is_empty(),
+        IrInst::BoundsCheck { index, len, .. } => {
+            index.ty == program.word() && len.ty == program.word() && results.is_empty()
+        }
         IrInst::DeclassifyBarrier { value, ty } => {
             value.ty == *ty && (results == [*ty] || (*ty == program.word() && results.is_empty()))
         }
@@ -803,9 +812,27 @@ fn check(
             }
         }
     }
+    let mut dot_uses = BTreeMap::new();
     for (bid, b) in function.blocks.iter().enumerate() {
         let mut operands = vec![];
+        let mut vectors = BTreeSet::new();
         for (index, i) in b.insts.iter().enumerate() {
+            if let Some(width) = i.kind.window_width()
+                && let IrInst::Binary(_, len, idx) = i.kind
+            {
+                let Some([start, sub, count, end]) = index
+                    .checked_sub(1)
+                    .and_then(|first| b.insts.get(first..index + 3))
+                else {
+                    return Err("incomplete proven SIMD window");
+                };
+                if !matches!(start.kind,IrInst::BoundsCheck{index:k,len:n,elidable:true} if k==idx && n==len)
+                    || !matches!(count.kind,IrInst::Const(n) if n==width)
+                    || !matches!(end.kind,IrInst::BoundsCheck{index:w,len:left,elidable:true} if sub.outputs==[left] && count.outputs==[w])
+                {
+                    return Err("invalid proven SIMD window");
+                }
+            }
             if let IrInst::BoundsCheck {
                 index: subscript,
                 len,
@@ -960,7 +987,26 @@ fn check(
             if !valid(program, i) {
                 return Err("instruction type mismatch");
             }
-            operands.push(i.kind.inputs());
+            // A dot and its following accumulator add form one ternary
+            // operation. The partial result must not escape that pair.
+            if matches!(i.kind, IrInst::Binary(IrInst::SIMD_DOT_ACC_I8X16, ..)) {
+                let dot = i.outputs[0];
+                if !matches!(b.insts.get(index+1).map(|i| &i.kind),Some(IrInst::Binary("add",x,_)) if *x==dot)
+                {
+                    return Err("missing dot accumulator");
+                }
+                dot_uses.insert(dot.id, 0usize);
+            }
+            // Scalar targets expand lanes independently in each block.
+            let inputs = i.kind.inputs();
+            if inputs
+                .iter()
+                .any(|v| v.ty.vector() && !vectors.contains(&v.id))
+            {
+                return Err("vector SSA must stay in its defining block");
+            }
+            vectors.extend(i.outputs.iter().filter(|v| v.ty.vector()).map(|v| v.id));
+            operands.push(inputs);
         }
         let term = b.term.as_ref().ok_or("unterminated block")?;
         let mut args = vec![];
@@ -1001,6 +1047,9 @@ fn check(
             }
             args.extend(a);
         }
+        if args.iter().any(|v| v.ty.vector()) {
+            return Err("vector SSA cannot pass through a terminator");
+        }
         operands.push(args);
         if operands
             .iter()
@@ -1010,6 +1059,16 @@ fn check(
             return Err("unknown or inconsistent SSA value");
         }
         uses.push(operands);
+    }
+    if !dot_uses.is_empty() {
+        for input in uses.iter().flatten().flatten() {
+            if let Some(count) = dot_uses.get_mut(&input.id) {
+                *count += 1;
+            }
+        }
+        if dot_uses.values().any(|&n| n != 1) {
+            return Err("dot result used outside accumulator");
+        }
     }
     if !gpu_comparisons.is_empty() || !transfer_guards.is_empty() {
         if gpu_comparisons != transfer_guards {

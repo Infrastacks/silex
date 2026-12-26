@@ -566,11 +566,27 @@ numeric_ops! {
     SimdLoadI8x16, "simd_load_i8x16", [Ty::Slice(Box::new(i(I8))), i(Usize)], v(V16I8);
     SimdF16x8ToF32x8, "simd_f16x8_to_f32x8", [v(V8F16)], v(V8F32);
     SimdF32x8ToF16x8, "simd_f32x8_to_f16x8", [v(V8F32)], v(V8F16);
+    SimdDotAccI8x16, "simd_dot_acc_i8x16", [v(V16I8), v(V16I8), v(V4I32)], v(V4I32);
+    SimdDotAccQ4x16, "simd_dot_acc_q4x16", [Ty::Slice(Box::new(i(U8))), i(Usize), v(V16I8), v(V4I32)], v(V4I32);
+    SimdHaddI32x4, "simd_hadd_i32x4", [v(V4I32)], i(I32);
     SimdDotI8x16, "simd_dot_i8x16", [v(V16I8), v(V16I8), i(I32)], i(I32);
     SimdDotQ4x16, "simd_dot_q4x16", [Ty::Slice(Box::new(i(U8))), i(Usize), v(V16I8), i(I32)], i(I32);
 }
 
 impl Numeric {
+    pub fn window_width(self) -> Option<u8> {
+        match self {
+            Self::SimdLoadI8x16 => Some(16),
+            Self::SimdLoadF32x4 | Self::SimdStoreF32x4 => Some(4),
+            Self::SimdLoadF32x8
+            | Self::SimdStoreF32x8
+            | Self::SimdLoadF16x8
+            | Self::SimdStoreF16x8
+            | Self::SimdDotQ4x16
+            | Self::SimdDotAccQ4x16 => Some(8),
+            _ => None,
+        }
+    }
     pub fn store(self) -> bool {
         matches!(
             self,

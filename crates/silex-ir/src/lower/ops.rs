@@ -129,6 +129,12 @@ impl Cx<'_, '_> {
             });
         }
         Ok(match op {
+            Mul if self
+                .proofs
+                .is_some_and(|pr| pr.nonwrapping_product(self.p, self.f.id, lhs, rhs)) =>
+            {
+                self.b.binary("mul", input, b)
+            }
             Add | Sub | Mul => {
                 let (value, overflow) = self.overflow(op, input, b, signed);
                 self.trap(overflow);
@@ -396,7 +402,7 @@ impl Cx<'_, '_> {
         repr: &Layout,
     ) -> Res<Value> {
         Ok(match kind {
-            K::Numeric(op) => self.numeric(op, input, out, repr),
+            K::Numeric(op) => self.numeric(op, input, args, out, repr)?,
             K::ArenaNew | K::ArenaAlloc | K::ArenaReset | K::ArenaUsed | K::ArenaRemaining => {
                 return Err("arena operation outside its storage context".into());
             }

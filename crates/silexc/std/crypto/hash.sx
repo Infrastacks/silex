@@ -566,6 +566,12 @@ pub fn sha384_init() -> Sha384State {
     }
 }
 
+pub fn sha384_wipe(inout st: Sha384State) {
+    secure_zero(inout st.h[..]);
+    secure_zero(inout st.block[..]);
+    st.size = 0u64;
+}
+
 pub fn sha384_clone(let st: Sha384State) -> Sha384State {
     st
 }
@@ -588,7 +594,7 @@ pub fn sha384_finalize(let original: Sha384State) -> [u8; 48] {
     var pad = [0u8; 256];
     pad[0] = 128u8;
     let count = 17usize + ((239usize - ((st.size & 127u64) as usize)) % 128);
-    let bits = to_be_bytes_u64(st.size << 3);
+    var bits = to_be_bytes_u64(st.size << 3);
     for i in 0..8 {
         pad[count - 8 + i] = bits[i];
     }
@@ -596,16 +602,22 @@ pub fn sha384_finalize(let original: Sha384State) -> [u8; 48] {
     sha384_update(inout st, pad[..count]);
     var out = [0u8; 48];
     for i in 0..6 {
-        let b = to_be_bytes_u64(st.h[i]);
+        var b = to_be_bytes_u64(st.h[i]);
         for j in 0..8 {
             out[i * 8 + j] = b[j];
         }
+        secure_zero(inout b[..]);
     }
+    secure_zero(inout bits[..]);
+    secure_zero(inout pad[..]);
+    sha384_wipe(inout st);
     out
 }
 
 pub fn sha384(let input: Slice[u8]) -> [u8; 48] {
     var st = sha384_init();
     sha384_update(inout st, input);
-    sha384_finalize(st)
+    let out = sha384_finalize(st);
+    sha384_wipe(inout st);
+    out
 }
