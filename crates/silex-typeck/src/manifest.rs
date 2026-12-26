@@ -76,6 +76,33 @@ fn valid_dependency(name: &str, spec: &DependencySpec) -> bool {
         })
 }
 
+/// A virtual root has exactly one table and one assignment. Keep workspace
+/// detection separate from package parsing so mixed documents fail closed.
+pub fn workspace_members(content: &str) -> Option<Result<Vec<String>, &'static str>> {
+    let header = |s: &str| {
+        s.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(|s| s.trim() == "workspace")
+    };
+    if !content.lines().any(|s| header(strip_comment(s).trim())) {
+        return None;
+    }
+    let lines = logical_lines(content);
+    let mut lines = lines.lines().map(str::trim).filter(|s| !s.is_empty());
+    let mut parse = || {
+        if !header(lines.next()?) {
+            return None;
+        }
+        let (key, values) = lines.next()?.split_once('=')?;
+        if key.trim() != "members" || lines.next().is_some() {
+            return None;
+        }
+        let paths = parse_toml_string_array(values.trim(), Span::dummy(), &mut DiagBag::new())?;
+        (1..=64).contains(&paths.len()).then_some(paths)
+    };
+    Some(parse().ok_or("expected only [workspace] with 1 to 64 members"))
+}
+
 impl BuildPolicy {
     pub(crate) fn grant(&self, k: &CapKind, s: Span, d: &mut DiagBag) {
         if !self
@@ -362,6 +389,14 @@ impl BuildPolicy {
         vendored: bool,
         mut aliases: BTreeMap<String, String>,
     ) -> Option<Self> {
+        if workspace_members(content).is_some() {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0513_INVALID_WORKSPACE,
+                Span::dummy(),
+                "expected a package manifest, found a virtual workspace",
+            ));
+            return None;
+        }
         let mut edges: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
         let mut table = "";
         if content.starts_with('\u{feff}') {

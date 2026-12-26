@@ -9,12 +9,12 @@ silexc --version
 silexc --explain <CODE>
 silexc verify <executable> --manifest <silex.toml> [--target <triple>] [--expected-sha256 <hex>] [--json] [--diag=json]
 silexc inspect --json <file.sx|dir|silex.toml> [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]
-silexc lock <dir|silex.toml> [--locked] [--diag=human|json|sarif]
-silexc fmt [--check] [--diag=human|json] <path...>
+silexc lock [-p <name>|--package <name>] <dir|silex.toml> [--locked] [--diag=human|json|sarif]
+silexc fmt [-p <name>|--package <name>] [--check] [--diag=human|json] <path...>
 silexc parse <file.sx> [--ast=json|--emit=ast-json] [--diag=human|json]
-silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]
-silexc build <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--require-gpu-tools] [--diag=human|json|sarif]
-silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--emit=mlir,ptx,spv] [--require-gpu-tools] [--diag=human|json]
+silexc check [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]
+silexc build [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--require-gpu-tools] [--diag=human|json|sarif]
+silexc test [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--emit=mlir,ptx,spv] [--require-gpu-tools] [--diag=human|json]
 ```
 
 ### Flag Summary
@@ -24,7 +24,8 @@ silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--dev|--release] [
 | `--version` | top-level | Print `silexc <version>` and exit `0` |
 | `--explain <CODE>` | top-level | Print explanation for a short (`E0412`) or full (`E0412_SPACE_LEAK`) error code |
 | `--cache-dir <path>` | `check`, `build` | Enable opt-in local verification or Clang object cache (`build --release` only) |
-| `--no-cache` | `check`, `build`, `test` | Disable cache reads and writes (required for CI, release, signing, and audit runs) |
+| `-p <name>` / `--package <name>` | `check`, `build`, `test`, `fmt`, `lock` | Select one workspace member by package name. Required for workspace builds and workspace SARIF output. |
+| `--no-cache` | `check`, `build`, `test`, `fmt`, `lock`, `verify` | Disable cache reads and writes (required for CI, release, signing, and audit runs) |
 | `--stats` | `check`, `build` | Print `cache: hit\|miss\|disabled\|bypassed` to stderr |
 | `--locked` | `check`, `build`, `test`, `inspect`, `lock` | Require up-to-date `silex.lock`; disables `SILEX_CACHE_DIR` and object cache |
 | `--target <triple>` | `check`, `build`, `inspect` | Target triple (default: host) |
@@ -46,11 +47,30 @@ silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--dev|--release] [
 | `--check` | `fmt` | Check formatting without modifying files (exits `1` if changes are needed) |
 | `--diag=human\|json\|sarif` | most commands | Diagnostic format (`sarif` supported on `check`, `build`, `lock`, `inspect`) |
 
+## Virtual workspaces
+
+Use a directory or its `silex.toml` as the input. A virtual manifest contains only this table and key.
+
+```toml
+[workspace]
+members = ["tools/reader", "tools/writer"]
+```
+
+List 1 to 64 clean relative directories. Each needs its own package manifest and name. Names must be unique without regard to ASCII case. Do not use absolute paths, drive prefixes, empty components, `.`, `..`, wildcards or `vendor`. Directory aliases must stay in the workspace and resolve to distinct directories outside vendor trees. Nested workspaces and symlinked member manifests, locks, sources or vendor trees are invalid. Each package uses its own grants, lock and local dependencies. Members cannot depend on each other.
+
+`check`, `test`, `lock` and `fmt` process members in ascending package-name order. Use `-p reader` or `--package reader` to select one exact name. For example, run `silexc build . -p reader --emit=exe --no-cache`. The compiler validates all members before selection. A validation failure leaves every lock unchanged. Invalid workspaces, unknown names and builds without a selection give `E0513`. A single source file and `verify --manifest` require a package policy. A virtual root cannot supply one.
+
+For workspace `fmt`, give only the workspace directory or its manifest. Additional inputs give `E0513`. The formatter skips member `vendor/` directories.
+
+For `--diag=sarif`, select one member with `-p` or `--package`, even if the workspace has only one member. For example, `silexc check . -p reader --diag=sarif` writes one SARIF document. Without a selection, the compiler reports `E0513` in one SARIF document.
+
+With `--diag=json`, each dispatched member produces one JSON object per line. Each object has a top-level `member` string and the normal diagnostics or test fields. A workspace error before dispatch produces one ordinary diagnostic object.
+
 ## Offline executable verification
 
 Run `silexc verify out/m --manifest silex.toml --json`. The command reads the image once and never executes it. Supply the exact root manifest. A project with dependencies needs a matching `silex.lock` and vendor tree. The default target is the host. Use `--target` to check Linux x86-64 or AArch64 ELF, or macOS ARM64 Mach-O, from another supported host.
 
-The JSON success report includes `verified`, `assurance`, `executable`, `sha256`, `target`, `manifest`, `authorized_units`, `linked_units`, `policy_sha256`, `sandbox_policy_sha256` and `import_count`. Digests use lowercase hexadecimal. The sandbox digest is JSON `null` without a sandbox. A linked unit needs a complete shim set and a matching grant. Sandbox, Thread and Stdio must match exactly. Other authorized units can be absent.
+The JSON success report includes `verified`, `assurance`, `executable`, `sha256`, `target`, `manifest`, `authorized_units`, `linked_units`, `policy_sha256`, `sandbox_policy_sha256` and `import_count`. Digests use lowercase hexadecimal. The sandbox digest is JSON `null` without a sandbox. A linked unit needs a complete shim set and a matching grant. Args, Clock, Rng, Sandbox, Thread and Stdio must match exactly. Other authorized units can be absent. Use the member manifest for a workspace build. The verifier checks the read-only policy and runtime index even after stripping local symbols. Missing, duplicate, malformed or unauthorized policy records and unknown `__silex_*` helpers give `E0607`.
 
 The default assurance is `structural_trusted_compiler`. This check assumes a trusted compiler. It cannot establish the origin of machine instructions. Supply a digest from a trusted source with `--expected-sha256` for `digest_pinned_structural` assurance.
 
@@ -63,6 +83,8 @@ On failure, `--json` returns `verified: false`, a short `error_code` and a `mess
 | `E0607_BINARY_VERIFY_FAILED` | Invalid image, wrong architecture, unauthorized import or shim, missing or changed policy bytes, or digest mismatch. |
 
 ## Native executables
+
+Grant `"Args"` under `[policy]` to read user arguments with `cap_args(root)`, `args_count` and `args_copy`. Hosted checks and executable builds support this grant. Other build targets give `E0604`. Package and workspace tests can run when a manifest declares Args. A test that calls `cap_args` gets `E0503`. `test --allow-caps=Args` gives `E0506`. See [argument limits and errors](SPEC.md#bounded-process-arguments-m80).
 
 Run `silexc build --no-cache --emit=exe --out out m.sx` to create `out/m`. Add `--release` for LLVM. A package uses its package name. The target must match the host. Use one `fn main(sink root: RootCap)` with an `i32` or unit result. Unit returns exit status zero. The compiler supplies the root token and keeps other Silex functions local. User C imports are forbidden in executables.
 

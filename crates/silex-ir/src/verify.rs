@@ -600,7 +600,13 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::Host(op, args) => {
             crate::TARGETS.contains(&program.target_layout.triple)
                 && results == [crate::I32]
-                && args.len() == if op.clock() { 1 } else { 2 }
+                && args.len()
+                    == match op {
+                        silex_typeck::intrinsics::HostOp::ArgsCount => 0,
+                        silex_typeck::intrinsics::HostOp::ArgsCopy => 4,
+                        _ if op.clock() => 1,
+                        _ => 2,
+                    }
                 && args.iter().all(|a| a.ty == I64)
         }
         IrInst::Fs(op, policy, args) => {

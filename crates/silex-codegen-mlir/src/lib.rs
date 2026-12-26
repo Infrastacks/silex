@@ -15,6 +15,11 @@ pub const SANDBOX_RUNTIME: &str = concat!(
 pub const NET_RUNTIME: &str = include_str!("silex_rt_net.c");
 pub const REACTOR_RUNTIME: &str = include_str!("silex_rt_reactor.c");
 pub const CLOCK_RUNTIME: &str = include_str!("silex_rt_clock.c");
+pub const ARGS_RUNTIME: &str = concat!(
+    "#define SILEX_ARGS_ONLY 1\n",
+    include_str!("silex_rt_os.h"),
+    include_str!("silex_rt_args.c")
+);
 pub const RNG_RUNTIME: &str = include_str!("silex_rt_rng.c");
 pub const FS_RUNTIME: &str = include_str!("silex_rt_fs.c");
 pub mod sim;

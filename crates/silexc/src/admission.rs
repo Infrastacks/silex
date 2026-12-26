@@ -124,7 +124,7 @@ pub fn parse(
 }
 pub fn admit(
     input: &Path,
-    (cmd, allowed): (&str, Option<&str>),
+    (cmd, allowed, member): (&str, Option<&str>, Option<&super::workspace::Member>),
     cache: &mut super::cache::Cache,
     portable: bool,
     layout: silex_ast::TargetLayout,
@@ -146,13 +146,22 @@ pub fn admit(
         .ok()?;
     let mut package = resolve_package_root(&path);
     let portable = portable || cmd == "inspect";
-    let (mut policy, root) = BuildPolicy::discover_with_reader(
-        &path,
-        s,
-        d,
-        portable.then_some("silex.toml"),
-        lockfile::read_input,
-    )?;
+    let (mut policy, root) = if let Some(m) = member {
+        if path != m.dir {
+            invalid(d, "workspace directory changed");
+            return None;
+        }
+        s.add_file("silex.toml", m.manifest.clone());
+        (m.policy.clone(), Some(path.clone()))
+    } else {
+        BuildPolicy::discover_with_reader(
+            &path,
+            s,
+            d,
+            portable.then_some("silex.toml"),
+            lockfile::read_input,
+        )?
+    };
     if d.has_errors() {
         return None;
     }
@@ -232,7 +241,13 @@ pub fn admit(
     // semantic admission rejects. Verification never takes this branch.
     let creating = cmd == "lock" && !locked;
     if creating {
-        lockfile::lock(base, &policy, d);
+        if let Some(text) = member.and_then(|m| m.lock.as_deref()) {
+            if let Err(e) = lockfile::publish_lock(base, text) {
+                invalid(d, &e.to_string());
+            }
+        } else {
+            lockfile::lock(base, &policy, d);
+        }
         return Some(Checked {
             programs: vec![],
             info: InspectInfo::default(),

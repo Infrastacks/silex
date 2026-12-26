@@ -406,6 +406,10 @@ impl Cx<'_, '_> {
             K::ArenaNew | K::ArenaAlloc | K::ArenaReset | K::ArenaUsed | K::ArenaRemaining => {
                 return Err("arena operation outside its storage context".into());
             }
+            K::Host(op @ silex_typeck::intrinsics::HostOp::ArgsCount) => {
+                let count = self.b.one(I32, IrInst::Host(op, vec![]));
+                self.resize(count, self.word, false)
+            }
             K::Proc(_)
             | K::Net(_)
             | K::Host(_)
@@ -497,7 +501,7 @@ impl Cx<'_, '_> {
                     }
                     (K::Host(op), input) => {
                         let mut values = input.to_vec();
-                        if op.clock() {
+                        if op.clock() || op == silex_typeck::intrinsics::HostOp::ArgsCopy {
                             values.push(self.offset(out, repr.variants[0][0]));
                         }
                         (IrInst::Host(op, values), None)

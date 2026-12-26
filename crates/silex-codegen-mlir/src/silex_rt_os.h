@@ -8,10 +8,12 @@
 
 enum {
     SX_EPERM = 1, SX_ENOENT = 2, SX_EIO = 5, SX_E2BIG = 7, SX_EAGAIN = 11,
-    SX_EACCES = 13, SX_EINVAL = 22, SX_EMFILE = 24, SX_EPIPE = 32, SX_ENOSYS = 38
+    SX_EACCES = 13, SX_EINVAL = 22, SX_EMFILE = 24, SX_EPIPE = 32, SX_ERANGE = 34, SX_ENOSYS = 38, SX_EILSEQ = 84
 };
 
-#ifdef __linux__
+#if defined(SILEX_ARGS_ONLY)
+// No filesystem helpers in the argument runtime.
+#elif defined(__linux__)
 #include <sys/prctl.h>
 // Each expansion has a fixed syscall number. No libc syscall fallback.
 #define STUB(name, nr) \

@@ -232,8 +232,7 @@ fn snapshots(
             if d.has_errors() {
                 return Ok((packages, lock));
             }
-            format::enter(root)?;
-            write_lock(&text)?;
+            return Ok((packages, Some(text)));
         }
         Ok((packages, lock))
     })();
@@ -247,8 +246,25 @@ fn invalid(d: &mut DiagBag, msg: impl Into<String>) {
         msg.into(),
     ));
 }
+pub(super) fn prepare_lock(
+    root: &Path,
+    policy: &BuildPolicy,
+    d: &mut DiagBag,
+) -> io::Result<String> {
+    snapshots(root, policy, Some(d))?
+        .1
+        .ok_or_else(|| io::Error::other("invalid dependency grants"))
+}
+pub(super) fn publish_lock(root: &Path, text: &str) -> io::Result<()> {
+    let cwd = env::current_dir()?;
+    let result = format::enter(root).and_then(|()| write_lock(text));
+    env::set_current_dir(cwd)?;
+    result
+}
 pub fn lock(root: &Path, policy: &BuildPolicy, d: &mut DiagBag) {
-    if let Err(e) = snapshots(root, policy, Some(d)) {
+    if let Err(e) = prepare_lock(root, policy, d).and_then(|text| publish_lock(root, &text))
+        && !d.has_errors()
+    {
         invalid(d, e.to_string());
     }
 }

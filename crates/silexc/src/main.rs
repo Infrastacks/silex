@@ -12,6 +12,7 @@ mod sarif;
 mod sha256;
 mod validators;
 mod verify;
+mod workspace;
 use silex_codegen_cranelift::{
     CodegenOptions, bundle_archive, emit_all_with_proofs, merge_caps_json, merge_headers,
 };
@@ -29,9 +30,9 @@ use silex_diag::{DiagBag, Diagnostic, ErrorCode, SourceMap, Span};
 use silex_typeck::{BuildPolicy, TypedProgram};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DiagFormat {
+enum DiagFormat<'a> {
     Human,
-    Json,
+    Json(Option<&'a str>),
     Sarif,
 }
 
@@ -66,6 +67,10 @@ impl Drop for TempDirGuard {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    run(&args, None)
+}
+fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
+    let name = member.map(|m| m.name.as_str());
     if args == ["--version"] {
         println!("silexc {}", silex_diag::COMPILER_VERSION);
         return ExitCode::SUCCESS;
@@ -80,10 +85,10 @@ fn main() -> ExitCode {
         return verify::command(&args[1..]);
     }
     if cmd == "fmt" {
-        return format::command(&args[1..]);
+        return workspace::fmt(args, member);
     }
     if cmd == "--explain" || cmd.starts_with("--explain=") {
-        let key = match args.as_slice() {
+        let key = match args {
             [_, key] if cmd == "--explain" => key,
             [_] => cmd.strip_prefix("--explain=").unwrap_or(""),
             _ => "",
@@ -106,7 +111,7 @@ fn main() -> ExitCode {
     let mut diag_fmt = if args.iter().any(|a| a == "--diag=sarif") {
         DiagFormat::Sarif
     } else if args.iter().any(|arg| arg == "--diag=json") {
-        DiagFormat::Json
+        DiagFormat::Json(name)
     } else {
         DiagFormat::Human
     };
@@ -140,6 +145,7 @@ fn main() -> ExitCode {
     };
     let mut ast_json = false;
     let mut path: Option<String> = None;
+    let mut selected = None;
 
     let mut sim = false;
     let mut require_wasm = false;
@@ -165,7 +171,19 @@ fn main() -> ExitCode {
             });
             continue;
         }
-        if matches!(cmd, "check" | "build" | "test") && arg == "--no-cache" {
+        if matches!(cmd, "check" | "build" | "test" | "lock")
+            && matches!(arg.as_str(), "-p" | "--package")
+        {
+            let Some(value) = iter
+                .next()
+                .filter(|v| !v.starts_with('-') && selected.is_none())
+            else {
+                return workspace::error(diag_fmt, "expected one package name");
+            };
+            selected = Some(value.as_str());
+            continue;
+        }
+        if matches!(cmd, "check" | "build" | "test" | "lock") && arg == "--no-cache" {
             no_cache = true;
             continue;
         }
@@ -317,7 +335,7 @@ fn main() -> ExitCode {
             "--diag=sarif" if matches!(cmd, "check" | "build" | "lock" | "inspect") => {
                 diag_fmt = DiagFormat::Sarif;
             }
-            "--diag=json" => diag_fmt = DiagFormat::Json,
+            "--diag=json" => diag_fmt = DiagFormat::Json(name),
             "--diag=human" => diag_fmt = DiagFormat::Human,
             "--ast=json" | "--emit=ast-json" if cmd == "parse" => ast_json = true,
             a if a.starts_with('-') => {
@@ -561,6 +579,13 @@ fn main() -> ExitCode {
     }
 
     let input_path = Path::new(&input_str);
+    if member.is_none()
+        && matches!(cmd, "check" | "build" | "test" | "lock")
+        && let Some(status) = workspace::dispatch(args, input_path, selected, diag_fmt)
+    {
+        return status;
+    }
+    let input_path = member.map_or(input_path, |m| m.dir.as_path());
     let object_dir = if cmd == "build" && !exe && !no_cache && !locked && mode.release {
         cache_dir.take()
     } else {
@@ -576,7 +601,7 @@ fn main() -> ExitCode {
     let mut cache = cache::Cache::new(cache_dir, locked, mode);
     let checked = admission::admit(
         input_path,
-        (cmd, allow_caps),
+        (cmd, allow_caps, member),
         &mut cache,
         debug || diag_fmt == DiagFormat::Sarif,
         layout,
@@ -620,6 +645,7 @@ fn main() -> ExitCode {
         &mut programs,
         exe && cmd == "build",
         matches!(cmd, "check" | "inspect") || allow_caps.is_some(),
+        cmd == "test",
         mode,
         &mut diags,
     );
@@ -813,7 +839,7 @@ fn render_diagnostics(diag_fmt: DiagFormat, inspect: bool, diags: &DiagBag, sour
         &filtered
     };
     match diag_fmt {
-        DiagFormat::Json => println!("{}", diags.render_json(sources)),
+        DiagFormat::Json(name) => workspace::json(name, &diags.render_json(sources)),
         DiagFormat::Sarif => println!("{}", sarif::render(diags, sources)),
         DiagFormat::Human => eprint!("{}", diags.render_human(sources)),
     }
@@ -1356,8 +1382,11 @@ fn run_tests(
 
     if tests.is_empty() {
         match diag_fmt {
-            DiagFormat::Json => {
-                println!(r#"{{"schema_version":1,"passed":0,"failed":0,"tests":[]}}"#);
+            DiagFormat::Json(name) => {
+                workspace::json(
+                    name,
+                    r#"{"schema_version":1,"passed":0,"failed":0,"tests":[]}"#,
+                );
             }
             DiagFormat::Human | DiagFormat::Sarif => println!("0 tests passed"),
         }
@@ -1491,7 +1520,7 @@ fn run_tests(
     let failed = results.len() - passed;
 
     match diag_fmt {
-        DiagFormat::Json => {
+        DiagFormat::Json(member) => {
             let mut w = silex_diag::json::JsonWriter::new();
             w.begin_object();
             w.field_u64("schema_version", 1);
@@ -1507,7 +1536,7 @@ fn run_tests(
             }
             w.end_array();
             w.end_object();
-            println!("{}", w.finish());
+            workspace::json(member, &w.finish());
         }
         DiagFormat::Human | DiagFormat::Sarif => {
             for ((name, _), &ok) in tests.iter().zip(&results) {
@@ -1585,6 +1614,9 @@ fn print_usage() {
         silex_diag::COMPILER_VERSION
     );
     println!("Usage:");
+    println!(
+        "  Workspace check, test, lock, fmt and build accept -p <name> or --package <name>. Workspace build requires it."
+    );
     println!("  silexc --version");
     println!(
         "  silexc verify <executable> --manifest <silex.toml> [--target <triple>] [--expected-sha256 <hex>] [--json] [--diag=json]"

@@ -74,6 +74,7 @@ fn authorized(p: &Policies) -> Result<RuntimeUnits, Failure> {
                 units.reactor = true;
             }
             CapKind::ProcExec(_) => units.proc = true,
+            CapKind::Args => units.args = true,
             CapKind::Clock => units.clock = true,
             CapKind::Rng => units.rng = true,
             CapKind::Thread => units.thread = true,
@@ -94,6 +95,7 @@ fn write_units(w: &mut JsonWriter, key: &str, u: RuntimeUnits) {
     w.key(key);
     w.begin_array();
     for (name, enabled) in [
+        ("args", u.args),
         ("clock", u.clock),
         ("rng", u.rng),
         ("fs", u.fs),
@@ -118,7 +120,7 @@ fn verify(args: &[String]) -> Result<String, Failure> {
     let mut it = args.iter().map(String::as_str);
     while let Some(arg) = it.next() {
         let slot = match arg {
-            "--json" | "--diag=json" => continue,
+            "--no-cache" | "--json" | "--diag=json" => continue,
             "--manifest" => &mut manifest,
             "--target" => &mut target,
             "--expected-sha256" => &mut pin,
@@ -149,7 +151,14 @@ fn verify(args: &[String]) -> Result<String, Failure> {
     let mut d = DiagBag::new();
     let policies = load(Path::new(manifest), &mut d).ok_or_else(|| {
         (
-            MANIFEST,
+            if d.items()
+                .iter()
+                .any(|e| e.code == ErrorCode::E0513_INVALID_WORKSPACE)
+            {
+                ErrorCode::E0513_INVALID_WORKSPACE
+            } else {
+                MANIFEST
+            },
             d.items().first().map_or_else(
                 || "invalid manifest or lockfile".into(),
                 |item| item.message.clone(),
@@ -230,7 +239,7 @@ pub fn command(args: &[String]) -> ExitCode {
                 d.push(Diagnostic::error(code, Span::dummy(), message));
                 super::emit_diagnostics(
                     if args.iter().any(|s| s == "--diag=json") {
-                        super::DiagFormat::Json
+                        super::DiagFormat::Json(None)
                     } else {
                         super::DiagFormat::Human
                     },

@@ -20,6 +20,10 @@ pub fn units<'a>(programs: impl IntoIterator<Item = &'a TypedProgram>) -> Runtim
                 units.rng |= m.capabilities.contains(&CapKind::Rng);
             }
         }
+        units.args |= p
+            .package_policies
+            .values()
+            .any(|m| m.capabilities.contains(&CapKind::Args));
         units.stdio |= p
             .package_policies
             .values()
@@ -58,6 +62,7 @@ pub fn admit(
     programs: &mut [TypedProgram],
     exe: bool,
     check: bool,
+    testing: bool,
     mode: BuildMode,
     d: &mut DiagBag,
 ) {
@@ -85,7 +90,7 @@ pub fn admit(
             }
         )
     });
-    if (proc || units.sandbox || units.thread)
+    if ((units.args && !testing) || proc || units.sandbox || units.thread)
         && ((!exe && !check)
             || mode.freestanding
             || programs
@@ -94,7 +99,7 @@ pub fn admit(
     {
         error(
             ErrorCode::E0604_UNSUPPORTED_TARGET,
-            "Proc, Thread and Sandbox require a hosted executable",
+            "Args, Proc, Thread and Sandbox require a hosted executable",
         );
     }
     if units.stdio && !units.sandbox {
@@ -132,7 +137,8 @@ pub fn admit(
         }
         for f in &p.mono_fns {
             if f.is_export_c
-                && ((units.clock && native_verify::clock_import(&f.name))
+                && ((units.args && native_verify::args_import(&f.name))
+                    || (units.clock && native_verify::clock_import(&f.name))
                     || (units.rng && native_verify::rng_import(&f.name, p.target_layout.triple))
                     || (units.fs && native_verify::fs_import(&f.name))
                     || (units.net && native_verify::net_import(&f.name))
@@ -218,6 +224,7 @@ pub fn runtimes(cmd: &mut Command, dir: &Path, units: RuntimeUnits) -> io::Resul
             if units.stdio { "stdio" } else { "sandbox" },
             SANDBOX_RUNTIME,
         ),
+        (units.args, "args", silex_codegen_mlir::ARGS_RUNTIME),
         (units.clock, "clock", silex_codegen_mlir::CLOCK_RUNTIME),
         (units.rng, "rng", silex_codegen_mlir::RNG_RUNTIME),
         (units.fs, "fs", FS_RUNTIME),
@@ -274,7 +281,7 @@ fn runtime(dir: &Path, name: &str, text: &str, net: bool) -> io::Result<PathBuf>
     run(cmd.arg("-c").arg(source).arg("-o").arg(&object))?;
     if matches!(
         name,
-        "clock" | "rng" | "proc" | "sandbox" | "stdio" | "thread"
+        "args" | "clock" | "rng" | "proc" | "sandbox" | "stdio" | "thread"
     ) {
         native_verify::verify_runtime_imports(&fs::read(&object)?, silex_ir::HOST, name)
             .map_err(io::Error::other)?;
@@ -294,6 +301,23 @@ fn link(
     let mut source = String::from(
         "#define _POSIX_C_SOURCE 200809L\n#include <stdint.h>\n#include <unistd.h>\n#include <signal.h>\n",
     );
+    // Named, allocated sections survive strip. The unit record also reserves
+    // four addresses for the ELF startup functions checked by the verifier.
+    source.push_str(
+        r#"
+#ifdef __APPLE__
+#define SX_SECTION(n) __attribute__((used, section("__TEXT," n)))
+#else
+#define SX_SECTION(n) __attribute__((used, section(n)))
+#endif
+"#,
+    );
+    let flags = units.flags();
+    writeln!(
+        source,
+        r#"SX_SECTION("__sx_units") static const uint64_t silex_units[5] = {{{flags},0,0,0,0}};"#
+    )
+    .unwrap();
     let data = policy
         .iter()
         .map(u8::to_string)
@@ -301,9 +325,15 @@ fn link(
         .join(",");
     writeln!(
         source,
-        "__attribute__((used)) static const uint8_t silex_policy[] = {{{data}}};"
+        "SX_SECTION(\"__sx_policy\") static const uint8_t silex_policy[] = {{{data}}};"
     )
     .unwrap();
+    let (params, copy_args) = if units.args {
+        source.push_str("extern void __silex_args_init(int,char **);");
+        ("int argc,char **argv", "__silex_args_init(argc,argv);")
+    } else {
+        ("void", "")
+    };
     let mut init = "";
     if units.sandbox {
         let data = descriptor
@@ -311,7 +341,7 @@ fn link(
             .map(u8::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        writeln!(source,"extern int __silex_sandbox_init(const uint8_t*,size_t); __attribute__((used)) static const uint8_t silex_sandbox_policy[] = {{{data}}};").unwrap();
+        writeln!(source,"extern int __silex_sandbox_init(const uint8_t*,size_t); SX_SECTION(\"__sx_sandbox\") static const uint8_t silex_sandbox_policy[] = {{{data}}};").unwrap();
         init = "if (__silex_sandbox_init(silex_sandbox_policy, sizeof(silex_sandbox_policy)) != 0) _exit(126);";
     } else if units.proc && cfg!(target_os = "linux") {
         init = "struct sigaction a={0}; a.sa_handler=SIG_IGN; if(sigemptyset(&a.sa_mask)||sigaction(SIGPIPE,&a,0)) _exit(126);";
@@ -323,7 +353,7 @@ fn link(
     };
     write!(
         source,
-        "extern {ret} silex_main(void); int main(void){{{init}{call}}}"
+        "extern {ret} silex_main(void); int main({params}){{{copy_args}{init}{call}}}"
     )
     .unwrap();
     fs::write(&entry, source)?;
@@ -351,7 +381,11 @@ fn link(
     runtimes(&mut cmd, &dir.0, units)?;
     let exe = dir.0.join("program");
     run(cmd.arg("-o").arg(&exe))?;
-    fs::read(exe)
+    let mut bytes = fs::read(exe)?;
+    if cfg!(target_os = "linux") {
+        native_verify::record_elf_startup(&mut bytes, silex_ir::HOST).map_err(io::Error::other)?;
+    }
+    Ok(bytes)
 }
 
 pub fn stage(

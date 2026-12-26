@@ -5,7 +5,8 @@ use silex_ir::{IrProgram, Linkage};
 use std::collections::{BTreeMap, BTreeSet};
 mod executable;
 pub use executable::{
-    verify_executable_units, verify_linked_program, verify_native_executable, verify_policy_image,
+    record_elf_startup, verify_executable_units, verify_linked_program, verify_native_executable,
+    verify_policy_image,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -14,6 +15,7 @@ pub use executable::{
     reason = "one independent link flag per runtime translation unit"
 )]
 pub struct RuntimeUnits {
+    pub args: bool,
     pub clock: bool,
     pub rng: bool,
     pub fs: bool,
@@ -25,6 +27,78 @@ pub struct RuntimeUnits {
     pub stdio: bool,
 }
 
+impl RuntimeUnits {
+    pub fn flags(self) -> u64 {
+        let Self {
+            args,
+            clock,
+            rng,
+            fs,
+            net,
+            reactor,
+            proc,
+            sandbox,
+            thread,
+            stdio,
+        } = self;
+        [
+            args, clock, rng, fs, net, reactor, proc, sandbox, thread, stdio,
+        ]
+        .into_iter()
+        .enumerate()
+        .fold(0, |bits, (i, on)| bits | (u64::from(on) << i))
+    }
+    fn from_flags(bits: usize) -> Check<Self> {
+        let flag = |i: usize| bits & (1usize << i) != 0;
+        let units = Self {
+            args: flag(0),
+            clock: flag(1),
+            rng: flag(2),
+            fs: flag(3),
+            net: flag(4),
+            reactor: flag(5),
+            proc: flag(6),
+            sandbox: flag(7),
+            thread: flag(8),
+            stdio: flag(9),
+        };
+        require(
+            u64::try_from(bits) == Ok(units.flags()),
+            "unknown runtime flags",
+        )?;
+        Ok(units)
+    }
+}
+fn ct_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "__silex_ct_eq_u64"
+            | "__silex_ct_eq_bytes"
+            | "__silex_ct_barrier_u64"
+            | "__silex_ct_select_u64"
+    )
+}
+fn check_symbol(name: &str) -> Check<()> {
+    if name.starts_with("__silex_") && !ct_helper(name) {
+        static KNOWN: std::sync::LazyLock<BTreeSet<&'static str>> =
+            std::sync::LazyLock::new(|| {
+                executable::runtime_symbols(RuntimeUnits {
+                    args: true,
+                    clock: true,
+                    rng: true,
+                    fs: true,
+                    net: true,
+                    reactor: true,
+                    proc: true,
+                    sandbox: true,
+                    thread: true,
+                    stdio: true,
+                })
+            });
+        require(KNOWN.contains(name), "unknown reserved native helper")?;
+    }
+    Ok(())
+}
 fn common_import(name: &str) -> bool {
     matches!(
         name,
@@ -37,6 +111,12 @@ fn common_import(name: &str) -> bool {
             | "fcntl"
             | "memset"
             | "memcpy"
+    )
+}
+pub fn args_import(name: &str) -> bool {
+    matches!(
+        name,
+        "_exit" | "memcpy" | "__stack_chk_fail" | "__stack_chk_guard"
     )
 }
 pub fn clock_import(name: &str) -> bool {
@@ -176,6 +256,7 @@ pub fn verify_runtime_imports(bytes: &[u8], target: &str, unit: &str) -> Check<(
     symbols.object(Reader(bytes), target, 0)?;
     for name in symbols.imports {
         if !match unit {
+            "args" => args_import(name),
             "clock" => clock_import(name),
             "rng" => rng_import(name, target),
             "proc" => proc_import(name, target),
@@ -224,6 +305,7 @@ pub fn policy_descriptor_from_policies<'a>(
                 | C::Thread
                 | C::Stdio
                 | C::Declassify
+                | C::Args
                 | C::Clock
                 | C::Rng
                 | C::Crypto
@@ -365,7 +447,11 @@ pub fn checked_expected(
     ir: &IrProgram,
     d: &mut silex_diag::DiagBag,
 ) -> Option<NativeExpected> {
-    authorized_expected(p, ir)
+    checked(authorized_expected(p, ir), d)
+}
+
+fn checked<T>(result: Check<T>, d: &mut silex_diag::DiagBag) -> Option<T> {
+    result
         .map_err(|msg| {
             d.push(silex_diag::Diagnostic::error(
                 silex_diag::ErrorCode::E0607_BINARY_VERIFY_FAILED,
@@ -463,6 +549,9 @@ pub fn authorized_expected(
     require(p.target_layout == ir.target_layout, "wrong native target")?;
     if p.executable {
         sandbox_descriptor([p])?;
+    }
+    for f in &ir.functions {
+        check_symbol(&f.name)?;
     }
     let mut expected = expected_from_ir(ir);
     require(
@@ -746,10 +835,7 @@ pub fn authorized_expected(
                 continue;
             }
             if let IrInst::Host(op, _) = &inst.kind {
-                require(
-                    hosted.contains(op),
-                    "unauthorized clock or entropy operation",
-                )?;
+                require(hosted.contains(op), "unauthorized hosted operation")?;
                 expected.externs.insert(op.symbol().into());
                 continue;
             }
@@ -1016,6 +1102,7 @@ impl<'a> Symbols<'a> {
             for (i, b) in bytes.0.chunks_exact(symbol).enumerate() {
                 let sym = Reader(b);
                 let name = strtab.name(sym.uint(0)?)?;
+                check_symbol(name)?;
                 let at = if wide { 4 } else { 12 };
                 let bind = b[at] >> 4;
                 let ty = b[at] & 15;
@@ -1121,6 +1208,7 @@ impl<'a> Symbols<'a> {
         )?;
         for sym in r.table(cmd.uint(8)?, cmd.uint(12)?, 16)? {
             let raw = strings.name(sym.uint(0)?)?;
+            check_symbol(raw.strip_prefix('_').unwrap_or(raw))?;
             let ty = sym.0[4];
             let idx = usize::from(sym.0[5]);
             require(ty & 0xf0 == 0, "private or debug Mach-O symbol")?;
@@ -1320,6 +1408,65 @@ mod tests {
     const ELF: &str = "x86_64-unknown-linux-gnu";
     const MAC: &str = "aarch64-apple-darwin";
     const RV: &str = "riscv32imac-unknown-none-elf";
+    #[test]
+    fn unknown_native_helper_fails_verification() {
+        use silex_diag::{DiagBag, ErrorCode, FileId};
+        let mut d = DiagBag::new();
+        let module = silex_parser::parse_module(FileId(0), "module m fn f() {}", &mut d).unwrap();
+        let p = silex_typeck::check_package_for_target(
+            &[("m.sx".into(), module)],
+            silex_typeck::BuildPolicy::default(),
+            false,
+            silex_ast::TargetLayout::default(),
+            &mut d,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let mut ir = silex_ir::lower_program(&p, &mut d).unwrap();
+        ir.functions[0].name = "__silex_unknown_helper".into();
+        for linkage in [Linkage::ExternC, Linkage::ExportC] {
+            ir.functions[0].linkage = linkage;
+            let mut d = DiagBag::new();
+            assert!(checked_expected(&p, &ir, &mut d).is_none());
+            assert_eq!(d.items()[0].code, ErrorCode::E0607_BINARY_VERIFY_FAILED);
+            assert!(d.items()[0].message.contains("unknown reserved"));
+        }
+    }
+    #[test]
+    fn compiled_unknown_helper_fails_verification() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let mut clang = Command::new("clang")
+            .args(["-target", ELF, "-x", "c", "-c", "-o", "-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        clang
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"void __silex_unknown_helper(void) {}")
+            .unwrap();
+        let object = clang.wait_with_output().unwrap();
+        assert!(object.status.success());
+        let mut d = silex_diag::DiagBag::new();
+        let result = verify_native_object(&object.stdout, ELF, &NativeExpected::default());
+        assert!(checked(result, &mut d).is_none());
+        assert_eq!(
+            d.items()[0].code,
+            silex_diag::ErrorCode::E0607_BINARY_VERIFY_FAILED
+        );
+        assert!(
+            d.items()[0].message.contains("unknown reserved"),
+            "{:?}",
+            d.items()
+        );
+    }
+
     fn rejects(result: Check<()>, reason: &str) {
         let error = result.unwrap_err();
         assert!(error.contains(reason), "expected {reason:?}, got {error:?}");

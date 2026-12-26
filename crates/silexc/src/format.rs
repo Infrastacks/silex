@@ -63,6 +63,7 @@ fn collect(
     path: &Path,
     paths: &mut BTreeMap<PathBuf, fs::Metadata>,
     explicit: bool,
+    member: Option<&super::workspace::Member>,
 ) -> io::Result<()> {
     let Some(name) = path.file_name() else {
         return Err(io::Error::other("expected a source path"));
@@ -77,7 +78,15 @@ fn collect(
             .collect::<io::Result<Vec<_>>>()?;
         children.sort();
         for child in children {
-            collect(&child, paths, false)
+            if member.is_some_and(|m| {
+                m.nested.contains(&child)
+                    || child
+                        .file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("vendor"))
+            }) {
+                continue;
+            }
+            collect(&child, paths, false, member)
                 .map_err(|e| io::Error::other(format!("{}: {e}", child.display())))?;
         }
     } else {
@@ -199,6 +208,7 @@ fn mismatch() {
 }
 fn run(
     args: &[String],
+    member: Option<&super::workspace::Member>,
     failure: &mut ErrorCode,
     json: bool,
     d: &mut DiagBag,
@@ -207,9 +217,9 @@ fn run(
     let cwd = fs::canonicalize(env::current_dir()?)?;
     let mut check = false;
     let mut paths = BTreeMap::new();
-    let mut supplied = false;
+    let mut supplied = member.is_some();
     for arg in args {
-        if matches!(arg.as_str(), "--diag=json" | "--diag=human") {
+        if matches!(arg.as_str(), "--diag=json" | "--diag=human" | "--no-cache") {
             continue;
         }
         if arg == "--check" && !check {
@@ -242,7 +252,11 @@ fn run(
             }
             resolved
         };
-        collect(&path, &mut paths, true).map_err(|e| io::Error::other(format!("{arg}: {e}")))?;
+        collect(&path, &mut paths, true, None)
+            .map_err(|e| io::Error::other(format!("{arg}: {e}")))?;
+    }
+    if let Some(m) = member {
+        collect(&m.dir, &mut paths, true, Some(m))?;
     }
     if !supplied {
         return Err(io::Error::other("expected fmt [--check] <path...>"));
@@ -283,7 +297,7 @@ fn run(
     }
     Ok(!check || changes.is_empty())
 }
-pub fn command(args: &[String]) -> ExitCode {
+pub fn command(args: &[String], member: Option<&super::workspace::Member>) -> ExitCode {
     let json = args
         .iter()
         .rev()
@@ -292,12 +306,12 @@ pub fn command(args: &[String]) -> ExitCode {
     let mut failure = ErrorCode::E0903_FMT_IO_ERROR;
     let mut d = DiagBag::new();
     let mut sources = SourceMap::default();
-    let result = run(args, &mut failure, json, &mut d, &mut sources);
+    let result = run(args, member, &mut failure, json, &mut d, &mut sources);
     if json {
         if let Err(e) = &result {
             d.push(Diagnostic::error(failure, Span::dummy(), e.to_string()));
         }
-        println!("{}", d.render_json(&sources));
+        super::workspace::json(member.map(|m| m.name.as_str()), &d.render_json(&sources));
     }
     match result {
         Ok(true) => ExitCode::SUCCESS,

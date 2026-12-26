@@ -14,9 +14,41 @@ struct Mapping<'a> {
 
 #[derive(Default)]
 struct Image<'a> {
+    sections: BTreeMap<&'a str, (usize, usize, Reader<'a>)>,
+    stripped: bool,
     defined: BTreeMap<&'a str, usize>,
     mappings: Vec<Mapping<'a>>,
     imports: BTreeSet<&'a str>,
+}
+
+const STARTUP: [&str; 4] = ["_init", "_fini", "frame_dummy", "__do_global_dtors_aux"];
+
+/// Preserve the original CRT targets before strip removes the local ELF
+/// symbol table. The final image is verified again after this write.
+pub fn record_elf_startup(bytes: &mut [u8], target: &str) -> Check<()> {
+    let image = match target {
+        "aarch64-unknown-linux-gnu" => elf(Reader(bytes), 183, "/lib/ld-linux-aarch64.so.1")?,
+        "x86_64-unknown-linux-gnu" => elf(Reader(bytes), 62, "/lib64/ld-linux-x86-64.so.2")?,
+        _ => return Err("unsupported ELF target".into()),
+    };
+    let (_, offset, data) = image
+        .sections
+        .get("__sx_units")
+        .ok_or("missing runtime index")?;
+    require(
+        !image.stripped && data.0.len() == 40,
+        "invalid runtime index",
+    )?;
+    let at = *offset;
+    let values = STARTUP.map(|name| image.defined.get(name).copied().unwrap_or(0));
+    for (dst, value) in bytes[at + 8..at + 40].chunks_exact_mut(8).zip(values) {
+        dst.copy_from_slice(
+            &u64::try_from(value)
+                .map_err(|_| "invalid startup address")?
+                .to_le_bytes(),
+        );
+    }
+    Ok(())
 }
 
 pub fn verify_native_executable(bytes: &[u8], target: &str, fs: bool) -> Check<()> {
@@ -73,6 +105,76 @@ pub fn verify_policy_image(
     )
 }
 
+pub(super) fn runtime_symbols(units: RuntimeUnits) -> BTreeSet<&'static str> {
+    let RuntimeUnits {
+        args,
+        clock,
+        rng,
+        fs,
+        net,
+        reactor,
+        proc,
+        thread,
+        sandbox,
+        stdio,
+    } = units;
+    let mut expected = if fs {
+        [
+            Open,
+            Read,
+            silex_typeck::intrinsics::FsOp::ReadEnclave,
+            Write,
+            Pread,
+            Pwrite,
+            Sync,
+            Close,
+        ]
+        .map(silex_typeck::intrinsics::FsOp::symbol)
+        .into_iter()
+        .collect()
+    } else {
+        BTreeSet::new()
+    };
+    for op in silex_typeck::intrinsics::NetOp::ALL {
+        if if op.reactor() { reactor } else { net } {
+            expected.insert(op.symbol());
+        }
+    }
+    if net {
+        expected.extend(["__silex_net_stream_acquire", "__silex_net_stream_release"]);
+    }
+    if proc {
+        expected.extend(
+            silex_typeck::intrinsics::ProcOp::ALL.map(silex_typeck::intrinsics::ProcOp::symbol),
+        );
+    }
+    if args {
+        expected.extend([
+            "__silex_args_count",
+            "__silex_args_copy",
+            "__silex_args_init",
+        ]);
+    }
+    if clock {
+        expected.extend(["__silex_clock_monotonic_ns", "__silex_clock_utc_secs"]);
+    }
+    if rng {
+        expected.extend(["__silex_rng_fill", "__silex_rng_fill_enclave"]);
+    }
+    if stdio {
+        expected.extend(
+            silex_typeck::intrinsics::ProcOp::STDIO.map(silex_typeck::intrinsics::ProcOp::symbol),
+        );
+    }
+    if thread {
+        expected.extend(["__silex_thread_spawn", "__silex_thread_join"]);
+    }
+    if sandbox {
+        expected.insert("__silex_sandbox_init");
+    }
+    expected
+}
+
 fn verify_image(
     bytes: &[u8],
     target: &str,
@@ -108,17 +210,70 @@ fn verify_image(
         require(tail.is_empty(), "trailing sandbox data")?;
     }
     let r = Reader(bytes);
-    let image = match target {
+    let mut image = match target {
         "aarch64-apple-darwin" => macho(r)?,
         "aarch64-unknown-linux-gnu" => elf(r, 183, "/lib/ld-linux-aarch64.so.1")?,
         "x86_64-unknown-linux-gnu" => elf(r, 62, "/lib64/ld-linux-x86-64.so.2")?,
         _ => return Err("unsupported executable target".into()),
     };
+    if policy.is_some() {
+        require(
+            bytes
+                .windows(13)
+                .filter(|w| *w == b"SILEX-POLICY\x01")
+                .take(2)
+                .count()
+                == 1,
+            "missing or duplicate policy descriptor",
+        )?;
+    }
+    let index = image.sections.get("__sx_units").map(|entry| entry.2);
+    let indexed = if let Some(data) = index {
+        require(data.0.len() == 40, "invalid runtime index")?;
+        for (i, name) in STARTUP.iter().enumerate() {
+            require(
+                data.word(8 + i * 8, true)? == image.defined.get(name).copied().unwrap_or(0),
+                "incorrect startup index",
+            )?;
+        }
+        Some(RuntimeUnits::from_flags(data.word(0, true)?)?)
+    } else {
+        None
+    };
+    if image.stripped {
+        require(
+            indexed.is_some() && policy.is_some(),
+            "missing stripped image index",
+        )?;
+    }
+    for (section, name, expected) in [
+        ("__sx_policy", "silex_policy", policy),
+        ("__sx_sandbox", "silex_sandbox_policy", descriptor),
+        ("__sx_units", "silex_units", index.map(|r| r.0)),
+    ] {
+        if let Some(&(address, _, data)) = image.sections.get(section) {
+            require(
+                expected.is_none_or(|e| e == data.0),
+                "incorrect descriptor section",
+            )?;
+            if image.stripped {
+                image.defined.insert(name, address);
+            } else {
+                require(
+                    image.defined.get(name) == Some(&address),
+                    "descriptor symbol mismatch",
+                )?;
+            }
+        } else if indexed.is_some() && expected.is_some() {
+            return Err("missing descriptor section".into());
+        }
+    }
     require(
         image.defined.contains_key("silex_sandbox_policy") == authorized.sandbox,
         "unexpected or missing sandbox descriptor",
     )?;
     for (name, expected) in [
+        ("silex_units", index.map(|r| r.0)),
         ("silex_policy", policy),
         ("silex_sandbox_policy", descriptor),
     ] {
@@ -170,31 +325,20 @@ fn verify_image(
         require(found, "unmapped policy descriptor")?;
     }
     for name in ["main", "silex_main"] {
-        require(image.defined.contains_key(name), "missing entry symbol")?;
+        require(
+            image.stripped || image.defined.contains_key(name),
+            "missing entry symbol",
+        )?;
     }
     let mut shims = BTreeSet::new();
     for name in image.defined.keys() {
-        if [
-            "__silex_clock_",
-            "__silex_rng_",
-            "__silex_fs_",
-            "__silex_net_",
-            "__silex_reactor_",
-            "__silex_proc_",
-            "__silex_thread_",
-            "__silex_sandbox_",
-            "__silex_stdio_",
-            "__silex_stdin_",
-            "__silex_stdout_",
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-        {
+        if name.starts_with("__silex_") && !super::ct_helper(name) {
             shims.insert(*name);
         }
     }
     let has = |prefix: &str| shims.iter().any(|name| name.starts_with(prefix));
-    let linked = RuntimeUnits {
+    let observed = RuntimeUnits {
+        args: has("__silex_args_"),
         clock: has("__silex_clock_"),
         rng: has("__silex_rng_"),
         fs: has("__silex_fs_"),
@@ -205,7 +349,13 @@ fn verify_image(
         sandbox: has("__silex_sandbox_"),
         stdio: has("__silex_stdio_"),
     };
+    let linked = indexed.unwrap_or(observed);
+    require(
+        image.stripped || linked == observed,
+        "runtime index differs from symbols",
+    )?;
     let RuntimeUnits {
+        args,
         clock,
         rng,
         fs,
@@ -217,7 +367,8 @@ fn verify_image(
         stdio,
     } = linked;
     require(
-        clock == authorized.clock
+        args == authorized.args
+            && clock == authorized.clock
             && rng == authorized.rng
             && (!fs || authorized.fs)
             && (!net || authorized.net)
@@ -232,54 +383,15 @@ fn verify_image(
     if policy.is_none() {
         require(linked == authorized, "incorrect linked units")?;
     }
-    let mut expected = if fs {
-        [
-            Open,
-            Read,
-            silex_typeck::intrinsics::FsOp::ReadEnclave,
-            Write,
-            Pread,
-            Pwrite,
-            Sync,
-            Close,
-        ]
-        .map(silex_typeck::intrinsics::FsOp::symbol)
-        .into_iter()
-        .collect()
-    } else {
-        BTreeSet::new()
-    };
-    for op in silex_typeck::intrinsics::NetOp::ALL {
-        if if op.reactor() { reactor } else { net } {
-            expected.insert(op.symbol());
-        }
-    }
-    if net {
-        expected.extend(["__silex_net_stream_acquire", "__silex_net_stream_release"]);
-    }
-    if proc {
-        expected.extend(
-            silex_typeck::intrinsics::ProcOp::ALL.map(silex_typeck::intrinsics::ProcOp::symbol),
-        );
-    }
-    if clock {
-        expected.extend(["__silex_clock_monotonic_ns", "__silex_clock_utc_secs"]);
-    }
-    if rng {
-        expected.extend(["__silex_rng_fill", "__silex_rng_fill_enclave"]);
-    }
-    if stdio {
-        expected.extend(
-            silex_typeck::intrinsics::ProcOp::STDIO.map(silex_typeck::intrinsics::ProcOp::symbol),
-        );
-    }
-    if thread {
-        expected.extend(["__silex_thread_spawn", "__silex_thread_join"]);
-    }
-    if sandbox {
-        expected.insert("__silex_sandbox_init");
-    }
-    require(shims == expected, "incorrect native runtime units")?;
+    let expected = runtime_symbols(linked);
+    require(
+        if image.stripped {
+            shims.is_subset(&expected)
+        } else {
+            shims == expected
+        },
+        "incorrect native runtime units",
+    )?;
     let count = image.imports.len();
     for name in image.imports {
         let crt = if target.ends_with("darwin") {
@@ -322,7 +434,8 @@ fn verify_image(
         };
         if !(crt
             || platform_import
-                && (clock && super::clock_import(name)
+                && (args && super::args_import(name)
+                    || clock && super::clock_import(name)
                     || rng && super::rng_import(name, target)
                     || fs && fs_import(name)
                     || net && net_import(name)
@@ -366,6 +479,18 @@ fn macho(r: Reader<'_>) -> Check<Image<'_>> {
                     fixups: false,
                 });
                 for s in c.table(72, c.uint(64)?, 80)? {
+                    if s.0.starts_with(b"__sx_") {
+                        let name = s.slice(0, 16)?.name(0)?;
+                        let offset = s.uint(48)?;
+                        let data = r.slice(offset, s.word(40, true)?)?;
+                        require(
+                            image
+                                .sections
+                                .insert(name, (s.word(32, true)?, offset, data))
+                                .is_none(),
+                            "duplicate descriptor section",
+                        )?;
+                    }
                     require(
                         !matches!(s.uint(64)? & 255, 9 | 10 | 0x15 | 0x16),
                         "unexpected Mach-O initializer",
@@ -378,6 +503,10 @@ fn macho(r: Reader<'_>) -> Check<Image<'_>> {
                 for sym in r.table(c.uint(8)?, c.uint(12)?, 16)? {
                     let raw = strings.name(sym.uint(0)?)?;
                     let name = raw.strip_prefix('_').unwrap_or(raw);
+                    // Apple strip leaves this STAB marker in the local symbol table.
+                    if sym.0[4] == 0x3c && raw == "radr://5614542" {
+                        continue;
+                    }
                     match sym.0[4] & 0xe {
                         0 => {
                             image.imports.insert(name);
@@ -453,7 +582,31 @@ fn macho(r: Reader<'_>) -> Check<Image<'_>> {
             segment.fixups = index >= count || starts.uint(4 + 4 * index)? != 0;
         }
     }
+    image.stripped = image.defined.keys().all(|n| *n == "main");
     Ok(image)
+}
+
+fn check_startup_address(loads: &[(usize, Reader<'_>, bool)], addr: usize) -> Check<()> {
+    require(
+        loads.iter().any(|(base, data, executable)| {
+            *executable
+                && addr
+                    .checked_sub(*base)
+                    .is_some_and(|off| off < data.0.len())
+        }),
+        "ELF startup address outside executable mapping",
+    )
+}
+
+#[test]
+fn stripped_startup_requires_file_backed_executable_bytes() {
+    let loads = [(16, Reader(&[0; 4]), false), (32, Reader(&[0; 4]), true)];
+    for addr in [15, 16, 19, 31, 36, usize::MAX] {
+        assert!(check_startup_address(&loads, addr).is_err());
+    }
+    for addr in [32, 35] {
+        check_startup_address(&loads, addr).unwrap();
+    }
 }
 
 fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
@@ -490,7 +643,7 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
                         "overlapping ELF load pages",
                     )?;
                 }
-                loads.push((addr, data));
+                loads.push((addr, data, ph.uint(4)? & 1 != 0));
                 image.mappings.push(Mapping {
                     base: addr,
                     memory_size: size,
@@ -517,7 +670,7 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
     let mapped = |addr: usize, size: usize| {
         loads
             .iter()
-            .find_map(|(start, data)| data.slice(addr.checked_sub(*start)?, size).ok())
+            .find_map(|(start, data, _)| data.slice(addr.checked_sub(*start)?, size).ok())
             .ok_or("unmapped ELF address")
     };
     let (ph, dynamic) = dynamic.ok_or("missing PT_DYNAMIC")?;
@@ -577,8 +730,31 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
         require(index.uint(0)? < count, "invalid dynamic hash index")?;
     }
     let mut dynsym = false;
+    image.stripped = true;
+    let strings_index = r.short(62)?;
+    if strings_index != 0 {
+        let sh = sections.get(strings_index).ok_or("missing section names")?;
+        let names = r.slice(sh.word(24, true)?, sh.word(32, true)?)?;
+        for sh in &sections {
+            let name = names.name(sh.uint(0)?)?;
+            if name.starts_with("__sx_") {
+                let offset = sh.word(24, true)?;
+                let data = r.slice(offset, sh.word(32, true)?)?;
+                require(
+                    image
+                        .sections
+                        .insert(name, (sh.word(16, true)?, offset, data))
+                        .is_none(),
+                    "duplicate descriptor section",
+                )?;
+            }
+        }
+    }
     for sh in &sections {
         let kind = sh.uint(4)?;
+        if kind == 2 {
+            image.stripped = false;
+        }
         if !matches!(kind, 2 | 11) {
             continue;
         }
@@ -608,11 +784,16 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
                 continue;
             }
             if sym.short(6)? == 0 {
-                if kind == 11 {
+                if kind == 11 || name.starts_with("__silex_") {
                     image.imports.insert(name);
                 }
-            } else if kind == 2
-                && (sym.0[4] & 15 == 2 || matches!(name, "silex_policy" | "silex_sandbox_policy"))
+            } else if name.starts_with("__silex_")
+                || kind == 2
+                    && (sym.0[4] & 15 == 2
+                        || matches!(
+                            name,
+                            "silex_units" | "silex_policy" | "silex_sandbox_policy"
+                        ))
             {
                 let old = image.defined.insert(name, sym.word(8, true)?);
                 require(
@@ -623,6 +804,20 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
         }
     }
     require(dynsym, "missing ELF dynamic symbols")?;
+    if image.stripped {
+        let index = image
+            .sections
+            .get("__sx_units")
+            .ok_or("missing ELF startup index")?
+            .2;
+        for (i, name) in STARTUP.into_iter().enumerate() {
+            let addr = index.word(8 + i * 8, true)?;
+            if addr != 0 {
+                check_startup_address(&loads, addr)?;
+                image.defined.insert(name, addr);
+            }
+        }
+    }
     // Only RELA and PLT RELA tables from the pinned link are permitted.
     // Validate every loader relocation, including those outside init arrays.
     let mut destinations = BTreeSet::new();

@@ -50,6 +50,14 @@ The compiler and all ten Cargo workspace packages share version `2.2.0`. The CLI
 | GPU `@gpu_shared` & race checking (M75) | Workgroup `@gpu_shared` SRAM (`E0238`, entry/exit zeroing), `gpu_barrier()`, `gpu_warp_shuffle_xor_f32`, `gpu_mma_f16_f32`, IR divergence analysis (`E0237`), static race checking (`E0219`), lockstep `--gpu=sim` race detection | Driver/runtime must clear residual SRAM on hardware fault or host cancellation |
 | Freestanding micro-VM boot harness (M76) | Pure-Rust ELF64 PVH/Multiboot2 image builder (`--boot-format=pvh\|multiboot2`, `E0609`), 4 KiB hardware `W^X` paging + unmapped stack guard page, SSE/MXCSR/IDTR init, `examples/freestanding_vm/main.sx` (12 KiB PVH) | `x86_64-unknown-none-elf` `--freestanding --release --emit=exe` only |
 
+### Virtual workspaces (M80)
+
+A virtual `silex.toml` contains only `[workspace]` with one `members` array of 1 through 64 strings. Resolve each clean relative directory against the canonical root. Do not search parent directories for members. Reject empty components, absolute paths, drive prefixes, backslashes, `.`, `..`, `*`, `?` and vendor paths. Canonical directories must be distinct, inside the workspace and outside vendor trees. Each must have a regular local `silex.toml` with a package name. Reject nested workspaces and duplicate names under ASCII case folding.
+
+Validate all members and declared vendor paths before dispatch. A validation error gives `E0513` and leaves all locks unchanged. Each member uses only its own manifest, lock, sources and vendor graph. Opens and writes cannot follow symlinks outside the member. There are no cross-member dependency edges or shared grants.
+
+Pass the workspace directory or manifest to `check`, `test`, `lock` or `fmt`. The compiler sorts members by package name. Use `-p <name>` or `--package <name>` for one exact name. Workspace `build` requires a selection. Unknown names, a missing build selection and use of a virtual manifest for a single file or offline verification give `E0513`. With `--diag=json`, each member produces one line with the usual JSON object and an additional `member` field containing the package name.
+
 ### Embedded modules (M64)
 
 The compiler reserves `core` and `std` without regard to case. Both use the core package policy. Application and dependency modules can import either library. Core modules can import only core modules. Standard modules can import both. Import cycles are invalid. Embedded declarations, contracts and bodies cannot use OS handles, C interfaces, `MmioRegion`, `mmio_*` calls or `gpu_launch`. An embedded module has no ambient capabilities. Only a top-level function in `std.*` can borrow a capability as a `let d: cap Declassify` parameter. It can call `declassify(value, d)` only with that parameter. The spelling `let _: cap Declassify` requires a token without binding a name. Each calling package must have the manifest grant and pass the token. The embedded package gets no grant.
@@ -371,6 +379,22 @@ Pass an empty byte slice or up to 64 extra NUL-terminated arguments in at most 8
 
 The runtime rejects symlinks, scripts and executables without native binary magic. The file and each ancestor must belong to root or the effective user. Group and other users must have no write permission. The file must be regular and executable without set-user-ID or set-group-ID bits. Linux executes the checked descriptor with no new privileges. macOS resolves the checked path again for `posix_spawn`. Concurrent replacement by the same user is outside this protection. Install trusted tools in root-owned directories and protect the tools themselves from replacement.
 
+#### Bounded process arguments (M80)
+
+Declare `capabilities = ["Args"]` in `[policy]`. Each calling package and each dependency edge that uses Args needs the grant, including calls through helpers. Use `let a = cap_args(root);`. A missing token gives `E0502`. A missing grant gives `E0503`. Hosted `check` and native `build --emit=exe` support Args. Object, library, freestanding, WASM and WASI builds give `E0604`. Package and workspace tests can run with an Args declaration. The test runner does not grant Args. A test that calls `cap_args` gets `E0503`. It rejects `--allow-caps=Args` with `E0506`.
+
+At startup, native `main` calls `__silex_args_init(argc, argv)` before Sandbox and user code. It excludes the program name and environment. It exits with status 126 if `argc < 1`, if `argv` or a user argument pointer is null, if there are more than 256 user arguments or if any argument exceeds 4096 bytes. It examines at most 4097 bytes per argument. The runtime owns a private copy that cannot change after initialization. With Sandbox, confinement follows immediately. A confinement failure exits with status 126. Args adds no sandbox flag.
+
+`args_count(let a: cap Args) -> usize` returns the number of user arguments. `args_copy(let a: cap Args, copy idx: usize, inout dst: MutSlice[u8]) -> Result[usize, i32]` uses zero-based indices. It checks these conditions in order.
+
+| Condition | Result |
+|---|---|
+| Index at or above the count | `Err(22)` |
+| Byte length greater than the destination length | `Err(34)` |
+| Invalid RFC 3629 UTF-8, including overlong sequences, surrogates, truncated sequences and values above U+10FFFF | `Err(84)` |
+
+An error leaves the entire destination unchanged. Success copies the exact bytes without a terminator and returns `Ok(length)`.
+
 #### Sandbox startup
 
 Declare `capabilities = ["Sandbox"]` in the root manifest for computation without file access. Add explicit file grants for directories that the program needs. The compiler encodes the combined file grants in read-only memory. The descriptor starts with a version byte, a flags byte and a little-endian 16-bit count of at most 64. Version 1 permits bits 0 (threads) and 1 (FIFO streams). Version 2 also permits bit 2 (Rng). The compiler emits version 2 for Rng and version 1 otherwise. There is no clock bit. Unknown versions, unknown bits and incomplete entries stop startup and verification. Each entry contains mode 1 (read) or 2 (read and write), a little-endian 16-bit byte length and the absolute root bytes. Use canonical roots without quotes or backslashes.
@@ -394,6 +418,8 @@ Use `let c: Cap[Stdio] = cap_stdio(root);` and `stdio_take(sink c)`. The call re
 #### Executable policy
 
 Each hosted executable contains a read-only `silex_policy` descriptor. It starts with ASCII `SILEX-POLICY`, byte 1 and a little-endian 32-bit record count. Each record has three UTF-8 fields. Each field starts with a little-endian 32-bit byte length. The fields are the package key, lock digest and canonical capability spelling. Root capability records use `$root` and an empty digest. A nonempty config or alias table adds a `$root` record with the settings SHA-256 digest and the marker `$settings`. A dependency uses its manifest key and verified lock digest. The compiler sorts distinct records by the three fields. Each sandbox executable also contains the separate `silex_sandbox_policy` startup descriptor.
+
+An Args grant adds the canonical text record `Args`. The compiler keeps the policy, optional sandbox descriptor and runtime unit index in separate read-only sections. The index preserves the linked units and ELF startup addresses when local symbols are stripped. Verification checks these sections against the trusted member policy. Each nonzero startup address in a stripped ELF index must point to file data in an executable load segment. It rejects unknown reserved runtime symbols and missing, duplicate or malformed policy descriptors with `E0607`. Use a trusted SHA-256 pin to check the complete image.
 
 The linker and [offline verifier](CLI_AND_DIAGNOSTICS.md#offline-executable-verification) check each descriptor byte in a single immutable file mapping. No writable segment can share a descriptor page. ELF relocations must target writable data outside executable segments. Mach-O chained fixups cannot target a policy segment.
 

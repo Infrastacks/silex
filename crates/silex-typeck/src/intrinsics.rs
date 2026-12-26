@@ -43,6 +43,8 @@ impl Ordering {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HostOp {
+    ArgsCount,
+    ArgsCopy,
     ClockMonotonicNs,
     ClockUtcSecs,
     RngFill,
@@ -51,6 +53,8 @@ pub enum HostOp {
 impl HostOp {
     pub fn symbol(self) -> &'static str {
         match self {
+            Self::ArgsCount => "__silex_args_count",
+            Self::ArgsCopy => "__silex_args_copy",
             Self::ClockMonotonicNs => "__silex_clock_monotonic_ns",
             Self::ClockUtcSecs => "__silex_clock_utc_secs",
             Self::RngFill => "__silex_rng_fill",
@@ -61,7 +65,9 @@ impl HostOp {
         matches!(self, Self::ClockMonotonicNs | Self::ClockUtcSecs)
     }
     pub fn token(self) -> CapPolicyId {
-        if self.clock() {
+        if matches!(self, Self::ArgsCount | Self::ArgsCopy) {
+            CapPolicyId::ARGS
+        } else if self.clock() {
             CapPolicyId::CLOCK
         } else {
             CapPolicyId::RNG
@@ -668,6 +674,9 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "pipe_write_close" => return Some(IntrinsicKind::Proc(ProcOp::PipeWriteClose)),
         "cap_proc" => return Some(IntrinsicKind::ExtractProc),
         "cap_fs" => return Some(IntrinsicKind::ExtractFs),
+        "cap_args" => return Some(IntrinsicKind::CapExtract(CapPolicyId::ARGS)),
+        "args_count" => return Some(IntrinsicKind::Host(HostOp::ArgsCount)),
+        "args_copy" => return Some(IntrinsicKind::Host(HostOp::ArgsCopy)),
         "cap_clock" => return Some(IntrinsicKind::CapExtract(CapPolicyId::CLOCK)),
         "cap_rng" => return Some(IntrinsicKind::CapExtract(CapPolicyId::RNG)),
         "cap_crypto" => return Some(IntrinsicKind::CapExtract(CapPolicyId::CRYPTO)),
@@ -962,6 +971,12 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
         ),
         K::Host(op) => {
             let mut params = vec![shared(Ty::Cap(op.token()))];
+            if op == HostOp::ArgsCount {
+                return sig(params, int_ty(IntPrim::Usize));
+            }
+            if op == HostOp::ArgsCopy {
+                params.push(p_copy(int_ty(IntPrim::Usize)));
+            }
             let ok = if op.clock() {
                 int_ty(IntPrim::U64)
             } else {
@@ -976,7 +991,11 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
                         },
                     ),
                 });
-                Ty::Unit
+                if op == HostOp::ArgsCopy {
+                    int_ty(IntPrim::Usize)
+                } else {
+                    Ty::Unit
+                }
             };
             sig(
                 params,

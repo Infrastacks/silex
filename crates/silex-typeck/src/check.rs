@@ -4834,13 +4834,17 @@ impl FnChecker<'_, '_> {
                     Diagnostic::error(
                         ErrorCode::E0502_MISSING_CAP,
                         arg.span,
-                        "expected explicit clock or entropy token",
+                        "expected explicit host capability token",
                     )
-                    .with_required_capability(if op.clock() {
-                        "Clock"
-                    } else {
-                        "Rng"
-                    }),
+                    .with_required_capability(
+                        if op.token() == CapPolicyId::ARGS {
+                            "Args"
+                        } else if op.clock() {
+                            "Clock"
+                        } else {
+                            "Rng"
+                        },
+                    ),
                 );
             } else if kind.wasi()
                 && let (Ty::Cap(required), Ty::Cap(actual)) = (&param.ty.ty, &a_hir.ty.ty)
