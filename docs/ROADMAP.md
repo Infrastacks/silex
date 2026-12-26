@@ -1,4 +1,4 @@
-# Silex Roadmap (`v1.1.0`, `v2.0.0`, `v2.1.0` & `v2.2.0`)
+# Silex Roadmap (`v1.1.0` – `v2.3.0`)
 
 Silex `v1.0.0` delivered the core language, proof engine, dual compiler backends (Cranelift + LLVM/MLIR), zero-unsafe compiler workspace (`#![forbid(unsafe_code)]`), binary verification (`native_verify` / `wasm_verify`), and embedded high-assurance core workflow.
 
@@ -8,6 +8,7 @@ This roadmap charts four releases:
 - **`v2.0.0` (Phases 14–16, M60–M67):** Capability-gated native OS I/O, process/sandbox isolation, structured concurrency, and a zero-ambient-authority standard library — enabling full standalone agent-authored security runtimes in pure Silex.
 - **`v2.1.0` (M68–M73):** Compiler & enclave hardening, native `cap Clock`/`cap Rng`, streaming `std.http` & bounded `std.json`, pure-Silex `std.crypto.*`, and sans-I/O RFC 8446 TLS 1.3 (`std.tls`).
 - **`v2.2.0` (M74–M77):** Deterministic floating-point & portable SIMD/quantized math, GPU `@gpu_shared` tiling with barrier/race checking, freestanding PVH/Multiboot2 micro-VM boot harness, and empirical `silex-infer v0.2.0` friction fixes (`F-017`–`F-020`).
+- **`v2.3.0` (M78–M81):** Vector-accumulating quantized SIMD & sound non-wrapping bounds-check elision, constant-time RFC 6979 ECDSA P-256 signing & TLS 1.3 mTLS, X.509 `F-021`/`F-022` + `sha384_wipe`/`tls_wire_wipe`, virtual `[workspace]` manifests (`E0513`), and bounded hosted `cap Args`.
 
 ---
 
@@ -73,6 +74,9 @@ This roadmap charts four releases:
 
 ---
 
-## Upcoming: `v2.3.0`
-- **TLS mTLS & P-256 server signing:** Client certificate authentication and constant-time P-256 signing.
-- **Workspace manifests & bounded `cap Args`:** Multi-package `[workspace]` tables and capability-gated CLI argument access.
+## Release 5: `v2.3.0` — Vector-Accumulating SIMD, TLS 1.3 mTLS, Virtual Workspaces & `cap Args` (M78–M81)
+
+- **M78 — Vector-Accumulating Quantized SIMD & Sound Non-Wrapping Bounds-Check Elision:** `simd_dot_acc_i8x16`, `simd_dot_acc_q4x16`, `simd_hadd_i32x4`, direct Apple Silicon `@llvm.aarch64.neon.sdot.v4i32.v16i8` lowering, sound overflow-free scaled-loop bounds-check elision (`n <= USIZE_MAX / c`), and zero-bounds-trap `q8_matmul.sx`.
+- **M79 — Constant-Time P-256 Signing, TLS 1.3 mTLS & X.509/TLS Hardening:** `@enclave` constant-time RFC 6979 ECDSA P-256 signing (`ecdsa_p256_public_key`, `ecdsa_p256_sign_rfc6979`), `X509Purpose { Server, Client }`, `F-021` exact validity timestamps, `F-022` unified 128-SAN cap, `sha384_wipe`/`tls_wire_wipe`, TLS 1.3 P-256 server + mTLS (`tls_server_init_mtls`, `tls_client_init_mtls`, `tls_peer_leaf_der`), and live OpenSSL 3.5 interoperability.
+- **M80 — Multi-Package `[workspace]` Manifests & Bounded `cap Args`:** Strict virtual `[workspace]` manifests (`E0513_INVALID_WORKSPACE`, `-p`/`--package`, symlink & `vendor/` confinement), bounded hosted `cap Args` (`cap_args`, `args_count`, `args_copy`, startup exit `126`, strict RFC 3629 UTF-8), and tightened `native_verify` rejecting unknown `__silex_*` symbols.
+- **M81 — `v2.3.0` General Availability:** Version bump to `2.3.0`, CI registration (`m78_simd_perf`, `m79_mtls_p256`, `m80_workspace_args`), verified `v2.3.0` `q8_matmul` benchmarks in `docs/BENCHMARKS.md`, zero external `Cargo.lock` drift (`44` external crates), `#![forbid(unsafe_code)]`, and full dual-backend + cross-family `Claude Opus 5.6` audits.

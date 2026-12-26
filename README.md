@@ -2,7 +2,7 @@
 
 > Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
 
-**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.2.0`)
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.3.0`)
 
 The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
 
@@ -17,12 +17,14 @@ Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use th
 - [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
 - [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
 - [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
-- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.2.0`.
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.3.0`.
 - [Flagship Standalone Proof (`examples/silex-shell/`)](examples/silex-shell/README.md) — End-to-end capability-isolated proxy, kernel-confined worker, and pure-Silex RFC 8032 Ed25519 receipt signer.
 
 ## Highlights
 
-Silex `v2.2.0` adds inference-class systems primitives across both backends: deterministic floating-point & portable SIMD/quantized math (`f32`/`f64`, storage-only `f16`/`bf16`, `v4f32`/`v8f32`/`v8f16`/`v16i8`/`v4i32`, zero-`libm` activations, `simd_dot_i8x16`/`simd_dot_q4x16`, and [benchmarks/systems/q8_matmul.sx](benchmarks/systems/q8_matmul.sx)), GPU workgroup `@gpu_shared` SRAM tiling with uniform `gpu_barrier()`, warp shuffles, MMA, static/simulator data-race checking (`E0219`, `E0237`, `E0238`), a pure-Rust `--freestanding --boot-format=pvh|multiboot2` x86-64 micro-VM image builder ([examples/freestanding_vm/main.sx](examples/freestanding_vm/main.sx), 12 KiB PVH image with 4 KiB hardware `W^X` paging and stack guard page), and `std.crypto`/`std.tls`/`cap Net` hardening (`sha256_wipe`/`sha512_wipe`, `x509_parse_cert`, `tls_client_init_pinned`, `net_tcp_shutdown_write`).
+Silex `v2.3.0` delivers vector-accumulating quantized SIMD (`simd_dot_acc_i8x16`, `simd_dot_acc_q4x16`, `simd_hadd_i32x4`) with sound non-wrapping scaled-loop bounds-check elision (emitting a 5-instruction Apple Silicon `sdot.4s` inner loop with zero bounds traps in [benchmarks/systems/q8_matmul.sx](benchmarks/systems/q8_matmul.sx)), constant-time RFC 6979 ECDSA P-256 signing (`std.crypto.ecdsa`) and TLS 1.3 P-256 + mutual TLS (`std.tls`, verified against live OpenSSL 3.5), X.509 validity timestamps (`F-021`), unified 128-SAN cap (`F-022`), `sha384_wipe`/`tls_wire_wipe`, virtual multi-package `[workspace]` manifests (`E0513_INVALID_WORKSPACE`, `-p`/`--package`), and bounded hosted `cap Args` with tightened `native_verify` symbol checks.
+
+Silex `v2.2.0` added inference-class systems primitives across both backends: deterministic floating-point & portable SIMD/quantized math (`f32`/`f64`, storage-only `f16`/`bf16`, `v4f32`/`v8f32`/`v8f16`/`v16i8`/`v4i32`, zero-`libm` activations, `simd_dot_i8x16`/`simd_dot_q4x16`, and [benchmarks/systems/q8_matmul.sx](benchmarks/systems/q8_matmul.sx)), GPU workgroup `@gpu_shared` SRAM tiling with uniform `gpu_barrier()`, warp shuffles, MMA, static/simulator data-race checking (`E0219`, `E0237`, `E0238`), a pure-Rust `--freestanding --boot-format=pvh|multiboot2` x86-64 micro-VM image builder ([examples/freestanding_vm/main.sx](examples/freestanding_vm/main.sx), 12 KiB PVH image with 4 KiB hardware `W^X` paging and stack guard page), and `std.crypto`/`std.tls`/`cap Net` hardening (`sha256_wipe`/`sha512_wipe`, `x509_parse_cert`, `tls_client_init_pinned`, `net_tcp_shutdown_write`).
 
 Silex `v2.1.0` introduced pure-Silex `std.crypto.*` (`hash`, `hkdf`, `aead`, `x25519`, `ed25519`, `ecdsa`, `rsa`, `x509` with constant-time secret-key/tag operations and strict DER/X.509v3 verification), sans-I/O RFC 8446 TLS 1.3 client and Ed25519 server (`std.tls`) with `linear struct TlsSecrets@enclave`, streaming `std.http` (`ChunkDecoder`, `SseParser`), bounded `std.json` (`max_members <= 256`, `JSON_MAX_DUP_SCAN_BYTES`, `JsonCursor`, `JsonWriter`), native `cap Clock`/`cap Rng`, and non-elidable `secure_zero`.
 
@@ -70,7 +72,7 @@ Both native backends verify every object and archive before publication.
 The [TLV parser](benchmarks/systems/verified_slice_parser.sx) checks the
 header range at the C boundary. Its internal helper uses `requires` and
 `ensures`. The compiler proves all three header reads are in bounds.
-See the [measurements](docs/BENCHMARKS.md) and [v2.2 specification](docs/SPEC.md).
+See the [measurements](docs/BENCHMARKS.md) and [v2.3 specification](docs/SPEC.md).
 
 ```sh
 silexc check app.sx --target thumbv7em-none-eabihf

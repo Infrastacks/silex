@@ -2,6 +2,23 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.3.0] - 2026-12-26
+
+### Vector-Accumulating SIMD, Constant-Time P-256 / TLS 1.3 mTLS, Virtual Workspaces & Bounded `cap Args` (M78–M81)
+- **Vector-Accumulating Quantized SIMD & Sound Non-Wrapping Bounds-Check Elision (M78):** Added `simd_dot_acc_i8x16`, `simd_dot_acc_q4x16` (8-byte offset-binary nibbles), and `simd_hadd_i32x4` across both Cranelift (`--dev`) and LLVM/MLIR (`--release`), lowering directly to `@llvm.aarch64.neon.sdot.v4i32.v16i8` (`sdot.4s`) on Apple Silicon and baseline-safe signed widening sequences on all other targets. Added overflow-safe (`idx <= len && N <= len - idx`) scaled-loop bounds-check elision in `silex-refine` requiring non-wrapping `n <= USIZE_MAX / c` with a dedicated solver fuel budget, strict per-slice scoping, cross-block vector SSA verification, preserved `kernel fn` address guards and DMA taint tracking, and updated [benchmarks/systems/q8_matmul.sx](benchmarks/systems/q8_matmul.sx) with zero inner-loop bounds traps.
+- **Constant-Time ECDSA P-256 Signing, TLS 1.3 mTLS & X.509/TLS Hardening (M79):**
+  - Added `@enclave` constant-time RFC 6979 HMAC-SHA256 ECDSA P-256 signing (`ecdsa_p256_public_key`, `ecdsa_p256_sign_rfc6979`, unmodified `s` matching RFC 6979 Appendix A.2.5 and OpenSSL) using dedicated constant-time arithmetic (`ct_select_u64`, complete projective addition, Fermat inversion) and mandatory `secure_zero` wiping on every exit path.
+  - Added `X509Purpose { Server, Client }` and `x509_verify_step_purpose`, `F-021` exact RFC 5280 validity timestamps (`not_before_utc`, `not_after_utc: i64` and `x509_cert_valid_at` enforcing UTCTime `1950–2049` and GeneralizedTime `2050–9999`), `sha384_wipe` (with stack wiping in `sha384` / `sha384_finalize`), and `tls_wire_wipe` (clearing all wire/transcript buffers while `fail()` preserves the sealed fatal alert until explicit wipe).
+  - Added TLS 1.3 P-256 server signing (`TlsSignKeyKind`, `tls_server_init_with_kind`) and mutual TLS (`tls_server_init_mtls`, `tls_server_step_mtls`, `tls_client_init_mtls`, `tls_client_step_mtls`, `tls_peer_leaf_der`) with immutable mode/role/pin checks, `TlsError::CertificateRequired` (RFC 8446 alert `116`), extension `50` (`signature_algorithms_cert`) support for RSA PKCS#1 CA chains, and live OpenSSL 3.5.10 interoperability across both backends (`TlsWireBuf` growth `80 B`, max `host_stack` `516 KiB`).
+- **Breaking changes (M79):**
+  - `X509_MAX_SANS = 128` (`F-022`) is now enforced uniformly across `x509_parse_cert`, `x509_verify_chain`, and incremental `X509ChainVerifier` (rejecting entry 129 and duplicate SAN extensions).
+  - `X509UnverifiedCert` adds `pub not_before_utc: i64` and `pub not_after_utc: i64` (`F-021`).
+  - `TlsError` adds the `CertificateRequired` variant (RFC 8446 alert `116`).
+- **Virtual Multi-Package `[workspace]` Manifests & Bounded `cap Args` (M80):**
+  - Added strict virtual `[workspace]` manifests (`E0513_INVALID_WORKSPACE`) with full pre-validation before dispatch, canonical symlink and `<member>/silex.toml` confinement, `vendor/` exclusion, duplicate path/case-insensitive package name rejection, `-p` / `--package` selection (required for `build` and `--diag=sarif`), and atomic lockfile validation.
+  - Added hosted `--emit=exe` capability `cap Args` (`cap_args(root)`, `args_count`, `args_copy`) with startup capture (`__silex_args_init` before `cap Sandbox`, failing closed with exit `126` on `argc < 1`, `> 256` user args, or any arg `> 4096` bytes), strict RFC 3629 UTF-8 validation, exact error ordering (`SX_EINVAL=22`, `SX_ERANGE=34`, `SX_EILSEQ=84`, zero bytes written on error), embedded `"Args"` policy descriptor, and tightened `native_verify` rejecting unknown `__silex_*` symbols and unmapped stripped startup pointers (`E0607_BINARY_VERIFY_FAILED`).
+- **Release Gate (M81):** Bumped workspace and CLI version to `2.3.0`, registered `m78_simd_perf`, `m79_mtls_p256`, and `m80_workspace_args` in CI, preserved `#![forbid(unsafe_code)]` across all 10 compiler crates with zero new external dependencies (`44` pinned external crates), updated `docs/BENCHMARKS.md` with verified `v2.3.0` `q8_matmul` measurements, and passed full dual-backend workspace tests + cross-family `Claude Opus 5.6` audits (`0C / 0H`).
+
 ## [2.2.0] - 2026-12-26
 
 ### Inference-Class Systems Primitives: Floating-Point/SIMD, GPU `@gpu_shared` Race Checking & Freestanding Micro-VM Boot Harness (M74–M77)
