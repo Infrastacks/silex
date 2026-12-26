@@ -15,7 +15,11 @@ use silex_ir::{IrInst as Op, IrProgram, IrTerminator as Term, IrType, Linkage as
 use std::collections::HashMap;
 const TRAP: TrapCode = TrapCode::unwrap_user(1);
 fn ty(t: IrType) -> Type {
-    Type::int(u16::from(t.bits())).unwrap()
+    match t {
+        IrType::F32 => cranelift_codegen::ir::types::F32,
+        IrType::F64 => cranelift_codegen::ir::types::F64,
+        _ => Type::int(u16::from(t.bits())).unwrap(),
+    }
 }
 fn param(t: IrType, signed: bool) -> AbiParam {
     let a = AbiParam::new(ty(t));
@@ -200,7 +204,7 @@ pub fn compile(
                 b.switch_to_block(blocks[index]);
             }
             let block = &fun.blocks[index];
-            for inst in &block.insts {
+            for inst in silex_ir::scalarize(&block.insts)?.iter() {
                 mark(&mut b, inst.span)?;
                 let args: Vec<_> = inst.kind.inputs().iter().map(|v| values[&v.id]).collect();
                 let dst = || ty(inst.outputs[0].ty);
@@ -324,8 +328,33 @@ pub fn compile(
                         outputs.push(value);
                         flag
                     }
+                    Op::Compare(op, x, _) if x.ty.float() => {
+                        use cranelift_codegen::ir::condcodes::FloatCC as F;
+                        b.ins().fcmp(
+                            match *op {
+                                "oeq" => F::Equal,
+                                "une" => F::NotEqual,
+                                "olt" => F::LessThan,
+                                "ole" => F::LessThanOrEqual,
+                                "ogt" => F::GreaterThan,
+                                "oge" => F::GreaterThanOrEqual,
+                                _ => unreachable!(),
+                            },
+                            args[0],
+                            args[1],
+                        )
+                    }
                     Op::Compare(op, ..) => b.ins().icmp(cond(op), args[0], args[1]),
-                    Op::Cast(op, _) => match *op {
+                    Op::Cast(op, x) => match *op {
+                        "bitcast" if ty(x.ty) == dst() => args[0],
+                        "bitcast" => b.ins().bitcast(dst(), flags, args[0]),
+                        "sitofp" => b.ins().fcvt_from_sint(dst(), args[0]),
+                        "uitofp" => b.ins().fcvt_from_uint(dst(), args[0]),
+                        "sat" => b.ins().fcvt_to_sint_sat(dst(), args[0]),
+                        "fpext" => b.ins().fpromote(dst(), args[0]),
+                        "fptrunc" => b.ins().fdemote(dst(), args[0]),
+                        "sqrt" => b.ins().sqrt(args[0]),
+                        "fneg" => b.ins().fneg(args[0]),
                         "trunc" => b.ins().ireduce(dst(), args[0]),
                         "zext" => b.ins().uextend(dst(), args[0]),
                         _ => b.ins().sextend(dst(), args[0]),
@@ -462,6 +491,10 @@ pub fn compile(
 }
 fn binary(b: &mut FunctionBuilder<'_>, op: &str, x: Value, y: Value) -> Value {
     match op {
+        "fadd" => b.ins().fadd(x, y),
+        "fsub" => b.ins().fsub(x, y),
+        "fmul" => b.ins().fmul(x, y),
+        "fdiv" => b.ins().fdiv(x, y),
         "add" => b.ins().iadd(x, y),
         "sub" => b.ins().isub(x, y),
         "mul" => b.ins().imul(x, y),
@@ -753,7 +786,7 @@ fn mmio_helpers_distinguish_width_and_direction() {
         ty: I64,
         space: MemorySpace::Host,
     };
-    for (i, ty) in [(5, I8), (6, IrType(16)), (0, I32), (1, I64)] {
+    for (i, ty) in [(5, I8), (6, IrType::Int(16)), (0, I32), (1, I64)] {
         let value = V {
             id: 1,
             ty,

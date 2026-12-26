@@ -350,14 +350,40 @@ pub enum BaseTypeKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PrimType {
+    Float(FloatPrim),
+    Vector(VectorPrim),
     Bool,
     Int(IntPrim),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FloatPrim {
+    F16,
+    Bf16,
+    F32,
+    F64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VectorPrim {
+    V4F32,
+    V8F32,
+    V8F16,
+    V16I8,
+    V4I32,
+}
 impl PrimType {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Bool => "bool",
+            Self::Float(FloatPrim::F16) => "f16",
+            Self::Float(FloatPrim::Bf16) => "bf16",
+            Self::Float(FloatPrim::F32) => "f32",
+            Self::Float(FloatPrim::F64) => "f64",
+            Self::Vector(VectorPrim::V4F32) => "v4f32",
+            Self::Vector(VectorPrim::V8F32) => "v8f32",
+            Self::Vector(VectorPrim::V8F16) => "v8f16",
+            Self::Vector(VectorPrim::V16I8) => "v16i8",
+            Self::Vector(VectorPrim::V4I32) => "v4i32",
             Self::Int(i) => i.as_str(),
         }
     }

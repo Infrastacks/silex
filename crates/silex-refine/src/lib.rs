@@ -296,6 +296,7 @@ pub fn verify_program_with_budget<'a>(
             state: State::default(),
             loops: Vec::new(),
             subject: None,
+            opaque: std::collections::BTreeSet::new(),
             poisoned: matches!(f.ret.ty, Ty::Error),
         };
         for l in &f.locals {
@@ -360,6 +361,7 @@ struct Verifier<'a, 'b> {
     entry_measure: Option<solver::Measure>,
     state: State,
     subject: Option<Id>,
+    opaque: std::collections::BTreeSet<Id>,
     poisoned: bool,
 }
 impl<'a> Verifier<'a, '_> {
@@ -816,6 +818,17 @@ impl<'a> Verifier<'a, '_> {
                     .op("cast", x, x, domain(ty, self.p.target_layout))
             }
             .into(),
+            E::Unary { operand, .. } if ty.is_float() => {
+                self.expr(operand);
+                self.unknown(ty, "float")
+            }
+            E::Binary { lhs, rhs, .. } if lhs.ty.ty.is_float() => {
+                self.expr(lhs);
+                self.expr(rhs);
+                let result = self.unknown(ty, "float operation");
+                self.opaque.insert(result.id);
+                result
+            }
             E::Unary { op, operand } => {
                 let x = self.expr(operand);
                 let z = self.solver.lit(0);
@@ -834,10 +847,14 @@ impl<'a> Verifier<'a, '_> {
                 let x = self.expr(lhs);
                 let y = if matches!(op, BinOp::And | BinOp::Or) {
                     let saved = self.state.clone();
-                    self.state.facts.push((x, *op == BinOp::And));
+                    if !self.opaque.contains(&x) {
+                        self.state.facts.push((x, *op == BinOp::And));
+                    }
                     let y = self.expr(rhs);
                     let mut skipped = saved.clone();
-                    skipped.facts.push((x, *op == BinOp::Or));
+                    if !self.opaque.contains(&x) {
+                        skipped.facts.push((x, *op == BinOp::Or));
+                    }
                     self.join(saved, skipped);
                     y
                 } else {
@@ -880,10 +897,14 @@ impl<'a> Verifier<'a, '_> {
             } => {
                 let c = self.expr(cond);
                 let saved = self.state.clone();
-                self.state.facts.push((c, true));
+                if !self.opaque.contains(&c) {
+                    self.state.facts.push((c, true));
+                }
                 let yes = self.block_with_exit(then_block, at_exit);
                 let left = std::mem::replace(&mut self.state, saved.clone());
-                self.state.facts.push((c, false));
+                if !self.opaque.contains(&c) {
+                    self.state.facts.push((c, false));
+                }
                 let no = if let Some(other) = else_branch {
                     self.expr_with_exit(other, at_exit)
                 } else {
@@ -1074,6 +1095,10 @@ impl<'a> Verifier<'a, '_> {
         {
             self.exit(&value, expr_node.span);
         }
-        value
+        if ty.is_float() {
+            self.unknown(ty, "float")
+        } else {
+            value
+        }
     }
 }

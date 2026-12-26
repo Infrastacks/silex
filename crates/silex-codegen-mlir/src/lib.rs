@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Text backends for Silex SSA. Clang receives IR on stdin and returns an object on stdout.
+pub mod boot_image;
 mod gpu;
 pub mod native_verify;
 pub const THREAD_RUNTIME: &str = include_str!("silex_rt_thread.c");
@@ -244,6 +245,7 @@ fn clang_with_cache(
         cmd.args(["-mcpu=mvp", "-mbulk-memory"]);
     }
     cmd.arg(format!("-{:?}", o.opt_level)).args([
+        "-ffp-contract=off",
         "-c",
         "-x",
         "ir",

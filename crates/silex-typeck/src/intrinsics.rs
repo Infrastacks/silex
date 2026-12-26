@@ -324,6 +324,7 @@ impl ThreadOp {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntrinsicKind {
+    Numeric(Numeric),
     Proc(ProcOp),
     ExtractProc,
     Net(NetOp),
@@ -473,8 +474,110 @@ impl IntrinsicKind {
     }
 }
 
+// Keep spelling, arity, and parameter modes together. Only mutable
+// slices require inout. Numeric values are passed by copy.
+macro_rules! numeric_ops {
+    ($($id:ident, $name:literal, [$($arg:expr),*], $ret:expr;)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Numeric { $($id,)* }
+
+        impl Numeric {
+            fn lookup(name: &str) -> Option<Self> {
+                Some(match name {
+                    $($name => Self::$id,)*
+                    _ => return None,
+                })
+            }
+
+            fn signature(self) -> IntrinsicSig {
+                use silex_ast::{FloatPrim::*, VectorPrim::*, IntPrim::*};
+
+                fn f(k: silex_ast::FloatPrim) -> Ty { Ty::Prim(PrimType::Float(k)) }
+                fn v(k: silex_ast::VectorPrim) -> Ty { Ty::Prim(PrimType::Vector(k)) }
+                fn i(k: IntPrim) -> Ty { Ty::Prim(PrimType::Int(k)) }
+                let param = |ty| IntrinsicParam {
+                    mode: match ty {
+                        Ty::Slice(_) => ParamMode::Let,
+                        Ty::MutSlice(_) => ParamMode::Inout,
+                        _ => ParamMode::Copy,
+                    },
+                    ty: SpacedTy::host(ty),
+                };
+                let (params, ret) = match self {
+                    $(Self::$id => (vec![$(param($arg)),*], $ret),)*
+                };
+                IntrinsicSig {
+                    kind: IntrinsicKind::Numeric(self),
+                    is_generic_declassify: false,
+                    params,
+                    ret: SpacedTy::host(ret),
+                }
+            }
+        }
+    };
+}
+
+numeric_ops! {
+    F16FromBits, "f16_from_bits", [i(U16)], f(F16);
+    F16ToBits, "f16_to_bits", [f(F16)], i(U16);
+    F16ToF32, "f16_to_f32", [f(F16)], f(F32);
+    F32ToF16, "f32_to_f16", [f(F32)], f(F16);
+    Bf16FromBits, "bf16_from_bits", [i(U16)], f(Bf16);
+    Bf16ToBits, "bf16_to_bits", [f(Bf16)], i(U16);
+    Bf16ToF32, "bf16_to_f32", [f(Bf16)], f(F32);
+    F32ToBf16, "f32_to_bf16", [f(F32)], f(Bf16);
+    F32FromBits, "f32_from_bits", [i(U32)], f(F32);
+    F32ToBits, "f32_to_bits", [f(F32)], i(U32);
+    F64FromBits, "f64_from_bits", [i(U64)], f(F64);
+    F64ToBits, "f64_to_bits", [f(F64)], i(U64);
+    F64ToF32, "f64_to_f32", [f(F64)], f(F32);
+    F32ToF64, "f32_to_f64", [f(F32)], f(F64);
+    I32ToF32, "i32_to_f32", [i(I32)], f(F32);
+    U32ToF32, "u32_to_f32", [i(U32)], f(F32);
+    F32ToI32Sat, "f32_to_i32_sat", [f(F32)], i(I32);
+    F32Sqrt, "f32_sqrt", [f(F32)], f(F32);
+    F32Rsqrt, "f32_rsqrt", [f(F32)], f(F32);
+    F32Sin, "f32_sin", [f(F32)], f(F32);
+    F32Cos, "f32_cos", [f(F32)], f(F32);
+    F32Exp, "f32_exp", [f(F32)], f(F32);
+    SimdSplatF32x4, "simd_splat_f32x4", [f(F32)], v(V4F32);
+    SimdLoadF32x4, "simd_load_f32x4", [Ty::Slice(Box::new(f(F32))), i(Usize)], v(V4F32);
+    SimdStoreF32x4, "simd_store_f32x4", [Ty::MutSlice(Box::new(f(F32))), i(Usize), v(V4F32)], Ty::Unit;
+    SimdAddF32x4, "simd_add_f32x4", [v(V4F32), v(V4F32)], v(V4F32);
+    SimdMulF32x4, "simd_mul_f32x4", [v(V4F32), v(V4F32)], v(V4F32);
+    SimdMulAddF32x4, "simd_mul_add_f32x4", [v(V4F32), v(V4F32), v(V4F32)], v(V4F32);
+    SimdHaddF32x4, "simd_hadd_f32x4", [v(V4F32)], f(F32);
+    SimdSplatF32x8, "simd_splat_f32x8", [f(F32)], v(V8F32);
+    SimdLoadF32x8, "simd_load_f32x8", [Ty::Slice(Box::new(f(F32))), i(Usize)], v(V8F32);
+    SimdStoreF32x8, "simd_store_f32x8", [Ty::MutSlice(Box::new(f(F32))), i(Usize), v(V8F32)], Ty::Unit;
+    SimdAddF32x8, "simd_add_f32x8", [v(V8F32), v(V8F32)], v(V8F32);
+    SimdMulF32x8, "simd_mul_f32x8", [v(V8F32), v(V8F32)], v(V8F32);
+    SimdMulAddF32x8, "simd_mul_add_f32x8", [v(V8F32), v(V8F32), v(V8F32)], v(V8F32);
+    SimdHaddF32x8, "simd_hadd_f32x8", [v(V8F32)], f(F32);
+    SimdSplatI32x4, "simd_splat_i32x4", [i(I32)], v(V4I32);
+    SimdLoadF16x8, "simd_load_f16x8", [Ty::Slice(Box::new(f(F16))), i(Usize)], v(V8F16);
+    SimdStoreF16x8, "simd_store_f16x8", [Ty::MutSlice(Box::new(f(F16))), i(Usize), v(V8F16)], Ty::Unit;
+    SimdLoadI8x16, "simd_load_i8x16", [Ty::Slice(Box::new(i(I8))), i(Usize)], v(V16I8);
+    SimdF16x8ToF32x8, "simd_f16x8_to_f32x8", [v(V8F16)], v(V8F32);
+    SimdF32x8ToF16x8, "simd_f32x8_to_f16x8", [v(V8F32)], v(V8F16);
+    SimdDotI8x16, "simd_dot_i8x16", [v(V16I8), v(V16I8), i(I32)], i(I32);
+    SimdDotQ4x16, "simd_dot_q4x16", [Ty::Slice(Box::new(i(U8))), i(Usize), v(V16I8), i(I32)], i(I32);
+}
+
+impl Numeric {
+    pub fn store(self) -> bool {
+        matches!(
+            self,
+            Self::SimdStoreF32x4 | Self::SimdStoreF32x8 | Self::SimdStoreF16x8
+        )
+    }
+}
+
 /// Resolve a built-in intrinsic name, if any.
 pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
+    if let Some(op) = Numeric::lookup(name) {
+        return Some(IntrinsicKind::Numeric(op));
+    }
     if (name.starts_with("net_") || name.starts_with("reactor_"))
         && let Some(op) = NetOp::ALL
             .into_iter()
@@ -678,6 +781,7 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
     };
     let word = || p_copy(int_ty(IntPrim::U64));
     match kind {
+        K::Numeric(op) => op.signature(),
         K::Proc(op) => {
             use ProcOp::{
                 Kill, Pipe, PipeRead, PipeReadClose, PipeReadTimeout, PipeWrite, PipeWriteClose,

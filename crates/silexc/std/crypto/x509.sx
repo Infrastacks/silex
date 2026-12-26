@@ -285,13 +285,19 @@ fn names(
     let seq: Tlv,
     let host: Slice[u8],
     copy ip: bool,
+    copy limit_sans: bool,
     inout policy: Policy
 ) -> Result[bool, X509Error] {
     var p = seq.off;
     if p == seq.end {
         return Result::Err(X509Error::Extension);
     }
+    var count = 0usize;
     while p < seq.end {
+        if limit_sans && count >= 128usize {
+            return Result::Err(X509Error::Bounds);
+        }
+        count = count + 1;
         let n = tlv(b, inout p, seq.end, 0u8)?;
         if n.tag == 130u8 {
             if !dns(b[n.off..n.end], true) {
@@ -319,6 +325,7 @@ fn extensions(
     let wrapper: Tlv,
     let host: Slice[u8],
     copy ip: bool,
+    copy limit_sans: bool,
     inout policy: Policy
 ) -> Result[bool, X509Error] {
     let seq = exact(b, wrapper.off, wrapper.end, 48u8)?;
@@ -413,7 +420,7 @@ fn extensions(
         } else if kind == 17u8 {
             policy.san_critical = critical;
             let san = exact(b, value.off, value.end, 48u8)?;
-            let _ = names(b, san, host, ip, inout policy)?;
+            let _ = names(b, san, host, ip, limit_sans, inout policy)?;
         } else if critical {
             return Result::Err(X509Error::Unsupported);
         }
@@ -750,7 +757,8 @@ fn parse(
     let host: Slice[u8],
     copy ip: bool,
     copy now: u64,
-    copy anchor: bool
+    copy anchor: bool,
+    copy verify_chain: bool
 ) -> Result[Cert, X509Error] {
     let cert = exact(b, 0usize, b.len, 48u8)?;
     var p = cert.off;
@@ -805,7 +813,7 @@ fn parse(
     let end = exact(b, j, validity.end, 0u8)?;
     let before = time(b, begin)?;
     let after = time(b, end)?;
-    if now < before || now > after {
+    if after < before || (verify_chain && (now < before || now > after)) {
         return Result::Err(X509Error::Time);
     }
     let subject = tlv(b, inout i, tbs.end, 48u8)?;
@@ -839,7 +847,7 @@ fn parse(
             return Result::Err(X509Error::Version);
         }
         let ext = exact(b, i, tbs.end, 163u8)?;
-        let _ = extensions(b, ext, host, ip, inout policy)?;
+        let _ = extensions(b, ext, host, ip, !verify_chain, inout policy)?;
     }
     if subject.off == subject.end && (!policy.san_critical || policy.ca) {
         return Result::Err(X509Error::Extension);
@@ -950,13 +958,7 @@ fn anchor_ok(let ca: Cert, copy below: usize) -> bool {
     (!ca.v3 || policy.ca || policy.cert_sign) && (!policy.basic || policy.ca) && (!policy.usage || policy.cert_sign) && policy.path >= below && policy.server
 }
 
-fn leaf_key(let current: Cert) -> Result[X509LeafKey, X509Error] {
-    if !current.policy.matched {
-        return Result::Err(X509Error::Identity);
-    }
-    if !current.policy.server || (current.policy.usage && !current.policy.sign) || current.policy.ca || current.policy.cert_sign {
-        return Result::Err(X509Error::Usage);
-    }
+fn parsed_kind(let current: Cert) -> X509KeyType {
     var kind = X509KeyType::Ed25519;
     if current.kind == 2usize {
         kind = X509KeyType::EcdsaP256;
@@ -965,6 +967,58 @@ fn leaf_key(let current: Cert) -> Result[X509LeafKey, X509Error] {
     } else if current.kind == 4usize {
         kind = X509KeyType::Rsa;
     }
+    kind
+}
+
+// Ranges refer to the original DER. No issuer, signature, identity or
+// current-time verification has been performed.
+pub struct X509UnverifiedCert {
+    pub kind: X509KeyType,
+    pub tbs: ByteRange,
+    pub issuer: ByteRange,
+    pub subject: ByteRange,
+    pub spki: ByteRange,
+    pub key: ByteRange,
+    pub signature: ByteRange
+}
+
+fn encoded_range(let item: Tlv) -> ByteRange {
+    ByteRange {
+        offset: item.start,
+        len: item.end - item.start
+    }
+}
+
+pub fn x509_parse_cert(let der: Slice[u8]) -> Result[X509UnverifiedCert, X509Error] {
+    if der.len == 0usize || der.len > X509_MAX_CERT_BYTES {
+        return Result::Err(X509Error::Bounds);
+    }
+    let cert = parse(der, der[..0], false, 0u64, false, false)?;
+    Result::Ok(X509UnverifiedCert {
+        kind: parsed_kind(cert),
+        tbs: encoded_range(cert.tbs),
+        issuer: encoded_range(cert.issuer),
+        subject: encoded_range(cert.subject),
+        spki: encoded_range(cert.spki),
+        key: ByteRange {
+            offset: cert.key.off,
+            len: cert.key.end - cert.key.off
+        },
+        signature: ByteRange {
+            offset: cert.sig.off + 1,
+            len: cert.sig.end - cert.sig.off - 1
+        }
+    })
+}
+
+fn leaf_key(let current: Cert) -> Result[X509LeafKey, X509Error] {
+    if !current.policy.matched {
+        return Result::Err(X509Error::Identity);
+    }
+    if !current.policy.server || (current.policy.usage && !current.policy.sign) || current.policy.ca || current.policy.cert_sign {
+        return Result::Err(X509Error::Usage);
+    }
+    let kind = parsed_kind(current);
     let leaf = X509LeafKey {
         kind: kind,
         spki: ByteRange {
@@ -1034,7 +1088,7 @@ fn advance(
     let b = chain[start..end];
     let current = match state.current {
         Option::Some(c) => c,
-        Option::None => parse(b, host, ip, now, false)?
+        Option::None => parse(b, host, ip, now, false, true)?
     };
     let leaf = match state.leaf {
         Option::Some(k) => k,
@@ -1060,7 +1114,7 @@ fn advance(
             Err(_) => false
         };
         if candidate {
-            match parse(pin, host, ip, now, true) {
+            match parse(pin, host, ip, now, true, true) {
                 Ok(ca) => {
                     if anchor_ok(ca, count) {
                         if link(b, current, pin, ca) {
@@ -1078,7 +1132,7 @@ fn advance(
         return Result::Err(X509Error::Untrusted);
     }
     let parent = chain[end..end + lengths[next]];
-    let ca = parse(parent, host, ip, now, false)?;
+    let ca = parse(parent, host, ip, now, false, true)?;
     if !ca.policy.ca || !ca.policy.cert_sign || ca.policy.path < count || !ca.policy.server {
         return Result::Err(X509Error::Path);
     }

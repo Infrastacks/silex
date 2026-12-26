@@ -13,7 +13,7 @@ use crate::hir::{
     Callee, EnumCtorKind, HirBlock, HirCallArg, HirExpr, HirExprKind, HirMatchArm, HirPattern,
     HirPatternKind, HirStmt, HirStmtKind, LocalDef, MonoFn, TypedProgram,
 };
-use crate::intrinsics::{IntrinsicKind, intrinsic_sig, lookup_intrinsic};
+use crate::intrinsics::{IntrinsicKind, Numeric, intrinsic_sig, lookup_intrinsic};
 use crate::resolve::ResolvedModule;
 use crate::types::{
     ExternFnDef, ExternFnId, FnId, LocalId, MonoFnId, SpacedTy, Ty, TypeEnv, int_literal_fits,
@@ -42,6 +42,40 @@ struct MonoTask {
     instantiation_chain: Vec<Span>,
 }
 
+fn unsupported_numeric_type(ty: &Ty, triple: &str) -> bool {
+    let unsupported = |ty| unsupported_numeric_type(ty, triple);
+    match ty {
+        Ty::Prim(PrimType::Float(silex_ast::FloatPrim::F64)) => true,
+        Ty::Prim(PrimType::Float(_) | PrimType::Vector(_)) => {
+            triple == "riscv32imac-unknown-none-elf"
+        }
+        Ty::ThreadHandle(t)
+        | Ty::Spsc(_, t, _)
+        | Ty::Array { elem: t, .. }
+        | Ty::ProjectedArray { elem: t, .. }
+        | Ty::Slice(t)
+        | Ty::MutSlice(t)
+        | Ty::Option(t) => unsupported(t),
+        Ty::Result { ok, err } => unsupported(ok) || unsupported(err),
+        Ty::Struct { args, .. } | Ty::Enum { args, .. } => args.iter().any(unsupported),
+        _ => false,
+    }
+}
+
+fn check_numeric_type(ty: &Ty, triple: &str, span: Span, diags: &mut DiagBag) {
+    if matches!(
+        triple,
+        "riscv32imac-unknown-none-elf" | "thumbv7em-none-eabihf"
+    ) && unsupported_numeric_type(ty, triple)
+    {
+        diags.push(Diagnostic::error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            span,
+            format!("unsupported numeric type on {triple}"),
+        ));
+    }
+}
+
 /// Type-check and monomorphize a resolved module into a [`TypedProgram`].
 pub fn check_and_monomorphize(
     resolved: &ResolvedModule<'_>,
@@ -60,6 +94,23 @@ pub(crate) fn check_with_tests(
     policy: BuildPolicy,
     diags: &mut DiagBag,
 ) -> (TypedProgram, usize, usize) {
+    let triple = resolved.target_layout.triple;
+    for c in &resolved.consts {
+        check_numeric_type(&c.ty, triple, c.span, diags);
+    }
+    for field in resolved.structs.iter().flat_map(|s| &s.fields) {
+        check_numeric_type(&field.ty.ty, triple, field.span, diags);
+    }
+    for variant in resolved.enums.iter().flat_map(|e| &e.variants) {
+        for ty in &variant.fields {
+            check_numeric_type(ty, triple, variant.span, diags);
+        }
+    }
+    for def in &resolved.extern_fns[resolved.root_first_extern.0 as usize..] {
+        for ty in def.params.iter().map(|p| &p.ty).chain([&def.ret]) {
+            check_numeric_type(&ty.ty, triple, def.span, diags);
+        }
+    }
     let mut checker = ProgramChecker {
         extern_ids: HashMap::new(),
         extern_fns: Vec::new(),
@@ -382,6 +433,7 @@ impl ProgramChecker<'_> {
     fn check_fn_instance(&mut self, task: &MonoTask, diags: &mut DiagBag) -> MonoFn {
         let sig = &self.resolved.fn_sigs[task.fn_id.0 as usize];
         for ty in sig.params.iter().map(|p| &p.ty).chain([&sig.ret]) {
+            check_numeric_type(&ty.ty, self.resolved.target_layout.triple, sig.span, diags);
             self.resolved
                 .nominal_bounds(&ty.ty, Some(task.fn_id), sig.span, diags);
             if !task.type_args.is_empty()
@@ -833,6 +885,12 @@ impl FnChecker<'_, '_> {
                 .resolved
                 .body_type(self.fn_id, &raw.ty, self.type_args, ast_ty.span, diags),
             raw.space,
+        );
+        check_numeric_type(
+            &sub.ty,
+            self.type_env().target_layout.triple,
+            ast_ty.span,
+            diags,
         );
         self.prog
             .resolved
@@ -1603,7 +1661,10 @@ impl FnChecker<'_, '_> {
                         }
                     }
                     UnOp::Neg => {
-                        if !op_hir.ty.ty.is_signed_int() && !op_hir.ty.ty.is_error() {
+                        if !op_hir.ty.ty.arithmetic_float()
+                            && !op_hir.ty.ty.is_signed_int()
+                            && !op_hir.ty.ty.is_error()
+                        {
                             diags.push(Diagnostic::error(
                                 ErrorCode::E0202_TYPE_MISMATCH,
                                 operand.span,
@@ -1951,11 +2012,12 @@ impl FnChecker<'_, '_> {
             .resolved
             .function_types(self.fn_id)
             .resolve_base_type(&ty, self.type_params, false, diags);
-        Some(
-            self.prog
-                .resolved
-                .body_type(self.fn_id, &raw, self.type_args, name.span, diags),
-        )
+        let ty = self
+            .prog
+            .resolved
+            .body_type(self.fn_id, &raw, self.type_args, name.span, diags);
+        check_numeric_type(&ty, self.type_env().target_layout.triple, name.span, diags);
+        Some(ty)
     }
 
     fn check_struct_lit(
@@ -2065,6 +2127,7 @@ impl FnChecker<'_, '_> {
         let mut final_args = Vec::with_capacity(sdef.type_params.len());
         for (i, slot) in inferred.into_iter().enumerate() {
             if let Some(ty) = slot {
+                check_numeric_type(&ty, self.type_env().target_layout.triple, span, diags);
                 if ty.is_second_class(&self.type_env()) {
                     diags.push(Diagnostic::error(
                         ErrorCode::E0201_SECOND_CLASS_FORBIDDEN,
@@ -2470,6 +2533,7 @@ impl FnChecker<'_, '_> {
         let mut final_args = Vec::with_capacity(edef.type_params.len());
         for (i, slot) in inferred.into_iter().enumerate() {
             if let Some(ty) = slot {
+                check_numeric_type(&ty, self.type_env().target_layout.triple, span, diags);
                 if ty.is_second_class(&self.type_env()) {
                     diags.push(Diagnostic::error(
                         ErrorCode::E0201_SECOND_CLASS_FORBIDDEN,
@@ -2560,6 +2624,9 @@ impl FnChecker<'_, '_> {
                 let r = self.check_expr(rhs, Some(&l.ty.ty), diags);
                 self.expect_type_eq(&l.ty.ty, &r.ty.ty, rhs.span, diags);
                 let comparable = match &l.ty.ty {
+                    Ty::Prim(PrimType::Float(_) | PrimType::Vector(_)) => {
+                        l.ty.ty.arithmetic_float()
+                    }
                     Ty::Prim(_) | Ty::Error => true,
                     Ty::Enum { id, .. } => self.prog.resolved.enums[id.0 as usize]
                         .variants
@@ -2592,7 +2659,7 @@ impl FnChecker<'_, '_> {
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let l = self.check_expr(lhs, None, diags);
                 let r = self.check_expr(rhs, Some(&l.ty.ty), diags);
-                if !l.ty.ty.is_int() && !l.ty.ty.is_error() {
+                if !l.ty.ty.arithmetic_float() && !l.ty.ty.is_int() && !l.ty.ty.is_error() {
                     diags.push(Diagnostic::error(
                         ErrorCode::E0202_TYPE_MISMATCH,
                         lhs.span,
@@ -2663,7 +2730,11 @@ impl FnChecker<'_, '_> {
                 let l = self.check_expr(lhs, expected, diags);
                 let r = self.check_expr(rhs, Some(&l.ty.ty), diags);
                 let allows_bool = matches!(op, BinOp::BitAnd | BinOp::BitXor | BinOp::BitOr);
-                if !(l.ty.ty.is_int() || l.ty.ty.is_error() || (allows_bool && l.ty.ty.is_bool())) {
+                if !((l.ty.ty.arithmetic_float() && !allows_bool && op != BinOp::Rem)
+                    || l.ty.ty.is_int()
+                    || l.ty.ty.is_error()
+                    || (allows_bool && l.ty.ty.is_bool()))
+                {
                     diags.push(Diagnostic::error(
                         ErrorCode::E0202_TYPE_MISMATCH,
                         lhs.span,
@@ -3794,6 +3865,7 @@ impl FnChecker<'_, '_> {
         let mut final_args = Vec::with_capacity(sig.type_params.len());
         for (i, slot) in inferred.into_iter().enumerate() {
             if let Some(ty) = slot {
+                check_numeric_type(&ty, self.type_env().target_layout.triple, span, diags);
                 if ty.is_second_class(&self.type_env()) {
                     diags.push(Diagnostic::error(
                         ErrorCode::E0201_SECOND_CLASS_FORBIDDEN,
@@ -4203,6 +4275,27 @@ impl FnChecker<'_, '_> {
     ) -> HirExpr {
         use crate::types::CapPolicyId;
         use silex_ast::CapPolicy;
+        let triple = self.type_env().target_layout.triple;
+        if let IntrinsicKind::Numeric(op) = kind
+            && (triple == "riscv32imac-unknown-none-elf"
+                || triple == "thumbv7em-none-eabihf"
+                    && matches!(
+                        op,
+                        Numeric::F64FromBits
+                            | Numeric::F64ToBits
+                            | Numeric::F64ToF32
+                            | Numeric::F32ToF64
+                            | Numeric::F32Exp
+                            | Numeric::F32Sin
+                            | Numeric::F32Cos
+                    ))
+        {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0604_UNSUPPORTED_TARGET,
+                span,
+                format!("numeric intrinsic {op:?} is unsupported on {triple}"),
+            ));
+        }
         if kind.wasi() && self.type_env().target_layout.triple != "wasm32-wasip1" {
             diags.push(Diagnostic::error(
                 ErrorCode::E0604_UNSUPPORTED_TARGET,
@@ -4523,7 +4616,10 @@ impl FnChecker<'_, '_> {
             }
             if matches!(
                 kind,
-                IntrinsicKind::CtEq | IntrinsicKind::CtSelect | IntrinsicKind::CtEqBytes
+                IntrinsicKind::Numeric(_)
+                    | IntrinsicKind::CtEq
+                    | IntrinsicKind::CtSelect
+                    | IntrinsicKind::CtEqBytes
             ) {
                 match a_hir.ty.space {
                     MemorySpace::DmaShared => diags.push(Diagnostic::error(
@@ -4719,7 +4815,8 @@ impl FnChecker<'_, '_> {
                 // Attested authority also permits ordinary GPU operations.
             } else if matches!(
                 kind,
-                IntrinsicKind::CopyFromGpu
+                IntrinsicKind::Numeric(_)
+                    | IntrinsicKind::CopyFromGpu
                     | IntrinsicKind::CopyToGpu
                     | IntrinsicKind::DmaAtomicLoad(..)
                     | IntrinsicKind::DmaRead(_)

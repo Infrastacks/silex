@@ -5,7 +5,7 @@ use crate::{
         Callee, EnumCtorKind, HirBlock, HirExpr, HirExprKind as E, HirPattern, HirPatternKind as P,
         HirStmtKind as S, MonoFn, TypedProgram,
     },
-    intrinsics::IntrinsicKind as K,
+    intrinsics::{IntrinsicKind as K, Numeric as N},
     resolve::{ResolvedModule, resolve_items},
     types::{ConstVal as V, SpacedTy, Ty, int_bit_width, int_literal_fits},
 };
@@ -283,7 +283,19 @@ fn stage_inner(module: &Module, r: &mut ResolvedModule<'_>, build: &mut Build, d
                     ..
                 } => matches!(
                     k,
-                    K::WrappingAdd(_)
+                    K::Numeric(
+                        N::F32FromBits
+                            | N::F32ToBits
+                            | N::F64FromBits
+                            | N::F64ToBits
+                            | N::I32ToF32
+                            | N::U32ToF32
+                            | N::F32ToF64
+                            | N::F64ToF32
+                            | N::F32ToI32Sat
+                            | N::F32Sqrt
+                            | N::F32Rsqrt
+                    ) | K::WrappingAdd(_)
                         | K::WrappingMul(..)
                         | K::WrappingSub(_)
                         | K::WrappingCast { .. }
@@ -516,10 +528,34 @@ pub(crate) fn constant_flags(e: &HirExpr, r: &ResolvedModule<'_>) -> Option<u128
         _ => None,
     }
 }
+#[allow(clippy::float_cmp)] // Language equality is the IEEE operation.
 fn binary(layout: silex_ast::TargetLayout, op: BinOp, l: &V, r: &V) -> R<V> {
     use BinOp::{
         Add, And, BitAnd, BitOr, BitXor, Div, Eq, Ge, Gt, Le, Lt, Mul, Ne, Or, Rem, Shl, Shr, Sub,
     };
+    macro_rules! float_binary {
+        ($a:expr,$b:expr,$kind:ident) => {{
+            let (a, b) = ($a, $b);
+            return Ok(match op {
+                Eq => V::Bool(a == b),
+                Ne => V::Bool(a != b),
+                Lt => V::Bool(a < b),
+                Le => V::Bool(a <= b),
+                Gt => V::Bool(a > b),
+                Ge => V::Bool(a >= b),
+                Add => V::$kind((a + b).to_bits()),
+                Sub => V::$kind((a - b).to_bits()),
+                Mul => V::$kind((a * b).to_bits()),
+                Div => V::$kind((a / b).to_bits()),
+                _ => return Err(Flow::Error(FORBIDDEN)),
+            });
+        }};
+    }
+    match (l, r) {
+        (V::F32(a), V::F32(b)) => float_binary!(f32::from_bits(*a), f32::from_bits(*b), F32),
+        (V::F64(a), V::F64(b)) => float_binary!(f64::from_bits(*a), f64::from_bits(*b), F64),
+        _ => {}
+    }
     match op {
         Eq => return Ok(V::Bool(l == r)),
         Ne => return Ok(V::Bool(l != r)),
@@ -804,6 +840,8 @@ impl Vm<'_> {
                 match (op, &v) {
                     (UnOp::Not, V::Bool(b)) => Ok(V::Bool(!b)),
                     (UnOp::Not, V::Int { ty, .. }) => wrap(self.p.target_layout, *ty, !number(&v)?),
+                    (UnOp::Neg, V::F32(x)) => Ok(V::F32(x ^ (1 << 31))),
+                    (UnOp::Neg, V::F64(x)) => Ok(V::F64(x ^ (1 << 63))),
                     (UnOp::Neg, V::Int { ty, .. }) => int(self.p.target_layout, *ty, -number(&v)?),
                     _ => Err(Flow::Error(FORBIDDEN)),
                 }
@@ -913,6 +951,56 @@ impl Vm<'_> {
                     .collect::<R<Vec<_>>>()?;
                 match callee {
                     Callee::MonoFn(id) => self.call(&self.p.mono_fns[id.0 as usize], values),
+                    // These casts implement the requested rounding and saturating semantics.
+                    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                    Callee::Intrinsic(K::Numeric(op)) => {
+                        let layout = self.p.target_layout;
+                        match (op, &values[0]) {
+                            (N::F32FromBits, v) => Ok(V::F32(
+                                u32::try_from(number(v)?).map_err(|_| Flow::Error(TRAP))?,
+                            )),
+                            (N::F64FromBits, v) => Ok(V::F64(
+                                u64::try_from(number(v)?).map_err(|_| Flow::Error(TRAP))?,
+                            )),
+                            (N::F32ToBits, V::F32(x)) => int(
+                                layout,
+                                IntPrim::U32,
+                                if f32::from_bits(*x).is_nan() {
+                                    0x7fc0_0000
+                                } else {
+                                    i128::from(*x)
+                                },
+                            ),
+                            (N::F64ToBits, V::F64(x)) => int(
+                                layout,
+                                IntPrim::U64,
+                                if f64::from_bits(*x).is_nan() {
+                                    0x7ff8_0000_0000_0000
+                                } else {
+                                    i128::from(*x)
+                                },
+                            ),
+                            (N::I32ToF32 | N::U32ToF32, v) => {
+                                Ok(V::F32((number(v)? as f32).to_bits()))
+                            }
+                            (N::F32ToF64, V::F32(x)) => {
+                                Ok(V::F64(f64::from(f32::from_bits(*x)).to_bits()))
+                            }
+                            (N::F64ToF32, V::F64(x)) => {
+                                Ok(V::F32((f64::from_bits(*x) as f32).to_bits()))
+                            }
+                            (N::F32ToI32Sat, V::F32(x)) => {
+                                int(layout, IntPrim::I32, i128::from(f32::from_bits(*x) as i32))
+                            }
+                            (N::F32Sqrt | N::F32Rsqrt, V::F32(x)) => {
+                                let s = f32::from_bits(*x).sqrt();
+                                Ok(V::F32(
+                                    if *op == N::F32Rsqrt { 1.0 / s } else { s }.to_bits(),
+                                ))
+                            }
+                            _ => Err(Flow::Error(FORBIDDEN)),
+                        }
+                    }
                     Callee::Intrinsic(k) => {
                         let a = number(&values[0])?;
                         let ty = e.ty.ty.as_int().ok_or(Flow::Error(FORBIDDEN))?;

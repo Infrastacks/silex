@@ -57,6 +57,8 @@ fn ptr(text: &mut String, key: &str, v: Value, off: i32) -> String {
     format!("{p}o")
 }
 const PRELUDE: &str = r"declare void @llvm.trap()
+declare float @llvm.sqrt.f32(float)
+declare i32 @llvm.fptosi.sat.i32.f32(float)
 declare i1 @llvm.is.constant.{word}({word})
 declare void @llvm.memset.p0.{word}(ptr, i8, {word}, i1 immarg)
 declare void @llvm.memmove.p0.p0.{word}(ptr, ptr, {word}, i1 immarg)
@@ -247,7 +249,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                 .replace("{shift}", &(word.bits() - 1).to_string()),
         );
     }
-    for t in [8, 16, 32, 64].map(IrType) {
+    for t in [8, 16, 32, 64].map(IrType::Int) {
         for op in ["uadd", "usub", "umul", "sadd", "ssub", "smul"] {
             if ir.target_layout.is_wasm() && t.bits() == 64 && matches!(op, "umul" | "smul") {
                 continue;
@@ -600,7 +602,13 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     }
                     Op::Binary(op, x, y) => format!("{op} {} {x}, {y}", x.ty),
                     Op::Compare(op, x, y) => {
-                        writeln!(text, "  {tmp} = icmp {op} {} {x}, {y}", x.ty).unwrap();
+                        writeln!(
+                            text,
+                            "  {tmp} = {} {op} {} {x}, {y}",
+                            if x.ty.float() { "fcmp" } else { "icmp" },
+                            x.ty
+                        )
+                        .unwrap();
                         format!("zext i1 {tmp} to i8")
                     }
                     Op::Checked(op @ ("umul" | "smul"), x, y)
@@ -615,6 +623,23 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         writeln!(text,"  {tmp} = call {pair} @llvm.{op}.with.overflow.{t}({t} {x}, {t} {y})\n  {} = extractvalue {pair} {tmp}, 0\n  {tmp}function = extractvalue {pair} {tmp}, 1\n  {} = zext i1 {tmp}function to i8",inst.outputs[0],inst.outputs[1]).unwrap();
                         continue;
                     }
+                    Op::Cast("splat", x) => {
+                        let t = ty();
+                        let n = t.bytes() / x.ty.bytes();
+                        writeln!(
+                            text,
+                            "  {tmp} = insertelement {t} poison, {} {x}, i32 0",
+                            x.ty
+                        )
+                        .unwrap();
+                        format!("shufflevector {t} {tmp}, {t} poison, <{n} x i32> zeroinitializer")
+                    }
+                    Op::Cast("sat", x) => format!("call i32 @llvm.fptosi.sat.i32.f32(float {x})"),
+                    Op::Cast("sqrt", x) => format!("call float @llvm.sqrt.f32(float {x})"),
+                    Op::Cast("fneg", x) => format!("fneg {} {x}", x.ty),
+                    Op::Cast("bitcast", x) if ty().to_string() == x.ty.to_string() => {
+                        format!("or {} {x}, 0", x.ty)
+                    }
                     Op::Cast(op, x) => format!("{op} {} {x} to {}", x.ty, ty()),
                     Op::Swap(x) => format!("call {0} @llvm.bswap.{0}({0} {x})", x.ty),
                     Op::Select(c, x, y) => {
@@ -623,15 +648,17 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     }
                     Op::Load(a, o) => {
                         format!(
-                            "load {}, ptr {}, align 1",
+                            "load {}, ptr {}, align {}",
                             ty(),
-                            ptr(&mut text, &key, *a, *o)
+                            ptr(&mut text, &key, *a, *o),
+                            ty().memory_align()
                         )
                     }
                     Op::Store(v, a, o) => format!(
-                        "store {} {v}, ptr {}, align 1",
+                        "store {} {v}, ptr {}, align {}",
                         v.ty,
-                        ptr(&mut text, &key, *a, *o)
+                        ptr(&mut text, &key, *a, *o),
+                        v.ty.memory_align()
                     ),
                     Op::Move(d, a, n) => {
                         let dst = ptr(&mut text, &key, *d, 0);

@@ -1,6 +1,7 @@
 mod abi;
 mod arena;
 mod expr;
+mod numeric;
 mod ops;
 use crate::{
     IrType as Type, Res,
@@ -27,7 +28,7 @@ fn signature<'a>(
     ret: &SpacedTy,
     args: impl Iterator<Item = (&'a SpacedTy, ParamMode)>,
 ) -> Res<IrFunction> {
-    let word = Type(p.target_layout.pointer_bytes * 8);
+    let word = Type::Int(p.target_layout.pointer_bytes * 8);
     let signed = |ty: &Ty| -> Res<bool> {
         Ok(match ty {
             Ty::AssocProj { .. } => return Err("unresolved projection in ABI signature".into()),
@@ -176,7 +177,7 @@ pub fn compile(
             space: MemorySpace::Host,
         };
         let mut cx = Cx {
-            word: Type(p.target_layout.pointer_bytes * 8),
+            word: Type::Int(p.target_layout.pointer_bytes * 8),
             data: &mut data,
             budget,
             proofs,
@@ -478,7 +479,13 @@ impl Cx<'_, '_> {
     }
     // Dead blocks still need well-typed operands for the SSA verifier.
     fn placeholder(&mut self, repr: &Layout) -> Value {
-        self.b.iconst(repr.scalar.unwrap_or(self.word), 0)
+        let t = repr.scalar.unwrap_or(self.word);
+        if t.float() {
+            let zero = self.b.iconst(Type::Int(t.bits()), 0);
+            self.b.one(t, IrInst::Cast("bitcast", zero))
+        } else {
+            self.b.iconst(t, 0)
+        }
     }
     fn zero(&mut self) -> Value {
         self.b.iconst(self.word, 0)

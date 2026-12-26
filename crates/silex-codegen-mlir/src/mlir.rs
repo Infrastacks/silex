@@ -2,6 +2,19 @@
 use silex_ir::{Edge, IrInst as Op, IrProgram, IrTerminator as Term, Linkage, Value};
 use std::fmt::Write;
 
+fn mlty(t: silex_ir::IrType) -> String {
+    use silex_ir::IrType::{F32, F64};
+    match t {
+        F32 => "f32".into(),
+        F64 => "f64".into(),
+        v if v.vector() => format!(
+            "vector<{}x{}>",
+            v.bytes() / v.element().bytes(),
+            mlty(v.element())
+        ),
+        _ => t.to_string(),
+    }
+}
 fn list(values: &[Value], render: impl Fn(&Value) -> String) -> String {
     values.iter().map(render).collect::<Vec<_>>().join(", ")
 }
@@ -12,7 +25,7 @@ fn edge((id, values): &Edge) -> String {
         format!(
             "^bb{id}({} : {})",
             list(values, ToString::to_string),
-            list(values, |v| v.ty.to_string())
+            list(values, |v| mlty(v.ty))
         )
     }
 }
@@ -35,6 +48,10 @@ fn address(text: &mut String, key: &str, v: Value, offset: i32, ty: &str) -> Str
 }
 fn arithmetic(op: &str) -> &str {
     match op {
+        "fadd" => "addf",
+        "fsub" => "subf",
+        "fmul" => "mulf",
+        "fdiv" => "divf",
         "add" => "addi",
         "sub" => "subi",
         "mul" => "muli",
@@ -115,9 +132,15 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
             "private "
         };
         let params = list(&fun.params, |v| {
-            format!("{v}: {} {{silex.space = \"{}\"}}", v.ty, v.space.name())
+            format!(
+                "{v}: {} {{silex.space = \"{}\"}}",
+                mlty(v.ty),
+                v.space.name()
+            )
         });
-        let ret = fun.ret.map_or(String::new(), |t| format!(" -> {t}"));
+        let ret = fun
+            .ret
+            .map_or(String::new(), |t| format!(" -> {}", mlty(t)));
         // FuncToLLVM forwards passthrough attributes to llvm.func.
         let probe = if target == "riscv32imac-unknown-none-elf" {
             r#", passthrough = [["target-features", "+m,+a,+c"], "nounwind"]"#
@@ -137,7 +160,7 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                 text,
                 "  gpu.func @{}({}) kernel",
                 fun.name,
-                list(&fun.params, |v| format!("{v}: {}", v.ty))
+                list(&fun.params, |v| format!("{v}: {}", mlty(v.ty)))
             )
             .unwrap();
         } else {
@@ -164,7 +187,7 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                     write!(
                         text,
                         "({})",
-                        list(&block.params, |v| format!("{v}: {}", v.ty))
+                        list(&block.params, |v| format!("{v}: {}", mlty(v.ty)))
                     )
                     .unwrap();
                 }
@@ -358,9 +381,17 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                             .unwrap();
                         format!("llvm.ptrtoint {tmp} : !llvm.ptr to {word}")
                     }
-                    Op::Binary(op, x, y) => format!("arith.{} {x}, {y} : {}", arithmetic(op), x.ty),
+                    Op::Binary(op, x, y) => {
+                        format!("arith.{} {x}, {y} : {}", arithmetic(op), mlty(x.ty))
+                    }
                     Op::Compare(op, x, y) => {
-                        writeln!(text, "    {tmp} = arith.cmpi {op}, {x}, {y} : {}", x.ty).unwrap();
+                        writeln!(
+                            text,
+                            "    {tmp} = arith.cmp{} {op}, {x}, {y} : {}",
+                            if x.ty.float() { "f" } else { "i" },
+                            mlty(x.ty)
+                        )
+                        .unwrap();
                         format!("arith.extui {tmp} : i1 to i8")
                     }
                     Op::Checked(op, x, y) => {
@@ -377,34 +408,47 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                         writeln!(text,"    {tmp}a = arith.{ext} {x} : {width} to {wide}\n    {tmp}b = arith.{ext} {y} : {width} to {wide}\n    {tmp} = arith.{operation} {tmp}a, {tmp}b : {wide}\n    {value} = arith.trunci {tmp} : {wide} to {width}\n    {tmp}c = arith.{ext} {value} : {width} to {wide}\n    {tmp}d = arith.cmpi ne, {tmp}, {tmp}c : {wide}\n    {flag} = arith.extui {tmp}d : i1 to i8").unwrap();
                         continue;
                     }
+                    Op::Cast("splat", x) => {
+                        format!("vector.broadcast {x} : {} to {}", mlty(x.ty), mlty(ty()))
+                    }
+                    Op::Cast("sat", x) => format!("\"llvm.intr.fptosi.sat\"({x}) : (f32) -> i32"),
+                    Op::Cast("sqrt", x) => format!("\"llvm.intr.sqrt\"({x}) : (f32) -> f32"),
+                    Op::Cast("fneg", x) => format!("arith.negf {x} : {}", mlty(x.ty)),
                     Op::Cast(op, x) => format!(
                         "arith.{} {x} : {} to {}",
                         match *op {
+                            "bitcast" => "bitcast",
+                            "fpext" => "extf",
+                            "fptrunc" => "truncf",
+                            "sitofp" => "sitofp",
+                            "uitofp" => "uitofp",
                             "trunc" => "trunci",
                             "zext" => "extui",
                             _ => "extsi",
                         },
-                        x.ty,
-                        ty()
+                        mlty(x.ty),
+                        mlty(ty())
                     ),
                     Op::Swap(x) => format!("\"llvm.intr.bswap\"({x}) : ({0}) -> {0}", x.ty),
                     Op::Select(c, x, y) => format!(
                         "arith.select {}, {x}, {y} : {}",
                         predicate(&mut text, &key, *c),
-                        x.ty
+                        mlty(x.ty)
                     ),
                     Op::Load(a, o) => format!(
-                        "llvm.load {} {{alignment = 1 : i64, silex.space = \"{}\"}} : {} -> {}",
+                        "llvm.load {} {{alignment = {} : i64, silex.space = \"{}\"}} : {} -> {}",
                         address(&mut text, &key, *a, *o, ptr(*a)),
+                        ty().memory_align(),
                         a.space.name(),
                         ptr(*a),
-                        ty()
+                        mlty(ty())
                     ),
                     Op::Store(v, a, o) => format!(
-                        "llvm.store {v}, {} {{alignment = 1 : i64, silex.space = \"{}\"}} : {}, {}",
+                        "llvm.store {v}, {} {{alignment = {} : i64, silex.space = \"{}\"}} : {}, {}",
                         address(&mut text, &key, *a, *o, ptr(*a)),
+                        v.ty.memory_align(),
                         a.space.name(),
-                        v.ty,
+                        mlty(v.ty),
                         ptr(*a)
                     ),
                     Op::Move(dst, src, n) => {
@@ -542,7 +586,7 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                     op @ (Op::Host(..) | Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
                         let (symbol, args) = op.native_call().unwrap();
                         let name = symbol;
-                        let types = list(args, |v| v.ty.to_string());
+                        let types = list(args, |v| mlty(v.ty));
                         if shims.insert(name) {
                             writeln!(globals, "  func.func private @{name}({types}) -> i32")
                                 .unwrap();
@@ -556,10 +600,8 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                         "func.call @{}({}) : ({}) -> {}",
                         ir.functions[*callee].name,
                         list(args, ToString::to_string),
-                        list(args, |v| v.ty.to_string()),
-                        ir.functions[*callee]
-                            .ret
-                            .map_or_else(|| "()".into(), |t| t.to_string())
+                        list(args, |v| mlty(v.ty)),
+                        ir.functions[*callee].ret.map_or_else(|| "()".into(), mlty)
                     ),
                 };
                 writeln!(text, "    {out}{line}").unwrap();
@@ -572,7 +614,7 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                     edge(a),
                     edge(d)
                 ),
-                Term::Return(Some(v)) => format!("func.return {v} : {}", v.ty),
+                Term::Return(Some(v)) => format!("func.return {v} : {}", mlty(v.ty)),
                 Term::Return(None) if kernel => "gpu.return".into(),
                 Term::Return(None) => "func.return".into(),
                 Term::Trap => "cf.br ^trap".into(),

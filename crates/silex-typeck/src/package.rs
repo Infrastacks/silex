@@ -1005,6 +1005,7 @@ fn wasm_intrinsic(k: crate::intrinsics::IntrinsicKind) -> bool {
         | K::CheckedSub(..)
         | K::CheckedMul(..)
         | K::OverflowingSubU64
+        | K::Numeric(_)
         | K::WrappingAdd(..)
         | K::WrappingMul(..)
         | K::WrappingSub(..)

@@ -262,6 +262,12 @@ impl Cx<'_, '_> {
             .ok_or("short constant buffer")?;
         match (c, ty) {
             (_, Ty::AssocProj { .. }) => return Err("unresolved projection in constant".into()),
+            (ConstVal::F32(x), Ty::Prim(silex_ast::PrimType::Float(silex_ast::FloatPrim::F32))) => {
+                out.copy_from_slice(&x.to_le_bytes());
+            }
+            (ConstVal::F64(x), Ty::Prim(silex_ast::PrimType::Float(silex_ast::FloatPrim::F64))) => {
+                out.copy_from_slice(&x.to_le_bytes());
+            }
             (ConstVal::Unit, Ty::Unit) => {}
             (ConstVal::Bool(b), Ty::Prim(silex_ast::PrimType::Bool)) => out[0] = u8::from(*b),
             (
@@ -517,6 +523,7 @@ impl Cx<'_, '_> {
             E::Unary { op, operand } => {
                 let v = self.expr(operand)?;
                 match op {
+                    UnOp::Neg if v.ty.float() => self.b.one(v.ty, IrInst::Cast("fneg", v)),
                     UnOp::Neg => {
                         let bad = self.minimum(v);
                         self.trap(bad);

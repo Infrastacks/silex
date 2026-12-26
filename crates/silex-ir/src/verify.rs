@@ -387,52 +387,87 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::CtSelect(..) => types(&i.kind.inputs()) == [I8, I64, I64] && results == [I64],
         IrInst::CtEqBytes(..) => types(&i.kind.inputs()) == [program.word(); 4] && results == [I8],
         // SSA integers are signless. Accept either spelling of the bit pattern.
-        IrInst::Const(n) => matches!(results.as_slice(), [ty] if (1..=64).contains(&ty.bits())
-            && (-(1_i128 << (ty.bits()-1))..(1_i128 << ty.bits())).contains(&i128::from(*n))),
+        IrInst::Const(n) => {
+            matches!(results.as_slice(), [ty] if !ty.float() && !ty.vector() && (1..=64).contains(&ty.bits())
+            && (-(1_i128 << (ty.bits()-1))..(1_i128 << ty.bits())).contains(&i128::from(*n)))
+        }
         IrInst::Bytes(id) => *id < program.rodata.len() && results == [program.word()],
+        IrInst::Binary(op, a, b) if a.ty.element().float() => {
+            matches!(*op, "fadd" | "fsub" | "fmul" | "fdiv") && a.ty == b.ty && results == [a.ty]
+        }
         IrInst::Binary(op, a, b) => {
-            matches!(
-                *op,
-                "add"
-                    | "sub"
-                    | "mul"
-                    | "and"
-                    | "or"
-                    | "xor"
-                    | "shl"
-                    | "lshr"
-                    | "ashr"
-                    | "udiv"
-                    | "urem"
-                    | "sdiv"
-                    | "srem"
-            ) && a.ty == b.ty
+            matches!(a.ty, IrType::Int(_))
+                && matches!(
+                    *op,
+                    "add"
+                        | "sub"
+                        | "mul"
+                        | "and"
+                        | "or"
+                        | "xor"
+                        | "shl"
+                        | "lshr"
+                        | "ashr"
+                        | "udiv"
+                        | "urem"
+                        | "sdiv"
+                        | "srem"
+                )
+                && a.ty == b.ty
                 && results == [a.ty]
         }
         IrInst::Select(_, a, b) => a.ty == b.ty && results == [a.ty],
         IrInst::Checked(op, a, b) => {
-            matches!(*op, "sadd" | "uadd" | "ssub" | "usub" | "smul" | "umul")
+            matches!(a.ty, IrType::Int(_))
+                && matches!(*op, "sadd" | "uadd" | "ssub" | "usub" | "smul" | "umul")
                 && a.ty == b.ty
                 && results == [a.ty, I8]
         }
+        IrInst::Compare(op, a, b) if a.ty.float() => {
+            matches!(*op, "oeq" | "une" | "olt" | "ole" | "ogt" | "oge")
+                && a.ty == b.ty
+                && results == [I8]
+        }
         IrInst::Compare(op, a, b) => {
-            matches!(
-                *op,
-                "eq" | "ne" | "ult" | "ule" | "ugt" | "uge" | "slt" | "sle" | "sgt" | "sge"
-            ) && a.ty == b.ty
+            matches!(a.ty, IrType::Int(_))
+                && matches!(
+                    *op,
+                    "eq" | "ne" | "ult" | "ule" | "ugt" | "uge" | "slt" | "sle" | "sgt" | "sge"
+                )
+                && a.ty == b.ty
                 && results == [I8]
         }
 
-        IrInst::Swap(a) => results == [a.ty],
+        IrInst::Swap(a) => matches!(a.ty, IrType::Int(_)) && results == [a.ty],
         IrInst::Cast(op, a) => {
-            matches!(*op, "trunc" | "sext" | "zext")
-                && results.len() == 1
-                && if *op == "trunc" {
-                    a.ty.0 > results[0].0
-                } else {
-                    a.ty.0 < results[0].0
+            use IrType::{Bf16, F16, F32, F64, Int};
+            if results.len() != 1 {
+                return false;
+            }
+            let t = results[0];
+            match *op {
+                "splat" => t.vector() && t.element() == a.ty,
+                "fneg" => t.float() && t == a.ty,
+                "sqrt" => t == F32 && a.ty == F32,
+                "sat" => t == crate::I32 && a.ty == F32,
+                "bitcast" => !t.vector() && !a.ty.vector() && t.bits() == a.ty.bits(),
+                "fpext" => a.ty == F32 && t == F64,
+                "fptrunc" => a.ty == F64 && t == F32,
+                "sitofp" | "uitofp" => matches!(a.ty, Int(32 | 64)) && t.float(),
+                "sext" | "zext" => {
+                    matches!(a.ty, Int(_) | F16 | Bf16)
+                        && matches!(t, Int(_))
+                        && a.ty.bits() < t.bits()
                 }
+                "trunc" => {
+                    matches!(a.ty, Int(_))
+                        && matches!(t, Int(_) | F16 | Bf16)
+                        && a.ty.bits() > t.bits()
+                }
+                _ => false,
+            }
         }
+
         IrInst::ThreadSpawn {
             arg_ptr,
             trampoline_idx,
@@ -558,25 +593,29 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
             a.ty == crate::I32 && b.ty == crate::I32 && results == [crate::I32]
         }
         IrInst::DmaAtomicLoad(a, _) | IrInst::AtomicLoad(a, _) => {
-            a.ty == program.word() && results.len() == 1 && matches!(results[0].bits(), 32 | 64)
+            a.ty == program.word()
+                && results.len() == 1
+                && matches!(results[0], IrType::Int(32 | 64))
         }
         IrInst::DmaAtomicStore(a, v, _) | IrInst::AtomicStore(a, v, _) => {
-            a.ty == program.word() && matches!(v.ty.bits(), 32 | 64) && results.is_empty()
+            a.ty == program.word() && matches!(v.ty, IrType::Int(32 | 64)) && results.is_empty()
         }
         IrInst::MmioRead(a) => {
             a.ty == program.word()
                 && results.len() == 1
-                && matches!(results[0].bits(), 8 | 16 | 32 | 64)
+                && matches!(results[0], IrType::Int(8 | 16 | 32 | 64))
         }
         IrInst::MmioWrite(a, v) => {
-            a.ty == program.word() && matches!(v.ty.bits(), 8 | 16 | 32 | 64) && results.is_empty()
+            a.ty == program.word()
+                && matches!(v.ty, IrType::Int(8 | 16 | 32 | 64))
+                && results.is_empty()
         }
         IrInst::DmaAtomicFetchAdd(a, v, _) | IrInst::AtomicFetchAdd(a, v, _) => {
-            a.ty == program.word() && matches!(v.ty.bits(), 32 | 64) && results == [v.ty]
+            a.ty == program.word() && matches!(v.ty, IrType::Int(32 | 64)) && results == [v.ty]
         }
         IrInst::DmaAtomicCas(a, x, y, _, _) | IrInst::AtomicCas(a, x, y, _, _) => {
             a.ty == program.word()
-                && matches!(x.ty.bits(), 32 | 64)
+                && matches!(x.ty, IrType::Int(32 | 64))
                 && x.ty == y.ty
                 && results == [x.ty]
         }
@@ -685,7 +724,10 @@ fn check(
         if kernel && matches!(v.space, MemorySpace::Enclave | MemorySpace::DmaShared) {
             return Err("protected CPU value in kernel");
         }
-        if !matches!(v.ty.0, 8 | 16 | 32 | 64) || defs.insert(v.id, *v).is_some() {
+        if (kernel && !matches!(v.ty, IrType::Int(_)))
+            || !matches!(v.ty.bits(), 8 | 16 | 32 | 64)
+            || defs.insert(v.id, *v).is_some()
+        {
             return Err("invalid or duplicate SSA definition");
         }
     }

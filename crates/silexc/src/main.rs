@@ -146,6 +146,7 @@ fn main() -> ExitCode {
     let mut strict = false;
     let mut gpu_error = None;
     let mut mode = BuildMode::default();
+    let mut boot = None;
     let mut debug = false;
     let mut release = false;
     let mut dev = false;
@@ -156,6 +157,14 @@ fn main() -> ExitCode {
     let mut emit = None;
     let mut iter = args[1..].iter();
     while let Some(arg) = iter.next() {
+        if arg == "--boot-format" || arg.starts_with("--boot-format=") {
+            boot = Some(if boot.is_some() {
+                ""
+            } else {
+                arg.strip_prefix("--boot-format=").unwrap_or("")
+            });
+            continue;
+        }
         if matches!(cmd, "check" | "build" | "test") && arg == "--no-cache" {
             no_cache = true;
             continue;
@@ -352,6 +361,31 @@ fn main() -> ExitCode {
         .collect::<Vec<_>>()
         .join(",");
     let emit = normalized.as_str();
+    if let Some(value) = boot {
+        use silex_codegen_mlir::boot_image::Format;
+        mode.boot = match value {
+            "pvh" => Some(Format::Pvh),
+            "multiboot2" => Some(Format::Multiboot2),
+            _ => None,
+        };
+        if mode.boot.is_none()
+            || cmd != "build"
+            || !mode.freestanding
+            || !release
+            || dev
+            || debug
+            || emit != "exe"
+            || layout.triple != "x86_64-unknown-none-elf"
+        {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0604_UNSUPPORTED_TARGET,
+                Span::dummy(),
+                "--boot-format=pvh|multiboot2 requires build --freestanding --release --emit=exe --target=x86_64-unknown-none-elf",
+            ));
+            emit_diagnostics(diag_fmt, &diags, &sources);
+            return ExitCode::FAILURE;
+        }
+    }
     if strict && !emit.split(',').any(|v| matches!(v, "mlir" | "ptx" | "spv")) {
         gpu_error = Some("--require-gpu-tools requires mlir, ptx or spv output");
     }
@@ -435,7 +469,8 @@ fn main() -> ExitCode {
             *name = sanitize_package_name(name);
         }
     }
-    let wasm_error = if exe && (layout.triple != silex_ir::HOST || mode.freestanding) {
+    let hosted_exe = exe && mode.boot.is_none();
+    let wasm_error = if hosted_exe && (layout.triple != silex_ir::HOST || mode.freestanding) {
         Some("--emit=exe requires the hosted native target")
     } else if exe
         && emit
@@ -566,6 +601,20 @@ fn main() -> ExitCode {
             emit_diagnostics(diag_fmt, &diags, &sources);
         }
         return ExitCode::SUCCESS;
+    }
+    if mode.boot.is_some()
+        && let Some(import) = programs.iter().find_map(|p| p.extern_fns.first())
+    {
+        diags.push(Diagnostic::error(
+            ErrorCode::E0609_BOOT_IMAGE_LINK_FAILED,
+            import.span,
+            format!(
+                "boot images cannot import external function {}",
+                import.name
+            ),
+        ));
+        emit_diagnostics(diag_fmt, &diags, &sources);
+        return ExitCode::FAILURE;
     }
     native::admit(
         &mut programs,
@@ -831,6 +880,7 @@ struct BuildMode<'a> {
     sources: Option<&'a SourceMap>,
     release: bool,
     freestanding: bool,
+    boot: Option<silex_codegen_mlir::boot_image::Format>,
     limit: Option<u64>,
 }
 struct StagedOutputs<'a> {
@@ -1070,7 +1120,30 @@ fn build_package(
     };
 
     let mut outputs = StagedOutputs::new(out_dir);
-    if emit.split(',').any(|k| k == "exe")
+    if let Some(format) = mode.boot {
+        let result =
+            silex_codegen_mlir::boot_image::build(&objects, format, mode.limit.unwrap_or(16384));
+        match result {
+            Ok(image) => {
+                if let Err(e) = outputs.stage_mode(package_name, image, true) {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0603_CODEGEN_ERROR,
+                        Span::dummy(),
+                        e.to_string(),
+                    ));
+                    return false;
+                }
+            }
+            Err(e) => {
+                diags.push(Diagnostic::error(
+                    ErrorCode::E0609_BOOT_IMAGE_LINK_FAILED,
+                    Span::dummy(),
+                    e,
+                ));
+                return false;
+            }
+        }
+    } else if emit.split(',').any(|k| k == "exe")
         && native::stage(&mut outputs, package_name, &objects, proofs, diags).is_none()
     {
         return false;
@@ -1524,7 +1597,7 @@ fn print_usage() {
         "  silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
+        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--boot-format=pvh|multiboot2] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
     println!(
         "  silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--diag=human|json]"
@@ -1682,10 +1755,20 @@ fn generate(
     };
     if cpu {
         let target = verification_target(ir.target_layout.triple);
-        verified(
-            native_verify::verify_native_object(&result.object, target, &expected),
-            d,
-        )?;
+        let verification = native_verify::verify_native_object(&result.object, target, &expected);
+        if mode.boot.is_some() {
+            verification
+                .map_err(|reason| {
+                    d.push(Diagnostic::error(
+                        ErrorCode::E0609_BOOT_IMAGE_LINK_FAILED,
+                        Span::dummy(),
+                        format!("{}.o: {reason}", o.module_name),
+                    ));
+                })
+                .ok()?;
+        } else {
+            verified(verification, d)?;
+        }
         if wants("lib") {
             verified(
                 native_verify::verify_native_archive(&result.archive, target, &expected),

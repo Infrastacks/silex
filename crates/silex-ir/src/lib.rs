@@ -118,7 +118,7 @@ pub fn validate_target<'a>(target: Option<&'a str>, d: &mut DiagBag) -> Option<&
 }
 impl IrProgram {
     pub fn word(&self) -> IrType {
-        IrType(self.target_layout.pointer_bytes * 8)
+        IrType::Int(self.target_layout.pointer_bytes * 8)
     }
     /// Object sizes are multiples of their alignment, including tail padding.
     /// A blob can also hold a string, for which extra alignment is harmless.

@@ -1,0 +1,24 @@
+module systems.q8_matmul
+
+// Multiply rows of A by rows of transposed B. Each row has blocks * 16
+// signed bytes. The caller supplies row-major output storage.
+export "C" fn q8_matmul(
+    let a: Slice[i8],
+    let bt: Slice[i8],
+    inout out: MutSlice[i32],
+    let rows: usize,
+    let cols: usize,
+    let blocks: usize
+) {
+    for i in 0..rows {
+        for j in 0..cols {
+            var acc = 0i32;
+            for k in 0..blocks {
+                let x = simd_load_i8x16(a, (i * blocks + k) * 16);
+                let y = simd_load_i8x16(bt, (j * blocks + k) * 16);
+                acc = simd_dot_i8x16(x, y, acc);
+            }
+            out[i * cols + j] = acc;
+        }
+    }
+}

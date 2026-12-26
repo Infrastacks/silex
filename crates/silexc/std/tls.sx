@@ -6,6 +6,7 @@ import std.crypto.hash {
     Sha256State,
     Sha384State,
     sha256_init,
+    sha256_wipe,
     sha384_init,
     sha256_update,
     sha384_update,
@@ -117,6 +118,7 @@ const CLOSED: usize = 12usize;
 const FAILED: usize = 13usize;
 
 pub struct TlsWireBuf {
+    pin: Option[[u8; 32]],
     server: bool,
     phase: usize,
     suite: usize,
@@ -156,6 +158,7 @@ pub struct TlsWireBuf {
 
 pub fn tls_wire() -> TlsWireBuf {
     TlsWireBuf {
+        pin: Option::None,
         server: false,
         phase: 0usize,
         suite: 0usize,
@@ -267,6 +270,7 @@ fn init(
         s.scalar[i] = entropy[i + 32];
     }
     secure_zero(inout entropy[..]);
+    w.pin = Option::None;
     w.server = server;
     w.phase = START;
     w.suite = 0usize;
@@ -300,6 +304,72 @@ pub fn tls_client_init(
     let d: cap Declassify
 ) -> TlsStep {
     init(inout w, inout s, inout entropy, false, d)
+}
+
+fn commit_number(inout h: Sha256State, copy n: u64) {
+    let bytes = to_be_bytes_u64(n);
+    sha256_update(inout h, bytes[..]);
+}
+
+// Length prefixes distinguish all possible partitions of the same bytes.
+fn verification_digest(
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    let host: Slice[u8],
+    copy ip: bool,
+    copy now_utc_secs: u64
+) -> [u8; 32] {
+    var h = sha256_init();
+    commit_number(inout h, anchors.len as u64);
+    sha256_update(inout h, anchors);
+    commit_number(inout h, anchor_lengths.len as u64);
+    for i in 0..anchor_lengths.len {
+        commit_number(inout h, anchor_lengths[i] as u64);
+    }
+    commit_number(inout h, host.len as u64);
+    sha256_update(inout h, host);
+    if ip {
+        commit_number(inout h, 1u64);
+    } else {
+        commit_number(inout h, 0u64);
+    }
+    commit_number(inout h, now_utc_secs);
+    let digest = sha256_finalize(h);
+    sha256_wipe(inout h);
+    digest
+}
+
+pub fn tls_client_init_pinned(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    inout entropy: [u8; 64]@enclave,
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    let host: Slice[u8],
+    copy ip: bool,
+    copy now_utc_secs: u64,
+    let d: cap Declassify
+) -> TlsStep {
+    var remaining = anchors.len;
+    for i in 0..anchor_lengths.len {
+        if anchor_lengths[i] == 0usize || anchor_lengths[i] > remaining {
+            secure_zero(inout entropy[..]);
+            return fail(inout w, inout s, TlsError::State, 0u8, d);
+        }
+        remaining = remaining - anchor_lengths[i];
+    }
+    if anchors.len == 0usize || remaining != 0usize {
+        secure_zero(inout entropy[..]);
+        return fail(inout w, inout s, TlsError::State, 0u8, d);
+    }
+    let step = init(inout w, inout s, inout entropy, false, d);
+    match step {
+        TlsStep::Continue => {
+            w.pin = Option::Some(verification_digest(anchors, anchor_lengths, host, ip, now_utc_secs));
+        },
+        _ => ()
+    };
+    step
 }
 
 pub fn tls_server_init(
@@ -1539,6 +1609,15 @@ pub fn tls_client_step(
     copy now_utc_secs: u64,
     let d: cap Declassify
 ) -> TlsStep {
+    match w.pin {
+        Option::Some(expected) => {
+            let actual = verification_digest(anchors, anchor_lengths, host, ip, now_utc_secs);
+            if !ct_eq(expected[..], actual[..]) {
+                return fail(inout w, inout s, TlsError::State, 0u8, d);
+            }
+        },
+        Option::None => ()
+    };
     if w.server || w.phase == 0usize || w.phase >= CLOSED {
         return fail(inout w, inout s, TlsError::State, 80u8, d);
     }

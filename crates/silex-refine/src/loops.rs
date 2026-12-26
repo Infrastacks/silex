@@ -174,9 +174,13 @@ impl<'a> Verifier<'a, '_> {
             if let Some(cond) = condition {
                 let c = self.expr(cond);
                 let mut normal = self.state.clone();
-                normal.facts.push((c, false));
+                if !self.opaque.contains(&c) {
+                    normal.facts.push((c, false));
+                }
                 exits.push(normal);
-                self.state.facts.push((c, true));
+                if !self.opaque.contains(&c) {
+                    self.state.facts.push((c, true));
+                }
             }
             head
         };

@@ -139,10 +139,12 @@ fn compress32(inout state: [u32; 8], let block: [u8; 64]) {
         b = a;
         a = wrapping_add_u32(t, u);
     }
-    let row = [a, b, c, z, e, f, g, h];
+    var row = [a, b, c, z, e, f, g, h];
     for i in 0..8 {
         state[i] = wrapping_add_u32(state[i], row[i]);
     }
+    secure_zero(inout row[..]);
+    secure_zero(inout w[..]);
 }
 
 pub fn sha256_compress_enclave(inout state: [u32; 8]@enclave, let block: [u8; 64]@enclave) {
@@ -198,15 +200,23 @@ pub fn sha256_compress_enclave(inout state: [u32; 8]@enclave, let block: [u8; 64
 pub struct Sha256State {
     h: [u32; 8],
     block: [u8; 64],
-    size: u64
+    size: [u64; 1]
 }
 
 pub fn sha256_init() -> Sha256State {
     Sha256State {
         h: IV256,
         block: [0u8; 64],
-        size: 0u64
+        size: [0u64; 1]
     }
+}
+
+// The byte count also determines the buffered length. Reinitialize
+// with sha256_init before using a wiped state again.
+pub fn sha256_wipe(inout st: Sha256State) {
+    secure_zero(inout st.h[..]);
+    secure_zero(inout st.block[..]);
+    secure_zero(inout st.size[..]);
 }
 
 pub fn sha256_clone(let st: Sha256State) -> Sha256State {
@@ -214,7 +224,7 @@ pub fn sha256_clone(let st: Sha256State) -> Sha256State {
 }
 
 pub fn sha256_update(inout st: Sha256State, let input: Slice[u8]) {
-    var pos = (st.size & 63u64) as usize;
+    var pos = (st.size[0] & 63u64) as usize;
     for i in 0..input.len {
         st.block[pos] = input[i];
         pos = pos + 1;
@@ -223,33 +233,39 @@ pub fn sha256_update(inout st: Sha256State, let input: Slice[u8]) {
             pos = 0usize;
         }
     }
-    st.size = st.size + (input.len as u64);
+    st.size[0] = st.size[0] + (input.len as u64);
 }
 
 pub fn sha256_finalize(let original: Sha256State) -> [u8; 32] {
     var st = sha256_clone(original);
     var pad = [0u8; 128];
     pad[0] = 128u8;
-    let count = 9usize + ((119usize - ((st.size & 63u64) as usize)) % 64);
-    let bits = to_be_bytes_u64(st.size << 3);
+    let count = 9usize + ((119usize - ((st.size[0] & 63u64) as usize)) % 64);
+    var bits = to_be_bytes_u64(st.size[0] << 3);
     for i in 0..8 {
         pad[count - 8 + i] = bits[i];
     }
     sha256_update(inout st, pad[..count]);
     var out = [0u8; 32];
     for i in 0..8 {
-        let b = to_be_bytes_u32(st.h[i]);
+        var b = to_be_bytes_u32(st.h[i]);
         for j in 0..4 {
             out[i * 4 + j] = b[j];
         }
+        secure_zero(inout b[..]);
     }
+    secure_zero(inout bits[..]);
+    secure_zero(inout pad[..]);
+    sha256_wipe(inout st);
     out
 }
 
 pub fn sha256(let input: Slice[u8]) -> [u8; 32] {
     var st = sha256_init();
     sha256_update(inout st, input);
-    sha256_finalize(st)
+    let result = sha256_finalize(st);
+    sha256_wipe(inout st);
+    result
 }
 
 pub const IV512: [u64; 8] = [
@@ -391,10 +407,12 @@ fn compress64(inout state: [u64; 8], let block: [u8; 128]) {
         b = a;
         a = wrapping_add_u64(t, u);
     }
-    let row = [a, b, c, z, e, f, g, h];
+    var row = [a, b, c, z, e, f, g, h];
     for i in 0..8 {
         state[i] = wrapping_add_u64(state[i], row[i]);
     }
+    secure_zero(inout row[..]);
+    secure_zero(inout w[..]);
 }
 
 pub fn sha512_compress_enclave(inout state: [u64; 8]@enclave, let block: [u8; 128]@enclave) {
@@ -454,15 +472,23 @@ pub fn sha512_compress_enclave(inout state: [u64; 8]@enclave, let block: [u8; 12
 pub struct Sha512State {
     h: [u64; 8],
     block: [u8; 128],
-    size: u64
+    size: [u64; 1]
 }
 
 pub fn sha512_init() -> Sha512State {
     Sha512State {
         h: IV512,
         block: [0u8; 128],
-        size: 0u64
+        size: [0u64; 1]
     }
+}
+
+// The byte count also determines the buffered length. Reinitialize
+// with sha512_init before using a wiped state again.
+pub fn sha512_wipe(inout st: Sha512State) {
+    secure_zero(inout st.h[..]);
+    secure_zero(inout st.block[..]);
+    secure_zero(inout st.size[..]);
 }
 
 pub fn sha512_clone(let st: Sha512State) -> Sha512State {
@@ -470,7 +496,7 @@ pub fn sha512_clone(let st: Sha512State) -> Sha512State {
 }
 
 pub fn sha512_update(inout st: Sha512State, let input: Slice[u8]) {
-    var pos = (st.size & 127u64) as usize;
+    var pos = (st.size[0] & 127u64) as usize;
     for i in 0..input.len {
         st.block[pos] = input[i];
         pos = pos + 1;
@@ -479,34 +505,40 @@ pub fn sha512_update(inout st: Sha512State, let input: Slice[u8]) {
             pos = 0usize;
         }
     }
-    st.size = st.size + (input.len as u64);
+    st.size[0] = st.size[0] + (input.len as u64);
 }
 
 pub fn sha512_finalize(let original: Sha512State) -> [u8; 64] {
     var st = sha512_clone(original);
     var pad = [0u8; 256];
     pad[0] = 128u8;
-    let count = 17usize + ((239usize - ((st.size & 127u64) as usize)) % 128);
-    let bits = to_be_bytes_u64(st.size << 3);
+    let count = 17usize + ((239usize - ((st.size[0] & 127u64) as usize)) % 128);
+    var bits = to_be_bytes_u64(st.size[0] << 3);
     for i in 0..8 {
         pad[count - 8 + i] = bits[i];
     }
-    pad[count - 9] = (st.size >> 61) as u8;
+    pad[count - 9] = (st.size[0] >> 61) as u8;
     sha512_update(inout st, pad[..count]);
     var out = [0u8; 64];
     for i in 0..8 {
-        let b = to_be_bytes_u64(st.h[i]);
+        var b = to_be_bytes_u64(st.h[i]);
         for j in 0..8 {
             out[i * 8 + j] = b[j];
         }
+        secure_zero(inout b[..]);
     }
+    secure_zero(inout bits[..]);
+    secure_zero(inout pad[..]);
+    sha512_wipe(inout st);
     out
 }
 
 pub fn sha512(let input: Slice[u8]) -> [u8; 64] {
     var st = sha512_init();
     sha512_update(inout st, input);
-    sha512_finalize(st)
+    let result = sha512_finalize(st);
+    sha512_wipe(inout st);
+    result
 }
 
 pub const IV384: [u64; 8] = [

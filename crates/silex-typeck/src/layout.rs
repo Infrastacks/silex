@@ -2,28 +2,79 @@
 pub const ARENA_BASE_ALIGN: u64 = 16;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ScalarWidth(pub u8);
-pub const I8: ScalarWidth = ScalarWidth(8);
-pub const I32: ScalarWidth = ScalarWidth(32);
-pub const I64: ScalarWidth = ScalarWidth(64);
-impl ScalarWidth {
+pub enum IrType {
+    Int(u8),
+    F16,
+    Bf16,
+    F32,
+    F64,
+    V4F32,
+    V8F32,
+    V8F16,
+    V16I8,
+    V4I32,
+}
+pub const I8: IrType = IrType::Int(8);
+pub const I32: IrType = IrType::Int(32);
+pub const I64: IrType = IrType::Int(64);
+impl IrType {
+    /// Width of a scalar or one vector lane.
     pub fn bits(self) -> u8 {
-        self.0
+        match self.element() {
+            Self::Int(n) => n,
+            t => t.bytes() * 8,
+        }
+    }
+    pub fn vector(self) -> bool {
+        self != self.element()
+    }
+    pub fn memory_align(self) -> u8 {
+        if self.vector() {
+            self.element().bytes()
+        } else {
+            1
+        }
     }
     pub fn bytes(self) -> u8 {
-        self.0 / 8
+        match self {
+            Self::Int(n) => n / 8,
+            Self::F16 | Self::Bf16 => 2,
+            Self::F32 => 4,
+            Self::F64 => 8,
+            Self::V8F32 => 32,
+            _ => 16,
+        }
+    }
+    #[must_use]
+    pub fn element(self) -> Self {
+        match self {
+            Self::V4F32 | Self::V8F32 => Self::F32,
+            Self::V8F16 => Self::F16,
+            Self::V16I8 => I8,
+            Self::V4I32 => I32,
+            _ => self,
+        }
+    }
+    pub fn float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
     }
 }
-impl std::fmt::Display for ScalarWidth {
+impl std::fmt::Display for IrType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "i{}", self.0)
+        match self {
+            Self::Int(n) => write!(f, "i{n}"),
+            Self::F16 | Self::Bf16 => f.write_str("i16"),
+            Self::F32 => f.write_str("float"),
+            Self::F64 => f.write_str("double"),
+            v => write!(f, "<{} x {}>", v.bytes() / v.element().bytes(), v.element()),
+        }
     }
 }
 use crate::{
     TypedProgram,
     types::{Ty, int_bit_width},
 };
-use ScalarWidth as Type;
+use IrType as Type;
 use silex_ast::PrimType;
 
 /// Offsets are relative to the start of the value. The tag is always at
@@ -171,23 +222,47 @@ fn compute(
         }
         Ty::ThreadHandle(_) | Ty::ProcHandle(silex_ast::ProcHandle::ProcessHandle, _) => {
             let mut h = Layout::plain(8, 8);
-            h.scalar = Some(Type(64));
+            h.scalar = Some(Type::Int(64));
             return Ok(h);
         }
         Ty::ProcHandle(..) | Ty::NetHandle(..) | Ty::FileHandle(_) | Ty::WasiFd(_) => {
             let mut fd = Layout::plain(4, 4);
-            fd.scalar = Some(Type(32));
+            fd.scalar = Some(Type::Int(32));
             return Ok(fd);
         }
         Ty::MmioRegion => return Ok(Layout::plain(4 * word, align)),
         Ty::Prim(prim) => {
+            if let PrimType::Vector(v) = prim {
+                use silex_ast::VectorPrim::{V4F32, V4I32, V8F16, V8F32, V16I8};
+                let t = match v {
+                    V4F32 => Type::V4F32,
+                    V8F32 => Type::V8F32,
+                    V8F16 => Type::V8F16,
+                    V16I8 => Type::V16I8,
+                    V4I32 => Type::V4I32,
+                };
+                return Ok(Layout::plain(t.bytes().into(), t.element().bytes().into()));
+            }
             let bits = match prim {
+                PrimType::Vector(_) => unreachable!(),
+                PrimType::Float(k) => {
+                    use silex_ast::FloatPrim::{Bf16, F16, F32, F64};
+                    let t = match k {
+                        F16 => Type::F16,
+                        Bf16 => Type::Bf16,
+                        F32 => Type::F32,
+                        F64 => Type::F64,
+                    };
+                    let mut l = Layout::plain(t.bytes().into(), t.bytes().into());
+                    l.scalar = Some(t);
+                    return Ok(l);
+                }
                 PrimType::Bool => 8,
                 PrimType::Int(i) => int_bit_width(*i, p.target_layout),
             };
             let size = u64::from(bits / 8);
             let mut result = Layout::plain(size, size);
-            result.scalar = Some(Type(bits.try_into()?));
+            result.scalar = Some(Type::Int(bits.try_into()?));
             return Ok(result);
         }
         // Interned policies distinguish static authority only. No ID crosses the ABI.

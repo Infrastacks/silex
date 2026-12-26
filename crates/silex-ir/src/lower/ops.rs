@@ -107,6 +107,27 @@ impl Cx<'_, '_> {
             return Ok(self.placeholder(result));
         }
         let ty = input.ty;
+        if ty.float() {
+            return Ok(match op {
+                Add => self.b.binary("fadd", input, b),
+                Sub => self.b.binary("fsub", input, b),
+                Mul => self.b.binary("fmul", input, b),
+                Div => self.b.binary("fdiv", input, b),
+                _ => self.b.icmp(
+                    match op {
+                        Eq => "oeq",
+                        Ne => "une",
+                        Lt => "olt",
+                        Le => "ole",
+                        Gt => "ogt",
+                        Ge => "oge",
+                        _ => unreachable!(),
+                    },
+                    input,
+                    b,
+                ),
+            });
+        }
         Ok(match op {
             Add | Sub | Mul => {
                 let (value, overflow) = self.overflow(op, input, b, signed);
@@ -254,7 +275,7 @@ impl Cx<'_, '_> {
         };
         // A valid layout's size is a multiple of its power-of-two alignment.
         let width = l.align.min(u64::from(self.word.bytes()));
-        let chunk = Type(u8::try_from(width * 8)?);
+        let chunk = Type::Int(u8::try_from(width * 8)?);
         let head = self.b.create_block();
         let done = self.b.create_block();
         let i = self.b.append_block_param(head, self.word);
@@ -375,6 +396,7 @@ impl Cx<'_, '_> {
         repr: &Layout,
     ) -> Res<Value> {
         Ok(match kind {
+            K::Numeric(op) => self.numeric(op, input, out, repr),
             K::ArenaNew | K::ArenaAlloc | K::ArenaReset | K::ArenaUsed | K::ArenaRemaining => {
                 return Err("arena operation outside its storage context".into());
             }
@@ -746,6 +768,19 @@ impl Cx<'_, '_> {
                 );
                 self.put(out, public, repr);
                 out
+            }
+            K::Declassify if input[0].ty.float() => {
+                let t = input[0].ty;
+                let bits = Type::Int(t.bits());
+                let raw = self.b.one(bits, IrInst::Cast("bitcast", input[0]));
+                let public = self.b.one(
+                    bits,
+                    IrInst::DeclassifyBarrier {
+                        value: raw,
+                        ty: bits,
+                    },
+                );
+                self.b.one(t, IrInst::Cast("bitcast", public))
             }
             K::Declassify => self.b.one(
                 input[0].ty,

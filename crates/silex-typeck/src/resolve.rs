@@ -398,7 +398,16 @@ impl<'r> TypeLookup<'r, '_> {
             }
             ExprKind::Ident(n) if n.name != "self" => {
                 if let Some(id) = self.scope.const_map.get(&n.name) {
-                    out.kind = match &self.resolved.consts[id.0 as usize].value {
+                    let constant = &self.resolved.consts[id.0 as usize];
+                    if constant.ty.is_float() {
+                        diags.push(Diagnostic::error(
+                            ErrorCode::E0202_TYPE_MISMATCH,
+                            expr.span,
+                            "a float cannot be a refinement bound",
+                        ));
+                        return out;
+                    }
+                    out.kind = match &constant.value {
                         ConstVal::Bool(b) => ExprKind::Literal(Literal::Bool(*b)),
                         ConstVal::Int { ty, bits, negative } => ExprKind::Literal(Literal::Int {
                             value: *bits,
@@ -465,7 +474,19 @@ impl<'r> TypeLookup<'r, '_> {
         let Some(expr) = &alias.refinement else {
             return inherited;
         };
+        if ty.ty.is_float() {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0202_TYPE_MISMATCH,
+                expr.span,
+                "float refinement bounds are forbidden",
+            ));
+            return None;
+        }
+        let errors = diags.error_count();
         let expanded = lookup.expand_refinement_constants(expr, &names, &actual, diags);
+        if diags.error_count() != errors {
+            return inherited;
+        }
         let Some(predicate) = crate::refinement::lower(&expanded, ty, self.resolved.target_layout)
         else {
             diags.push(Diagnostic::error(
@@ -1852,12 +1873,19 @@ pub(crate) fn resolve_items<'a>(
             let Some(expr) = &alias.refinement else {
                 continue;
             };
-            if crate::refinement::lower(
-                &lookup.expand_refinement_constants(expr, &params, &[], diags),
-                &SpacedTy::host(ty),
-                resolved.target_layout,
-            )
-            .is_none()
+            if ty.is_float() {
+                diags.push(Diagnostic::error(
+                    ErrorCode::E0202_TYPE_MISMATCH,
+                    expr.span,
+                    "float refinement bounds are forbidden",
+                ));
+                continue;
+            }
+            let errors = diags.error_count();
+            let expanded = lookup.expand_refinement_constants(expr, &params, &[], diags);
+            if diags.error_count() == errors
+                && crate::refinement::lower(&expanded, &SpacedTy::host(ty), resolved.target_layout)
+                    .is_none()
             {
                 diags.push(Diagnostic::error(
                     ErrorCode::E0703_REFINEMENT_INVALID_PREDICATE,
@@ -2283,7 +2311,7 @@ fn resolve_fn_in<'a>(
                                 | (Ty::MutSlice(_), silex_ast::ParamMode::Inout)
                         )
                 }
-                Ty::Prim(_) => {
+                Ty::Prim(silex_ast::PrimType::Int(_) | silex_ast::PrimType::Bool) => {
                     p.ty.space == MemorySpace::Host
                         && matches!(
                             p.mode,

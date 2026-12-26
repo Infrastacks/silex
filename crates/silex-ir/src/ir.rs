@@ -26,7 +26,7 @@ impl MemorySpace {
         }
     }
 }
-pub use silex_typeck::layout::{I8, I32, I64, ScalarWidth as IrType};
+pub use silex_typeck::layout::{I8, I32, I64, IrType};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Value {
     pub id: usize,
@@ -281,4 +281,64 @@ impl IrInst {
             _ => None,
         }
     }
+}
+
+/// Expand block-local vector SSA for scalar targets. Stack storage and
+/// secure-exit wipes have already been allocated by the common lowering.
+pub fn scalarize(
+    insts: &[Instruction],
+) -> Result<std::borrow::Cow<'_, [Instruction]>, &'static str> {
+    use IrInst::{Binary, Cast, Load, Store};
+    if !insts
+        .iter()
+        .any(|i| i.outputs.iter().any(|v| v.ty.vector()))
+    {
+        return Ok(insts.into());
+    }
+    let mut lanes = std::collections::HashMap::new();
+    let mut next = usize::MAX;
+    let mut code = vec![];
+    for i in insts {
+        let v = match i.kind {
+            Store(v, ..) => Some(v),
+            _ => i.outputs.first().copied(),
+        };
+        let Some(v) = v.filter(|v| v.ty.vector()) else {
+            code.push(i.clone());
+            continue;
+        };
+        let ty = v.ty.element();
+        for j in 0..v.ty.bytes() / ty.bytes() {
+            let off = i32::from(j * ty.bytes());
+            let lane = |x: Value| lanes.get(&(x.id, j)).copied().ok_or("missing vector lane");
+            let kind = match i.kind {
+                Load(ptr, o) => Load(ptr, o + off),
+                Store(val, ptr, o) => Store(lane(val)?, ptr, o + off),
+                Binary(op, a, b) => Binary(op, lane(a)?, lane(b)?),
+                Cast("splat", x) => {
+                    lanes.insert((v.id, j), x);
+                    continue;
+                }
+                _ => return Err("invalid vector operation"),
+            };
+            let outputs = if i.outputs.is_empty() {
+                vec![]
+            } else {
+                let result = Value {
+                    id: next,
+                    ty,
+                    space: v.space,
+                };
+                next -= 1;
+                lanes.insert((v.id, j), result);
+                vec![result]
+            };
+            code.push(Instruction {
+                span: i.span,
+                kind,
+                outputs,
+            });
+        }
+    }
+    Ok(code.into())
 }

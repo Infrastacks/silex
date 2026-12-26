@@ -543,6 +543,7 @@ impl Graph<'_, '_> {
                 | K::CheckedSub(..)
                 | K::CheckedMul(..)
                 | K::OverflowingSubU64
+                | K::Numeric(_)
                 | K::WrappingAdd(..)
                 | K::WrappingMul(..)
                 | K::WrappingSub(..)

@@ -44,7 +44,13 @@ impl Context<'_, '_> {
             return out;
         }
         if let Some(e) = refinement {
-            if let Some(Value(term, BOOL, _)) = self.node(e, Clause::Return, None) {
+            if self.ret.ty.is_float() || self.float_bound(e, Clause::Return) {
+                d.push(Diagnostic::error(
+                    ErrorCode::E0202_TYPE_MISMATCH,
+                    e.span,
+                    "float refinement bounds are forbidden",
+                ));
+            } else if let Some(Value(term, BOOL, _)) = self.node(e, Clause::Return, None) {
                 out.ensures.push((term, e.span));
             } else {
                 d.push(Diagnostic::error(
@@ -65,14 +71,49 @@ impl Context<'_, '_> {
                     target.push((term, e.span));
                 } else {
                     d.push(Diagnostic::error(
-                        ErrorCode::E0703_REFINEMENT_INVALID_PREDICATE,
+                        if self.float_bound(e, post) {
+                            ErrorCode::E0202_TYPE_MISMATCH
+                        } else {
+                            ErrorCode::E0703_REFINEMENT_INVALID_PREDICATE
+                        },
                         e.span,
-                        "expected a boolean contract over accessible scalar places and lengths",
+                        "expected a boolean contract over integer or boolean places and lengths",
                     ));
                 }
             }
         }
         out
+    }
+    // Diagnose an invalid numeric bound separately from a predicate
+    // outside the contract grammar. Never turn a float into a solver term.
+    fn float_bound(&self, e: &Expr, post: Clause) -> bool {
+        match &e.kind {
+            E::Ident(n) => self.binding(&n.name, post).map_or_else(
+                || {
+                    self.lookup
+                        .scope
+                        .const_map
+                        .get(&n.name)
+                        .is_some_and(|id| self.module.consts[id.0 as usize].ty.is_float())
+                },
+                |(_, ty)| ty.is_float(),
+            ),
+            E::Field { .. } => self
+                .resolve_place(e, post, false, false)
+                .is_some_and(|v| v.1.is_float()),
+            E::Unary { operand, .. } | E::Old(operand) => self.float_bound(operand, post),
+            E::Binary { lhs, rhs, .. } => {
+                self.float_bound(lhs, post) || self.float_bound(rhs, post)
+            }
+            E::Forall {
+                start, end, body, ..
+            } => {
+                self.float_bound(start, post)
+                    || self.float_bound(end, post)
+                    || self.float_bound(body, post)
+            }
+            _ => false,
+        }
     }
     pub fn fn_measure(&self, e: &Expr) -> Option<Term> {
         let Value(t, ty, _) = self.node(e, Clause::FnMeasure, None)?;
@@ -254,6 +295,12 @@ impl Context<'_, '_> {
     }
     fn place(&self, e: &Expr, post: Clause, old: bool) -> Option<Value> {
         self.resolve_place(e, post, old, false)
+            .filter(|Value(_, ty, _)| {
+                ty.is_int()
+                    || ty.is_bool()
+                    || matches!(ty, Ty::TypeParam(_) | Ty::AssocProj { .. })
+                        && self.args.iter().any(Ty::contains_type_param)
+            })
     }
     fn resolve_place(&self, e: &Expr, post: Clause, old: bool, range: bool) -> Option<Value> {
         use silex_ast::MemorySpace::{DmaShared, Enclave};
@@ -322,12 +369,7 @@ impl Context<'_, '_> {
                 _ => return None,
             }
         }
-        (range
-            || ty.is_int()
-            || ty.is_bool()
-            || matches!(ty, Ty::TypeParam(_) | Ty::AssocProj { .. })
-                && self.args.iter().any(Ty::contains_type_param))
-        .then_some(Value(
+        Some(Value(
             if old { Term::Old(Box::new(term)) } else { term },
             ty,
             false,

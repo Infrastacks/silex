@@ -309,7 +309,10 @@ impl Context<'_> {
                 .record(self.f.id, e, Destination::Enclave(e.span));
         }
         if self.f.is_kernel {
-            if matches!(e.ty.space, Enclave | DmaShared)
+            if matches!(
+                e.ty.ty,
+                Ty::Prim(silex_ast::PrimType::Float(_) | silex_ast::PrimType::Vector(_))
+            ) || matches!(e.ty.space, Enclave | DmaShared)
                 || matches!(
                     e.kind,
                     E::ByteStrLit(_)
@@ -425,9 +428,11 @@ impl Context<'_> {
             E::Call { callee, args } => {
                 self.authority(callee, args, e.span);
                 if self.effects.dma.enabled
-                    && let Callee::Intrinsic(
-                        K::SpscPush | K::AtomicStore(..) | K::AtomicFetchAdd(..) | K::AtomicCas(..),
-                    ) = callee
+                    && let Callee::Intrinsic(kind) = callee
+                    && (matches!(
+                        kind,
+                        K::SpscPush | K::AtomicStore(..) | K::AtomicFetchAdd(..) | K::AtomicCas(..)
+                    ) || matches!(kind, K::Numeric(op) if op.store()))
                     && let Some(root) = super::mvs::place(&args[0].expr)
                 {
                     for a in &args[1..] {
@@ -491,6 +496,13 @@ impl Context<'_> {
                                 );
                             }
                             continue;
+                        }
+                        Callee::Intrinsic(K::Numeric(op)) => {
+                            if op.store() && i > 0 {
+                                args[0].expr.ty.space
+                            } else {
+                                continue;
+                            }
                         }
                         Callee::Intrinsic(K::GpuLaunch(id)) => {
                             if i < 3 {

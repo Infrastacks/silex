@@ -234,6 +234,17 @@ impl Ty {
             | Self::Error => false,
         }
     }
+    pub const fn is_float(&self) -> bool {
+        matches!(self, Self::Prim(PrimType::Float(_)))
+    }
+    pub const fn arithmetic_float(&self) -> bool {
+        matches!(
+            self,
+            Self::Prim(PrimType::Float(
+                silex_ast::FloatPrim::F32 | silex_ast::FloatPrim::F64
+            ))
+        )
+    }
     pub const fn is_int(&self) -> bool {
         matches!(self, Self::Prim(PrimType::Int(_)))
     }
@@ -609,6 +620,8 @@ pub struct ExternFnDef {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConstVal {
+    F32(u32),
+    F64(u64),
     Bool(bool),
     Int {
         ty: IntPrim,
