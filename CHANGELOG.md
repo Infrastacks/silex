@@ -2,6 +2,19 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.2.0] - 2026-12-26
+
+### Inference-Class Systems Primitives: Floating-Point/SIMD, GPU `@gpu_shared` Race Checking & Freestanding Micro-VM Boot Harness (M74–M77)
+- **Deterministic Floating-Point & Portable SIMD / Quantized Math (M74):** Added `f32`, `f64`, storage-only `f16`/`bf16`, bit-conversion weight-loading intrinsics (`f32_from_bits`/`to_bits`, `f16_*`, `bf16_*`), saturating non-trapping `f32_to_i32_sat`, fixed-width portable SIMD vector types (`v4f32`, `v8f32`, `v8f16`, `v16i8`, `v4i32`), overflow-free element-aligned slice loads/stores, zero-`libm` deterministic scalar activations (`f32_sqrt`, `f32_rsqrt`, `f32_exp`, `f32_sin`, `f32_cos`), fixed-order `simd_hadd_*`, unfused `simd_mul_add_*` (`-ffp-contract=off`), and quantized dot products (`simd_dot_i8x16`, interleaved `simd_dot_q4x16`) across both Cranelift (`--dev`) and LLVM/MLIR (`--release`) backends, with NaN-safe refinement soundness, DMA taint propagation on SIMD stores, enclave temporary wiping, and `benchmarks/systems/q8_matmul.sx`.
+- **GPU `@gpu_shared` Tiling, Uniform Barriers & Static/Sim Race Checking (M75):** Added workgroup-local `@gpu_shared` SRAM with configurable SRAM budget (`E0238_GPU_SHARED_BUDGET`) and mandatory compiler-emitted entry/exit zeroing, intra-workgroup `gpu_barrier()`, `gpu_warp_shuffle_xor_f32`, tiled `gpu_mma_f16_f32`, IR-level joint data-and-control-dependence barrier divergence checking (`E0237_GPU_BARRIER_DIVERGENCE`), launch-wide `@gpu` + barrier-epoch `@gpu_shared` static data-race checking (`E0219_GPU_DATA_RACE`), typed `.f32`/`.rn` PTX lowering with `.reqntid`/`.maxntid` + y/z dimension guards, SPIR-V `Workgroup`/`OpControlBarrier` lowering (failing closed with `E0604` where unsupported), and phase-lockstep `--gpu=sim` dynamic race detection with launch-unique `u64` global thread IDs.
+- **Minimal Bootable `--freestanding` Micro-VM Image Harness (M76):** Added `--boot-format=pvh|multiboot2` for `--freestanding --release --emit=exe --target=x86_64-unknown-none-elf` via a pure-Rust ELF64 image builder (`boot_image.rs`, `E0609_BOOT_IMAGE_LINK_FAILED`) with single 32-bit protected-mode entry `_start32`, 4 KiB hardware `W^X` page tables (`.text` R+X, `.rodata`/page tables R+NX, unmapped 4 KiB stack guard page immediately below stack, stack/`.data`/`.bss` R+W+NX), `CR3`/`CR4.PAE`/`EFER.LME|NXE`/`CR0.PG|WP`, SSE/MXCSR/IDTR setup, built-in stack-measured `mem*` helpers, and `examples/freestanding_vm/main.sx` producing a **12,288 B (`12 KiB`)** bootable PVH micro-VM image.
+- **Empirical `silex-infer v0.2.0` Friction Fixes (`F-017`–`F-020`):**
+  - `F-017`: Added `sha256_wipe` and `sha512_wipe` in `std.crypto.hash` (plus stack wiping in `compress32`/`compress64` and `finalize`).
+  - `F-018`: Added `x509_parse_cert` returning `Result[X509UnverifiedCert, X509Error]` in `std.crypto.x509` with strict single-DER bounds and canonical length checks.
+  - `F-019`: Added `tls_client_init_pinned` in `std.tls` storing a SHA-256 verification-input commitment digest verified on every `tls_client_step`.
+  - `F-020`: Added `net_tcp_shutdown_write` (`shutdown(fd, SHUT_WR)`) with per-slot TCP locks and full handle generation validation in the reactor.
+- **Release Gate (M77):** Bumped workspace and CLI version to `2.2.0`, registered `m74_simd`, `m75_gpu_shared`, and `m76_freestanding_vm` in CI, preserved `#![forbid(unsafe_code)]` across all 10 compiler crates with zero new external dependencies, and passed full dual-backend workspace tests + cross-family `Claude Opus 5.6` soundness audits.
+
 ## [2.1.0] - 2026-12-25
 
 ### Pure-Silex Cryptography, RFC 8446 TLS 1.3 & Systems Hardening (M68–M73)
