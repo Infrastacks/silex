@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `silexc` — Silex v2.0 compiler CLI.
+//! `silexc` — Silex v2.1 compiler CLI.
 
 mod admission;
 mod cache;
@@ -1505,7 +1505,7 @@ fn generate_test_runner_c(tests: &[(String, String)], sim: bool, startup: &str) 
 
 fn print_usage() {
     println!(
-        "silexc {} — Silex v2.0 compiler",
+        "silexc {} — Silex v2.1 compiler",
         silex_diag::COMPILER_VERSION
     );
     println!("Usage:");

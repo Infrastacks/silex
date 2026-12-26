@@ -1,6 +1,6 @@
 # Silex Language Guide
 
-This guide tours Silex (`v2.0.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
+This guide tours Silex (`v2.1.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
 
 ---
 
@@ -354,11 +354,11 @@ The root path exists only at compile time; at runtime the trusted WASI launcher 
 
 ---
 
-## 11. Known Limitations (`v2.0.0`)
+## 11. Known Limitations (`v2.1.0`)
 
-The following features are intentionally out of scope for `v2.0.0`:
+The following features are intentionally out of scope for `v2.1.0`:
 
-- **RFC 8446 TLS 1.3 (`std.tls`):** Planned for `v2.1.0` as a pure-Silex layer over `TcpStream`.
+- **TLS 1.2, mTLS, P-256 signing, 0-RTT & PSK resumption:** `std.tls` implements the supported RFC 8446 TLS 1.3 profile (X25519, `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`, Ed25519 server certs, and verify-only Ed25519/P-256/P-384/RSA-2048..4096 chains); mTLS and P-256 signing are deferred to `v2.2.0`.
 - **Open-world dynamic dispatch (vtables):** Silex provides bounded closed-world `dyn Trait[T1, T2, ...]` (`1..=64` concrete types, zero heap) rather than open-world heap vtables.
 - **Existential quantifiers (`exists`):** Only single-view `@host` universal range contracts `(forall i in lo..hi: P)` are supported (no nested `forall`, no multi-array relational quantifiers, no non-`@host` quantifiers).
 - **ISR channels & `@enclave` CAS:** Standalone `--emit=exe` binaries support `cap Thread` (`thread_spawn`/`thread_join` with scoped `ThreadHandle[R]`), cross-thread `SpscChannel` handoff, and `@enclave` `AtomicU32`/`AtomicU64` (`new`/`load`/`store`/`fetch_add`); ISR `SpscChannel` handoff and `@enclave atomic_cas` remain out of scope.

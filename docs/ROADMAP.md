@@ -1,11 +1,12 @@
-# Silex Roadmap (`v2.0.0` & `v2.1.0`)
+# Silex Roadmap (`v1.1.0`, `v2.0.0` & `v2.1.0`)
 
 Silex `v1.0.0` delivered the core language, proof engine, dual compiler backends (Cranelift + LLVM/MLIR), zero-unsafe compiler workspace (`#![forbid(unsafe_code)]`), binary verification (`native_verify` / `wasm_verify`), and embedded high-assurance core workflow.
 
-This roadmap charts two clear releases:
+This roadmap charts three releases:
 
 - **`v1.1.0` (Phase 13, M56–M59):** Backward-compatible compiler ergonomics, precision, debugging, and distribution driven directly by real-world dogfooding (`silex-verify`).
 - **`v2.0.0` (Phases 14–16, M60–M67):** Capability-gated native OS I/O, process/sandbox isolation, structured concurrency, and a zero-ambient-authority standard library — enabling full standalone agent-authored security runtimes in pure Silex.
+- **`v2.1.0` (M68–M73):** Compiler & enclave hardening, native `cap Clock`/`cap Rng`, streaming `std.http` & bounded `std.json`, pure-Silex `std.crypto.*`, and sans-I/O RFC 8446 TLS 1.3 (`std.tls`).
 
 ---
 
@@ -51,5 +52,17 @@ This roadmap charts two clear releases:
 
 ---
 
-## Upcoming: `v2.1.0`
-- **`std.tls` (RFC 8446 TLS 1.3):** Pure-Silex constant-time TLS 1.3 over `TcpStream` (outside `silex_rt_net.c`), reusing the verified pure-Silex cryptographic primitives.
+## Release 3: `v2.1.0` — Pure-Silex Cryptography, RFC 8446 TLS 1.3 & Systems Hardening (M68–M73)
+
+- **M68 — Compiler & Enclave Hardening:** Parameter-only `let _: cap Declassify` in embedded `std.*`, inline non-elidable `secure_zero`, host in-place large-aggregate init (`W0601_LARGE_HOST_STACK`), `fs_read_enclave`, call-free scalar slice endpoint precision, and unified sandbox failure diagnostics (`stage=<name> errno=<N>`).
+- **M69 — Native `cap Clock`/`cap Rng`, Sandbox Policy v2 & Manifest Ergonomics:** Isolated `silex_rt_clock.c`/`silex_rt_rng.c` runtimes, `rng_fill_enclave`, Sandbox Policy ABI v2 (`allow_rng`), strict monotonic flat-vendor capability narrowing, root `[config]` (`E0512_INVALID_CONFIG`), forwarded `[policy_aliases]`, multiline TOML arrays, literal `--name` on `--emit=exe`, and `silexc test --allow-caps`.
+- **M70 — Unified Streaming `std.http` & Bounded `std.json`:** `http_parse_request_head`, `http_parse_response_head` (fail-closed `CONNECT`), incremental `ChunkDecoder` & WHATWG `SseParser`, bounded `std.json` (`max_members <= 256`, `JSON_MAX_DUP_SCAN_BYTES = 1,048,576`), validated index-only `JsonCursor`, and fail-closed `JsonWriter`.
+- **M71 — Pure-Silex `std.crypto.*` & X.509v3 Verifier:** Streaming SHA-256/384/512, HMAC/HKDF-Expand-Label, constant-time secret-key/tag operations (verify-before-decrypt ChaCha20-Poly1305, bitsliced AES-128/256-GCM with barrier-protected constant-time GHASH, X25519, Ed25519 signing), verify-only ECDSA P-256/P-384 & RSA-PSS/PKCS#1 v1.5 (2048–4096-bit), and strict resumable `X509ChainVerifier`.
+- **M72 — Sans-I/O RFC 8446 TLS 1.3 (`std.tls`):** Pure-Silex TLS 1.3 client and Ed25519 server with `linear struct TlsSecrets@enclave`, one-shot 64-byte enclave entropy, X25519, the three AEAD suites (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`), incremental verification, non-blocking short-write draining, independent per-direction `KeyUpdate`, authenticated `close_notify`, and 42 live OpenSSL 3.5 interop handshakes across both backends.
+- **M73 — `v2.1.0` General Availability:** Version bump to `2.1.0`, zero external `Cargo.lock` drift (`44` external / `54` total crates), dual-backend M68–M72 release gate, cross-family release audit, and Ed25519-signed `v2.1.0` release archives via `release.yml`.
+
+---
+
+## Upcoming: `v2.2.0`
+- **TLS mTLS & P-256 server signing:** Client certificate authentication and constant-time P-256 signing.
+- **Workspace manifests & bounded `cap Args`:** Multi-package `[workspace]` tables and capability-gated CLI argument access.

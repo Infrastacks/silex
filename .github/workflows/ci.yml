@@ -79,7 +79,7 @@ jobs:
           for name in ("framed_codec", "state_root", "verified_frame_cursor", "spsc_host_pipeline", "verified_ring_codec", "dma_descriptor_ring"):
               source = root / f"benchmarks/systems/{name}.sx"
               doc = report("inspect", "--json", source)
-              assert doc["schema_version"] == 1 and doc["compiler_version"] == "2.0.0"
+              assert doc["schema_version"] == 1 and doc["compiler_version"] == "2.1.0"
               assert doc["target"]["pointer_bytes"] == 8
               for key in ("modules", "functions", "traits", "impls", "types"):
                   assert isinstance(doc[key], list)
@@ -93,7 +93,7 @@ jobs:
                   assert doc["version"] == "2.1.0"
                   run, = doc["runs"]
                   assert run["columnKind"] == "utf16CodeUnits"
-                  assert run["tool"]["driver"]["version"] == "2.0.0"
+                  assert run["tool"]["driver"]["version"] == "2.1.0"
                   assert isinstance(run["results"], list)
                   assert (run["results"] == []) == ok
                   if not ok:

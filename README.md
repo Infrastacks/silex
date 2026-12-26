@@ -2,7 +2,7 @@
 
 > Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
 
-**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.0.0`)
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.1.0`)
 
 The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
 
@@ -17,10 +17,12 @@ Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use th
 - [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
 - [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
 - [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
-- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.0.0`.
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.1.0`.
 - [Flagship Standalone Proof (`examples/silex-shell/`)](examples/silex-shell/README.md) — End-to-end capability-isolated proxy, kernel-confined worker, and pure-Silex RFC 8032 Ed25519 receipt signer.
 
 ## Highlights
+
+Silex `v2.1.0` adds pure-Silex `std.crypto.*` (`hash`, `hkdf`, `aead`, `x25519`, `ed25519`, `ecdsa`, `rsa`, `x509` with constant-time secret-key/tag operations and strict DER/X.509v3 verification), sans-I/O RFC 8446 TLS 1.3 client and Ed25519 server (`std.tls`) with `linear struct TlsSecrets@enclave`, streaming `std.http` (`ChunkDecoder`, `SseParser`), bounded `std.json` (`max_members <= 256`, `JSON_MAX_DUP_SCAN_BYTES`, `JsonCursor`, `JsonWriter`), native `cap Clock`/`cap Rng`, and non-elidable `secure_zero`.
 
 Use `T: Trait[Item = U]` to require a specific associated type and `type Item: Bound;` on trait declarations to require user-declared trait bounds on implementations. The [parser benchmark](benchmarks/systems/verified_slice_parser.sx) checks an ASCII prefix with `(forall i in 0..k: buf[i] <= 127)`. The range excludes `k` and uses one `@host` view.
 
@@ -66,7 +68,7 @@ Both native backends verify every object and archive before publication.
 The [TLV parser](benchmarks/systems/verified_slice_parser.sx) checks the
 header range at the C boundary. Its internal helper uses `requires` and
 `ensures`. The compiler proves all three header reads are in bounds.
-See the [measurements](docs/BENCHMARKS.md) and [v2.0 specification](docs/SPEC.md).
+See the [measurements](docs/BENCHMARKS.md) and [v2.1 specification](docs/SPEC.md).
 
 ```sh
 silexc check app.sx --target thumbv7em-none-eabihf
