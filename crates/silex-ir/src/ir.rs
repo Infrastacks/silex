@@ -11,7 +11,7 @@ impl From<silex_ast::MemorySpace> for MemorySpace {
         match s {
             silex_ast::MemorySpace::Host => Self::Host,
             silex_ast::MemorySpace::Enclave => Self::Enclave,
-            silex_ast::MemorySpace::Gpu => Self::Gpu,
+            silex_ast::MemorySpace::GpuShared | silex_ast::MemorySpace::Gpu => Self::Gpu,
             silex_ast::MemorySpace::DmaShared => Self::DmaShared,
         }
     }
@@ -96,6 +96,9 @@ pub enum IrInst {
         silex_ast::CapKind,
         Vec<Value>,
     ),
+    GpuBarrier,
+    GpuMmaStep(Value, Value, Value),
+    GpuWarpShuffleXor(Value, Value),
     GpuThreadIdX,
     GpuBlockIdX,
     GpuBlockDimX,
@@ -231,6 +234,7 @@ pub struct IrBlock {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slot {
+    pub shared: bool,
     pub ptr: Value,
     pub size: u64,
     pub align: u64,
@@ -288,6 +292,14 @@ impl IrInst {
 pub fn scalarize(
     insts: &[Instruction],
 ) -> Result<std::borrow::Cow<'_, [Instruction]>, &'static str> {
+    let mut next = usize::MAX;
+    scalarize_from(insts, &mut next)
+}
+
+fn scalarize_from<'a>(
+    insts: &'a [Instruction],
+    next: &mut usize,
+) -> Result<std::borrow::Cow<'a, [Instruction]>, &'static str> {
     use IrInst::{Binary, Cast, Load, Store};
     if !insts
         .iter()
@@ -296,7 +308,6 @@ pub fn scalarize(
         return Ok(insts.into());
     }
     let mut lanes = std::collections::HashMap::new();
-    let mut next = usize::MAX;
     let mut code = vec![];
     for i in insts {
         let v = match i.kind {
@@ -325,11 +336,11 @@ pub fn scalarize(
                 vec![]
             } else {
                 let result = Value {
-                    id: next,
+                    id: *next,
                     ty,
                     space: v.space,
                 };
-                next -= 1;
+                *next -= 1;
                 lanes.insert((v.id, j), result);
                 vec![result]
             };
@@ -341,4 +352,39 @@ pub fn scalarize(
         }
     }
     Ok(code.into())
+}
+
+impl IrFunction {
+    /// Assign fresh lane IDs across the entire function for text backends.
+    pub fn scalar_kernel(&self) -> Result<Self, &'static str> {
+        let mut f = self.clone();
+        let mut next = self
+            .params
+            .iter()
+            .chain(self.locals.iter().map(|l| &l.ptr))
+            .chain(self.blocks.iter().flat_map(|b| {
+                b.params
+                    .iter()
+                    .chain(b.insts.iter().flat_map(|i| &i.outputs))
+            }))
+            .map(|v| v.id)
+            .max()
+            .unwrap_or(0);
+        for b in &self.blocks {
+            for v in b
+                .insts
+                .iter()
+                .flat_map(|i| &i.outputs)
+                .filter(|v| v.ty.vector())
+            {
+                next += usize::from(v.ty.bytes() / v.ty.element().bytes());
+            }
+        }
+        for b in &mut f.blocks {
+            if let std::borrow::Cow::Owned(code) = scalarize_from(&b.insts, &mut next)? {
+                b.insts = code;
+            }
+        }
+        Ok(f)
+    }
 }

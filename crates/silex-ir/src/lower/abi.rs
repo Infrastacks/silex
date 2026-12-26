@@ -81,7 +81,21 @@ impl Cx<'_, '_> {
         for local in &self.f.locals {
             let t = &local.ty.ty;
             let repr = layout(self.p, t)?;
-            let ptr = if local.param_mode.is_some()
+            let ptr = if local.gpu_shared {
+                if !self.f.is_kernel || local.param_mode.is_some() {
+                    return Err("invalid shared storage".into());
+                }
+                let mut ptr = self.b.fresh(self.word);
+                ptr.space = crate::MemorySpace::Gpu;
+                self.b.fun.locals.push(crate::Slot {
+                    shared: true,
+                    ptr,
+                    size: repr.size,
+                    align: repr.align,
+                    arena: false,
+                });
+                ptr
+            } else if local.param_mode.is_some()
                 && (local.ty.space == silex_ast::MemorySpace::Gpu
                     || repr.size > 0
                         && !matches!(t, Ty::Slice(_) | Ty::MutSlice(_))

@@ -61,6 +61,7 @@ fn program() -> IrProgram {
         ret_space: MemorySpace::Host,
         sret: None,
         locals: vec![Slot {
+            shared: false,
             ptr: word(0),
             size: 16,
             align: 8,

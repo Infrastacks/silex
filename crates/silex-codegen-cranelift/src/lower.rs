@@ -388,6 +388,9 @@ pub fn compile(
                     Op::GpuLaunch { .. }
                     | Op::GpuCopyFrom { .. }
                     | Op::GpuCopyTo { .. }
+                    | Op::GpuMmaStep(..)
+                    | Op::GpuBarrier
+                    | Op::GpuWarpShuffleXor(..)
                     | Op::GpuThreadIdX
                     | Op::GpuBlockIdX
                     | Op::GpuBlockDimX

@@ -1,7 +1,6 @@
 #ifndef SILEX_GPU_RT_H
 #include "silex_gpu_rt.h"
 #endif
-// Sequential functional simulation checks bounds and confidentiality, not GPU races.
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -66,7 +65,9 @@ void silex_sim_teardown(void) {
     used = depth = constant_count = 0;
 }
 
+static void clear_failed_tile(void);
 void silex_sim_fail(void) {
+    clear_failed_tile();
     silex_sim_teardown();
     _exit(97);
 }
@@ -335,4 +336,149 @@ silex_gpu_status_t silex_gpu_transfer(
     }
     *done = n;
     return SILEX_GPU_OK;
+}
+
+// Only one lane executes kernel instructions at a time. A rendezvous releases
+// the lock until all lanes arrive at the same instruction in the same phase.
+#include <pthread.h>
+typedef struct Shadow {
+    uintptr_t address;
+    uint64_t writer, *readers;
+    size_t count;
+    struct Shadow *next;
+} Shadow;
+enum { Buckets = 4096 };
+static Shadow *global_bytes[Buckets], *shared_bytes[Buckets];
+static void clear_shadow(Shadow **table) {
+    for (size_t i = 0; i < Buckets; ++i) {
+        while (table[i]) {
+            Shadow *old = table[i];
+            table[i] = old->next;
+            free(old->readers);
+            free(old);
+        }
+    }
+}
+typedef void (*Kernel)(size_t,size_t,size_t,size_t);
+static struct {
+    size_t grid, dim, bid, bytes, arrived, phase, site, mask;
+    unsigned char *tile;
+    Kernel invoke;
+    float lanes[1024];
+} group;
+static void clear_failed_tile(void) {
+    if (!group.tile) return;
+    volatile unsigned char *tile = group.tile;
+    for (size_t i=0; i<group.bytes; ++i) tile[i]=0;
+    for (size_t i=0; i<group.bytes; ++i) if (tile[i]) _exit(98);
+}
+static pthread_mutex_t lane_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t phase_done = PTHREAD_COND_INITIALIZER;
+static _Thread_local size_t lane;
+
+uintptr_t silex_sim_shared(size_t offset) {
+    if (offset >= group.bytes) silex_sim_fail();
+    return (uintptr_t)(group.tile + offset);
+}
+void silex_sim_access(uintptr_t p, size_t offset, size_t width, size_t flags) {
+    uintptr_t start = (uintptr_t)group.tile;
+    p += offset;
+    bool global = (flags & 2) != 0;
+    if (!global && (p < start || p - start >= group.bytes)) return; // private
+    if (!global && width > group.bytes - (p - start)) silex_sim_fail();
+    uint64_t tid = global ? (uint64_t)group.bid * group.dim + lane : lane;
+    for (size_t i = 0; i < width; ++i) {
+        uintptr_t key = p+i;
+        Shadow **head = &(global ? global_bytes : shared_bytes)[key % Buckets];
+        Shadow *s = *head;
+        while (s && s->address != key) s = s->next;
+        if (!s) {
+            s = calloc(1,sizeof *s);
+            if (!s) silex_sim_fail();
+            s->address = key;
+            s->writer = UINT64_MAX;
+            s->next = *head;
+            *head = s;
+        }
+        if (s->writer != UINT64_MAX && s->writer != tid) silex_sim_fail();
+        if (flags & 1) {
+            for (size_t j=0; j<s->count; ++j)
+                if (s->readers[j] != tid) silex_sim_fail();
+            s->writer = tid;
+        } else {
+            size_t j=0;
+            while (j<s->count && s->readers[j]!=tid) ++j;
+            if (j==s->count) {
+                uint64_t *readers = realloc(s->readers,(j+1)*sizeof *readers);
+                if (!readers) silex_sim_fail();
+                s->readers = readers;
+                readers[s->count++] = tid;
+            }
+        }
+    }
+}
+static void rendezvous(size_t site, size_t mask, bool barrier) {
+    size_t phase = group.phase;
+    if (group.arrived && (site != group.site || mask != group.mask)) silex_sim_fail();
+    group.site = site;
+    group.mask = mask;
+    if (++group.arrived == group.dim) {
+        if (barrier) clear_shadow(shared_bytes);
+        group.arrived = 0;
+        ++group.phase;
+        pthread_cond_broadcast(&phase_done);
+    } else {
+        while (phase == group.phase)
+            if (pthread_cond_wait(&phase_done,&lane_lock)) silex_sim_fail();
+    }
+}
+void silex_sim_barrier(size_t site) { rendezvous(site,0,true); }
+float silex_sim_shuffle(float value, uint32_t mask, size_t site) {
+    if (mask>=32 || group.dim%32) silex_sim_fail();
+    group.lanes[lane] = value;
+    rendezvous(site,mask+1,false);
+    float result = group.lanes[lane ^ mask];
+    rendezvous(site,mask+33,false);
+    return result;
+}
+static void *run_lane(void *arg) {
+    pthread_mutex_lock(&lane_lock);
+    lane = (uintptr_t)arg;
+    for (size_t i=lane; i<group.bytes; i+=group.dim) group.tile[i]=0;
+    rendezvous(SIZE_MAX,0,true);
+    group.invoke(group.grid,group.dim,group.bid,lane);
+    rendezvous(SIZE_MAX-1,0,true);
+    for (size_t i=lane; i<group.bytes; i+=group.dim)
+        ((volatile unsigned char *)group.tile)[i]=0;
+    pthread_mutex_unlock(&lane_lock);
+    return NULL;
+}
+void silex_sim_run(Kernel invoke, size_t grid, size_t dim, size_t bytes) {
+    silex_sim_launch(grid,dim);
+    group.invoke=invoke;
+    group.grid=grid;
+    group.dim=dim;
+    group.bytes=bytes;
+    group.tile=malloc(bytes ? bytes : 1);
+    if (!group.tile) silex_sim_fail();
+    pthread_t workers[1024];
+    for (group.bid=0; group.bid<grid; ++group.bid) {
+        memset(group.tile,0xa5,bytes);
+        for (size_t i=1; i<dim; ++i)
+            if (pthread_create(&workers[i],NULL,run_lane,(void *)i)) {
+                pthread_mutex_lock(&lane_lock);
+                silex_sim_fail();
+            }
+        run_lane(NULL);
+        for (size_t i=1; i<dim; ++i)
+            if (pthread_join(workers[i],NULL)) {
+                pthread_mutex_lock(&lane_lock);
+                silex_sim_fail();
+            }
+        for (size_t i=0; i<bytes; ++i)
+            if (((volatile unsigned char *)group.tile)[i]) silex_sim_fail();
+    }
+    free(group.tile);
+    group.tile=NULL;
+    clear_shadow(global_bytes);
 }

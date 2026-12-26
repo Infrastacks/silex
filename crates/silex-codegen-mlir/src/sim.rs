@@ -1,4 +1,4 @@
-//! Test-only CPU lowering. Every work-item runs sequentially, so this cannot detect races.
+//! Test-only CPU lowering. Kernels run in workgroup phases with byte-level race instrumentation.
 use super::{ReleaseCodegenOptions, clang, llvm_ir};
 use silex_ast::ParamMode;
 use silex_ir::{IrProgram, Linkage, MemorySpace};
@@ -18,6 +18,11 @@ declare void @silex_sim_copy_to_gpu(i64,i64,i64,i64,i64)
 declare void @silex_sim_copy_from_gpu(i64,i64,i64,i64,i64)
 declare void @silex_sim_check(i64,i64,i64,i64)
 declare i64 @silex_sim_launch(i64,i64)
+declare void @silex_sim_run(ptr,i64,i64,i64)
+declare i64 @silex_sim_shared(i64)
+declare void @silex_sim_access(i64,i64,i64,i64)
+declare void @silex_sim_barrier(i64)
+declare float @silex_sim_shuffle(float,i32,i64)
 ";
 
 pub(crate) fn launch(
@@ -25,7 +30,7 @@ pub(crate) fn launch(
     ir: &IrProgram,
     op: &silex_ir::IrInst,
     key: &str,
-    extend: bool,
+    _extend: bool,
 ) -> Result<String, String> {
     let silex_ir::IrInst::GpuLaunch {
         kernel,
@@ -42,11 +47,7 @@ pub(crate) fn launch(
     let mut text =
         format!("%count{key} = call i64 @silex_sim_launch(i64 {grid_x}, i64 {block_x})\n");
     let mut values = args.iter();
-    let mut params = vec![format!(
-        "i64 {grid_x}, i64 {block_x}, i64 %block{key}, i64 %thread{key}"
-    )];
-    for (n, id) in mono.params.iter().enumerate() {
-        let v_index = args.len() - values.len();
+    for id in &mono.params {
         let v = values.next().ok_or("missing kernel argument")?;
         match &mono.locals[id.0 as usize].ty.ty {
             Ty::Slice(t) | Ty::MutSlice(t) => {
@@ -58,35 +59,53 @@ pub(crate) fn launch(
                     "  call void @silex_sim_check(i64 {v}, i64 {len}, i64 {width}, i64 {secret})"
                 )
                 .unwrap();
-                writeln!(text, "  %gpu{key}_{n} = inttoptr {} {v} to ptr", v.ty).unwrap();
-                params.push(format!("ptr %gpu{key}_{n}, {} {len}", len.ty));
             }
-            _ => params.push(format!(
-                "{} {v}",
-                super::llvm_ir::param(function, v_index, extend)
-            )),
+            _ => {}
         }
     }
-    // Complete all span checks before entering the loop, even for unused arguments.
+    for (n, v) in args.iter().enumerate() {
+        writeln!(text, "  store {} {v}, ptr @{}.arg{n}", v.ty, function.name).unwrap();
+    }
+    let bytes = shared_size(function);
     writeln!(
         text,
-        "  br label %start{key}
-start{key}:
-  br label %work{key}
-work{key}:
-  %item{key} = phi i64 [0, %start{key}], [%next{key}, %work{key}]
-  %block{key} = udiv i64 %item{key}, {block_x}
-  %thread{key} = urem i64 %item{key}, {block_x}
-  call ccc void @{}({})
-  %next{key} = add i64 %item{key}, 1
-  %done{key} = icmp eq i64 %next{key}, %count{key}
-  br i1 %done{key}, label %end{key}, label %work{key}
-end{key}:",
-        function.name,
-        params.join(", ")
+        "  call void @silex_sim_run(ptr @{}.invoke, i64 {grid_x}, i64 {block_x}, i64 {bytes})",
+        function.name
     )
     .unwrap();
     Ok(text)
+}
+
+pub(super) fn shared_offset(f: &silex_ir::IrFunction, id: usize) -> u64 {
+    let mut pos = 0u64;
+    for slot in f.locals.iter().filter(|l| l.shared) {
+        pos = pos.next_multiple_of(slot.align);
+        if slot.ptr.id == id {
+            return pos;
+        }
+        pos += slot.size;
+    }
+    pos
+}
+fn shared_size(f: &silex_ir::IrFunction) -> u64 {
+    shared_offset(f, usize::MAX)
+}
+
+pub(super) fn adapter(text: &mut String, f: &silex_ir::IrFunction, extend: bool) {
+    let name = &f.name;
+    let mut body = String::new();
+    let mut args = String::new();
+    for (n, v) in f.params.iter().enumerate() {
+        writeln!(text, "@{name}.arg{n} = internal global {} 0", v.ty).unwrap();
+        writeln!(body, "  %a{n} = load {}, ptr @{name}.arg{n}", v.ty).unwrap();
+        if f.pointers[n] {
+            writeln!(body, "  %p{n} = inttoptr i64 %a{n} to ptr").unwrap();
+            write!(args, ", ptr %p{n}").unwrap();
+        } else {
+            write!(args, ", {} %a{n}", llvm_ir::param(f, n, extend)).unwrap();
+        }
+    }
+    writeln!(text,"define internal void @{name}.invoke(i64 %g,i64 %d,i64 %b,i64 %t) {{\n{body}  call void @{name}(i64 %g,i64 %d,i64 %b,i64 %t{args})\n  ret void\n}}").unwrap();
 }
 
 /// Lower the same checked program that supplies the kernel element widths.

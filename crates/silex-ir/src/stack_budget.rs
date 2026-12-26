@@ -167,7 +167,10 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
             IrInst::Binary("udiv" | "sdiv" | "urem" | "srem", a, _) => {
                 word == 4 && a.ty == crate::I64
             }
-            IrInst::GpuThreadIdX
+            IrInst::GpuBarrier
+            | IrInst::GpuMmaStep(..)
+            | IrInst::GpuWarpShuffleXor(..)
+            | IrInst::GpuThreadIdX
             | IrInst::GpuBlockIdX
             | IrInst::GpuBlockDimX
             | IrInst::GpuGridDimX
@@ -562,6 +565,7 @@ mod tests {
         ] {
             let mut f = make(IrInst::Const(1));
             f.locals.push(crate::Slot {
+                shared: false,
                 ptr: v(5),
                 size: 64,
                 align: 64,

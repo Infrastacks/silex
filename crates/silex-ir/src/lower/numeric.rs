@@ -42,8 +42,8 @@ impl Builder<'_> {
         let large = self.select(special, inf, normal);
         // Subnormal significands are integer multiples of 2^-24.
         let m = self.cv("uitofp", F32, mag);
-        let scale = self.single(1.0 / 16_777_216.0);
-        let small = self.binary("fmul", m, scale);
+        let scale = self.single(16_777_216.0);
+        let small = self.binary("fdiv", m, scale);
         let small = self.cv("bitcast", I32, small);
         let abs = self.select(sub, small, large);
         let bits = self.binary("or", abs, sign);
@@ -113,7 +113,7 @@ impl Builder<'_> {
         let tail = self.iconst(len.ty, count * size - 1);
         let (_, overflow) = self.checked("uadd", addr, tail);
         self.guard(overflow, TrapReason::AddressOverflow);
-        addr
+        self.binary("add", p, bytes)
     }
     fn dot(&mut self, a: Value, b: Value, mut acc: Value, q4: bool) -> Value {
         for k in 0..8 {
@@ -154,8 +154,24 @@ impl Cx<'_, '_> {
         repr: &Layout,
     ) -> Value {
         let b = &mut self.b;
-        let x = args[0];
+        let x = args.first().copied().unwrap_or(out);
         match op {
+            GpuBarrier => {
+                b.effect(IrInst::GpuBarrier);
+                out
+            }
+            GpuWarpShuffleXor => b.one(F32, IrInst::GpuWarpShuffleXor(x, args[1])),
+            GpuMma => {
+                let mut acc = args[2];
+                for j in 0..8 {
+                    let a = b.load(Type::F16, x, j * 2);
+                    let y = b.load(Type::F16, args[1], j * 2);
+                    let a = b.widen_half(a);
+                    let y = b.widen_half(y);
+                    acc = b.one(F32, IrInst::GpuMmaStep(a, y, acc));
+                }
+                acc
+            }
             F16FromBits | Bf16FromBits | F16ToBits | Bf16ToBits | F32FromBits | F64FromBits => {
                 b.cv("bitcast", repr.scalar.unwrap(), x)
             }

@@ -97,6 +97,7 @@ pub struct MonoFn {
 
 #[derive(Debug, Clone)]
 pub struct LocalDef {
+    pub gpu_shared: bool,
     pub refinement: Option<HirExpr>,
     pub id: LocalId,
     pub name: String,

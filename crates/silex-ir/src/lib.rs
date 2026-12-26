@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Silex SSA. Addresses are target-width words with explicit space provenance.
 mod debug;
+mod gpu_check;
 pub use debug::*;
 mod fmt;
 mod ir;
@@ -181,7 +182,8 @@ fn compile_verified(
         return Err("E0604_UNSUPPORTED_TARGET: typed program layout mismatch".into());
     }
     let ir = lower::compile(p, proofs, budget).map_err(|e| e.to_string())?;
-    verify_ir(&ir).map_err(|e| e.join("\n"))?;
+    verify::verify_with_limit(&ir, p.policy.max_shared_bytes.unwrap_or(48 * 1024))
+        .map_err(|e| e.join("\n"))?;
     Ok(ir)
 }
 pub fn lower_checked(
@@ -203,7 +205,13 @@ pub fn lower_with_budget(
     compile_verified(p, proofs, budget)
         .map_err(|e| {
             d.push(Diagnostic::error(
-                if e.contains("E0604_UNSUPPORTED_TARGET") {
+                if e.starts_with("E0219") {
+                    ErrorCode::E0219_GPU_DATA_RACE
+                } else if e.starts_with("E0237") {
+                    ErrorCode::E0237_GPU_BARRIER_DIVERGENCE
+                } else if e.starts_with("E0238") {
+                    ErrorCode::E0238_GPU_SHARED_BUDGET
+                } else if e.contains("E0604_UNSUPPORTED_TARGET") {
                     ErrorCode::E0604_UNSUPPORTED_TARGET
                 } else if p.target_layout.default_max_stack_bytes().is_some()
                     && e.starts_with("stack ")

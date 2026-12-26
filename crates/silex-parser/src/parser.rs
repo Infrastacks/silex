@@ -1812,6 +1812,9 @@ impl Parser<'_> {
     // ------------------------------------------------------------------
 
     fn parse_spaced_type(&mut self) -> SpacedType {
+        self.spaced_type(false)
+    }
+    fn spaced_type(&mut self, variable: bool) -> SpacedType {
         let mut space = None;
         let base = self.parse_base_type_inner(Some(&mut space));
         let mut span = base.span;
@@ -1840,6 +1843,13 @@ impl Parser<'_> {
                 ErrorCode::E0406_SPACE_ON_TYPE_PARAM,
                 span,
                 "projections must be unspaced",
+            );
+        }
+        if space == Some(MemorySpace::GpuShared) && !variable {
+            self.error(
+                ErrorCode::E0401_SPACE_MISMATCH,
+                span,
+                "shared storage requires a kernel variable",
             );
         }
         SpacedType { base, space, span }
@@ -1877,6 +1887,7 @@ impl Parser<'_> {
                 return (None, span);
             }
             match name.as_str() {
+                "gpu_shared" => (Some(MemorySpace::GpuShared), span),
                 "gpu" => (Some(MemorySpace::Gpu), span),
                 "host" => (Some(MemorySpace::Host), span),
                 "enclave" => (Some(MemorySpace::Enclave), span),
@@ -2688,14 +2699,31 @@ impl Parser<'_> {
             .expect_ident(ErrorCode::E0111_EXPECTED_PATTERN, "variable name")
             .unwrap_or_else(|| self.dummy_ident());
         let ty = if self.eat(&TokenKind::Colon).is_some() {
-            Some(self.parse_spaced_type())
+            Some(self.spaced_type(true))
         } else {
             None
         };
-        let _ = self.expect(&TokenKind::Eq, ErrorCode::E0102_UNEXPECTED_TOKEN);
-        let init = self.parse_expr();
+        let init = if ty
+            .as_ref()
+            .is_some_and(|a| a.space == Some(MemorySpace::GpuShared))
+        {
+            if self.peek() != &TokenKind::Semi {
+                self.error(
+                    ErrorCode::E0401_SPACE_MISMATCH,
+                    start,
+                    "shared variables have no initializer",
+                );
+            }
+            Expr {
+                id: self.ids.next_id(),
+                kind: ExprKind::Unit,
+                span: start,
+            }
+        } else {
+            let _ = self.expect(&TokenKind::Eq, ErrorCode::E0102_UNEXPECTED_TOKEN);
+            self.parse_expr()
+        };
         let end = self.finish_stmt_semi(init.span);
-
         Stmt {
             id: self.ids.next_id(),
             kind: StmtKind::Var { name, ty, init },

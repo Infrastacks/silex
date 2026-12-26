@@ -225,12 +225,12 @@ pub fn runtimes(cmd: &mut Command, dir: &Path, units: RuntimeUnits) -> io::Resul
         (units.reactor, "reactor", REACTOR_RUNTIME),
     ] {
         if needed {
-            cmd.arg(runtime(dir, name, source)?);
+            cmd.arg(runtime(dir, name, source, units.net)?);
         }
     }
     Ok(())
 }
-fn runtime(dir: &Path, name: &str, text: &str) -> io::Result<PathBuf> {
+fn runtime(dir: &Path, name: &str, text: &str, net: bool) -> io::Result<PathBuf> {
     let source = dir.join(format!("silex_rt_{name}.c"));
     let object = dir.join(format!("silex_rt_{name}.o"));
     fs::write(&source, text)?;
@@ -245,6 +245,9 @@ fn runtime(dir: &Path, name: &str, text: &str) -> io::Result<PathBuf> {
         "-Wextra",
         "-Werror",
     ]);
+    if name == "reactor" && !net {
+        cmd.arg("-DSILEX_REACTOR_ONLY");
+    }
     if name == "stdio" {
         cmd.arg("-DSILEX_STDIO");
     }

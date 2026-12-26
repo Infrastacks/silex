@@ -425,6 +425,7 @@ pub enum MemorySpace {
     Host,
     Enclave,
     DmaShared,
+    GpuShared,
     Gpu,
 }
 
@@ -434,6 +435,7 @@ impl MemorySpace {
             Self::Host => "host",
             Self::Enclave => "enclave",
             Self::Gpu => "gpu",
+            Self::GpuShared => "gpu_shared",
             Self::DmaShared => "dma_shared",
         }
     }

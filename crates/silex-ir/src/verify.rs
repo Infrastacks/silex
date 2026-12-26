@@ -28,8 +28,11 @@ impl IrInst {
             | Self::MmioWrite(a, b) => {
                 vec![*a, *b]
             }
-            Self::DmaAtomicCas(a, b, c, _, _) | Self::AtomicCas(a, b, c, _, _) => vec![*a, *b, *c],
-            Self::MmioFence
+            Self::GpuMmaStep(a, b, c)
+            | Self::DmaAtomicCas(a, b, c, _, _)
+            | Self::AtomicCas(a, b, c, _, _) => vec![*a, *b, *c],
+            Self::GpuBarrier
+            | Self::MmioFence
             | Self::GpuThreadIdX
             | Self::GpuBlockIdX
             | Self::GpuGridDimX
@@ -48,6 +51,7 @@ impl IrInst {
                 ptr: x,
                 len_bytes: y,
             }
+            | Self::GpuWarpShuffleXor(x, y)
             | Self::CtEq(x, y)
             | Self::Binary(_, x, y)
             | Self::Compare(_, x, y)
@@ -157,6 +161,26 @@ fn launch_guard(
         && matches!(or.kind,IrInst::Binary("or",a,b) if c1.outputs==[a]&&c2.outputs==[b])
 }
 impl IrFunction {
+    pub fn shared_addresses(&self) -> BTreeSet<usize> {
+        let mut ids: BTreeSet<_> = self
+            .locals
+            .iter()
+            .filter_map(|l| l.shared.then_some(l.ptr.id))
+            .collect();
+        loop {
+            let before = ids.len();
+            for i in self.blocks.iter().flat_map(|b| &b.insts) {
+                if let IrInst::Binary("add", p, _) = i.kind
+                    && ids.contains(&p.id)
+                {
+                    ids.insert(i.outputs[0].id);
+                }
+            }
+            if before == ids.len() {
+                return ids;
+            }
+        }
+    }
     /// Map each known kernel address to its global (true) or local (false) root.
     pub fn kernel_addresses(&self) -> BTreeMap<usize, bool> {
         let mut roots: BTreeMap<_, _> = self
@@ -225,6 +249,7 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
         return false;
     }
     match &i.kind {
+        I::GpuBarrier | I::GpuMmaStep(..) | I::GpuWarpShuffleXor(..) => kernel,
         I::GpuThreadIdX | I::GpuBlockIdX | I::GpuBlockDimX | I::GpuGridDimX => {
             kernel && matches!(i.outputs.as_slice(),[v] if v.ty==p.word() && v.space==Gpu)
         }
@@ -379,6 +404,12 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
             if !success.permits_failure(*failure) =>
         {
             false
+        }
+        IrInst::GpuMmaStep(a, b, c) => {
+            [a, b, c].iter().all(|v| v.ty == IrType::F32) && results == [IrType::F32]
+        }
+        IrInst::GpuWarpShuffleXor(x, y) => {
+            x.ty == IrType::F32 && y.ty == crate::I32 && results == [IrType::F32]
         }
         IrInst::GpuThreadIdX | IrInst::GpuBlockIdX | IrInst::GpuBlockDimX | IrInst::GpuGridDimX => {
             results == [program.word()]
@@ -543,7 +574,11 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
                 | ReactorDeregisterTcpStream
                 | ReactorDeregisterUdp => &[I32, I32],
                 ReactorPoll => &[I32, I32, I64, I64, I64],
-                TcpClose | ListenerClose | UdpClose | ReactorClose => &[I32],
+                silex_typeck::intrinsics::NetOp::TcpShutdownWrite
+                | TcpClose
+                | ListenerClose
+                | UdpClose
+                | ReactorClose => &[I32],
             };
             crate::TARGETS.contains(&program.target_layout.triple)
                 && results == [I32]
@@ -631,7 +666,10 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::DeclassifyBarrier { value, ty } => {
             value.ty == *ty && (results == [*ty] || (*ty == program.word() && results.is_empty()))
         }
-        IrInst::MmioFence | IrInst::GpuLaunch { .. } | IrInst::TrapIf { .. } => results.is_empty(),
+        IrInst::GpuBarrier
+        | IrInst::MmioFence
+        | IrInst::GpuLaunch { .. }
+        | IrInst::TrapIf { .. } => results.is_empty(),
         IrInst::Move(..)
         | IrInst::GpuCopyTo { .. }
         | IrInst::GpuCopyFrom { .. }
@@ -672,7 +710,7 @@ fn check(
             if kernel {
                 s.arena || s.ptr.space != MemorySpace::Gpu
             } else {
-                s.ptr.space == MemorySpace::Gpu
+                s.shared || s.ptr.space == MemorySpace::Gpu
             }
         })
     {
@@ -704,6 +742,18 @@ fn check(
         return Err("invalid ABI");
     }
 
+    // Lowering charges padding to the previous slot. Standalone IR must
+    // use the same layout so no implicit bytes escape the budget or wipe.
+    let mut end = 0u64;
+    for slot in function.locals.iter().filter(|s| s.shared) {
+        if slot.align > 8
+            || !end.is_multiple_of(slot.align)
+            || !slot.size.is_multiple_of(slot.align)
+        {
+            return Err("invalid shared slot layout");
+        }
+        end = end.checked_add(slot.size).ok_or("shared size overflow")?;
+    }
     if function.linkage != Linkage::ExternC
         && (function.blocks.is_empty() || !function.blocks[0].params.is_empty())
     {
@@ -724,10 +774,7 @@ fn check(
         if kernel && matches!(v.space, MemorySpace::Enclave | MemorySpace::DmaShared) {
             return Err("protected CPU value in kernel");
         }
-        if (kernel && !matches!(v.ty, IrType::Int(_)))
-            || !matches!(v.ty.bits(), 8 | 16 | 32 | 64)
-            || defs.insert(v.id, *v).is_some()
-        {
+        if !matches!(v.ty.bits(), 8 | 16 | 32 | 64) || defs.insert(v.id, *v).is_some() {
             return Err("invalid or duplicate SSA definition");
         }
     }
@@ -1062,7 +1109,10 @@ fn check(
                         return Err("missing full enclave wipe");
                     }
                 }
-                IrInst::GpuThreadIdX
+                IrInst::GpuBarrier
+                | IrInst::GpuMmaStep(..)
+                | IrInst::GpuWarpShuffleXor(..)
+                | IrInst::GpuThreadIdX
                 | IrInst::GpuBlockIdX
                 | IrInst::GpuBlockDimX
                 | IrInst::GpuGridDimX
@@ -1143,6 +1193,10 @@ fn check(
     Ok(())
 }
 pub fn verify_ir(program: &IrProgram) -> Result<(), Vec<String>> {
+    // Standalone device emitters can receive IR without a manifest.
+    verify_with_limit(program, 96 * 1024)
+}
+pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), Vec<String>> {
     if !program.target_layout.valid() || program.source_triple != program.target_layout.triple {
         return Err(vec!["E0604_UNSUPPORTED_TARGET: invalid IR layout".into()]);
     }
@@ -1183,7 +1237,10 @@ pub fn verify_ir(program: &IrProgram) -> Result<(), Vec<String>> {
                         }
                         false
                     }
-                    IrInst::GpuThreadIdX
+                    IrInst::GpuBarrier
+                    | IrInst::GpuMmaStep(..)
+                    | IrInst::GpuWarpShuffleXor(..)
+                    | IrInst::GpuThreadIdX
                     | IrInst::GpuBlockIdX
                     | IrInst::GpuBlockDimX
                     | IrInst::GpuGridDimX
@@ -1268,11 +1325,11 @@ pub fn verify_ir(program: &IrProgram) -> Result<(), Vec<String>> {
                 .map(|e| format!("{}: {e}", function.name))
         })
         .collect();
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
+    if !errors.is_empty() {
+        return Err(errors);
     }
+    crate::gpu_check::check(program, limit)
+        .map_err(|code| vec![format!("{code} {}", code.explanation())])
 }
 
 fn wasm_forbidden(f: &IrFunction) -> bool {
@@ -1280,7 +1337,10 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
     let foreign = |v: &Value| v.space != MemorySpace::Host;
     let forbidden_inst = |i: &Instruction| {
         (match i.kind {
-            Op::GpuThreadIdX
+            Op::GpuBarrier
+            | Op::GpuMmaStep(..)
+            | Op::GpuWarpShuffleXor(..)
+            | Op::GpuThreadIdX
             | Op::GpuBlockIdX
             | Op::GpuBlockDimX
             | Op::GpuGridDimX
@@ -1640,6 +1700,7 @@ mod tests {
                     ret_space: MemorySpace::Host,
                     sret: None,
                     locals: vec![crate::Slot {
+                        shared: false,
                         ptr: slot,
                         size: 8,
                         align: 8,

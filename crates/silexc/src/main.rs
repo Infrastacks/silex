@@ -1237,7 +1237,7 @@ fn run_tests(
     }
     if sim {
         eprintln!(
-            "Sequential GPU simulation checks functionality, bounds and confidentiality. It does not detect inter-thread GPU write races."
+            "GPU simulation checks workgroup synchronization, byte-level races, bounds and confidentiality."
         );
     }
     let formats = emit
@@ -1431,6 +1431,9 @@ fn run_tests(
     };
     let compile_out = match silex_codegen_mlir::clang_driver(None).and_then(|mut cmd| {
         native::runtimes(&mut cmd, tmp_dir, units)?;
+        if sim {
+            cmd.arg("-pthread");
+        }
         cmd.args(["-std=c99", "-O0", "-o"])
             .arg(&runner_bin_path)
             .arg(&runner_c_path)
@@ -1606,7 +1609,7 @@ fn print_usage() {
         "  build/test: --require-gpu-tools validates selected GPU outputs (default mlir,ptx,spv)"
     );
     println!(
-        "  Sequential simulation checks functionality, bounds and confidentiality. It does not detect inter-thread GPU write races."
+        "  Simulation checks workgroup synchronization, byte-level races, bounds and confidentiality."
     );
 }
 
@@ -1647,9 +1650,12 @@ fn verify_all<'a>(
         .iter()
         .map(|p| {
             let proof = silex_refine::verify_program(p, d)?;
-            if limit.is_some() || p.target_layout.default_max_stack_bytes().is_some() {
+            let stack = limit.is_some() || p.target_layout.default_max_stack_bytes().is_some();
+            if stack || p.mono_fns.iter().any(|f| f.is_kernel) {
                 let ir = silex_ir::lower_checked(p, Some(&proof), d)?;
-                silex_ir::verify_stack_budget(&ir, limit, d)?;
+                if stack {
+                    silex_ir::verify_stack_budget(&ir, limit, d)?;
+                }
             }
             Some(proof)
         })
@@ -1692,7 +1698,11 @@ fn generate(
     }
     let mut fail = |e: String| {
         d.push(Diagnostic::error(
-            ErrorCode::E0605_CODEGEN_ERROR,
+            if e.starts_with("E0604") {
+                ErrorCode::E0604_UNSUPPORTED_TARGET
+            } else {
+                ErrorCode::E0605_CODEGEN_ERROR
+            },
             Span::dummy(),
             e,
         ));

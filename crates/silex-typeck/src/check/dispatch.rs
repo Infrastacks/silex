@@ -227,6 +227,7 @@ impl FnChecker<'_, '_> {
             let id = LocalId(u32::try_from(locals.len()).unwrap());
             params.push(id);
             locals.push(LocalDef {
+                gpu_shared: false,
                 refinement: None,
                 id,
                 name: format!("$arg{}", id.0),
@@ -265,6 +266,7 @@ impl FnChecker<'_, '_> {
                 } else if mode == ParamMode::Sink {
                     let lid = LocalId(u32::try_from(locals.len()).unwrap());
                     locals.push(LocalDef {
+                        gpu_shared: false,
                         refinement: None,
                         id: lid,
                         name: format!("$payload{index}"),

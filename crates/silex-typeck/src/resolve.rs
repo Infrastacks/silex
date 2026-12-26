@@ -2303,8 +2303,14 @@ fn resolve_fn_in<'a>(
         && (!type_params.is_empty()
             || params.iter().any(|p| !match &p.ty.ty {
                 Ty::Slice(t) | Ty::MutSlice(t) => {
-                    matches!(**t, Ty::Prim(silex_ast::PrimType::Int(_)))
-                        && p.ty.space == MemorySpace::Gpu
+                    matches!(
+                        **t,
+                        Ty::Prim(
+                            silex_ast::PrimType::Int(_)
+                                | silex_ast::PrimType::Float(_)
+                                | silex_ast::PrimType::Vector(_)
+                        )
+                    ) && p.ty.space == MemorySpace::Gpu
                         && matches!(
                             (&p.ty.ty, p.mode),
                             (Ty::Slice(_), silex_ast::ParamMode::Let)

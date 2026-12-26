@@ -62,6 +62,7 @@ pub fn net_import(name: &str) -> bool {
         || matches!(
             name,
             "socket"
+                | "shutdown"
                 | "bind"
                 | "connect"
                 | "listen"

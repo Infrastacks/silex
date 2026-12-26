@@ -216,7 +216,7 @@ fn kernel_scalar_slots_and_templates() {
     let src="module vector
     kernel fn choose(inout out:MutSlice[u64]@gpu,copy flag:bool){
         let v:u64=if flag {10u64} else {20u64};
-        out[0]=v;
+        out[gpu_block_id_x()*gpu_block_dim_x()+gpu_thread_id_x()]=v;
     }
     fn wrapper[T](let x:T,let g:cap Gpu,inout a:MutSlice[u64]@gpu){gpu_launch(choose,1,128,g,inout a,true);}";
     let out = run("choose", src, "mlir,ptx,spv");
@@ -339,7 +339,7 @@ kernel fn k(let a: Slice[u8]@gpu, let b: Slice[u8]@gpu, copy c: bool, inout o: M
 
     let ok_short_circuit = "module sc_k
 kernel fn k(let a: Slice[u8]@gpu, inout o: MutSlice[u8]@gpu, copy n: usize) {
-    let i = gpu_thread_id_x();
+    let i = gpu_block_id_x()*gpu_block_dim_x()+gpu_thread_id_x();
     if i < n && i < a.len() && i < o.len() && a[i] > 1u8 {
         o[i] = a[i];
     }

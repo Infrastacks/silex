@@ -237,8 +237,64 @@ done:
     return rc;
 }
 
+// A stream handle includes a generation. Never let a stale handle act on
+// a recycled descriptor, even when close races a half-close.
+#include <stdatomic.h>
+static struct { atomic_bool busy; unsigned generation; int live, shut; } streams[65536];
+static void lock_stream(int fd) {
+    while (atomic_exchange_explicit(&streams[fd].busy, 1, memory_order_acquire)) {}
+}
+static void unlock_stream(int fd) {
+    atomic_store_explicit(&streams[fd].busy, 0, memory_order_release);
+}
+static int register_stream(int fd, int *out) {
+    // Retire exhausted slots instead of wrapping a generation or refusing
+    // every subsequent connection when the OS reuses its lowest free fd.
+    while (fd >= 3 && fd < 65536) {
+        lock_stream(fd);
+        if (streams[fd].generation <= 32767) break;
+        unlock_stream(fd);
+        int next = fcntl(fd, F_DUPFD_CLOEXEC, fd + 1);
+        close(fd);
+        fd = next;
+    }
+    if (fd < 3 || fd >= 65536) {
+        if (fd >= 0) close(fd);
+        return SX_EMFILE;
+    }
+    streams[fd].live = 1;
+    streams[fd].shut = 0;
+    *out = (int)((streams[fd].generation << 16) | (unsigned)fd);
+    unlock_stream(fd);
+    return 0;
+}
+// Hold the slot across the syscall so close cannot recycle the descriptor.
+int __silex_net_stream_acquire(int handle) {
+    int fd = handle & 65535;
+    if (handle < 0 || fd < 3) return -1;
+    lock_stream(fd);
+    if (streams[fd].live && streams[fd].generation == (unsigned)handle >> 16) return fd;
+    unlock_stream(fd);
+    return -1;
+}
+void __silex_net_stream_release(int fd) { unlock_stream(fd); }
+int __silex_net_tcp_shutdown_write(int handle) {
+    int fd = __silex_net_stream_acquire(handle);
+    int rc = SX_EINVAL;
+    if (fd >= 0) {
+        rc = 0;
+        if (!streams[fd].shut) {
+            if (shutdown(fd, SHUT_WR)) rc = portable(errno);
+            else streams[fd].shut = 1;
+        }
+    }
+    if (fd >= 0) unlock_stream(fd);
+    return rc;
+}
 int __silex_net_tcp_connect(ENDPOINT, uint32_t timeout, int *out) {
-    return endpoint(ARGS, timeout, SOCK_STREAM, 0, out);
+    int fd;
+    int rc = endpoint(ARGS, timeout, SOCK_STREAM, 0, &fd);
+    return rc ? rc : register_stream(fd, out);
 }
 int __silex_net_tcp_bind(ENDPOINT, int *out) { return endpoint(ARGS, 0, SOCK_STREAM, 1, out); }
 int __silex_net_udp_connect(ENDPOINT, int *out) { return endpoint(ARGS, 0, SOCK_DGRAM, 0, out); }
@@ -261,8 +317,7 @@ int __silex_net_tcp_accept(int fd, int *out) {
     }
     child = prepare(child, 1);
     if (child < 0) return portable(errno);
-    *out = child;
-    return 0;
+    return register_stream(child, out);
 }
 
 static size_t limit(size_t n) { return n > 0x7ffff000 ? 0x7ffff000 : n; }
@@ -282,8 +337,14 @@ static int transfer(int fd, void *buf, size_t len, size_t *out, int writing) {
 }
 
 #define TRANSFER int fd, void *buf, size_t len, size_t *out
-int __silex_net_tcp_read(TRANSFER) { return transfer(fd, buf, len, out, 0); }
-int __silex_net_tcp_write(TRANSFER) { return transfer(fd, buf, len, out, 1); }
+static int stream_transfer(TRANSFER, int writing) {
+    int raw = __silex_net_stream_acquire(fd);
+    int rc = raw < 0 ? SX_EINVAL : transfer(raw, buf, len, out, writing);
+    if (raw >= 0) unlock_stream(raw);
+    return rc;
+}
+int __silex_net_tcp_read(TRANSFER) { return stream_transfer(fd, buf, len, out, 0); }
+int __silex_net_tcp_write(TRANSFER) { return stream_transfer(fd, buf, len, out, 1); }
 int __silex_net_udp_send(TRANSFER) { return transfer(fd, buf, len, out, 1); }
 
 int __silex_net_udp_recv_from(int fd, void *buf, size_t len, NetAddrV4 *peer, size_t *out) {
@@ -314,6 +375,16 @@ int __silex_net_udp_recv_from(int fd, void *buf, size_t len, NetAddrV4 *peer, si
     return 0;
 }
 
-int __silex_net_tcp_close(int fd) { return close(fd) ? portable(errno) : 0; }
-int __silex_net_listener_close(int fd) { return __silex_net_tcp_close(fd); }
-int __silex_net_udp_close(int fd) { return __silex_net_tcp_close(fd); }
+int __silex_net_tcp_close(int handle) {
+    int fd = __silex_net_stream_acquire(handle);
+    int rc = SX_EINVAL;
+    if (fd >= 0) {
+        streams[fd].live = 0;
+        ++streams[fd].generation;
+        rc = close(fd) ? portable(errno) : 0;
+    }
+    if (fd >= 0) unlock_stream(fd);
+    return rc;
+}
+int __silex_net_listener_close(int fd) { return close(fd) ? portable(errno) : 0; }
+int __silex_net_udp_close(int fd) { return close(fd) ? portable(errno) : 0; }

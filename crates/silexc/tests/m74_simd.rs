@@ -239,15 +239,9 @@ fn rejects_invalid_programs() {
         ),
         ("fn bad(let x:f32,let i:usize) requires i<x {}", "E0202"),
         (
-            "const X:f32=i32_to_f32(1i32);kernel fn f(){let x=X;}",
-            "E0416",
-        ),
-        (
             "struct V{x:f32} fn f(let v:V)->V ensures result.x>0 {v}",
             "E0202",
         ),
-        ("kernel fn f(let a:Slice[f32]@gpu){}", "E0416"),
-        ("kernel fn f(let a:Slice[v4f32]@gpu){}", "E0416"),
         (r#"export "C" fn f(let a:v4f32){}"#, "E0601"),
         (r#"extern "C" {fn f(let a:v4f32);}"#, "E0601"),
         (

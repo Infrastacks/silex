@@ -316,6 +316,13 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
             Linkage::Entry | Linkage::ExportC => "define",
             Linkage::ExternC => "declare",
         };
+        let kernel = function.linkage == Linkage::GpuKernel;
+        let addresses = if kernel {
+            super::sim::adapter(&mut text, function, extend);
+            function.kernel_addresses()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         let mut args = function
             .params
             .iter()
@@ -370,6 +377,15 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                 }
                 for l in &function.locals {
                     let v = l.ptr;
+                    if l.shared {
+                        writeln!(
+                            text,
+                            "  {v} = call i64 @silex_sim_shared(i64 {})",
+                            super::sim::shared_offset(function, v.id)
+                        )
+                        .unwrap();
+                        continue;
+                    }
                     // LLVM assignment tracking uses the allocated type's size.
                     let storage = if sources.is_some() {
                         format!("[{} x i8]", l.size)
@@ -382,7 +398,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         l.align
                     )
                     .unwrap();
-                    if sim.is_some() {
+                    if sim.is_some() && !kernel {
                         writeln!(
                             text,
                             "  call void @silex_sim_push(ptr {v}a, i64 {}, i64 {})",
@@ -418,6 +434,22 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     .first()
                     .map_or(String::new(), |v| format!("{v} = "));
                 let ty = || inst.outputs[0].ty;
+                if kernel {
+                    let access = match inst.kind {
+                        Op::Load(a, o) => Some((a, o, ty(), 0)),
+                        Op::Store(v, a, o) => Some((a, o, v.ty, 1)),
+                        _ => None,
+                    };
+                    if let Some((a, o, t, w)) = access {
+                        writeln!(
+                            text,
+                            "  call void @silex_sim_access(i64 {a}, i64 {o}, i64 {}, i64 {})",
+                            t.bytes(),
+                            w + 2 * i32::from(addresses[&a.id])
+                        )
+                        .unwrap();
+                    }
+                }
                 let line = match &inst.kind {
                     Op::CtEq(a, b) => format!("call i8 @__silex_ct_eq_u64(i64 {a}, i64 {b})"),
                     Op::CtSelect(c, a, b) => {
@@ -739,6 +771,19 @@ done{key}:"#
                         u8::from(*confidential),
                         u8::from(dst_ptr.space == silex_ir::MemorySpace::Enclave)
                     ),
+                    Op::GpuMmaStep(a, b, c) => {
+                        // Two widened halves multiply exactly in f32.
+                        writeln!(text, "  {tmp} = fmul float {a}, {b}").unwrap();
+                        format!("fadd float {tmp}, {c}")
+                    }
+                    Op::GpuBarrier => format!(
+                        "call void @silex_sim_barrier(i64 {})",
+                        ((id as u64) << 32) + ordinal as u64
+                    ),
+                    Op::GpuWarpShuffleXor(x, y) => format!(
+                        "call float @silex_sim_shuffle(float {x}, i32 {y}, i64 {})",
+                        ((id as u64) << 32) + ordinal as u64
+                    ),
                     Op::GpuThreadIdX if sim.is_some() => "add i64 %thread, 0".into(),
                     Op::GpuBlockIdX if sim.is_some() => "add i64 %block, 0".into(),
                     Op::GpuGridDimX if sim.is_some() => "add i64 %grid, 0".into(),
@@ -815,6 +860,7 @@ done{key}:"#
             }
             writeln!(text, "  br label %tail{id}\ntail{id}:").unwrap();
             if sim.is_some()
+                && !kernel
                 && !function.locals.is_empty()
                 && matches!(block.term, Some(Term::Return(_)))
             {

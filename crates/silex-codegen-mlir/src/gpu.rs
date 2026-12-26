@@ -1,26 +1,49 @@
 //! Device text targets. The PTX ABI uses one 64-bit word per flattened argument.
+use silex_ir::IrType;
 use silex_ir::{IrFunction, IrInst as I, IrProgram, IrTerminator as T, Linkage, Value, verify_ir};
-use std::fmt::Write;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
-fn kernels<'a>(ir: &'a IrProgram, target: &str) -> Result<Vec<&'a IrFunction>, String> {
+fn check_kernels(ir: &IrProgram, target: &str) -> Result<(), String> {
     verify_ir(ir).map_err(|e| e.join("\n"))?;
-    let list: Vec<_> = ir
-        .functions
-        .iter()
-        .filter(|f| f.linkage == Linkage::GpuKernel)
-        .collect();
-    if list.is_empty() {
+    if !ir.functions.iter().any(|f| f.linkage == Linkage::GpuKernel) {
         return Err(format!("no kernel fn found for {target} emission"));
     }
-    Ok(list)
+    Ok(())
 }
 fn reg(v: Value) -> String {
-    format!("%d{}", v.id)
+    let bank = match v.ty {
+        IrType::F32 => "f",
+        IrType::F64 => "q",
+        _ => "d",
+    };
+    format!("%{bank}{}", v.id)
 }
 fn mask(bits: u8) -> u64 {
     u64::MAX >> (64 - bits)
 }
-fn ptx_body(text: &mut String, function: &IrFunction) -> Result<(), String> {
+fn wipe(text: &mut String, f: &IrFunction, exit: bool) {
+    let phase = if exit { "EXIT" } else { "ENTRY" };
+    if exit {
+        text.push_str(" bar.sync 0;\n");
+    }
+    for l in f.locals.iter().filter(|l| l.shared) {
+        let id = l.ptr.id;
+        let volatile = if exit { ".volatile" } else { "" };
+        writeln!(text," mov.u32 %r, %tid.x;\n mov.u32 %step, %ntid.x;\n{phase}{id}:\n setp.ge.u32 %p, %r, {};\n @%p bra {phase}DONE{id};\n cvt.u64.u32 %a, %r;\n add.u64 %a, %a, {};\n st{volatile}.u8 [%a], 0;\n add.u32 %r, %r, %step;\n bra {phase}{id};\n{phase}DONE{id}:",l.size,reg(l.ptr)).unwrap();
+    }
+    if !exit {
+        text.push_str(" bar.sync 0;\n");
+    }
+}
+
+fn ptx_body(
+    text: &mut String,
+    function: &IrFunction,
+    dims: Option<&BTreeSet<u32>>,
+) -> Result<(), String> {
     let globals = function.kernel_addresses();
     let max_args = function
         .blocks
@@ -29,7 +52,11 @@ fn ptx_body(text: &mut String, function: &IrFunction) -> Result<(), String> {
         .max()
         .unwrap_or(0);
     if max_args > 0 {
-        writeln!(text, " .reg .b64 %edge<{max_args}>;").unwrap();
+        writeln!(
+            text,
+            " .reg .b64 %edge<{max_args}>;\n .reg .b32 %small<{max_args}>;"
+        )
+        .unwrap();
     }
     let count = function
         .params
@@ -46,16 +73,45 @@ fn ptx_body(text: &mut String, function: &IrFunction) -> Result<(), String> {
         + 1;
     writeln!(
         text,
-        " .reg .b64 %d<{count}>;\n .reg .b64 %a, %b, %hi, %raw;\n .reg .b32 %r;\n .reg .pred %p;"
+        " .reg .b64 %d<{count}>;\n .reg .b64 %a, %b, %hi, %raw;\n .reg .f32 %f<{count}>;\n .reg .f64 %q<{count}>;\n .reg .b32 %r, %step;\n .reg .pred %failed;\n .reg .pred %p;"
     )
     .unwrap();
+    let shared = function.locals.iter().any(|l| l.shared);
     for l in &function.locals {
+        let space = if l.shared { "shared" } else { "local" };
         writeln!(
             text,
-            " .local .align {} .b8 slot{}[{}];",
+            " .{space} .align {} .b8 slot{}[{}];",
             l.align, l.ptr.id, l.size
         )
         .unwrap();
+    }
+    for dim in ["ntid.y", "ntid.z", "nctaid.y", "nctaid.z"] {
+        writeln!(
+            text,
+            " mov.u32 %r, %{dim};\n setp.ne.u32 %p, %r, 1;\n @%p trap;"
+        )
+        .unwrap();
+    }
+    // A mixed-size entry still relies on the largest proven block and
+    // shuffle kernels require complete warps.
+    if let Some(set) = dims.filter(|set| set.len() > 1 && !set.contains(&0)) {
+        writeln!(
+            text,
+            " mov.u32 %r, %ntid.x;\n setp.gt.u32 %p, %r, {};\n @%p trap;",
+            set.last().unwrap()
+        )
+        .unwrap();
+    }
+    if function
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i.kind, I::GpuWarpShuffleXor(..)))
+    {
+        text.push_str(
+            " mov.u32 %r, %ntid.x;\n and.b32 %r, %r, 31;\n setp.ne.u32 %p, %r, 0;\n @%p trap;\n",
+        );
     }
     for v in &function.params {
         writeln!(text, " ld.param.u64 {}, [arg{}];", reg(*v), v.id).unwrap();
@@ -64,7 +120,11 @@ fn ptx_body(text: &mut String, function: &IrFunction) -> Result<(), String> {
         }
     }
     for l in &function.locals {
-        writeln!(text, " cvta.local.u64 {}, slot{};", reg(l.ptr), l.ptr.id).unwrap();
+        let space = if l.shared { "shared" } else { "local" };
+        writeln!(text, " cvta.{space}.u64 {}, slot{};", reg(l.ptr), l.ptr.id).unwrap();
+    }
+    if shared {
+        wipe(text, function, false);
     }
     for (id, b) in function.blocks.iter().enumerate() {
         writeln!(text, "L{id}:").unwrap();
@@ -78,6 +138,73 @@ fn ptx_body(text: &mut String, function: &IrFunction) -> Result<(), String> {
                 None => Err("unknown PTX address provenance"),
             };
             let line = match i.kind {
+                I::GpuMmaStep(a, b, c) => {
+                    format!("fma.rn.f32 {dest}, {}, {}, {};", reg(a), reg(b), reg(c))
+                }
+                I::GpuBarrier => "bar.sync 0;".into(),
+                I::GpuWarpShuffleXor(x, y) => format!(
+                    "cvt.u32.u64 %r, {};\n shfl.sync.bfly.b32 {dest}, {}, %r, 31, 0xffffffff;",
+                    reg(y),
+                    reg(x)
+                ),
+                I::Load(p, o) if output.unwrap().ty.float() => {
+                    format!("ld{}.f{bits} {dest}, [{}{o:+}];", mem(p)?, reg(p))
+                }
+                I::Store(v, p, o) if v.ty.float() => format!(
+                    "st{}.f{} [{}{o:+}], {};",
+                    mem(p)?,
+                    v.ty.bits(),
+                    reg(p),
+                    reg(v)
+                ),
+                I::Binary(op @ ("fadd" | "fsub" | "fmul" | "fdiv"), x, y) => {
+                    format!("{}.rn.f{bits} {dest}, {}, {};", &op[1..], reg(x), reg(y))
+                }
+                I::Compare(op, x, y) if x.ty.float() => {
+                    let cc = match op {
+                        "une" => "neu",
+                        "oeq" => "eq",
+                        "olt" => "lt",
+                        "ogt" => "gt",
+                        "ole" => "le",
+                        "oge" => "ge",
+                        _ => return Err("E0604: unsupported floating comparison".into()),
+                    };
+                    format!(
+                        "setp.{cc}.f{} %p, {}, {};\n selp.u64 {dest}, 1, 0, %p;",
+                        x.ty.bits(),
+                        reg(x),
+                        reg(y)
+                    )
+                }
+                I::Cast("bitcast", v) if v.ty.float() && bits == 32 => {
+                    format!("mov.b32 %r, {};\n cvt.u64.u32 {dest}, %r;", reg(v))
+                }
+                I::Cast("bitcast", v) if output.unwrap().ty.float() && bits == 32 => {
+                    format!("cvt.u32.u64 %r, {};\n mov.b32 {dest}, %r;", reg(v))
+                }
+                I::Cast("bitcast", v) if bits == 64 => format!("mov.b64 {dest}, {};", reg(v)),
+                I::Cast(op @ ("sitofp" | "uitofp"), v) => format!(
+                    "cvt.u32.u64 %r, {};\n cvt.rn.f{bits}.{}32 {dest}, %r;",
+                    reg(v),
+                    &op[..1]
+                ),
+                I::Cast("sqrt", v) => format!("sqrt.rn.f{bits} {dest}, {};", reg(v)),
+                I::Cast("fpext", v) => format!("cvt.f64.f32 {dest}, {};", reg(v)),
+                I::Cast("fptrunc", v) => format!("cvt.rn.f32.f64 {dest}, {};", reg(v)),
+                I::Cast("sat", v) => format!(
+                    "cvt.rzi.s32.f32 %r, {};\n setp.nan.f32 %p, {}, {};\n selp.u32 %r, 0, %r, %p;\n cvt.u64.u32 {dest}, %r;",
+                    reg(v),
+                    reg(v),
+                    reg(v)
+                ),
+                I::Cast("fneg", v) => format!("neg.f{bits} {dest}, {};", reg(v)),
+                I::Select(c, x, y) if x.ty.float() => format!(
+                    "setp.ne.u64 %p, {}, 0;\n selp.f{bits} {dest}, {}, {}, %p;",
+                    reg(c),
+                    reg(x),
+                    reg(y)
+                ),
                 I::Const(n) => format!("mov.u64 {dest}, {};", n.cast_unsigned() & mask(bits)),
                 I::GpuThreadIdX | I::GpuBlockIdX | I::GpuBlockDimX | I::GpuGridDimX => {
                     let special = match i.kind {
@@ -200,7 +327,7 @@ fn ptx_body(text: &mut String, function: &IrFunction) -> Result<(), String> {
                 _ => return Err(format!("unsupported PTX instruction {:?}", i.kind)),
             };
             writeln!(text, " {line}").unwrap();
-            if bits < 64 {
+            if bits < 64 && !output.unwrap().ty.float() {
                 writeln!(text, " and.b64 {dest}, {dest}, {};", mask(bits)).unwrap();
             }
         }
@@ -208,10 +335,18 @@ fn ptx_body(text: &mut String, function: &IrFunction) -> Result<(), String> {
         let edge = |text: &mut String, (to, args): &silex_ir::Edge| {
             // Each edge is a parallel assignment, including loop-carried swaps.
             for (index, v) in args.iter().enumerate() {
-                writeln!(text, " mov.u64 %edge{index}, {};", reg(*v)).unwrap();
+                if v.ty == IrType::F32 {
+                    writeln!(text, " mov.b32 %small{index}, {};", reg(*v)).unwrap();
+                } else {
+                    writeln!(text, " mov.u64 %edge{index}, {};", reg(*v)).unwrap();
+                }
             }
             for (index, v) in function.blocks[*to].params.iter().enumerate() {
-                writeln!(text, " mov.u64 {}, %edge{index};", reg(*v)).unwrap();
+                if v.ty == IrType::F32 {
+                    writeln!(text, " mov.b32 {}, %small{index};", reg(*v)).unwrap();
+                } else {
+                    writeln!(text, " mov.u64 {}, %edge{index};", reg(*v)).unwrap();
+                }
             }
             writeln!(text, " bra L{to};").unwrap();
         };
@@ -228,11 +363,19 @@ fn ptx_body(text: &mut String, function: &IrFunction) -> Result<(), String> {
                 writeln!(text, "THEN{id}:").unwrap();
                 edge(text, yes);
             }
+            T::Trap if shared => text.push_str(" bra FAIL;\n"),
+            T::Return(_) if shared => text.push_str(" mov.pred %failed, 0;\n bra WIPE;\n"),
             T::Trap => text.push_str(" trap;\n"),
             T::Return(_) => text.push_str(" ret;\n"),
         }
     }
-    text.push_str("FAIL:\n trap;\n}\n");
+    if shared {
+        text.push_str("FAIL:\n mov.pred %failed, 1;\nWIPE:\n");
+        wipe(text, function, true);
+        text.push_str(" bar.sync 0;\n @%failed trap;\n ret;\n}\n");
+    } else {
+        text.push_str("FAIL:\n trap;\n}\n");
+    }
     Ok(())
 }
 fn extend(s: &mut String, v: Value, d: &str, signed: bool) {
@@ -248,20 +391,59 @@ fn extend(s: &mut String, v: Value, d: &str, signed: bool) {
         writeln!(s, " mov.u64 {d}, {};", reg(v)).unwrap();
     }
 }
+pub(super) fn workgroup_sizes(ir: &IrProgram) -> BTreeMap<usize, BTreeSet<u32>> {
+    let mut sizes = BTreeMap::<_, BTreeSet<_>>::new();
+    for f in &ir.functions {
+        let insts = || f.blocks.iter().flat_map(|b| &b.insts);
+        let constants: BTreeMap<_, _> = insts()
+            .filter_map(|i| match i.kind {
+                I::Const(n) => Some((i.outputs[0].id, n)),
+                _ => None,
+            })
+            .collect();
+        for i in insts() {
+            if let I::GpuLaunch {
+                kernel, block_x, ..
+            } = i.kind
+            {
+                let n = constants
+                    .get(&block_x.id)
+                    .and_then(|n| u32::try_from(*n).ok())
+                    .unwrap_or(0);
+                sizes.entry(kernel).or_default().insert(n);
+            }
+        }
+    }
+    sizes
+}
 pub fn emit_ptx(ir: &IrProgram) -> Result<String, String> {
     if ir.target_layout.is_32bit() {
         return Err("E0604_UNSUPPORTED_TARGET: GPU emission requires a 64-bit target".into());
     }
     let mut s = String::from(".version 8.0\n.target sm_80\n.address_size 64\n");
-    for f in kernels(ir, "PTX")? {
+    check_kernels(ir, "PTX")?;
+    let sizes = workgroup_sizes(ir);
+    for (id, f) in ir
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.linkage == Linkage::GpuKernel)
+    {
+        let dims = sizes.get(&id);
         let params = f
             .params
             .iter()
             .map(|v| format!(".param .u64 arg{}", v.id))
             .collect::<Vec<_>>()
             .join(", ");
-        writeln!(s, ".visible .entry {}({params}) {{", f.name).unwrap();
-        ptx_body(&mut s, f)?;
+        let directive = match dims {
+            Some(set) if set.len() == 1 && !set.contains(&0) => {
+                format!(".reqntid {},1,1", set.first().unwrap())
+            }
+            _ => ".maxntid 1024,1,1".into(),
+        };
+        writeln!(s, ".visible .entry {}({params})\n{directive} {{", f.name).unwrap();
+        ptx_body(&mut s, &f.scalar_kernel()?, dims)?;
     }
     Ok(s)
 }

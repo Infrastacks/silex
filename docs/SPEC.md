@@ -13,7 +13,7 @@ The compiler and all ten Cargo workspace packages share version `2.1.0`. The CLI
 | Embedded core (M18) | Capability-free `FixedVec`, `SpscRing`, endian codecs, `core.codec`, `core.ring`, `core.dma_ring`, `Hasher` and SHA-256 with NIST test vectors | Cross-context endpoint transfer |
 | Packages and tools (M19) | Offline flat vendor graph, explicit `silexc lock`, required `--locked` for dependencies, transitive capability checks, standalone `silex-fmt` crate and JSON formatter errors | Remote registries and downloads |
 | Memory and devices (M20) | Host, enclave, DMA and GPU flow checks, ordered host atomics, MMIO, explicit DMA copies, checked volatile DMA words and fences | No hardware isolation or board support |
-| GPU (M20) | Kernel checks, PTX and SPIR-V emission, optional strict validation, sequential simulation and provisional [host ABI v1](../include/silex_gpu_rt.h) | No GPU race detection, hardware driver or confidential device attestation |
+| GPU (M20) | Kernel checks, PTX and SPIR-V emission, optional strict validation, workgroup simulation and provisional [host ABI v1](../include/silex_gpu_rt.h) | No hardware driver or confidential device attestation |
 | Static traits (M21) | Struct and enum bounds, associated constants such as `H::DIGEST_LEN` and default trait methods | No vtables or implicit receivers |
 | Scoped storage (M22) | `@scoped` structs, typed `arena_alloc_slice` and arena-backed `SliceVec` | Views cannot outlive their storage |
 | WebAssembly (M23, M28) | Release builds for `wasm32-unknown-unknown` and `wasm32-wasip1`, final module import and export checks, 4,096-byte default stack budget | Zero imports on wasm32-unknown-unknown. Only authorized Clock, Rng and Fs calls on wasm32-wasip1 |
@@ -284,6 +284,7 @@ Each of `TcpStream[P]`, `TcpListener[P]`, `UdpSocket[P]` and `Reactor[P]` owns o
 | `net_tcp_connect(cap, host, port, timeout_ms)`, `net_udp_connect(cap, host, port)` | A stream or connected datagram socket with the outbound policy. TCP uses a `u32` timeout in milliseconds. |
 | `net_tcp_accept(inout listener)` | A stream with the listener's brand |
 | `net_tcp_read(inout stream, inout buf)`, `net_tcp_write(inout stream, data)` | A `usize` byte count. Check for short transfers. |
+| `net_tcp_shutdown_write(inout stream)` | Unit. Send EOF to the peer after queued writes. Reads remain available. Repeated calls on a live stream succeed. An invalid or closed handle returns error 22. The stream still needs a final close. |
 | `net_udp_send(inout socket, data)`, `net_udp_recv_from(inout socket, inout buf, inout peer)` | A datagram byte count. A truncated datagram gives error 90 (`SX_EMSGSIZE`). On this error, buffer contents are unspecified and can vary by platform. |
 | `reactor_new(cap)` | A reactor with any valid native network policy |
 | `reactor_register_*` and `reactor_deregister_*` | Unit. Replace `*` with `tcp_stream`, `tcp_listener` or `udp`. |
@@ -408,6 +409,14 @@ Use [`core.dma_mpsc`](../benchmarks/systems/dma_mpsc64.sx) for multiple CPU prod
 `try_push` returns `Ok(false)` for a full ring and error 3 when the retry budget runs out. The ring can block. If a producer stops after reservation, `try_pop` returns `Ok(None)` even when later slots are ready. Error 1 indicates an invalid layout or identity. Error 2 indicates an impossible peer sequence.
 
 Call `silex_gpu_rt_init(SILEX_GPU_RT_ABI_VERSION)` before opening a session. Serialize calls. Only the simulator transfers synthetic data. Valid transfers in real sessions return `SILEX_GPU_ERR_UNSUPPORTED` without copying. A transfer checks the session, stream and buffer generations, ownership, bounds, direction and protection before copying. Confidential bytes cannot move to ordinary storage. Closing a session invalidates its children and wipes confidential buffers.
+
+### GPU workgroup storage
+
+Declare a fixed primitive array with `var tile: [f32; 64] @gpu_shared;` at the top level of a kernel. Only the compiler can initialize the array. Each workgroup has its own copy. Threads clear the allocation, including padding, before the first user instruction. A barrier separates the clear from the body. At exit, all threads synchronize and clear the allocation with volatile stores. The default limit per kernel is 49152 bytes. The root manifest can set `max_shared_bytes` under `[gpu]` up to 98304.
+
+`gpu_barrier()` synchronizes shared storage within one workgroup. All threads must reach the same barrier. The compiler checks shared reads and writes between barriers and checks global reads and writes across the entire launch. Use a thread index for a shared tile and a global index of the form `gpu_block_id_x() * gpu_block_dim_x() + gpu_thread_id_x()` for global output. Guard slice accesses with a length check before synchronization. A possible trap in only some lanes can prevent the others from reaching a barrier.
+
+`gpu_warp_shuffle_xor_f32(value, mask)` exchanges values with lane `lane ^ mask` in each group of 32 threads. Use a uniform constant mask below 32 and a constant block size divisible by 32. The SPIR-V backend rejects shuffle when it cannot guarantee this subgroup size. `gpu_mma_f16_f32(a, b, acc)` adds eight products of half-precision lanes to a single-precision accumulator in lane order. Each half-precision product is exactly representable in single precision before accumulation.
 
 ### Local verification cache
 

@@ -510,6 +510,7 @@ fn format_named(name: &str, args: &[Ty], structs: &[StructDef], enums: &[EnumDef
 /// Join two memory spaces in the v0.1 lattice (`@host ⊑ @enclave`; `@dma_shared` is isolated).
 pub const fn join_space(a: MemorySpace, b: MemorySpace) -> MemorySpace {
     match (a, b) {
+        (MemorySpace::GpuShared, _) | (_, MemorySpace::GpuShared) => MemorySpace::GpuShared,
         (MemorySpace::Host, other) | (other, MemorySpace::Host) => other,
         (MemorySpace::Gpu, MemorySpace::Enclave) | (MemorySpace::Enclave, MemorySpace::Gpu) => {
             MemorySpace::Enclave

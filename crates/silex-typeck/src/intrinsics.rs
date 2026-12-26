@@ -177,6 +177,7 @@ pub enum NetOp {
     TcpAccept,
     TcpRead,
     TcpWrite,
+    TcpShutdownWrite,
     TcpClose,
     ListenerClose,
     UdpBind,
@@ -195,12 +196,13 @@ pub enum NetOp {
     ReactorClose,
 }
 impl NetOp {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::TcpConnect,
         Self::TcpBind,
         Self::TcpAccept,
         Self::TcpRead,
         Self::TcpWrite,
+        Self::TcpShutdownWrite,
         Self::TcpClose,
         Self::ListenerClose,
         Self::UdpBind,
@@ -225,6 +227,7 @@ impl NetOp {
             Self::TcpAccept => "__silex_net_tcp_accept",
             Self::TcpRead => "__silex_net_tcp_read",
             Self::TcpWrite => "__silex_net_tcp_write",
+            Self::TcpShutdownWrite => "__silex_net_tcp_shutdown_write",
             Self::TcpClose => "__silex_net_tcp_close",
             Self::ListenerClose => "__silex_net_listener_close",
             Self::UdpBind => "__silex_net_udp_bind",
@@ -283,7 +286,7 @@ impl NetOp {
         Some(match self {
             TcpBind | UdpBind | TcpConnect | UdpConnect | ReactorNew => return None,
             TcpAccept | ListenerClose => TcpListener,
-            TcpRead | TcpWrite | TcpClose => TcpStream,
+            TcpRead | TcpWrite | Self::TcpShutdownWrite | TcpClose => TcpStream,
             UdpSend | UdpRecvFrom | UdpClose => UdpSocket,
             _ => Reactor,
         })
@@ -306,7 +309,7 @@ impl NetOp {
         )
     }
     pub fn has_output(self) -> bool {
-        !self.closes() && self.socket().is_none()
+        self != Self::TcpShutdownWrite && !self.closes() && self.socket().is_none()
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -518,6 +521,9 @@ macro_rules! numeric_ops {
 }
 
 numeric_ops! {
+    GpuBarrier,"gpu_barrier",[], Ty::Unit;
+    GpuWarpShuffleXor,"gpu_warp_shuffle_xor_f32",[f(F32),i(U32)],f(F32);
+    GpuMma,"gpu_mma_f16_f32",[v(V8F16),v(V8F16),f(F32)],f(F32);
     F16FromBits, "f16_from_bits", [i(U16)], f(F16);
     F16ToBits, "f16_to_bits", [f(F16)], i(U16);
     F16ToF32, "f16_to_f32", [f(F16)], f(F32);

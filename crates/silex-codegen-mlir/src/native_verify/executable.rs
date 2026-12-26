@@ -254,6 +254,9 @@ fn verify_image(
             expected.insert(op.symbol());
         }
     }
+    if net {
+        expected.extend(["__silex_net_stream_acquire", "__silex_net_stream_release"]);
+    }
     if proc {
         expected.extend(
             silex_typeck::intrinsics::ProcOp::ALL.map(silex_typeck::intrinsics::ProcOp::symbol),

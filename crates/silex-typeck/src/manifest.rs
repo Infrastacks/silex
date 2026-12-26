@@ -49,6 +49,7 @@ pub enum PackageId {
 /// Authoritative root build policy parsed from `silex.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildPolicy {
+    pub max_shared_bytes: Option<u64>,
     pub config: BTreeMap<String, silex_ast::Literal>,
     pub policy_aliases: BTreeMap<String, String>,
     pub config_digest: String,
@@ -465,6 +466,7 @@ impl BuildPolicy {
                         Section::Edge
                     }
                     "package" => Section::Package,
+                    "gpu" if !vendored => Section::Gpu,
                     "policy" => Section::Policy,
                     _ => {
                         diags.push(Diagnostic::error(
@@ -574,6 +576,20 @@ impl BuildPolicy {
                     line_span,
                     format!("key `{key}` outside a section in silex.toml"),
                 )),
+                Section::Gpu => match val.parse::<u64>() {
+                    Ok(n)
+                        if n <= 96 * 1024
+                            && key == "max_shared_bytes"
+                            && policy.max_shared_bytes.is_none() =>
+                    {
+                        policy.max_shared_bytes = Some(n);
+                    }
+                    _ => diags.push(Diagnostic::error(
+                        ErrorCode::E0238_GPU_SHARED_BUDGET,
+                        line_span,
+                        "expected one max_shared_bytes up to 98304",
+                    )),
+                },
                 Section::Policy => match key {
                     "capabilities" => {
                         if let Some(items) = parse_toml_string_array(val, line_span, diags) {
@@ -757,6 +773,7 @@ impl BuildPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
+    Gpu,
     Config,
     Aliases,
     Dependencies,

@@ -24,7 +24,11 @@ impl IrProgram {
                     l.ptr,
                     l.size,
                     l.align,
-                    l.ptr.space.name()
+                    if l.shared {
+                        "gpu_shared"
+                    } else {
+                        l.ptr.space.name()
+                    }
                 )
                 .unwrap();
             }

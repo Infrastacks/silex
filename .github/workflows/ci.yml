@@ -43,7 +43,7 @@ jobs:
         run: cargo test --offline --locked --all-targets
 
       - name: Verify embedded std, native executables, FIFO workers, and silex-shell in release mode
-        run: cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71 --test m72
+        run: cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71 --test m72 --test m74_simd --test m75_gpu_shared --test m76_freestanding_vm
 
       - name: Build release silexc (offline, locked)
         run: cargo build --offline --locked --release -p silexc
@@ -213,8 +213,8 @@ jobs:
             export PATH="/opt/homebrew/opt/openssl@3/bin:$PATH"
           fi
           cargo fetch --locked
-          cargo test --offline --locked -p silexc --test m26 --test m29 --test m30 --test m31 --test m33 --test m37 --test m38 --test m39 --test m40 --test m41 --test m42 --test m43 --test m44 --test m45 --test m46 --test m47 --test m48 --test m49 --test m50 --test m51 --test m52 --test m56 --test m57 --test m58 --test m60 --test m61 --test m62 --test m63 --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71 --test m72
-          cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71 --test m72
+          cargo test --offline --locked -p silexc --test m26 --test m29 --test m30 --test m31 --test m33 --test m37 --test m38 --test m39 --test m40 --test m41 --test m42 --test m43 --test m44 --test m45 --test m46 --test m47 --test m48 --test m49 --test m50 --test m51 --test m52 --test m56 --test m57 --test m58 --test m60 --test m61 --test m62 --test m63 --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71 --test m72 --test m74_simd --test m75_gpu_shared --test m76_freestanding_vm
+          cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71 --test m72 --test m74_simd --test m75_gpu_shared --test m76_freestanding_vm
           cargo build --offline --locked --release -p silexc
           python3 benchmarks/run_benchmarks.py aarch64-apple-darwin
           for profile in dev release; do
@@ -265,6 +265,18 @@ jobs:
           kernel fn choose_val(copy flag: bool) {
               let v: u64 = if flag { 10u64 } else { 20u64 };
           }
+
+          kernel fn shared_tile() {
+              var t:[f32;4]@gpu_shared;
+              gpu_barrier();
+              let x = t[0];
+          }
+
+          kernel fn mma(let x:Slice[f16]@gpu, inout o:MutSlice[f32]@gpu) {
+              let gid = gpu_block_id_x()*gpu_block_dim_x()+gpu_thread_id_x();
+              let a = simd_load_f16x8(x,0);
+              o[gid] = gpu_mma_f16_f32(a,a,i32_to_f32(3i32));
+          }
           EOF
 
           # A host-only channel must fail even when validator tools are present.
@@ -281,6 +293,9 @@ jobs:
             --name gpu_smoke
           test -s "$tmp/out_ok/gpu_smoke.mlir"
           test -s "$tmp/out_ok/gpu_smoke.spv.mlir"
+          grep -F 'llvm.align = 4' "$tmp/out_ok/gpu_smoke.mlir"
+          grep -F 'spirv.ControlBarrier' "$tmp/out_ok/gpu_smoke.spv.mlir"
+          grep -F 'spirv.GL.Fma' "$tmp/out_ok/gpu_smoke.spv.mlir"
 
           # Negative control 1: failing spirv-val must fail closed with no usable .spv.mlir output
           mkdir -p "$tmp/fake_bin"

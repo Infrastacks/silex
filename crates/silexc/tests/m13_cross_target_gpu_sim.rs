@@ -251,7 +251,7 @@ fn sequential_roundtrip() {
 #[test]
 fn dispatch_rejections() {
     let mixed="module a
- kernel fn mix(let x:Slice[u8]@gpu,inout y:MutSlice[u8]@gpu){y[0]=x[0];}
+ kernel fn mix(let x:Slice[u8]@gpu,inout y:MutSlice[u8]@gpu){if gpu_block_id_x()==0 && gpu_thread_id_x()==0{y[0]=x[0];}}
  fn sim_test_mix(let secret_x:Slice[u8]@gpu,inout public_y:MutSlice[u8]@gpu,let g:cap Gpu[Confidential]){
  gpu_launch(mix,1usize,1usize,g,secret_x,inout public_y);}";
     let dir = fixture("bad", mixed);

@@ -1,7 +1,7 @@
 //! Logical shader ABI. Each flattened argument has its own storage buffer
 //! binding in set 0. Scalars and lengths occupy word zero. Slice elements
 //! occupy one 64-bit word each, with the payload in the low bits.
-use super::{I, T, kernels};
+use super::{I, T, check_kernels};
 use silex_ir::{Instruction, IrFunction, IrProgram, Value};
 use std::{collections::BTreeMap, fmt::Write};
 
@@ -16,21 +16,95 @@ struct Shader<'a> {
     bases: BTreeMap<usize, usize>,
     serial: usize,
 }
+const BARRIER: &str =
+    "    spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
+fn array(l: &silex_ir::Slot) -> String {
+    format!(
+        "!spirv.ptr<!spirv.array<{} x i{}>, Workgroup>",
+        l.size / l.align,
+        l.align * 8
+    )
+}
+fn wipe(text: &mut String, f: &IrFunction, key: &str, exit: bool) {
+    if !f.locals.iter().any(|l| l.shared) {
+        return;
+    }
+    if exit {
+        text.push_str(BARRIER);
+    }
+    for l in f.locals.iter().filter(|l| l.shared) {
+        let id = l.ptr.id;
+        let k = format!("z{key}_{id}");
+        let width = l.align * 8;
+        let volatile = if exit { " [\"Volatile\"]" } else { "" };
+        writeln!(
+            text,
+            "    %{k}len = spirv.Constant {} : i32
+    %{k}zero = spirv.Constant 0 : i{width}
+    spirv.mlir.loop {{
+      spirv.Branch ^{k}head(%xLocalInvocationId : i32)
+    ^{k}head(%{k}i: i32):
+      %{k}more = spirv.ULessThan %{k}i, %{k}len : i32
+      spirv.BranchConditional %{k}more, ^{k}body, ^{k}end
+    ^{k}body:
+      %{k}ptr = spirv.AccessChain %v{id}buf[%{k}i] : {}, i32
+      spirv.Store \"Workgroup\" %{k}ptr, %{k}zero{volatile} : i{width}
+      spirv.Branch ^{k}step
+    ^{k}step:
+      %{k}next = spirv.IAdd %{k}i, %xWorkgroupSize : i32
+      spirv.Branch ^{k}head(%{k}next : i32)
+    ^{k}end:
+      spirv.mlir.merge
+    }}",
+            l.size / l.align,
+            array(l)
+        )
+        .unwrap();
+    }
+    if !exit {
+        text.push_str(BARRIER);
+    }
+}
 impl Shader<'_> {
     fn init(&mut self, size: u32) {
         let text = &mut self.text;
-        for l in &self.f.locals {
-            writeln!(
-                text,
-                "    {} = spirv.Variable : !spirv.ptr<i{}, Function>",
-                l.ptr,
-                l.size * 8
-            )
-            .unwrap();
+        for l in self.f.locals.iter().filter(|l| !l.shared) {
+            for off in (0..l.size).step_by(usize::try_from(l.align).unwrap()) {
+                writeln!(
+                    text,
+                    "    {}slot{off} = spirv.Variable : !spirv.ptr<i{}, Function>",
+                    l.ptr,
+                    l.align * 8
+                )
+                .unwrap();
+            }
+        }
+        for l in self.f.locals.iter().filter(|l| l.shared) {
+            let v = l.ptr;
+            self.bases.insert(v.id, v.id);
+            writeln!(text,"    {v}buf = spirv.mlir.addressof @{}_tile{} : {}\n    {v} = spirv.Constant 0 : i64",self.f.name,v.id,array(l)).unwrap();
         }
         for b in BUILTINS {
             writeln!(text,"    %p{b} = spirv.mlir.addressof @{b} : !spirv.ptr<vector<3xi32>, Input>\n    %v{b} = spirv.Load \"Input\" %p{b} : vector<3xi32>\n    %x{b} = spirv.CompositeExtract %v{b}[0 : i32] : vector<3xi32>").unwrap();
         }
+        // LocalSize fixes thread y/z. Reject a multidimensional grid uniformly
+        // before any buffer access or workgroup synchronization.
+        text.push_str(
+            r"    %unitDim = spirv.Constant 1 : i32
+    %gridY = spirv.CompositeExtract %vNumWorkgroups[1 : i32] : vector<3xi32>
+    %gridZ = spirv.CompositeExtract %vNumWorkgroups[2 : i32] : vector<3xi32>
+    %badY = spirv.INotEqual %gridY, %unitDim : i32
+    %badZ = spirv.INotEqual %gridZ, %unitDim : i32
+    %predBadGrid = spirv.LogicalOr %badY, %badZ : i1
+    spirv.mlir.selection {
+      spirv.BranchConditional %predBadGrid, ^rejectGrid, ^validGrid
+    ^rejectGrid:
+      spirv.Return
+    ^validGrid:
+      spirv.mlir.merge
+    }
+",
+        );
         // WorkgroupSize is constant for this entry point, not an Input variable.
         writeln!(text, "    %WorkgroupSize = spirv.Constant dense<[{size}, 1, 1]> : vector<3xi32>\n    %xWorkgroupSize = spirv.CompositeExtract %WorkgroupSize[0 : i32] : vector<3xi32>\n    %zero = spirv.Constant 0 : i32\n    %one_i8 = spirv.Constant 1 : i8\n    %zero_i8 = spirv.Constant 0 : i8").unwrap();
         for (v, pointer) in self.f.params.iter().zip(&self.f.pointers) {
@@ -57,50 +131,86 @@ impl Shader<'_> {
             }
         }
     }
-    fn memory(&mut self, addr: Value, v: Value, store: bool) -> Result<(), String> {
+    fn memory(&mut self, addr: Value, v: Value, store: bool, offset: i32) -> Result<(), String> {
         let text = &mut self.text;
-        if let Some(base) = self.bases.get(&addr.id) {
-            let key = self.serial;
-            writeln!(text,"    %size{key} = spirv.Constant {} : i64\n    %idx{key} = spirv.UDiv {addr}, %size{key} : i64\n    %addr{key} = spirv.AccessChain %v{base}buf[%zero, %idx{key}] : {BUFFER}, i32, i64",v.ty.bytes()).unwrap();
-            if store {
-                let value = if v.ty.bits() == 64 {
-                    v.to_string()
-                } else {
-                    writeln!(
-                        text,
-                        "    %wide{key} = spirv.UConvert {v} : {} to i64",
-                        v.ty
-                    )
-                    .unwrap();
-                    format!("%wide{key}")
-                };
+        let k = self.serial;
+        let bits = v.ty.bits();
+        if v.ty.vector() {
+            return Err("vector storage requires a packed buffer ABI".into());
+        }
+        let (class, ptr, width) = if let Some(base) = self.bases.get(&addr.id) {
+            let address = if offset == 0 {
+                addr.to_string()
+            } else {
+                writeln!(text,"    %delta{k} = spirv.Constant {offset} : i64\n    %lane{k} = spirv.IAdd {addr}, %delta{k} : i64").unwrap();
+                format!("%lane{k}")
+            };
+            writeln!(text,"    %size{k} = spirv.Constant {} : i64\n    %idx{k} = spirv.UDiv {address}, %size{k} : i64",v.ty.bytes()).unwrap();
+            if let Some(l) = self.f.locals.iter().find(|l| l.ptr.id == *base) {
+                if l.align != u64::from(v.ty.bytes()) {
+                    return Err("unsupported shared element width".into());
+                }
                 writeln!(
                     text,
-                    "    spirv.Store \"StorageBuffer\" %addr{key}, {value} : i64"
+                    "    %addr{k} = spirv.AccessChain %v{base}buf[%idx{k}] : {}, i64",
+                    array(l)
                 )
                 .unwrap();
-            } else if v.ty.bits() == 64 {
-                writeln!(
-                    text,
-                    "    {v} = spirv.Load \"StorageBuffer\" %addr{key} : i64"
-                )
-                .unwrap();
+                ("Workgroup", format!("%addr{k}"), bits)
             } else {
-                writeln!(text,"    {v}raw = spirv.Load \"StorageBuffer\" %addr{key} : i64\n    {v} = spirv.UConvert {v}raw : i64 to {}",v.ty).unwrap();
+                writeln!(text,"    %addr{k} = spirv.AccessChain %v{base}buf[%zero, %idx{k}] : {BUFFER}, i32, i64").unwrap();
+                ("StorageBuffer", format!("%addr{k}"), 64)
             }
-        } else if self
-            .f
-            .locals
-            .iter()
-            .any(|l| l.ptr == addr && l.size == u64::from(v.ty.bytes()))
-        {
-            if store {
-                writeln!(text, "    spirv.Store \"Function\" {addr}, {v} : {}", v.ty).unwrap();
-            } else {
-                writeln!(text, "    {v} = spirv.Load \"Function\" {addr} : {}", v.ty).unwrap();
-            }
+        } else if self.f.locals.iter().any(|l| {
+            l.ptr == addr
+                && l.align == u64::from(v.ty.bytes())
+                && offset >= 0
+                && offset
+                    .cast_unsigned()
+                    .is_multiple_of(u32::from(v.ty.bytes()))
+                && u64::from(offset.cast_unsigned()) < l.size
+        }) {
+            ("Function", format!("{addr}slot{offset}"), bits)
         } else {
             return Err("unsupported SPIR-V pointer provenance".into());
+        };
+        if store {
+            let mut input = v.to_string();
+            if v.ty.float() {
+                writeln!(
+                    text,
+                    "    %bits{k} = spirv.Bitcast {v} : f{bits} to i{bits}"
+                )
+                .unwrap();
+                input = format!("%bits{k}");
+            }
+            if width != bits {
+                writeln!(
+                    text,
+                    "    %wide{k} = spirv.UConvert {input} : i{bits} to i{width}"
+                )
+                .unwrap();
+                input = format!("%wide{k}");
+            }
+            writeln!(
+                text,
+                "    spirv.Store \"{class}\" {ptr}, {input} : i{width}"
+            )
+            .unwrap();
+        } else {
+            let raw = if v.ty.float() {
+                format!("%bits{k}")
+            } else {
+                v.to_string()
+            };
+            if width == bits {
+                writeln!(text, "    {raw} = spirv.Load \"{class}\" {ptr} : i{bits}").unwrap();
+            } else {
+                writeln!(text,"    %wide{k} = spirv.Load \"{class}\" {ptr} : i{width}\n    {raw} = spirv.UConvert %wide{k} : i{width} to i{bits}").unwrap();
+            }
+            if v.ty.float() {
+                writeln!(text, "    {v} = spirv.Bitcast {raw} : i{bits} to f{bits}").unwrap();
+            }
         }
         Ok(())
     }
@@ -109,13 +219,30 @@ impl Shader<'_> {
         let key = self.serial;
         let text = &mut self.text;
         match i.kind {
+            I::GpuMmaStep(a, b, c) => {
+                writeln!(
+                    text,
+                    "    {} = spirv.GL.Fma {a}, {b}, {c} : f32",
+                    i.outputs[0]
+                )
+                .unwrap();
+            }
+            I::GpuBarrier => text.push_str(BARRIER),
+            I::GpuWarpShuffleXor(..) => {
+                return Err("cannot guarantee 32-lane SPIR-V subgroups".into());
+            }
             I::BoundsCheck { .. } => (),
-            I::Load(addr, 0) => self.memory(addr, i.outputs[0], false)?,
-            I::Store(v, addr, 0) => self.memory(addr, v, true)?,
+            I::Load(addr, offset) => self.memory(addr, i.outputs[0], false, offset)?,
+            I::Store(v, addr, offset) => self.memory(addr, v, true, offset)?,
             I::TrapIf { cond, .. } => {
                 let cond = predicate(text, cond, key);
-                // Abort this invocation before any subsequent access.
-                writeln!(text,"    spirv.mlir.selection {{\n      spirv.BranchConditional {cond}, ^fail{key}, ^merge{key}\n    ^fail{key}:\n      spirv.Return\n    ^merge{key}:\n      spirv.mlir.merge\n    }}").unwrap();
+                writeln!(text,"    spirv.mlir.selection {{\n      spirv.BranchConditional {cond}, ^fail{key}, ^merge{key}\n    ^fail{key}:").unwrap();
+                wipe(text, self.f, &format!("fail{key}"), true);
+                writeln!(
+                    text,
+                    "      spirv.Return\n    ^merge{key}:\n      spirv.mlir.merge\n    }}"
+                )
+                .unwrap();
             }
             I::Const(n) => {
                 let v = i.outputs[0];
@@ -135,6 +262,85 @@ impl Shader<'_> {
                 )
                 .unwrap();
             }
+            I::Select(cond, x, y) => {
+                let c = predicate(text, cond, key);
+                let ty = if x.ty.float() {
+                    format!("f{}", x.ty.bits())
+                } else {
+                    x.ty.to_string()
+                };
+                writeln!(
+                    text,
+                    "    {} = spirv.Select {c}, {x}, {y} : i1, {ty}",
+                    i.outputs[0]
+                )
+                .unwrap();
+            }
+            I::Binary(op @ ("shl" | "lshr" | "ashr"), x, y) => {
+                let name = match op {
+                    "shl" => "ShiftLeftLogical",
+                    "lshr" => "ShiftRightLogical",
+                    _ => "ShiftRightArithmetic",
+                };
+                writeln!(
+                    text,
+                    "    {} = spirv.{name} {x}, {y} : {}, {}",
+                    i.outputs[0], x.ty, y.ty
+                )
+                .unwrap();
+            }
+            I::Binary(op, x, y) if x.ty.float() => {
+                let name = match op {
+                    // LLVM 18 cannot serialize the NoContraction decoration.
+                    "fadd" | "fmul" => {
+                        return Err("SPIR-V requires NoContraction for fadd/fmul".into());
+                    }
+                    "fsub" => "FSub",
+                    "fdiv" => "FDiv",
+                    _ => return Err("unsupported float op".into()),
+                };
+                writeln!(
+                    text,
+                    "    {} = spirv.{name} {x}, {y} : f{}",
+                    i.outputs[0],
+                    x.ty.bits()
+                )
+                .unwrap();
+            }
+            I::Cast(op, x) if x.ty.float() || i.outputs[0].ty.float() => {
+                let out = i.outputs[0];
+                let ty = |v: Value| {
+                    if v.ty.float() {
+                        format!("f{}", v.ty.bits())
+                    } else {
+                        v.ty.to_string()
+                    }
+                };
+                let name = match op {
+                    "bitcast" => "Bitcast",
+                    "sitofp" => "ConvertSToF",
+                    "uitofp" => "ConvertUToF",
+                    "fpext" | "fptrunc" => "FConvert",
+                    _ => return Err("unsupported floating cast".into()),
+                };
+                writeln!(
+                    text,
+                    "    {out} = spirv.{name} {x} : {} to {}",
+                    ty(x),
+                    ty(out)
+                )
+                .unwrap();
+            }
+            I::Cast("bitcast", x) if x.ty.bits() == i.outputs[0].ty.bits() => {
+                // Half storage and its bit representation both use i16.
+                writeln!(
+                    text,
+                    "    {} = spirv.BitwiseOr {x}, {x} : i{}",
+                    i.outputs[0],
+                    x.ty.bits()
+                )
+                .unwrap();
+            }
             I::Cast(op, x) => {
                 let out = i.outputs[0];
                 let cast = if op == "sext" { "SConvert" } else { "UConvert" };
@@ -147,6 +353,12 @@ impl Shader<'_> {
             }
             I::Compare(op, x, y) => {
                 let cmp = match op {
+                    "oeq" => "FOrdEqual",
+                    "une" => "FUnordNotEqual",
+                    "olt" => "FOrdLessThan",
+                    "ole" => "FOrdLessThanEqual",
+                    "ogt" => "FOrdGreaterThan",
+                    "oge" => "FOrdGreaterThanEqual",
                     "eq" => "IEqual",
                     "ne" => "INotEqual",
                     "ult" => "ULessThan",
@@ -162,7 +374,7 @@ impl Shader<'_> {
                 writeln!(
                     text,
                     "    %cmp{key} = spirv.{cmp} {x}, {y} : {}\n    {} = spirv.Select %cmp{key}, %one_i8, %zero_i8 : i1, i8",
-                    x.ty,i.outputs[0]
+                    if x.ty.float(){format!("f{}",x.ty.bits())}else{x.ty.to_string()},i.outputs[0]
                 )
                 .unwrap();
             }
@@ -235,8 +447,8 @@ impl Shader<'_> {
         }
         Ok(())
     }
-    // The prototype accepts straight-line regions and if/else diamonds. Reject
-    // other CFGs before emission instead of silently dropping an edge.
+    // Recognize natural while loops with a linear body. More complex
+    // backedges require structurization and must fail before emission.
     fn body(&mut self) -> Result<(), String> {
         let mut id = 0;
         let mut seen = std::collections::BTreeSet::new();
@@ -244,6 +456,47 @@ impl Shader<'_> {
             let b = &self.f.blocks[id];
             if !b.params.is_empty() {
                 return Err("SPIR-V block arguments are unsupported".into());
+            }
+            if let Some(T::Branch(cond, (body, _), (exit, _))) = &b.term {
+                let mut path = vec![];
+                let mut next = *body;
+                while next != id && !path.contains(&next) && !seen.contains(&next) {
+                    let step = &self.f.blocks[next];
+                    if !step.params.is_empty() {
+                        break;
+                    }
+                    let Some(T::Jump((to, _))) = &step.term else {
+                        break;
+                    };
+                    path.push(next);
+                    next = *to;
+                }
+                if next == id && !path.is_empty() {
+                    writeln!(
+                        self.text,
+                        "    spirv.mlir.loop {{\n      spirv.Branch ^head{id}\n    ^head{id}:"
+                    )
+                    .unwrap();
+                    for op in &b.insts {
+                        self.instruction(op)?;
+                    }
+                    self.serial += 1;
+                    let pred = predicate(&mut self.text, *cond, self.serial);
+                    writeln!(
+                        self.text,
+                        "      spirv.BranchConditional {pred}, ^body{id}, ^end{id}\n    ^body{id}:"
+                    )
+                    .unwrap();
+                    for n in path {
+                        seen.insert(n);
+                        for op in &self.f.blocks[n].insts {
+                            self.instruction(op)?;
+                        }
+                    }
+                    writeln!(self.text,"      spirv.Branch ^step{id}\n    ^step{id}:\n      spirv.Branch ^head{id}\n    ^end{id}:\n      spirv.mlir.merge\n    }}").unwrap();
+                    id = *exit;
+                    continue;
+                }
             }
             for inst in &b.insts {
                 self.instruction(inst)?;
@@ -288,40 +541,12 @@ fn predicate(text: &mut String, v: Value, key: usize) -> String {
     writeln!(text,"    %zero{key} = spirv.Constant 0 : {0}\n    %pred{key} = spirv.INotEqual {v}, %zero{key} : {0}",v.ty).unwrap();
     format!("%pred{key}")
 }
-fn workgroup_sizes(ir: &IrProgram) -> Result<BTreeMap<usize, u32>, String> {
-    let mut sizes = BTreeMap::new();
-    for f in &ir.functions {
-        let insts = || f.blocks.iter().flat_map(|b| &b.insts);
-        let constants: BTreeMap<_, _> = insts()
-            .filter_map(|i| match i.kind {
-                I::Const(n) => Some((i.outputs[0].id, n)),
-                _ => None,
-            })
-            .collect();
-        for i in insts() {
-            if let I::GpuLaunch {
-                kernel, block_x, ..
-            } = i.kind
-            {
-                let n = constants
-                    .get(&block_x.id)
-                    .and_then(|n| u32::try_from(*n).ok())
-                    .filter(|n| *n > 0)
-                    .ok_or("SPIR-V requires a positive constant block_x that fits u32")?;
-                if sizes.insert(kernel, n).is_some_and(|old| old != n) {
-                    return Err("conflicting SPIR-V block_x values for one kernel".into());
-                }
-            }
-        }
-    }
-    Ok(sizes)
-}
 pub fn emit_spirv_mlir(ir: &IrProgram) -> Result<String, String> {
     if ir.target_layout.is_32bit() {
         return Err("E0604_UNSUPPORTED_TARGET: GPU emission requires a 64-bit target".into());
     }
     let mut text = String::from(
-        "spirv.module Logical GLSL450 requires #spirv.vce<v1.5, [Shader, Int64, Int8, Int16], []> {\n",
+        "spirv.module Logical GLSL450 requires #spirv.vce<v1.5, [Shader, Int64, Int8, Int16, Float64], []> {\n",
     );
     for b in BUILTINS {
         writeln!(
@@ -330,16 +555,44 @@ pub fn emit_spirv_mlir(ir: &IrProgram) -> Result<String, String> {
         )
         .unwrap();
     }
-    kernels(ir, "SPIR-V")?;
-    let sizes = workgroup_sizes(ir)?;
+    check_kernels(ir, "SPIR-V")?;
+    let sizes = super::workgroup_sizes(ir);
     for (id, f) in ir
         .functions
         .iter()
         .enumerate()
         .filter(|(_, f)| f.linkage == silex_ir::Linkage::GpuKernel)
     {
-        let size = sizes.get(&id).copied().unwrap_or(64);
+        let f = &f.scalar_kernel()?;
+        if f.locals
+            .iter()
+            .any(|l| !l.shared && (l.size > 32 || l.align > 8))
+        {
+            return Err("E0604_UNSUPPORTED_TARGET: unsupported SPIR-V private allocation".into());
+        }
+        let size = match sizes.get(&id) {
+            None => 64,
+            Some(set) if set.contains(&0) => {
+                return Err("SPIR-V requires a positive constant block_x that fits u32".into());
+            }
+            Some(set) if set.len() == 1 => *set.first().unwrap(),
+            _ => return Err("conflicting SPIR-V block_x values for one kernel".into()),
+        };
         let mut interface = String::from("@LocalInvocationId, @WorkgroupId, @NumWorkgroups");
+        for l in f.locals.iter().filter(|l| l.shared) {
+            if l.align > 8 {
+                return Err("E0604: vector shared storage is unsupported".into());
+            }
+            writeln!(
+                text,
+                "  spirv.GlobalVariable @{}_tile{} : {}",
+                f.name,
+                l.ptr.id,
+                array(l)
+            )
+            .unwrap();
+            write!(interface, ", @{}_tile{}", f.name, l.ptr.id).unwrap();
+        }
         for v in &f.params {
             writeln!(
                 text,
@@ -357,7 +610,11 @@ pub fn emit_spirv_mlir(ir: &IrProgram) -> Result<String, String> {
             serial: 0,
         };
         shader.init(size);
-        shader.body()?;
+        wipe(&mut shader.text, f, "entry", false);
+        shader
+            .body()
+            .map_err(|e| format!("E0604_UNSUPPORTED_TARGET: {e}"))?;
+        wipe(&mut shader.text, f, "exit", true);
         text.push_str(&shader.text);
         writeln!(text,"    spirv.Return\n  }}\n  spirv.EntryPoint \"GLCompute\" @{}, {interface}\n  spirv.ExecutionMode @{} \"LocalSize\", {size}, 1, 1",f.name,f.name).unwrap();
     }

@@ -774,6 +774,7 @@ impl FnChecker<'_, '_> {
     ) -> LocalId {
         let id = LocalId(u32::try_from(self.locals.len()).expect("too many locals"));
         self.locals.push(LocalDef {
+            gpu_shared: false,
             refinement: None,
             id,
             name: name.clone(),
@@ -1017,6 +1018,16 @@ impl FnChecker<'_, '_> {
         let previous = self.ascription;
         self.ascription = annotated.map(|_| init.span);
         let mut init_hir = self.check_expr(init, annotated.map(|t| &t.ty), diags);
+        if self.is_kernel
+            && matches!(init_hir.ty.ty, Ty::Array { .. })
+            && init_hir.ty.space == MemorySpace::Gpu
+        {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0401_SPACE_MISMATCH,
+                init.span,
+                "shared storage cannot be rebound",
+            ));
+        }
         // Construct a new cell directly in the declared space.
         if annotated.is_some_and(|t| t.space == MemorySpace::Enclave)
             && init_hir.ty.space == MemorySpace::Host
@@ -1079,6 +1090,37 @@ impl FnChecker<'_, '_> {
                 }
             }
             StmtKind::Var { name, ty, init } => {
+                if let Some(ast) = ty
+                    && ast.space == Some(MemorySpace::GpuShared)
+                {
+                    let mut ty = self.resolve_local_type(ast, false, "shared storage", diags);
+                    if !self.is_kernel
+                        || self.scopes.len() != 2
+                        || !matches!(&ty.ty,Ty::Array{elem,len} if *len>0 && matches!(**elem,Ty::Prim(_)))
+                    {
+                        diags.push(Diagnostic::error(
+                            ErrorCode::E0401_SPACE_MISMATCH,
+                            name.span,
+                            "shared storage requires a fixed primitive array at kernel top level",
+                        ));
+                    }
+                    // The allocation has workgroup lifetime. Element values
+                    // use the same kernel value domain as global loads.
+                    ty.space = MemorySpace::Gpu;
+                    let local = self.add_local(name.name.clone(), ty, true, None, name.span);
+                    self.locals[local.0 as usize].gpu_shared = true;
+                    return HirStmt {
+                        span: stmt.span,
+                        kind: HirStmtKind::Var {
+                            local,
+                            init: HirExpr {
+                                kind: HirExprKind::Unit,
+                                ty: SpacedTy::unit(),
+                                span: init.span,
+                            },
+                        },
+                    };
+                }
                 let annotated = ty
                     .as_ref()
                     .map(|t| self.resolve_local_type(t, true, "`var` locals", diags));
@@ -1141,6 +1183,13 @@ impl FnChecker<'_, '_> {
             }
             StmtKind::Assign { target, value } => {
                 let target_hir = self.check_expr(target, None, diags);
+                if self.is_kernel && matches!(target_hir.ty.ty, Ty::Array { .. }) {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0401_SPACE_MISMATCH,
+                        target.span,
+                        "shared arrays require element access",
+                    ));
+                }
                 if target_hir.ty.ty.has_view(&self.type_env())
                     && let HirExprKind::Local(id) = target_hir.kind
                     && self
@@ -3245,9 +3294,13 @@ impl FnChecker<'_, '_> {
             };
         }
 
+        if self.is_kernel && matches!(&callee.kind,ExprKind::Ident(n) if n.name.starts_with("gpu_copy_")||matches!(n.name.as_str(),"copy_to_gpu"|"copy_from_gpu"))
+            && args.iter().any(|a| matches!(&a.expr.kind, ExprKind::Ident(name) if self.lookup_local(&name.name).is_some_and(|id|self.locals[id.0 as usize].gpu_shared))){
+            diags.push(Diagnostic::error(ErrorCode::E0401_SPACE_MISMATCH,span,"shared memory cannot cross a GPU transfer"));
+        }
         let thread = matches!(&callee.kind, ExprKind::Ident(n) if matches!(
             lookup_intrinsic(&n.name),
-            Some(K::GpuThreadIdX | K::GpuBlockIdX | K::GpuBlockDimX | K::GpuGridDimX)
+            Some(K::Numeric(Numeric::GpuBarrier|Numeric::GpuWarpShuffleXor|Numeric::GpuMma) | K::GpuThreadIdX | K::GpuBlockIdX | K::GpuBlockDimX | K::GpuGridDimX)
         ));
         if self.is_kernel
             && matches!(&callee.kind,ExprKind::Ident(n) if matches!(lookup_intrinsic(&n.name),Some(K::CtEq|K::CtSelect|K::CtEqBytes)))
@@ -3257,11 +3310,14 @@ impl FnChecker<'_, '_> {
                 span,
                 "constant-time operations require CPU memory",
             ));
-        } else if self.is_kernel != thread {
+        } else if self.is_kernel != thread
+            && !(self.is_kernel
+                && matches!(&callee.kind,ExprKind::Ident(n) if matches!(lookup_intrinsic(&n.name),Some(K::Numeric(_)))))
+        {
             diags.push(Diagnostic::error(
                 ErrorCode::E0416_KERNEL_FORBIDDEN_OP,
                 span,
-                "only thread index intrinsics can be called in kernels, and only there",
+                "kernel calls require a GPU or numeric intrinsic",
             ));
         }
         if let ExprKind::Ident(n) = &callee.kind
@@ -4627,7 +4683,8 @@ impl FnChecker<'_, '_> {
                         arg.span,
                         "copy DMA data before comparison",
                     )),
-                    MemorySpace::Gpu => diags.push(Diagnostic::error(
+                    MemorySpace::Gpu if self.is_kernel => {}
+                    MemorySpace::GpuShared | MemorySpace::Gpu => diags.push(Diagnostic::error(
                         ErrorCode::E0415_GPU_HOST_DEREF,
                         arg.span,
                         "copy GPU data before comparison",
@@ -5100,7 +5157,13 @@ impl FnChecker<'_, '_> {
         let base_hir = self.check_expr(base, None, diags);
         let usize_ty = Ty::Prim(PrimType::Int(IntPrim::Usize));
         let mut space = base_hir.ty.space;
-
+        if self.is_kernel && matches!(base_hir.ty.ty, Ty::Array { .. }) {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0401_SPACE_MISMATCH,
+                span,
+                "shared storage cannot form a slice",
+            ));
+        }
         let start_hir = start.map(|s| {
             let h = self.check_expr(s, Some(&usize_ty), diags);
             self.expect_type_eq(&usize_ty, &h.ty.ty, s.span, diags);

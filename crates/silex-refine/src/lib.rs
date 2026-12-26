@@ -703,7 +703,13 @@ impl<'a> Verifier<'a, '_> {
                     }
                 }
                 S::Var { local, init } => {
-                    let v = self.value(init);
+                    let l = &self.f.locals[local.0 as usize];
+                    // Shared arrays have a Unit placeholder, not a value initializer.
+                    let v = if l.gpu_shared {
+                        self.unknown(&l.ty.ty, &l.name)
+                    } else {
+                        self.value(init)
+                    };
                     self.bind_view(*local, Some(init));
                     self.assign(*local, v, init.span);
                 }

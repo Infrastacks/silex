@@ -23,7 +23,7 @@ Silex is designed for systems software that processes untrusted inputs alongside
 | **WASI root confinement** | `WasiFd[Root("/in")]` type-checked across calls; exact root matching with `cap Fs` | WASI launcher isolating preopen directories, rights, and symlinks; host preserving guest linear memory |
 | **Refinements & contracts** | Decidable `requires`/`ensures`, loop invariants, `@host` `forall` range checks, `decreases` descent | C ABI callers validating runtime inputs before calling `export "C"` wrappers |
 | **Stack bounds** | Static call-chain estimate on bare-metal and 32-bit WASM (`E0606`) | Machine code prologue, interrupt frames, and external runtime helper stack usage |
-| **GPU kernels** | Disjoint launch arguments (`E0218`), kernel op restrictions (`E0416`), confidential GPU gate (`E0417`) | GPU drivers, hardware attestation, and inter-thread write race absence (not detected by `--gpu=sim`) |
+| **GPU kernels** | Disjoint launch arguments (`E0218`), kernel op restrictions (`E0416`), confidential GPU gate (`E0417`), static race and barrier checks, byte-level simulator checks | GPU drivers, hardware attestation and physical SRAM isolation |
 
 ## 3. Binary Verification
 
@@ -65,3 +65,8 @@ All **10 compiler workspace crates** enforce `#![forbid(unsafe_code)]` both in t
 `silex-diag`, `silex-ast`, `silex-parser`, `silex-typeck`, `silex-codegen-cranelift`, `silex-refine`, `silex-ir`, `silex-codegen-mlir`, `silex-fmt`, `silexc`.
 
 This guarantee is scoped strictly to the 10 Silex compiler workspace crates. External dependencies in `Cargo.lock` (44 pinned crates), system toolchains (Clang, LLD, `wasm-ld`, MLIR/GPU validators), and generated native/WASM code linked into host runtimes have their own trust boundaries.
+
+
+### GPU shared memory
+
+The compiler clears all shared storage before kernel work and on normal completion. Each workgroup synchronizes before the exit wipe. Hardware faults, device resets and host cancellation can interrupt the wipe. The driver or runtime must clear residual SRAM before it assigns the device to another tenant. The simulator checks only the paths and launch sizes that it executes.

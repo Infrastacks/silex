@@ -155,7 +155,27 @@ int __silex_reactor_deregister_##kind(int q, int fd) { \
     return control(q, fd, 0, 0, 0); \
 }
 SOCKET_OPS(tcp_listener)
-SOCKET_OPS(tcp_stream)
+extern int __silex_net_stream_acquire(int handle);
+extern void __silex_net_stream_release(int fd);
+static int stream_control(int q, int stream, uint64_t token, unsigned interest, int add) {
+#ifdef SILEX_REACTOR_ONLY
+    // No network runtime is linked, so no stream handle can be live.
+    (void)q; (void)stream; (void)token; (void)interest; (void)add;
+    return SX_EINVAL;
+#else
+    int fd = __silex_net_stream_acquire(stream);
+    if (fd < 0) return SX_EINVAL;
+    int rc = control(q, fd, token, interest, add);
+    __silex_net_stream_release(fd);
+    return rc;
+#endif
+}
+int __silex_reactor_register_tcp_stream(int q, int stream, uint64_t token, unsigned interest) {
+    return stream_control(q, stream, token, interest, 1);
+}
+int __silex_reactor_deregister_tcp_stream(int q, int stream) {
+    return stream_control(q, stream, 0, 0, 0);
+}
 SOCKET_OPS(udp)
 
 int __silex_reactor_poll(int q, int timeout, NetEvent *events, size_t len, size_t *out) {

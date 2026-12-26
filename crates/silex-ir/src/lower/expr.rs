@@ -40,6 +40,9 @@ impl Cx<'_, '_> {
                 S::Var { local, init } => {
                     let i = local.0 as usize;
                     let ty = &self.f.locals[i].ty;
+                    if self.f.locals[i].gpu_shared {
+                        continue;
+                    }
                     if let Ty::Arena { capacity } = ty.ty {
                         let ptr = self.locals[i];
                         self.init_arena(ptr, capacity);

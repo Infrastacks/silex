@@ -239,6 +239,7 @@ fn kernel_abi_and_slot_spaces() {
     ] {
         let mut ir = gpu();
         ir.functions[id].locals.push(silex_ir::Slot {
+            shared: false,
             ptr: silex_ir::Value {
                 id: 1000,
                 ty: silex_ir::I64,
@@ -250,6 +251,24 @@ fn kernel_abi_and_slot_spaces() {
         });
         rejected(&ir, "slot space");
     }
+}
+#[test]
+fn shared_slot_layout_must_include_padding() {
+    let mut ir = gpu();
+    for (id, size) in [(1000, 1), (1001, 8)] {
+        ir.functions[0].locals.push(silex_ir::Slot {
+            shared: true,
+            ptr: silex_ir::Value {
+                id,
+                ty: silex_ir::I64,
+                space: MemorySpace::Gpu,
+            },
+            size,
+            align: size,
+            arena: false,
+        });
+    }
+    rejected(&ir, "invalid shared slot layout");
 }
 #[test]
 fn forged_kernel_addresses_and_launch_descriptors() {

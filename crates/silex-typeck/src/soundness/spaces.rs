@@ -309,10 +309,7 @@ impl Context<'_> {
                 .record(self.f.id, e, Destination::Enclave(e.span));
         }
         if self.f.is_kernel {
-            if matches!(
-                e.ty.ty,
-                Ty::Prim(silex_ast::PrimType::Float(_) | silex_ast::PrimType::Vector(_))
-            ) || matches!(e.ty.space, Enclave | DmaShared)
+            if matches!(e.ty.space, Enclave | DmaShared)
                 || matches!(
                     e.kind,
                     E::ByteStrLit(_)
@@ -325,7 +322,7 @@ impl Context<'_> {
                 || matches!(e.kind, E::Const(_)) && !matches!(e.ty.ty, Ty::Prim(_))
                 || matches!(e.kind, E::If { .. } | E::Block(_) | E::Match { .. })
                     && matches!(e.ty.ty, Ty::Slice(_) | Ty::MutSlice(_))
-                || matches!(&e.kind,E::Call{callee,..} if !matches!(callee,Callee::Intrinsic(K::GpuThreadIdX|K::GpuBlockIdX|K::GpuGridDimX|K::GpuBlockDimX)))
+                || matches!(&e.kind,E::Call{callee,..} if !matches!(callee,Callee::Intrinsic(K::Numeric(_)|K::GpuThreadIdX|K::GpuBlockIdX|K::GpuGridDimX|K::GpuBlockDimX)))
             {
                 self.err(
                     silex_diag::ErrorCode::E0416_KERNEL_FORBIDDEN_OP,

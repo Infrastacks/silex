@@ -123,9 +123,11 @@ fn tcp_multi_brand() {
  let ds=status(reactor_deregister_tcp_stream(inout r,s));
  let rp=status(reactor_register_tcp_stream(inout r,peer,11u64,1u32));
  let written=count(net_tcp_write(inout s,data[..]));
+ let shut=status(net_tcp_shutdown_write(inout s));
  var bytes=[0u8;3];let buf:MutSlice[u8]=bytes[..];
  let ready=count(reactor_poll(inout r,2000i32,inout events));
  let got=count(net_tcp_read(inout peer,inout buf));
+ let eof=count(net_tcp_read(inout peer,inout buf));
  let dp=status(reactor_deregister_tcp_stream(inout r,peer));
  let rs=status(reactor_register_tcp_stream(inout r,s,12u64,1u32));
  let echoed=count(net_tcp_write(inout peer,data[..]));
@@ -138,6 +140,7 @@ fn tcp_multi_brand() {
  if n+more!=2usize{return 82i32;}
  if !valid1 || !valid2{return 89i32;}
  if mask!=3u32{return 88i32;}
+ if shut!=0i32 || eof!=0usize{return 90i32;}
  if written!=3usize || got!=3usize || echoed!=3usize || read!=3usize || buf[2]!=99u8{return 83i32;}
  if ready!=1usize || ready2!=1usize{return 84i32;}
  dl+ds+cl+cs+cp+cr+dp+rp+rs+ds2
@@ -441,8 +444,12 @@ int main(void) {
 }
 
 fn run_c(source: &std::path::Path, exe: &std::path::Path) {
+    run_c_with(source, exe, &[]);
+}
+fn run_c_with(source: &std::path::Path, exe: &std::path::Path, extra: &[&std::path::Path]) {
     let output = silex_codegen_mlir::clang_driver(None)
         .unwrap()
+        .args(extra)
         .args([
             "-std=c11",
             "-Wall",
@@ -544,6 +551,15 @@ fn per_function_authorization() {
 fn reactor_fd_reuse() {
     let d = temp();
     let source = d.0.join("reuse.c");
+    let net = d.0.join("net.c");
+    fs::write(
+        &net,
+        format!(
+            "{}\nint adopt(int fd, int *out) {{ return register_stream(fd, out); }}",
+            silex_codegen_mlir::NET_RUNTIME
+        ),
+    )
+    .unwrap();
     fs::write(
         &source,
         format!(
@@ -553,34 +569,41 @@ fn reactor_fd_reuse() {
 #include <assert.h>
 #include <sys/socket.h>
 int main(void) {
-    int q, pair[2];
+    extern int adopt(int, int *);
+    extern int __silex_net_tcp_close(int);
+    int q, pair[2], old, current;
     assert(__silex_reactor_new(&q)==0);
     assert(socketpair(AF_UNIX,SOCK_STREAM,0,pair)==0);
     int fd=pair[0];
-    assert(__silex_reactor_register_tcp_stream(q,fd,11,3)==0);
-    assert(close(fd)==0 && close(pair[1])==0);
+    assert(adopt(fd,&old)==0);
+    assert(__silex_reactor_register_tcp_stream(q,old,11,3)==0);
+    assert(__silex_net_tcp_close(old)==0 && close(pair[1])==0);
     assert(socketpair(AF_UNIX,SOCK_STREAM,0,pair)==0 && pair[0]==fd);
-    assert(__silex_reactor_register_tcp_stream(q,fd,42,1)==0);
-    assert(__silex_reactor_register_tcp_stream(q,fd,99,2)==SX_EEXIST);
+    assert(adopt(fd,&current)==0 && old!=current);
+    assert(__silex_reactor_register_tcp_stream(q,old,77,1)==SX_EINVAL);
+    assert(__silex_reactor_register_tcp_stream(q,current,42,1)==0);
+    assert(__silex_reactor_deregister_tcp_stream(q,old)==SX_EINVAL);
+    assert(__silex_reactor_register_tcp_stream(q,current,99,2)==SX_EEXIST);
     assert(write(pair[1],"x",1)==1);
     NetEvent ev;
     size_t n;
     assert(__silex_reactor_poll(q,2000,&ev,1,&n)==0 && n==1);
     assert(ev.token==42 && ev.readiness==1);
-    assert(close(fd)==0 && close(pair[1])==0);
+    assert(__silex_net_tcp_close(current)==0 && close(pair[1])==0);
     assert(__silex_reactor_close(q)==0);
 #ifdef __APPLE__
     // Fill the table without needing 256 open descriptors.
-    int queues[16], sockets[17][2];
+    int queues[16], sockets[17][2], handles[17];
     for (int i=0;i<17;i++) assert(socketpair(AF_UNIX,SOCK_STREAM,0,sockets[i])==0);
+    for (int i=0;i<17;i++) assert(adopt(sockets[i][0],&handles[i])==0);
     for (int i=0;i<16;i++) {
         assert(__silex_reactor_new(&queues[i])==0);
         for (int j=0;j<16;j++)
-            assert(__silex_reactor_register_tcp_stream(queues[i],sockets[j][0],42,1)==0);
+            assert(__silex_reactor_register_tcp_stream(queues[i],handles[j],42,1)==0);
     }
-    assert(__silex_reactor_register_tcp_stream(queues[0],sockets[16][0],43,1)==SX_EMFILE);
-    assert(close(sockets[0][0])==0);
-    assert(__silex_reactor_register_tcp_stream(queues[0],sockets[16][0],43,1)==0);
+    assert(__silex_reactor_register_tcp_stream(queues[0],handles[16],43,1)==SX_EMFILE);
+    assert(__silex_net_tcp_close(handles[0])==0);
+    assert(__silex_reactor_register_tcp_stream(queues[0],handles[16],43,1)==0);
     assert(write(sockets[1][1],"y",1)==1);
     assert(__silex_reactor_poll(queues[0],2000,&ev,1,&n)==0 && n==1);
     assert(ev.token==42 && ev.readiness==1);
@@ -592,7 +615,7 @@ int main(void) {
         ),
     )
     .unwrap();
-    run_c(&source, &d.0.join("reuse"));
+    run_c_with(&source, &d.0.join("reuse"), &[&net]);
 }
 
 #[test]

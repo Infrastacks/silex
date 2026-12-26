@@ -200,6 +200,21 @@ pub fn compile(
         } else {
             cx.ret(value)?;
         }
+        // Include each alignment gap in the preceding allocation so the
+        // budget and both wipes cover exactly the same bytes.
+        let mut end = 0u64;
+        let mut previous: Option<&mut Slot> = None;
+        for slot in fun.locals.iter_mut().filter(|s| s.shared) {
+            if slot.size > 96 * 1024 {
+                return Err("E0238_GPU_SHARED_BUDGET: shared allocation exceeds 96 KiB".into());
+            }
+            let start = end.next_multiple_of(slot.align);
+            if let Some(last) = previous {
+                last.size += start - end;
+            }
+            end = start + slot.size;
+            previous = Some(slot);
+        }
         secure_exits(&mut fun);
         functions.push(fun);
     }
@@ -470,6 +485,7 @@ impl Cx<'_, '_> {
             ptr.space = MemorySpace::Gpu;
         }
         self.b.fun.locals.push(Slot {
+            shared: false,
             ptr,
             size: l.size,
             align: l.align,
@@ -507,6 +523,17 @@ impl Cx<'_, '_> {
     fn put(&mut self, dst: Value, v: Value, l: &Layout) {
         if l.scalar.is_some() {
             self.b.store(v, dst, 0);
+        } else if self.f.is_kernel && dst != v && matches!(l.size, 16 | 32) {
+            // Kernel aggregates are limited to SIMD temporaries. Keep their full
+            // byte footprint explicit for the race checker and device backends.
+            let t = match (l.size, l.align) {
+                (32, _) => Type::V8F32,
+                (_, 1) => Type::V16I8,
+                (_, 2) => Type::V8F16,
+                _ => Type::V4I32,
+            };
+            let x = self.b.load(t, v, 0);
+            self.b.store(x, dst, 0);
         } else if l.size != 0 && dst != v {
             let n = self.b.iconst(self.word, i64::try_from(l.size).unwrap());
             self.b.effect(IrInst::Move(dst, v, n));

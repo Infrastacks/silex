@@ -36,7 +36,7 @@ silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--dev|--release] [
 | `--name <pkg>` / `--pkg-name <pkg>` | `build` | Override package artifact stem |
 | `--emit=<list>` | `build`, `test` | Comma-separated outputs (`exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm`; `h` aliases `header`) |
 | `--allow-caps=Thread,Clock,Rng` | `test` | Enable only listed manifest grants. The default grant is empty. A test can take one `let root: RootCap` parameter with this option. |
-| `--gpu=sim` | `test` | Run kernels sequentially on CPU (does not detect inter-thread GPU write races) |
+| `--gpu=sim` | `test` | Simulate workgroup phases on the CPU. Detect divergent barriers and conflicting byte accesses. |
 | `--require-wasm-tools` | `build` | Fail if `clang` or `wasm-ld` is missing |
 | `--require-gpu-tools` | `build`, `test` | Fail if required GPU validators (`mlir-opt`, `ptxas`, `mlir-translate`, `spirv-val`) are missing |
 | `--json` | `inspect`, `verify` | Print the inspection or verification report |
@@ -59,7 +59,7 @@ On failure, `--json` returns `verified: false`, a short `error_code` and a `mess
 | Code | Cause |
 |---|---|
 | `E0506_INVALID_MANIFEST` | Missing or invalid manifest, vendor graph, lock or dependency grant. The `lock` command retains `E0503` for root-only grants. |
-| `E0604_UNSUPPORTED_TARGET` | Unsupported target or incompatible grants, including Stdio without Sandbox. |
+| `E0604_UNSUPPORTED_TARGET` | Unsupported target or incompatible grants, including Stdio without Sandbox and SPIR-V floating-point addition or multiplication when the serializer cannot enforce separate rounding. |
 | `E0607_BINARY_VERIFY_FAILED` | Invalid image, wrong architecture, unauthorized import or shim, missing or changed policy bytes, or digest mismatch. |
 
 ## Native executables

@@ -112,14 +112,19 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
         )
         .unwrap();
     }
-    for (_, fun) in functions {
+    let sizes = super::gpu::workgroup_sizes(ir);
+    for (index, fun) in functions {
         let kernel = fun.linkage == Linkage::GpuKernel;
         if inside && !kernel {
             text.push_str("  }\n");
             inside = false;
         }
         let addresses = kernel.then(|| fun.kernel_addresses());
+        let shared = fun.shared_addresses();
         let ptr = |a: Value| {
+            if shared.contains(&a.id) {
+                return "!llvm.ptr<3>";
+            }
             if addresses.as_ref().is_some_and(|ids| ids[&a.id]) {
                 "!llvm.ptr<1>"
             } else {
@@ -158,11 +163,27 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
         if kernel {
             write!(
                 text,
-                "  gpu.func @{}({}) kernel",
+                "  gpu.func @{}({})",
                 fun.name,
                 list(&fun.params, |v| format!("{v}: {}", mlty(v.ty)))
             )
             .unwrap();
+            if !shared.is_empty() {
+                let vars = fun
+                    .locals
+                    .iter()
+                    .filter(|l| l.shared)
+                    .map(|l| {
+                        format!(
+                            "{}buf : memref<{}xi8, #gpu.address_space<workgroup>> {{llvm.align = {} : i64}}",
+                            l.ptr, l.size, l.align
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(text, " workgroup({vars})").unwrap();
+            }
+            text.push_str(" kernel");
         } else {
             write!(
             text,
@@ -176,10 +197,45 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
             continue;
         }
         text.push_str(" {\n");
+        if kernel {
+            let sizes = sizes.get(&index).filter(|set| !set.contains(&0));
+            let limit = sizes.and_then(|set| set.last()).copied().unwrap_or(1024);
+            let cmp = if sizes.is_some_and(|set| set.len() == 1) {
+                "eq"
+            } else {
+                "ule"
+            };
+            let shuffle = fun
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i.kind, Op::GpuWarpShuffleXor(..)));
+            launch_guard(&mut text, cmp, limit, shuffle);
+        }
         for slot in &fun.locals {
             let v = slot.ptr;
+            if slot.shared {
+                writeln!(text,"    {v}base = memref.extract_aligned_pointer_as_index {v}buf : memref<{}xi8, #gpu.address_space<workgroup>> -> index\n    {v} = arith.index_cast {v}base : index to i64",slot.size).unwrap();
+                continue;
+            }
             writeln!(text,"    {v}n = arith.constant {} : {word}\n    {v}p = llvm.alloca {v}n x i8 {{alignment = {} : i64, silex.space = \"{}\"}} : ({word}) -> !llvm.ptr\n    {v} = llvm.ptrtoint {v}p : !llvm.ptr to {word}",slot.size,slot.align,v.space.name()).unwrap();
         }
+        let clear_tiles = |text: &mut String, key: &str, exit: bool| {
+            if shared.is_empty() {
+                return;
+            }
+            if exit {
+                text.push_str("    gpu.barrier\n");
+            }
+            writeln!(text,"    %tid{key} = gpu.thread_id x\n    %step{key} = gpu.block_dim x\n    %byte{key} = arith.constant 0 : i8").unwrap();
+            for slot in fun.locals.iter().filter(|l| l.shared) {
+                let k = format!("{key}_{}", slot.ptr.id);
+                let volatile = if exit { " volatile" } else { "" };
+                writeln!(text,"    %end{k} = arith.constant {} : index\n    scf.for %i{k} = %tid{key} to %end{k} step %step{key} {{\n      %off{k} = arith.index_cast %i{k} : index to i64\n      %addr{k} = arith.addi {}, %off{k} : i64\n      %p{k} = llvm.inttoptr %addr{k} : i64 to !llvm.ptr<3>\n      llvm.store{volatile} %byte{key}, %p{k} : i8, !llvm.ptr<3>\n    }}",slot.size,slot.ptr).unwrap();
+            }
+            text.push_str("    gpu.barrier\n");
+        };
+        clear_tiles(&mut text, "entry", false);
         for (id, block) in fun.blocks.iter().enumerate() {
             if id > 0 {
                 write!(text, "  ^bb{id}").unwrap();
@@ -202,6 +258,14 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                     .map_or(String::new(), |v| format!("{v} = "));
                 let ty = || inst.outputs[0].ty;
                 let line = match &inst.kind {
+                    Op::GpuMmaStep(a, b, c) => {
+                        format!("\"llvm.intr.fma\"({a}, {b}, {c}) : (f32, f32, f32) -> f32")
+                    }
+                    Op::GpuBarrier => "gpu.barrier".into(),
+                    Op::GpuWarpShuffleXor(x, y) => {
+                        writeln!(text,"    {tmp}width = arith.constant 32 : i32\n    {tmp}val, {tmp}ok = gpu.shuffle xor {x}, {y}, {tmp}width : f32").unwrap();
+                        format!("arith.select {tmp}ok, {tmp}val, {x} : f32")
+                    }
                     Op::GpuThreadIdX | Op::GpuBlockIdX | Op::GpuGridDimX | Op::GpuBlockDimX => {
                         let op = match inst.kind {
                             Op::GpuThreadIdX => "thread_id",
@@ -615,13 +679,18 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                     edge(d)
                 ),
                 Term::Return(Some(v)) => format!("func.return {v} : {}", mlty(v.ty)),
-                Term::Return(None) if kernel => "gpu.return".into(),
+                Term::Return(None) if kernel => {
+                    clear_tiles(&mut text, &format!("exit{id}"), true);
+                    "gpu.return".into()
+                }
                 Term::Return(None) => "func.return".into(),
                 Term::Trap => "cf.br ^trap".into(),
             };
             writeln!(text, "    {line}").unwrap();
         }
-        text.push_str("  ^trap:\n    \"llvm.intr.trap\"() : () -> ()\n    llvm.unreachable\n  }\n");
+        text.push_str("  ^trap:\n");
+        clear_tiles(&mut text, "fail", true);
+        text.push_str("    \"llvm.intr.trap\"() : () -> ()\n    llvm.unreachable\n  }\n");
     }
     if inside {
         text.push_str("  }\n");
@@ -632,4 +701,51 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
     text.push_str(&globals);
     text.push_str("}\n");
     text
+}
+
+// Invalid shapes must exit uniformly before even the cooperative tile clear.
+fn launch_guard(text: &mut String, cmp: &str, limit: u32, shuffle: bool) {
+    writeln!(
+        text,
+        "    %unitDim = arith.constant 1 : index
+    %blockLimit = arith.constant {limit} : index
+    %blockX = gpu.block_dim x
+    %shape0 = arith.cmpi {cmp}, %blockX, %blockLimit : index"
+    )
+    .unwrap();
+    for (i, dim) in ["block_dim y", "block_dim z", "grid_dim y", "grid_dim z"]
+        .iter()
+        .enumerate()
+    {
+        writeln!(
+            text,
+            "    %dim{i} = gpu.{dim}
+    %unit{i} = arith.cmpi eq, %dim{i}, %unitDim : index
+    %shape{} = arith.andi %shape{i}, %unit{i} : i1",
+            i + 1
+        )
+        .unwrap();
+    }
+    let valid = if shuffle {
+        text.push_str(
+            "    %warpMask = arith.constant 31 : index
+    %lowBits = arith.andi %blockX, %warpMask : index
+    %zeroBits = arith.constant 0 : index
+    %fullWarp = arith.cmpi eq, %lowBits, %zeroBits : index
+    %warpShape = arith.andi %shape4, %fullWarp : i1
+",
+        );
+        "%warpShape"
+    } else {
+        "%shape4"
+    };
+    writeln!(
+        text,
+        r#"    cf.cond_br {valid}, ^launch, ^invalidLaunch
+  ^invalidLaunch:
+    "llvm.intr.trap"() : () -> ()
+    llvm.unreachable
+  ^launch:"#
+    )
+    .unwrap();
 }
