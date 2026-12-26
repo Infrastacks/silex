@@ -124,7 +124,7 @@ Human diagnostics show a `help:` line when the JSON field `suggested_fix` has a 
 
 ## Error Code Reference (`E01xx`–`E09xx`)
 
-Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (105 codes). Run `silexc --explain <CODE>` to inspect any entry from the CLI.
+Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (110 codes). Run `silexc --explain <CODE>` to inspect any entry from the CLI.
 
 | Code | Obligation Kind | Explanation |
 |---|---|---|
@@ -208,6 +208,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (105 
 | `E0510_FS_CAP_MISMATCH` | `capability` | Use the exact file handle root and mode. Writes require ReadWrite. |
 | `E0511_NET_CAP_MISMATCH` | `capability` | Use a matching network policy with an explicit host and port for restricted native operations. |
 | `E0512_INVALID_CONFIG` | `capability` | Use a literal key with a matching value in the root config table. |
+| `E0513_INVALID_WORKSPACE` | `capability` | Use a valid virtual `[workspace]` manifest with clean, unique, confined member directories. |
 | `E0601_ABI_FORBIDDEN_TYPE` | `abi` | Use a type supported by the C ABI. |
 | `E0602_REPR_C_PADDING` | `abi` | Make C layout padding explicit. |
 | `E0603_CODEGEN_ERROR` | `abi` | Check the backend diagnostic and target configuration. |

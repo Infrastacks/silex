@@ -299,6 +299,7 @@ error_codes! {
     E0507_CAP_ESCALATION => "Attenuation must preserve or reduce authority.",
     E0509_INVALID_CAP_POLICY => "Check policy arguments, their canonical order and the package name.",
     E0512_INVALID_CONFIG => "Use a literal key with a matching value in the root config table.",
+    E0513_INVALID_WORKSPACE => "Use a valid virtual [workspace] manifest with clean, unique, confined member directories.",
     E0511_NET_CAP_MISMATCH => "Use a matching network policy with an explicit host and port for restricted native operations.",
     E0510_FS_CAP_MISMATCH => "Use the exact file handle root and mode. Writes require ReadWrite.",
     E0506_INVALID_MANIFEST => "Correct the package manifest at the indicated field.",
@@ -444,6 +445,7 @@ impl ErrorCode {
             | Self::E0507_CAP_ESCALATION
             | Self::E0509_INVALID_CAP_POLICY
             | Self::E0512_INVALID_CONFIG
+            | Self::E0513_INVALID_WORKSPACE
             | Self::E0511_NET_CAP_MISMATCH
             | Self::E0510_FS_CAP_MISMATCH
             | Self::E0506_INVALID_MANIFEST => ObligationKind::Capability,
