@@ -159,6 +159,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (105 
 | `E0216_INVALID_TRY_CONTEXT` | `type` | Use ? only with a compatible return type. |
 | `E0217_TYPE_MISMATCH` | `type` | Check the constructor and its type arguments. |
 | `E0218_ALIAS_CONFLICT` | `mvs_alias` | Give GPU launch arguments disjoint storage. |
+| `E0219_GPU_DATA_RACE` | `mvs_alias` | Prove GPU global accesses disjoint launch-wide and shared accesses disjoint within each barrier epoch. |
 | `E0220_IMPORT_CYCLE` | `type` | Break the cycle in the module imports. |
 | `E0221_PRIVATE_ITEM` | `type` | Export the item with pub before importing it. |
 | `E0222_UNKNOWN_MODULE` | `type` | Check the module path and package sources. |
@@ -176,6 +177,8 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (105 
 | `E0234_ASSOC_TYPE_MISMATCH` | `type` | Use the associated type required by the trait bound. |
 | `E0235_BUILTIN_TRAIT_FORBIDDEN` | `type` | Remove the user declaration or implementation of the compiler-owned `Copy` trait. |
 | `E0236_INVALID_DYN_TRAIT` | `type` | Use 1 to 64 distinct concrete implementations. Check receiver signatures and associated types for agreement. |
+| `E0237_GPU_BARRIER_DIVERGENCE` | `mvs_alias` | Invoke GPU barriers and warp collectives only under workgroup-uniform control flow with valid warp parameters. |
+| `E0238_GPU_SHARED_BUDGET` | `mvs_alias` | Keep total `@gpu_shared` workgroup SRAM allocations within the configured kernel budget. |
 | `E0301_LINEAR_NOT_CONSUMED` | `linear_state` | Consume the linear value on every exit. |
 | `E0302_LINEAR_USE_AFTER_MOVE` | `linear_state` | The value has moved. Use its new owner. |
 | `E0303_LINEAR_OVERWRITE` | `linear_state` | Consume the previous value before assignment. |
@@ -214,6 +217,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (105 
 | `E0606_STACK_BUDGET_EXCEEDED` | `abi` | The thread argument block and result each have limits of 65,536 bytes and 4,096-byte alignment. Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Freestanding ELF builds also check call chains with measured frames from `.stack_sizes` and stack realignment padding. Allow additional space for interrupts and runtime code. |
 | `E0607_BINARY_VERIFY_FAILED` | `abi` | Native verification failed. Check the target, capability grants, symbols, archive index and executable loader. Only standard startup code is allowed. No artifacts were published. |
 | `E0608_NATIVE_RT_LINK_FAILED` | `abi` | Check the native Clang toolchain, SDK and runtime link. |
+| `E0609_BOOT_IMAGE_LINK_FAILED` | `abi` | Check freestanding ELF sections, relocations, undefined symbols, and boot memory limits. |
 | `E0701_REFINEMENT_TIMEOUT` | `refinement` | Simplify the refinement to fit the proof budget. |
 | `E0702_REFINEMENT_UNPROVEN` | `refinement` | Establish the required predicate on every path. |
 | `E0703_REFINEMENT_INVALID_PREDICATE` | `refinement` | Use a supported refinement expression. |

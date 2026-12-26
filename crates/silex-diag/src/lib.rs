@@ -238,6 +238,7 @@ error_codes! {
     E0201_SECOND_CLASS_FORBIDDEN => "Keep borrowed views within their permitted scope.",
     E0202_TYPE_MISMATCH => "Make the expression type agree with the expected type.",
     E0218_ALIAS_CONFLICT => "Give GPU launch arguments disjoint storage.",
+    E0219_GPU_DATA_RACE => "Prove GPU global accesses disjoint launch-wide and shared accesses disjoint within each barrier epoch.",
     E0203_ALIAS_CONFLICT => "Separate overlapping borrows before mutation.",
     E0204_BORROWED_MUTATION => "End the live borrow before changing its root.",
     E0205_MUT_SLICE_FROM_IMMUT => "Create a mutable slice from writable storage.",
@@ -263,6 +264,8 @@ error_codes! {
     E0232_AMBIGUOUS_ASSOC_TYPE => "Use a unique declared associated type and a supported projection.",
     E0235_BUILTIN_TRAIT_FORBIDDEN => "Copy is compiler-owned. Remove the declaration or implementation.",
     E0236_INVALID_DYN_TRAIT => "Use 1 to 64 distinct concrete implementations of a dispatch-safe trait.",
+    E0237_GPU_BARRIER_DIVERGENCE => "Invoke GPU barriers and warp collectives only under workgroup-uniform control flow with valid warp parameters.",
+    E0238_GPU_SHARED_BUDGET => "Keep total @gpu_shared workgroup SRAM allocations within the configured kernel budget.",
     E0234_ASSOC_TYPE_MISMATCH => "Use the associated type required by the trait bound.",
     E0233_UNSUPPORTED_ASSOC_PROJECTION => "Use a unique declared associated type and a supported projection.",
     E0228_TRAIT_CONTRACT_MISMATCH => "Satisfy every bound and match all method names, parameter modes, types, spaces, refinements and capabilities exactly.",
@@ -307,6 +310,7 @@ error_codes! {
     E0606_STACK_BUDGET_EXCEEDED => "Thread arguments and results each permit 65536 bytes and 4096-byte alignment. Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Freestanding ELF builds also check each machine frame in .stack_sizes. Allow additional space for interrupts and runtime code.",
     E0607_BINARY_VERIFY_FAILED => "Native verification failed. Check the target, capability grants, symbols, archive index and executable loader. Only standard startup code is allowed. No artifacts were published.",
     E0608_NATIVE_RT_LINK_FAILED => "Check the native Clang toolchain, SDK and runtime link.",
+    E0609_BOOT_IMAGE_LINK_FAILED => "Check freestanding ELF sections, relocations, undefined symbols, and boot memory limits.",
     E0604_UNSUPPORTED_TARGET => "Select a supported target triple.",
     E0901_FMT_INVALID_INPUT => "Correct the source syntax before formatting.",
     E0902_FMT_AST_MISMATCH => "Formatting did not preserve the syntax tree. Report this formatter bug.",
@@ -368,6 +372,9 @@ impl ErrorCode {
 
             Self::E0201_SECOND_CLASS_FORBIDDEN
             | Self::E0218_ALIAS_CONFLICT
+            | Self::E0219_GPU_DATA_RACE
+            | Self::E0237_GPU_BARRIER_DIVERGENCE
+            | Self::E0238_GPU_SHARED_BUDGET
             | Self::E0203_ALIAS_CONFLICT
             | Self::E0204_BORROWED_MUTATION
             | Self::E0205_MUT_SLICE_FROM_IMMUT
@@ -448,6 +455,7 @@ impl ErrorCode {
             | Self::E0606_STACK_BUDGET_EXCEEDED
             | Self::E0607_BINARY_VERIFY_FAILED
             | Self::E0608_NATIVE_RT_LINK_FAILED
+            | Self::E0609_BOOT_IMAGE_LINK_FAILED
             | Self::E0604_UNSUPPORTED_TARGET
             | Self::E0806_GENERIC_FFI_FORBIDDEN
             | Self::E0807_INVALID_LAYOUT_ATTR
