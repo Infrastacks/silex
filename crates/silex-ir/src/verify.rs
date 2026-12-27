@@ -1668,6 +1668,7 @@ mod tests {
             }
             let make_fn = |params: Vec<Value>, inst: Instruction, out: Value| IrFunction {
                 debug: crate::FunctionDebug::default(),
+                gpu_params: vec![],
                 source_name: "stream".into(),
                 name: "stream".into(),
                 linkage: Linkage::InternalFast,
@@ -1886,6 +1887,7 @@ mod tests {
                 rodata: vec![],
                 functions: vec![IrFunction {
                     debug: crate::FunctionDebug::default(),
+                    gpu_params: vec![],
                     source_name: "f".into(),
                     name: "f".into(),
                     linkage: Linkage::InternalFast,

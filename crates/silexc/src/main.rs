@@ -1153,6 +1153,7 @@ fn build_package(
                 artifacts.mlir_text,
                 artifacts.ptx,
                 artifacts.spv,
+                artifacts.gpu_json,
             ],
         ));
         headers.push((stem.clone(), artifacts.header));
@@ -1257,6 +1258,9 @@ fn build_package(
             };
             if matches!(kind, "ptx" | "spv") && t[i].is_empty() {
                 return Ok(());
+            }
+            if kind == "ptx" {
+                outputs.stage(&format!("{stem}.gpu.json"), &t[5])?;
             }
             outputs.stage(&format!("{stem}.{ext}"), &t[i])
         }),
@@ -1721,7 +1725,10 @@ fn write_artifacts(
             "wasm" => continue,
             "ir" => (format!("{stem}.sx.ir"), a.ir_text.as_bytes()),
             "llvm-ir" => (format!("{stem}.ll"), a.llvm_ir.as_bytes()),
-            "ptx" => (format!("{stem}.ptx"), a.ptx.as_bytes()),
+            "ptx" => {
+                outputs.stage(&format!("{stem}.gpu.json"), &a.gpu_json)?;
+                (format!("{stem}.ptx"), a.ptx.as_bytes())
+            }
             "spv" => (format!("{stem}.spv.mlir"), a.spv.as_bytes()),
             "mlir" => (format!("{stem}.mlir"), a.mlir_text.as_bytes()),
             "obj" => (format!("{stem}.o"), a.object.as_slice()),
@@ -1816,10 +1823,15 @@ fn generate(
             e,
         ));
     };
-    let ptx = if wants("ptx") {
-        silex_codegen_mlir::emit_ptx(&ir).map_err(&mut fail).ok()?
+    let (ptx, gpu_json) = if wants("ptx") {
+        let (ptx, kernels) = silex_codegen_mlir::emit_ptx_with_metadata(&ir)
+            .map_err(&mut fail)
+            .ok()?;
+        let hash = sha256::stream(ptx.as_bytes()).expect("memory read");
+        let json = format!(r#"{{"schema_version":2,"ptx_sha256":"{hash}","kernels":{kernels}}}"#);
+        (ptx, json)
     } else {
-        String::new()
+        Default::default()
     };
     let spv = if wants("spv") {
         silex_codegen_mlir::emit_spirv_mlir(&ir)
@@ -1904,6 +1916,7 @@ fn generate(
         result.native_expected = expected;
     }
     result.ptx = ptx;
+    result.gpu_json = gpu_json;
     result.spv = spv;
     if wants("ir") {
         result.ir_text = ir.to_text();

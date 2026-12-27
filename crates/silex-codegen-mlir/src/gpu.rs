@@ -42,7 +42,7 @@ fn wipe(text: &mut String, f: &IrFunction, exit: bool) {
 fn ptx_body(
     text: &mut String,
     function: &IrFunction,
-    dims: Option<&BTreeSet<u32>>,
+    dims: Option<&BTreeSet<u64>>,
 ) -> Result<(), String> {
     let globals = function.kernel_addresses();
     let max_args = function
@@ -103,12 +103,7 @@ fn ptx_body(
         )
         .unwrap();
     }
-    if function
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .any(|i| matches!(i.kind, I::GpuWarpShuffleXor(..)))
-    {
+    if requires_warp(function) {
         text.push_str(
             " mov.u32 %r, %ntid.x;\n and.b32 %r, %r, 31;\n setp.ne.u32 %p, %r, 0;\n @%p trap;\n",
         );
@@ -393,6 +388,13 @@ fn extend(s: &mut String, v: Value, d: &str, signed: bool) {
     }
 }
 pub(super) fn workgroup_sizes(ir: &IrProgram) -> BTreeMap<usize, BTreeSet<u32>> {
+    collect_workgroup_sizes(ir, |n| u32::try_from(n).unwrap_or(0))
+}
+
+fn collect_workgroup_sizes<T: Ord + Default>(
+    ir: &IrProgram,
+    convert: impl Fn(i64) -> T,
+) -> BTreeMap<usize, BTreeSet<T>> {
     let mut sizes = BTreeMap::<_, BTreeSet<_>>::new();
     for f in &ir.functions {
         let insts = || f.blocks.iter().flat_map(|b| &b.insts);
@@ -409,27 +411,61 @@ pub(super) fn workgroup_sizes(ir: &IrProgram) -> BTreeMap<usize, BTreeSet<u32>> 
             {
                 let n = constants
                     .get(&block_x.id)
-                    .and_then(|n| u32::try_from(*n).ok())
-                    .unwrap_or(0);
+                    .copied()
+                    .map(&convert)
+                    .unwrap_or_default();
                 sizes.entry(kernel).or_default().insert(n);
             }
         }
     }
     sizes
 }
+fn requires_warp(f: &IrFunction) -> bool {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i.kind, I::GpuWarpShuffleXor(..)))
+}
+
 pub fn emit_ptx(ir: &IrProgram) -> Result<String, String> {
+    emit_ptx_with_metadata(ir).map(|(text, _)| text)
+}
+
+/// Return PTX and its JSON kernel array from the same emission pass.
+pub fn emit_ptx_with_metadata(ir: &IrProgram) -> Result<(String, String), String> {
+    use silex_ir::GpuParamKind;
+    let mut json = silex_diag::json::JsonWriter::new();
+    json.begin_array();
     if ir.target_layout.is_32bit() {
         return Err("E0604_UNSUPPORTED_TARGET: GPU emission requires a 64-bit target".into());
     }
     let mut s = String::from(".version 8.0\n.target sm_80\n.address_size 64\n");
     check_kernels(ir, "PTX")?;
-    let sizes = workgroup_sizes(ir);
+    // block_x is a 64-bit usize. Check it before narrowing or merging launch sizes.
+    let sizes = collect_workgroup_sizes(ir, i64::cast_unsigned);
+    if let Some(n) = sizes
+        .values()
+        .filter_map(BTreeSet::last)
+        .find(|&&n| n > 1024)
+    {
+        return Err(format!("PTX block_x {n} exceeds the maximum of 1024"));
+    }
     for (id, f) in ir
         .functions
         .iter()
         .enumerate()
         .filter(|(_, f)| f.linkage == Linkage::GpuKernel)
     {
+        // Validate the final symbol, including any collision suffix from lowering.
+        if !(1..=256).contains(&f.name.len())
+            || !f.name.bytes().enumerate().all(|(i, c)| {
+                c == b'_' || c.is_ascii_alphabetic() || (i != 0 && c.is_ascii_digit())
+            })
+        {
+            return Err(
+                "invalid PTX entry name: expected an ASCII identifier of 1..256 bytes".into(),
+            );
+        }
         let dims = sizes.get(&id);
         let params = f
             .params
@@ -437,16 +473,72 @@ pub fn emit_ptx(ir: &IrProgram) -> Result<String, String> {
             .map(|v| format!(".param .u64 arg{}", v.id))
             .collect::<Vec<_>>()
             .join(", ");
-        let directive = match dims {
-            Some(set) if set.len() == 1 && !set.contains(&0) => {
-                format!(".reqntid {},1,1", set.first().unwrap())
-            }
-            _ => ".maxntid 1024,1,1".into(),
+        let fixed = dims.filter(|set| !set.contains(&0));
+        let req = fixed
+            .filter(|set| set.len() == 1)
+            .and_then(BTreeSet::first)
+            .copied()
+            .unwrap_or(0);
+        let max = fixed
+            .filter(|set| set.len() > 1)
+            .and_then(BTreeSet::last)
+            .copied()
+            .unwrap_or(1024);
+        let warp = requires_warp(f);
+        let directive = if req != 0 {
+            format!(".reqntid {req},1,1")
+        } else {
+            ".maxntid 1024,1,1".into()
         };
+        let mut line = format!(
+            "// silex.abi.v2 {} block={req}:{max}:{} ",
+            f.name,
+            u8::from(warp)
+        );
+        let args = f.gpu_args()?;
+        if args.is_empty() {
+            line.push_str("none");
+        }
+        json.begin_object();
+        json.field_str("entry", &f.name);
+        json.key("args");
+        json.begin_array();
+        for (i, arg) in args.iter().enumerate() {
+            if i != 0 {
+                line.push(',');
+            }
+            let (token, kind) = match arg.kind {
+                GpuParamKind::SliceRo => ("ro", "slice_ro"),
+                GpuParamKind::SliceRw => ("rw", "slice_rw"),
+                GpuParamKind::ScalarU64 => ("u64", "scalar_u64"),
+            };
+            line.push_str(token);
+            if arg.elem_bytes != 0 {
+                write!(line, "{}", arg.elem_bytes).unwrap();
+            }
+            json.begin_object();
+            json.field_str("name", &arg.name);
+            json.field_str("kind", kind);
+            json.field_u64("elem_bytes", arg.elem_bytes);
+            json.end_object();
+        }
+        json.end_array();
+        json.field_str("abi_line", &line);
+        json.field_usize("flattened_param_words", f.params.len());
+        json.field_u64(
+            "static_shared_bytes",
+            f.locals.iter().filter(|l| l.shared).map(|l| l.size).sum(),
+        );
+        json.field_u64("required_block_x", req);
+        json.field_u64("max_block_x", max);
+        json.field_bool("requires_warp_multiple", warp);
+        json.end_object();
+        writeln!(s, "{line}").unwrap();
         writeln!(s, ".visible .entry {}({params})\n{directive} {{", f.name).unwrap();
         ptx_body(&mut s, &f.scalar_kernel()?, dims)?;
     }
-    Ok(s)
+    json.end_array();
+    Ok((s, json.finish()))
 }
 
 mod spirv;

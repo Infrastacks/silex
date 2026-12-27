@@ -419,8 +419,9 @@ int main(void) {
     silex_gpu_session_t s={7,8},other;
     silex_gpu_stream_t t,u;
     silex_gpu_buffer_t b,c;
+    assert(silex_gpu_rt_init(1)==SILEX_GPU_ERR_ABI_MISMATCH);
     assert(silex_gpu_rt_init(99)==SILEX_GPU_ERR_ABI_MISMATCH);
-    assert(silex_gpu_session_open(1,1,&s)==SILEX_GPU_ERR_NOT_INITIALIZED);
+    assert(silex_gpu_session_open(1,1,0,&s)==SILEX_GPU_ERR_NOT_INITIALIZED);
     assert(!s.id && !s.generation);
     assert(!silex_gpu_rt_init(SILEX_GPU_RT_ABI_VERSION));
     assert(silex_gpu_session_close((silex_gpu_session_t){500,1})==SILEX_GPU_ERR_INVALID_HANDLE);
@@ -428,7 +429,9 @@ int main(void) {
     assert(silex_gpu_stream_create(s,&t)==SILEX_GPU_ERR_INVALID_HANDLE);
     assert(!t.id && !t.generation);
     for(uint32_t prot=0;prot<=1;prot++){
-        assert(!silex_gpu_session_open(SILEX_GPU_MODE_REAL,prot,&s));
+        assert(silex_gpu_session_open(SILEX_GPU_MODE_REAL,prot,0,&s)==SILEX_GPU_ERR_UNSUPPORTED);
+        assert(!s.id && !s.generation);
+        assert(!silex_gpu_session_open(SILEX_GPU_MODE_SIM,prot,0,&s));
         assert(!silex_gpu_stream_create(s,&t));
         b=(silex_gpu_buffer_t){7,8};
         assert(silex_gpu_buffer_alloc(s,SIZE_MAX/2+1,prot,&b)==SILEX_GPU_ERR_OVERFLOW);
@@ -439,14 +442,14 @@ int main(void) {
         uint64_t count=99;
         assert(silex_gpu_transfer(s,t,b,0,data,4,0,1,2,&count)==SILEX_GPU_ERR_INVALID_ARG && !count);
         assert(silex_gpu_transfer(s,t,b,0,data,4,0,1,prot,NULL)==SILEX_GPU_ERR_INVALID_ARG);
-        check(s,t,b,0,SILEX_GPU_DIR_D2H,prot,SILEX_GPU_ERR_UNSUPPORTED);
-        check(s,t,b,0,SILEX_GPU_DIR_H2D,prot,SILEX_GPU_ERR_UNSUPPORTED);
+        check(s,t,b,0,SILEX_GPU_DIR_D2H,prot,SILEX_GPU_OK);
+        check(s,t,b,0,SILEX_GPU_DIR_H2D,prot,SILEX_GPU_OK);
         if(!prot) check(s,t,b,0,SILEX_GPU_DIR_H2D,1,SILEX_GPU_ERR_PROTECTION_MISMATCH);
         check(s,t,b,5,1,prot,SILEX_GPU_ERR_OUT_OF_RANGE);
         check(s,t,b,0,3,prot,SILEX_GPU_ERR_DIRECTION_MISMATCH);
         assert(!silex_gpu_session_close(s));
     }
-    assert(!silex_gpu_session_open(SILEX_GPU_MODE_SIM,SILEX_GPU_PROT_CONFIDENTIAL,&s));
+    assert(!silex_gpu_session_open(SILEX_GPU_MODE_SIM,SILEX_GPU_PROT_CONFIDENTIAL,0,&s));
     assert(!silex_gpu_stream_create(s,&t));
     for(uint32_t device=0;device<=1;device++){
         assert(!silex_gpu_buffer_alloc(s,8,device,&b));
@@ -458,7 +461,7 @@ int main(void) {
     }
     assert(!silex_gpu_stream_destroy(s,t));
     memcpy(data,"\1\2\3\4",4);
-    assert(!silex_gpu_session_open(1,0,&other));
+    assert(!silex_gpu_session_open(1,0,0,&other));
     assert(!silex_gpu_stream_create(s,&t));
     assert(!silex_gpu_stream_create(other,&u));
     assert(silex_gpu_buffer_alloc(other,8,1,&c)==SILEX_GPU_ERR_PROTECTION_MISMATCH);
@@ -509,7 +512,7 @@ int main(void) {
     check(s,t,newer,0,2,1,SILEX_GPU_ERR_STALE_HANDLE);
     silex_sim_teardown();
     check(other,u,c,0,2,0,SILEX_GPU_ERR_NOT_INITIALIZED);
-    assert(!silex_gpu_rt_init(1));
+    assert(!silex_gpu_rt_init(2));
     check(other,u,c,0,2,0,SILEX_GPU_ERR_STALE_HANDLE);
     silex_gpu_rt_shutdown();
 }
@@ -555,13 +558,13 @@ static void inspect_free(void *base) {
         include_str!("../src/sim.c"),
         r"
 int main(void) {
-    assert(!silex_gpu_rt_init(1));
+    assert(!silex_gpu_rt_init(2));
     for(int i=0;i<3;i++){
         silex_gpu_session_t s;
         silex_gpu_stream_t t;
         silex_gpu_buffer_t b;
         uint64_t secret=UINT64_MAX,count=0;
-        assert(!silex_gpu_session_open(1,1,&s));
+        assert(!silex_gpu_session_open(1,1,0,&s));
         assert(!silex_gpu_stream_create(s,&t));
         assert(!silex_gpu_buffer_alloc(s,8,1,&b));
         assert(!silex_gpu_transfer(s,t,b,0,&secret,8,8,1,1,&count) && count==8);

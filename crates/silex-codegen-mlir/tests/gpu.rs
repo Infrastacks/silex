@@ -50,6 +50,7 @@ fn program() -> IrProgram {
     };
     let f = IrFunction {
         debug: silex_ir::FunctionDebug::default(),
+        gpu_params: vec![],
         source_name: "kernel".into(),
         name: "swap_loop".into(),
         linkage: Linkage::GpuKernel,
@@ -174,4 +175,39 @@ fn signed_offsets_and_unknown_provenance() {
     ir.functions[0].blocks[0].insts[1].kind = Op::Const(8);
     assert!(emit_ptx(&ir).is_err());
     assert!(emit_mlir(&ir).is_empty());
+}
+
+#[test]
+fn ptx_rejects_oversized_constant_blocks() {
+    for (prior, size) in [
+        ("", 2048_u64),
+        ("gpu_launch(k,1,64,g);", 2048),
+        ("", 1 << 32),
+    ] {
+        let ir = lower(&format!(
+            "module vector kernel fn k(){{}} fn run(let g:cap Gpu){{{prior}gpu_launch(k,1,{size},g);}}"
+        ));
+        for err in [
+            emit_ptx(&ir).unwrap_err(),
+            silex_codegen_mlir::emit_ptx_with_metadata(&ir).unwrap_err(),
+        ] {
+            assert!(err.contains("block_x") && err.contains("1024"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn ptx_abi_is_independent_of_debug_info() {
+    let mut ir = lower(
+        "module vector kernel fn k(let x:Slice[u16]@gpu,inout y:MutSlice[u32]@gpu,copy n:u64){}",
+    );
+    let expected = silex_codegen_mlir::emit_ptx_with_metadata(&ir).unwrap();
+    assert!(expected.0.contains("ro2,rw4,u64"));
+    for f in &mut ir.functions {
+        f.debug = silex_ir::FunctionDebug::default();
+    }
+    assert_eq!(
+        silex_codegen_mlir::emit_ptx_with_metadata(&ir).unwrap(),
+        expected
+    );
 }

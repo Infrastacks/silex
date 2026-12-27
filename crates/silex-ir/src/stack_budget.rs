@@ -561,6 +561,7 @@ mod tests {
     fn make(inst: IrInst) -> IrFunction {
         IrFunction {
             debug: crate::FunctionDebug::default(),
+            gpu_params: vec![],
             source_name: "f".into(),
             name: "f".into(),
             linkage: Linkage::InternalFast,

@@ -6,8 +6,8 @@ mod ops;
 use crate::{
     IrType as Type, Res,
     ir::{
-        Block, I8, I32, I64, Instruction, IrBlock, IrFunction, IrInst, IrProgram, IrTerminator,
-        Linkage, MemorySpace, Slot, TrapReason, Value,
+        Block, GpuParam, GpuParamKind, I8, I32, I64, Instruction, IrBlock, IrFunction, IrInst,
+        IrProgram, IrTerminator, Linkage, MemorySpace, Slot, TrapReason, Value,
     },
     layout::{Layout, layout},
 };
@@ -26,6 +26,7 @@ fn signature<'a>(
     name: String,
     linkage: Linkage,
     ret: &SpacedTy,
+    kernel: Option<&MonoFn>,
     args: impl Iterator<Item = (&'a SpacedTy, ParamMode)>,
 ) -> Res<IrFunction> {
     let word = Type::Int(p.target_layout.pointer_bytes * 8);
@@ -41,6 +42,7 @@ fn signature<'a>(
     let l = layout(p, &ret.ty)?;
     let mut f = IrFunction {
         debug: crate::FunctionDebug::default(),
+        gpu_params: vec![],
         source_name: name.clone(),
         name,
         linkage,
@@ -57,25 +59,28 @@ fn signature<'a>(
         span: silex_diag::Span::dummy(),
     };
     let mut add = |ty, space, pointer, is_signed| {
-        f.params.push(Value {
+        let value = Value {
             id: f.params.len(),
             ty,
             space,
-        });
+        };
+        f.params.push(value);
         f.pointers.push(pointer);
         f.param_signed.push(is_signed);
+        value
     };
     if l.indirect() {
         add(word, ret.space.into(), true, false);
     }
-    for (t, m) in args {
+    let mut addresses = Vec::new();
+    for (index, (t, m)) in args.enumerate() {
         let l = layout(p, &t.ty)?;
         if l.size == 0 {
             continue;
         }
         let space = t.space.into();
-        if matches!(t.ty, Ty::Slice(_) | Ty::MutSlice(_)) {
-            add(word, space, true, false);
+        let first = if matches!(t.ty, Ty::Slice(_) | Ty::MutSlice(_)) {
+            let ptr = add(word, space, true, false);
             add(
                 word,
                 if linkage == Linkage::GpuKernel {
@@ -86,11 +91,34 @@ fn signature<'a>(
                 false,
                 false,
             );
+            ptr
         } else if m == ParamMode::Inout || l.indirect() {
-            add(word, space, true, false);
+            add(word, space, true, false)
         } else {
-            add(l.scalar.unwrap(), space, false, signed(&t.ty)?);
+            add(l.scalar.unwrap(), space, false, signed(&t.ty)?)
+        };
+        if let Some(kernel) = kernel {
+            let (kind, elem_bytes) = match &t.ty {
+                Ty::Slice(elem) => (GpuParamKind::SliceRo, layout(p, elem)?.size),
+                Ty::MutSlice(elem) => (GpuParamKind::SliceRw, layout(p, elem)?.size),
+                Ty::Prim(silex_ast::PrimType::Int(_) | silex_ast::PrimType::Bool)
+                    if l.size <= 8 =>
+                {
+                    (GpuParamKind::ScalarU64, 0)
+                }
+                _ => return Err("invalid GPU parameter".into()),
+            };
+            let local = &kernel.locals[kernel.params[index].0 as usize];
+            f.gpu_params.push(GpuParam {
+                name: local.name.clone(),
+                kind,
+                elem_bytes,
+            });
+            addresses.push(first);
         }
+    }
+    if let Some(kernel) = kernel {
+        f.debug = crate::debug::describe(p, kernel, &addresses)?;
     }
     Ok(f)
 }
@@ -136,6 +164,7 @@ fn compile_inner(
             f.name.clone(),
             Linkage::ExternC,
             &f.ret,
+            None,
             f.params.iter().map(|a| (&a.ty, a.mode)),
         )?);
     }
@@ -187,6 +216,7 @@ fn compile_inner(
             name,
             linkage,
             &f.ret,
+            f.is_kernel.then_some(f),
             f.params.iter().map(|i| {
                 let a = &f.locals[i.0 as usize];
                 (&a.ty, a.param_mode.unwrap())
@@ -305,6 +335,7 @@ pub fn par_trampoline(p: &TypedProgram, index: usize) -> Res<IrFunction> {
         format!("__silex_par_trampoline_{index}"),
         Linkage::InternalC,
         &SpacedTy::unit(),
+        None,
         std::iter::empty(),
     )?;
     fun.span = worker.span;
@@ -370,6 +401,7 @@ pub fn thread_trampoline(p: &TypedProgram, index: usize) -> Res<IrFunction> {
         format!("sx.thread.{index}"),
         Linkage::InternalC,
         &SpacedTy::unit(),
+        None,
         std::iter::empty(),
     )?;
     fun.span = worker.span;

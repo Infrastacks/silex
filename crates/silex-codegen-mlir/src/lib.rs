@@ -24,7 +24,7 @@ pub const RNG_RUNTIME: &str = include_str!("silex_rt_rng.c");
 pub const FS_RUNTIME: &str = include_str!("silex_rt_fs.c");
 pub mod sim;
 pub mod wasm_verify;
-pub use gpu::{emit_ptx, emit_spirv_mlir};
+pub use gpu::{emit_ptx, emit_ptx_with_metadata, emit_spirv_mlir};
 mod debug;
 mod llvm_ir;
 mod mlir;
@@ -116,6 +116,7 @@ pub struct ReleaseArtifacts {
     /// Populated on demand via [`try_emit_mlir_with_mode`]; left empty by release object emission.
     pub mlir_text: String,
     pub ptx: String,
+    pub gpu_json: String,
     pub spv: String,
 }
 fn driver() -> Command {

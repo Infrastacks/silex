@@ -250,6 +250,8 @@ pub struct Slot {
 #[derive(Clone, Debug)]
 pub struct IrFunction {
     pub debug: crate::FunctionDebug,
+    /// Source parameters before GPU slices are flattened into pointer/length pairs.
+    pub gpu_params: Vec<GpuParam>,
     /// Source spelling for diagnostics, independent of ABI symbol mangling.
     pub source_name: String,
     pub name: String,
@@ -266,6 +268,50 @@ pub struct IrFunction {
     pub stack_probe: bool,
     pub span: silex_diag::Span,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuParamKind {
+    SliceRo,
+    SliceRw,
+    ScalarU64,
+}
+
+#[derive(Clone, Debug)]
+pub struct GpuParam {
+    pub name: String,
+    pub kind: GpuParamKind,
+    pub elem_bytes: u64,
+}
+
+impl IrFunction {
+    pub fn gpu_args(&self) -> Result<&[GpuParam], &'static str> {
+        let mut words = self.pointers.as_slice();
+        for param in &self.gpu_params {
+            match param.kind {
+                GpuParamKind::SliceRo | GpuParamKind::SliceRw => {
+                    if !matches!(param.elem_bytes, 1 | 2 | 4 | 8 | 16 | 32) {
+                        return Err("invalid GPU element size");
+                    }
+                    words = words
+                        .strip_prefix(&[true, false])
+                        .ok_or("invalid GPU slice ABI")?;
+                }
+                GpuParamKind::ScalarU64 => {
+                    if param.elem_bytes != 0 {
+                        return Err("invalid GPU scalar ABI");
+                    }
+                    words = words
+                        .strip_prefix(&[false])
+                        .ok_or("invalid GPU scalar ABI")?;
+                }
+            }
+        }
+        if !words.is_empty() || self.pointers.len() != self.params.len() || self.params.len() > 64 {
+            return Err("invalid GPU parameter word count");
+        }
+        Ok(&self.gpu_params)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct IrProgram {
     pub target_layout: silex_ast::TargetLayout,
