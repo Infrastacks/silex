@@ -10,6 +10,7 @@ pub enum IrType {
     F64,
     V4F32,
     V8F32,
+    V8Bf16,
     V8F16,
     V16I8,
     V4I32,
@@ -49,6 +50,7 @@ impl IrType {
     pub fn element(self) -> Self {
         match self {
             Self::V4F32 | Self::V8F32 => Self::F32,
+            Self::V8Bf16 => Self::Bf16,
             Self::V8F16 => Self::F16,
             Self::V16I8 => I8,
             Self::V4I32 => I32,
@@ -84,6 +86,7 @@ pub struct Layout {
     pub(crate) nodes: u64,
     pub align: u64,
     pub scalar: Option<Type>,
+    pub vector: Option<Type>,
     pub fields: Vec<u64>,
     pub tag: Option<Type>,
     pub variants: Vec<Vec<u64>>,
@@ -95,6 +98,7 @@ impl Layout {
             size,
             align,
             scalar: None,
+            vector: None,
             fields: vec![],
             tag: None,
             variants: vec![],
@@ -233,15 +237,18 @@ fn compute(
         Ty::MmioRegion => return Ok(Layout::plain(4 * word, align)),
         Ty::Prim(prim) => {
             if let PrimType::Vector(v) = prim {
-                use silex_ast::VectorPrim::{V4F32, V4I32, V8F16, V8F32, V16I8};
+                use silex_ast::VectorPrim::{V4F32, V4I32, V8Bf16, V8F16, V8F32, V16I8};
                 let t = match v {
                     V4F32 => Type::V4F32,
                     V8F32 => Type::V8F32,
+                    V8Bf16 => Type::V8Bf16,
                     V8F16 => Type::V8F16,
                     V16I8 => Type::V16I8,
                     V4I32 => Type::V4I32,
                 };
-                return Ok(Layout::plain(t.bytes().into(), t.element().bytes().into()));
+                let mut l = Layout::plain(t.bytes().into(), t.element().bytes().into());
+                l.vector = Some(t);
+                return Ok(l);
             }
             let bits = match prim {
                 PrimType::Vector(_) => unreachable!(),

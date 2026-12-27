@@ -717,6 +717,10 @@ fn san_and_purpose() {
         false,
         &format!("{CLIENT}\nsubjectAltName=URI:https://example.org"),
     );
+    let mut unsupported = uri.clone();
+    let name = unsupported.windows(5).position(|w| w == b"https").unwrap();
+    assert_eq!(unsupported[name - 2], 0x86);
+    unsupported[name - 2] = 0xa4;
     let restricted = cert(
         &d,
         "restricted",
@@ -749,12 +753,13 @@ fn san_and_purpose() {
  if !all_paths(a[..],ca[..],now,0usize){{return 1i32;}}
  if !all_paths(b[..],ca[..],now,1usize){{return 2i32;}}
  if !all_paths(dup[..],ca[..],now,2usize){{return 3i32;}}
- let c={};let bad={};let uri={};let restricted={};let child={};let chain={};
+ let c={};let bad={};let uri={};let unsupported={};let restricted={};let child={};let chain={};
  let cl=[c.len];let al=[a.len];let bl=[bad.len];let ul=[uri.len];let child_l=[child.len,restricted.len];
  if purpose(c[..],cl[..],ca[..],now)!=0usize{{return 4i32;}}
  if purpose(a[..],al[..],ca[..],now)!=1usize{{return 5i32;}}
  if purpose(bad[..],bl[..],ca[..],now)!=1usize{{return 6i32;}}
- if purpose(uri[..],ul[..],ca[..],now)!=2usize{{return 7i32;}}
+ if purpose(unsupported[..],ul[..],ca[..],now)!=2usize{{return 10i32;}}
+ if purpose(uri[..],ul[..],ca[..],now)!=0usize{{return 7i32;}}
  if purpose(child[..],child_l[..1],restricted[..],now)!=3usize{{return 8i32;}}
  if purpose(chain[..],child_l[..],ca[..],now)!=3usize{{return 9i32;}}
  0i32
@@ -767,6 +772,7 @@ fn san_and_purpose() {
         bytes(&client),
         bytes(&bad),
         bytes(&uri),
+        bytes(&unsupported),
         bytes(&restricted),
         bytes(&child),
         bytes(&chain)

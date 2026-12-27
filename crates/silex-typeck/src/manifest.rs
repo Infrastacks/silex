@@ -36,7 +36,7 @@ pub struct FfiImportPolicy {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DependencySpec {
     pub aliases: BTreeSet<String>,
-    pub path: String,
+    pub source: DepSource,
     pub capabilities: BTreeSet<CapKind>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,6 +54,8 @@ pub struct BuildPolicy {
     pub policy_aliases: BTreeMap<String, String>,
     pub config_digest: String,
     pub test_caps: Option<BTreeSet<CapKind>>,
+    /// Package-relative source directories assigned by the workspace resolver.
+    pub workspace_roots: BTreeMap<String, String>,
     pub dependencies: BTreeMap<String, DependencySpec>,
     /// Verified snapshots, populated only by the offline loader.
     pub loaded_dependencies: BTreeMap<String, (String, BuildPolicy)>,
@@ -64,6 +66,26 @@ pub struct BuildPolicy {
     pub ffi_imports: Vec<FfiImportPolicy>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DepSource {
+    Vendor(String),
+    Workspace(String),
+}
+
+impl Default for DepSource {
+    fn default() -> Self {
+        Self::Vendor(String::new())
+    }
+}
+
+impl DepSource {
+    fn identity(&self) -> &str {
+        match self {
+            Self::Vendor(path) | Self::Workspace(path) => path,
+        }
+    }
+}
+
 fn valid_dependency(name: &str, spec: &DependencySpec) -> bool {
     !name.is_empty()
         && !silex_ast::is_embedded_root(name)
@@ -71,9 +93,25 @@ fn valid_dependency(name: &str, spec: &DependencySpec) -> bool {
             .bytes()
             .enumerate()
             .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || i > 0 && b.is_ascii_digit())
-        && spec.path.strip_prefix("vendor/").is_some_and(|s| {
-            !s.is_empty() && !s.contains(['.', '/', '\\', '"']) && !s.contains(char::is_control)
-        })
+        && match &spec.source {
+            DepSource::Workspace(key) => key == name,
+            DepSource::Vendor(path) => path.strip_prefix("vendor/").is_some_and(|s| {
+                !s.is_empty() && !s.contains(['.', '/', '\\', '"']) && !s.contains(char::is_control)
+            }),
+        }
+}
+
+pub fn has_root_tables(content: &str) -> bool {
+    logical_lines(content).lines().any(|line| {
+        let line = strip_comment(line).trim();
+        line.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(|s| matches!(s.trim(), "config" | "policy_aliases" | "gpu"))
+            || line
+                .strip_prefix("[[")
+                .and_then(|s| s.strip_suffix("]]"))
+                .is_some_and(|s| s.trim() == "ffi_imports")
+    })
 }
 
 /// A virtual root has exactly one table and one assignment. Keep workspace
@@ -103,7 +141,47 @@ pub fn workspace_members(content: &str) -> Option<Result<Vec<String>, &'static s
     Some(parse().ok_or("expected only [workspace] with 1 to 64 members"))
 }
 
+enum Document<'a> {
+    Root,
+    WorkspaceIndex,
+    Vendor,
+    VendorLock(&'a mut DiagBag),
+    WorkspaceDependency,
+}
+
 impl BuildPolicy {
+    pub fn source_owner(&self, file: &str) -> Option<&str> {
+        self.checked_source_owner(file).ok().flatten()
+    }
+
+    pub(crate) fn checked_source_owner(&self, file: &str) -> Result<Option<&str>, ()> {
+        let Some(parent) = Path::new(file).parent() else {
+            return Ok(None);
+        };
+        let mut nested = false;
+        for (key, spec) in &self.dependencies {
+            let dir = match &spec.source {
+                DepSource::Vendor(path) => path,
+                DepSource::Workspace(_) => {
+                    let Some(path) = self.workspace_roots.get(key) else {
+                        continue;
+                    };
+                    path
+                }
+            };
+            if parent == Path::new(dir) {
+                return Ok(Some(key));
+            }
+            nested |= parent.starts_with(dir);
+        }
+        if nested { Err(()) } else { Ok(None) }
+    }
+    pub fn uses_workspace(&self) -> bool {
+        self.dependencies
+            .values()
+            .any(|s| matches!(s.source, DepSource::Workspace(_)))
+    }
+
     pub(crate) fn grant(&self, k: &CapKind, s: Span, d: &mut DiagBag) {
         if !self
             .capabilities
@@ -201,7 +279,7 @@ impl BuildPolicy {
         for (key, spec) in &self.dependencies {
             if !valid_dependency(key, spec)
                 || !names.insert(key.to_ascii_lowercase())
-                || !paths.insert(spec.path.to_ascii_lowercase())
+                || !paths.insert(spec.source.identity().to_ascii_lowercase())
             {
                 invalid(span, d, "invalid or colliding dependency key or path");
             }
@@ -242,7 +320,7 @@ impl BuildPolicy {
                 if self
                     .dependencies
                     .get(name)
-                    .is_none_or(|spec| spec.path != edge.path)
+                    .is_none_or(|spec| spec.source != edge.source)
                     || !self.loaded_dependencies.contains_key(name)
                 {
                     invalid(span, d, "missing or mismatched dependency edge");
@@ -363,10 +441,32 @@ impl BuildPolicy {
 
     /// Parse a root `silex.toml` document strictly.
     pub fn parse(content: &str, file_id: FileId, diags: &mut DiagBag) -> Option<Self> {
-        Self::parse_document(content, file_id, diags, false, BTreeMap::new())
+        Self::parse_document(content, file_id, diags, Document::Root, BTreeMap::new())
+    }
+    /// Discover edges before selection. Forwarded aliases have no value until
+    /// the selected root parses the dependency with its explicit grants.
+    pub fn workspace_index(content: &str, diags: &mut DiagBag) -> Option<Self> {
+        Self::parse_document(
+            content,
+            FileId(0),
+            diags,
+            Document::WorkspaceIndex,
+            BTreeMap::new(),
+        )
+    }
+    /// M19 permits locking before full semantic admission. Keep workspace
+    /// references fatal even when other vendor diagnostics are deferred.
+    pub fn check_vendor_lock(content: &str, checks: &mut DiagBag, fatal: &mut DiagBag) {
+        Self::parse_document(
+            content,
+            FileId(0),
+            checks,
+            Document::VendorLock(fatal),
+            BTreeMap::new(),
+        );
     }
     pub fn parse_dependency(content: &str, file_id: FileId, diags: &mut DiagBag) -> Option<Self> {
-        Self::parse_document(content, file_id, diags, true, BTreeMap::new())
+        Self::parse_document(content, file_id, diags, Document::Vendor, BTreeMap::new())
     }
     pub fn parse_forwarded(
         &self,
@@ -380,15 +480,35 @@ impl BuildPolicy {
             .iter()
             .filter_map(|k| Some((k.clone(), self.policy_aliases.get(k)?.clone())))
             .collect();
-        Self::parse_document(content, id, d, true, aliases)
+        Self::parse_document(
+            content,
+            id,
+            d,
+            if matches!(self.dependencies[key].source, DepSource::Workspace(_)) {
+                Document::WorkspaceDependency
+            } else {
+                Document::Vendor
+            },
+            aliases,
+        )
     }
     fn parse_document(
         content: &str,
         file_id: FileId,
         diags: &mut DiagBag,
-        vendored: bool,
+        mut mode: Document<'_>,
         mut aliases: BTreeMap<String, String>,
     ) -> Option<Self> {
+        let vendored = matches!(
+            mode,
+            Document::Vendor | Document::VendorLock(_) | Document::WorkspaceDependency
+        );
+        let index = matches!(mode, Document::WorkspaceIndex);
+        let duplicate_code = if index {
+            ErrorCode::E0513_INVALID_WORKSPACE
+        } else {
+            ErrorCode::E0506_INVALID_MANIFEST
+        };
         if workspace_members(content).is_some() {
             diags.push(Diagnostic::error(
                 ErrorCode::E0513_INVALID_WORKSPACE,
@@ -482,7 +602,11 @@ impl BuildPolicy {
                 keys.clear();
                 if !sections.insert(name) {
                     diags.push(Diagnostic::error(
-                        ErrorCode::E0506_INVALID_MANIFEST,
+                        if name.starts_with("dependencies.") {
+                            duplicate_code
+                        } else {
+                            ErrorCode::E0506_INVALID_MANIFEST
+                        },
                         line_span,
                         format!("duplicate section `[{name}]` in silex.toml"),
                     ));
@@ -495,8 +619,20 @@ impl BuildPolicy {
                     "dependencies" => Section::Dependencies,
                     n if n.starts_with("dependencies.") => {
                         table = &n["dependencies.".len()..];
+                        if index && edges.len() >= 256 {
+                            diags.push(Diagnostic::error(
+                                ErrorCode::E0513_INVALID_WORKSPACE,
+                                line_span,
+                                "too many workspace dependency edges",
+                            ));
+                            return None;
+                        }
                         if edges.insert(table, vec![]).is_some() {
-                            invalid(line_span, diags, "duplicate dependency");
+                            diags.push(Diagnostic::error(
+                                duplicate_code,
+                                line_span,
+                                "duplicate dependency",
+                            ));
                         }
                         Section::Edge
                     }
@@ -526,7 +662,11 @@ impl BuildPolicy {
             let key = raw_key.trim();
             if !keys.insert(key) {
                 diags.push(Diagnostic::error(
-                    ErrorCode::E0506_INVALID_MANIFEST,
+                    if section == Section::Dependencies {
+                        duplicate_code
+                    } else {
+                        ErrorCode::E0506_INVALID_MANIFEST
+                    },
                     line_span,
                     format!("duplicate key `{key}` in silex.toml"),
                 ));
@@ -575,7 +715,23 @@ impl BuildPolicy {
                     } else {
                         Some(vec![("path", val)])
                     };
-                    if fields.is_none() || edges.insert(key, fields.unwrap_or_default()).is_some() {
+                    if index && edges.len() >= 256 {
+                        diags.push(Diagnostic::error(
+                            ErrorCode::E0513_INVALID_WORKSPACE,
+                            line_span,
+                            "too many workspace dependency edges",
+                        ));
+                        return None;
+                    }
+                    if let Some(fields) = fields {
+                        if edges.insert(key, fields).is_some() {
+                            diags.push(Diagnostic::error(
+                                duplicate_code,
+                                line_span,
+                                "duplicate dependency",
+                            ));
+                        }
+                    } else {
                         invalid(line_span, diags, "invalid or duplicate dependency");
                     }
                 }
@@ -643,7 +799,7 @@ impl BuildPolicy {
                                     } else {
                                         policy.capabilities.insert(cap);
                                     }
-                                } else {
+                                } else if !(index && item.contains('@')) {
                                     diags.push(Diagnostic::error(
                                         policy_error(&item),
                                         line_span,
@@ -744,11 +900,26 @@ impl BuildPolicy {
                     invalid(span, diags, "duplicate dependency field");
                 }
                 match key {
-                    "path" => spec.path = parse_toml_string(value, span, diags).unwrap_or_default(),
+                    "path" if !seen.contains("workspace") => {
+                        spec.source = DepSource::Vendor(
+                            parse_toml_string(value, span, diags).unwrap_or_default(),
+                        );
+                    }
+                    "workspace" if matches!(mode, Document::Vendor | Document::VendorLock(_)) => {
+                        let target = if let Document::VendorLock(fatal) = &mut mode {
+                            &mut **fatal
+                        } else {
+                            &mut *diags
+                        };
+                        invalid(span, target, "vendored dependency cannot use workspace");
+                    }
+                    "workspace" if value == "true" && !seen.contains("path") => {
+                        spec.source = DepSource::Workspace(name.to_owned());
+                    }
                     "aliases" => {
                         for alias in parse_toml_string_array(value, span, diags).unwrap_or_default()
                         {
-                            if !policy.policy_aliases.contains_key(&alias)
+                            if (!index && !policy.policy_aliases.contains_key(&alias))
                                 || !spec.aliases.insert(alias)
                             {
                                 invalid(span, diags, "unknown or duplicate forwarded alias");
@@ -768,7 +939,7 @@ impl BuildPolicy {
                                 } else {
                                     spec.capabilities.insert(k);
                                 }
-                            } else {
+                            } else if !(index && item.contains('@')) {
                                 let code = if malformed_fs_root(&item) {
                                     ErrorCode::E0503_MANIFEST_CAP_DENIED
                                 } else {
@@ -787,7 +958,7 @@ impl BuildPolicy {
             }
             if !valid_dependency(name, &spec)
                 || !names.insert(name.to_ascii_lowercase())
-                || !paths.insert(spec.path.to_ascii_lowercase())
+                || !paths.insert(spec.source.identity().to_ascii_lowercase())
             {
                 invalid(
                     span,

@@ -102,7 +102,7 @@ pub struct Solver {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum WindowProof {
     Endpoints,
-    Scaled,
+    Scaled { base: bool, offset: bool },
 }
 pub enum Answer {
     Proven,
@@ -451,39 +451,90 @@ impl Solver {
         if [len, idx, count, start, left, fits, goal].contains(&0) {
             return Err(Timeout);
         }
-        if let (Node::Op("*", k, c), d) = self.nodes[idx]
-            && let Node::Lit(scale) = self.nodes[c].0
-            && scale > 0
-        {
-            // k < n and n <= MAX/c put both products in the mathematical
-            // unsigned range. Therefore L - k*c >= (n-k)*c >= width.
-            if d != word || scale < i128::from(width) || self.nodes[k].1.0 < 0 {
+        if let Some(proof) = self.scaled_window(facts, len, idx, width, word)? {
+            return Ok(Some(proof));
+        }
+        // Explicit guards can bound a wrapping cursor without proving
+        // that any operation used to compute it was non-wrapping.
+        Ok(matches!(self.query(facts, goal, false)?, Answer::Proven)
+            .then_some(WindowProof::Endpoints))
+    }
+
+    fn scaled_window(
+        &mut self,
+        facts: &[(Id, bool)],
+        len: Id,
+        idx: Id,
+        width: u8,
+        word: Range,
+    ) -> Checked<Option<WindowProof>> {
+        // Peel only the optional trailing literal and the base on the left.
+        // Keep their positions for the corresponding HIR arithmetic sites.
+        let (inner, offset) = match self.nodes[idx] {
+            (Node::Op("+", x, y), d) if d == word && self.is_literal(y) => (x, Some(y)),
+            _ => (idx, None),
+        };
+        let (product, base) = match self.nodes[inner] {
+            (Node::Op("+", x, y), d) if d == word => (y, Some(x)),
+            _ => (inner, None),
+        };
+        if let (Node::Op("*", k, c), domain) = self.nodes[product] {
+            let Node::Lit(scale) = self.nodes[c].0 else {
+                return Ok(None);
+            };
+            let displacement = match offset.map(|i| self.nodes[i].0) {
+                Some(Node::Lit(d)) => d,
+                None => 0,
+                _ => return Ok(None),
+            };
+            let (Ok(stride), Ok(delta), Ok(maximum)) = (
+                u128::try_from(scale),
+                u128::try_from(displacement),
+                u128::try_from(word.1),
+            ) else {
+                return Ok(None);
+            };
+            let size = u128::from(width);
+            if domain != word
+                || word.0 != 0
+                || size == 0
+                || stride < size
+                || stride > maximum
+                || delta > stride - size
+                || self.nodes[k].1.0 < 0
+            {
                 return Ok(None);
             }
-            let max = self.lit(word.1 / scale);
-            for &(fact, true_fact) in facts {
-                self.tick()?;
-                if !true_fact {
-                    continue;
+            // The contract language wraps. Establish the subtraction and
+            // product domains separately before comparing their results.
+            let available = if let Some(b) = base {
+                if self.nodes[b].1.0 < 0 || !self.relation(facts, "<=", b, len)? {
+                    return Ok(None);
                 }
-                if let Node::Op("<", x, n) = self.nodes[fact].0
+                self.op("-", len, b, word)
+            } else {
+                len
+            };
+            let max = self.lit(i128::try_from(maximum / stride).map_err(|_| Timeout)?);
+            for &(fact, truth) in facts {
+                self.tick()?;
+                if truth
+                    && let Node::Op("<", x, n) = self.nodes[fact].0
                     && x == k
                     && self.nodes[n].1.0 >= 0
+                    && self.relation(facts, "<=", n, max)?
                 {
-                    let product = self.op("*", n, c, word);
-                    let limit = self.test("<=", n, max);
-                    let extent = self.test("<=", product, len);
-                    if matches!(self.query(facts, limit, false)?, Answer::Proven)
-                        && matches!(self.query(facts, extent, false)?, Answer::Proven)
-                    {
-                        return Ok(Some(WindowProof::Scaled));
+                    let extent = self.op("*", n, c, word);
+                    if self.relation(facts, "<=", extent, available)? {
+                        return Ok(Some(WindowProof::Scaled {
+                            base: base.is_some(),
+                            offset: offset.is_some(),
+                        }));
                     }
                 }
             }
-            return Ok(None);
         }
-        Ok(matches!(self.query(facts, goal, false)?, Answer::Proven)
-            .then_some(WindowProof::Endpoints))
+        Ok(None)
     }
     // A shift is a partial operation. Prove its domain before using
     // the result, including when the surrounding comparison is tautological.
@@ -1008,6 +1059,26 @@ mod tests {
         assert!(s.nodes == nodes);
         assert_eq!(fuel, (s.steps, s.contract_steps));
     }
+    #[test]
+    fn modular_sum_cannot_certify_a_scaled_window() {
+        for bits in [32, 64] {
+            let word = (0, (1i128 << bits) - 1);
+            let mut s = Solver::new(100_000);
+            let k = s.var("k".into(), word);
+            let n = s.lit((1i128 << (bits - 4)) - 2);
+            let len = s.lit(100);
+            let base = s.lit(50);
+            let c = s.lit(16);
+            let product = s.op("*", k, c, word);
+            let idx = s.op("+", base, product, word);
+            let extent = s.op("*", n, c, word);
+            let sum = s.op("+", base, extent, word);
+            assert_eq!(s.value(sum).as_deref(), Some("18"));
+            let facts = [(s.test("<", k, n), true), (s.test("<=", sum, len), true)];
+            assert!(matches!(s.window(&facts, len, idx, 16, word), Ok(None)));
+        }
+    }
+
     #[test]
     fn scaled_window_uses_target_limit() {
         for bits in [32, 64] {

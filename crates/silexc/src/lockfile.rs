@@ -2,6 +2,8 @@
 //! Pin each parent before opening its children in this single-threaded CLI.
 use super::{BuildPolicy, DiagBag, Diagnostic, ErrorCode, Module, SourceMap, Span, format, sha256};
 use silex_ast::TopItem;
+use silex_typeck::DepSource;
+use std::rc::Rc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -11,24 +13,40 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
-type Tree = BTreeMap<String, String>;
+pub(super) type Tree = BTreeMap<String, String>;
 pub(super) fn read_input(path: &Path) -> io::Result<String> {
+    read_pinned(path, None)
+}
+pub(super) fn read_pinned(path: &Path, identity: Option<(u64, u64)>) -> io::Result<String> {
+    read_limited(path, identity, LIMIT)
+}
+pub(super) fn read_limited(
+    path: &Path,
+    identity: Option<(u64, u64)>,
+    limit: usize,
+) -> io::Result<String> {
     let cwd = env::current_dir()?;
     let result = (|| {
         format::enter(
             path.parent()
                 .ok_or_else(|| io::Error::other("missing parent"))?,
         )?;
-        read(Path::new(
-            path.file_name()
-                .ok_or_else(|| io::Error::other("missing filename"))?,
-        ))
+        if let Some(id) = identity {
+            check_identity(id)?;
+        }
+        bounded(
+            Path::new(
+                path.file_name()
+                    .ok_or_else(|| io::Error::other("missing filename"))?,
+            ),
+            limit,
+        )
     })();
     env::set_current_dir(cwd)?;
     result
 }
-fn read(path: &Path) -> io::Result<String> {
-    const LIMIT: u64 = 16 * 1024 * 1024;
+pub(super) const LIMIT: usize = 16 * 1024 * 1024;
+fn bounded(path: &Path, limit: usize) -> io::Result<String> {
     let before = fs::symlink_metadata(path)?;
     if !before.is_file() {
         return Err(io::Error::other("expected regular file"));
@@ -42,8 +60,8 @@ fn read(path: &Path) -> io::Result<String> {
         return Err(io::Error::other("file changed during open"));
     }
     let mut text = String::new();
-    file.take(LIMIT + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > LIMIT {
+    file.take(limit as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > limit {
         return Err(io::Error::other(format!(
             "{} exceeds 16 MiB",
             path.display()
@@ -68,29 +86,66 @@ fn reject_collisions_even_on_case_insensitive_hosts() {
     assert!(unique_name(&mut seen, "Foo.sx").is_err());
 }
 
-fn tree(dir: &Path) -> io::Result<Tree> {
-    format::enter(dir)?;
-    let mut files = Tree::new();
-    let mut seen = BTreeSet::new();
-    for entry in fs::read_dir(".")? {
-        let entry = entry?;
-        if !fs::symlink_metadata(entry.path())?.is_file() {
-            return Err(io::Error::other("expected regular vendor file"));
+pub(super) fn tree(
+    dir: &Path,
+    member: Option<(&str, (u64, u64))>,
+    budget: &mut usize,
+) -> io::Result<Rc<Tree>> {
+    let cwd = env::current_dir()?;
+    let result = (|| {
+        format::enter(dir)?;
+        if let Some((_, id)) = member {
+            check_identity(id)?;
         }
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| io::Error::other("non-UTF8 file name"))?;
-        unique_name(&mut seen, &name)?;
-        if name == "silex.toml" || name.to_ascii_lowercase().ends_with(".sx") {
-            let text = read(Path::new(&name))?;
-            files.insert(name, text);
+        let mut count = 0;
+        let mut files = Tree::new();
+        let mut seen = BTreeSet::new();
+        for entry in fs::read_dir(".")? {
+            let entry = entry?;
+            let sx = entry
+                .path()
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("sx"));
+            if member.is_some() && !sx {
+                continue;
+            }
+            if sx {
+                count += 1;
+                if member.is_some() && count > 256 {
+                    return Err(io::Error::other("too many source files"));
+                }
+            }
+            if !fs::symlink_metadata(entry.path())?.is_file() {
+                return Err(io::Error::other("expected regular vendor file"));
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| io::Error::other("non-UTF8 file name"))?;
+            unique_name(&mut seen, &name)?;
+            if name == "silex.toml" || name.to_ascii_lowercase().ends_with(".sx") {
+                let text = bounded(Path::new(&name), (*budget).min(LIMIT))?;
+                *budget -= text.len();
+                files.insert(name, text);
+            }
         }
+        if let Some((manifest, _)) = member {
+            files.insert("silex.toml".into(), manifest.to_owned());
+        }
+        if !files.contains_key("silex.toml") {
+            return Err(io::Error::other("missing silex.toml"));
+        }
+        Ok(Rc::new(files))
+    })();
+    env::set_current_dir(cwd)?;
+    result
+}
+fn check_identity(id: (u64, u64)) -> io::Result<()> {
+    let meta = fs::metadata(".")?;
+    if (meta.dev(), meta.ino()) != id {
+        return Err(io::Error::other("member directory changed"));
     }
-    if !files.contains_key("silex.toml") {
-        return Err(io::Error::other("missing silex.toml"));
-    }
-    Ok(files)
+    Ok(())
 }
 fn digest(files: &Tree) -> String {
     let mut data = b"silex-lock-v1\0".to_vec();
@@ -111,7 +166,11 @@ fn write_lock(text: &str) -> io::Result<()> {
         return Err(io::Error::other("invalid lock target"));
     }
     let tmp = format!(".silex.lock.{}.tmp", std::process::id());
-    let mut file = fs::File::create_new(&tmp)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(format::NOFOLLOW_NONBLOCK)
+        .open(&tmp)?;
     let result = file
         .write_all(text.as_bytes())
         .and_then(|()| fs::rename(&tmp, path));
@@ -120,124 +179,83 @@ fn write_lock(text: &str) -> io::Result<()> {
     }
     result
 }
+#[derive(Clone)]
 pub(super) struct Snapshot {
     key: String,
     path: String,
     hash: String,
-    files: Tree,
+    files: Rc<Tree>,
 }
-// Parse the canonical subset against the already validated manifest. Consuming
-// exactly one record per sorted key rejects duplicates and missing/extra edges.
-fn parse_lock(text: &str, policy: &BuildPolicy) -> io::Result<BTreeMap<String, String>> {
-    let mut lines = text.lines();
-    if lines.next() != Some("schema_version = 1") {
-        return Err(io::Error::other("expected silex.lock schema_version = 1"));
-    }
-    let mut hashes = BTreeMap::new();
-    for (key, spec) in &policy.dependencies {
-        if lines.next() != Some("")
-            || lines.next() != Some("[[package]]")
-            || lines.next() != Some(format!("name = \"{key}\"").as_str())
-            || lines.next() != Some(format!("path = \"{}\"", spec.path).as_str())
-        {
-            return Err(io::Error::other(format!(
-                "missing or stale silex.lock entry for {key}"
-            )));
+
+impl Snapshot {
+    pub(super) fn new(key: &str, path: String, files: Rc<Tree>) -> Self {
+        Self {
+            key: key.into(),
+            path,
+            hash: digest(&files),
+            files,
         }
-        let hash = lines
-            .next()
-            .and_then(|line| line.strip_prefix("sha256 = \"")?.strip_suffix('"'))
-            .filter(|h| {
-                h.len() == 64
-                    && h.bytes()
-                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-            })
-            .ok_or_else(|| io::Error::other(format!("invalid SHA-256 for {key}")))?;
-        hashes.insert(key.clone(), hash.to_owned());
     }
-    if lines.next().is_some() {
-        return Err(io::Error::other("unexpected data in silex.lock"));
-    }
-    Ok(hashes)
 }
-fn snapshots(
+
+pub(super) fn render(packages: &[Snapshot]) -> String {
+    let mut text = String::from("schema_version = 1\n");
+    for Snapshot {
+        key, path, hash, ..
+    } in packages
+    {
+        let lock_path = path
+            .strip_prefix("workspace/")
+            .map(|rel| format!("workspace:{rel}"));
+        let path = lock_path.as_deref().unwrap_or(path);
+        writeln!(
+            text,
+            "\n[[package]]\nname = \"{key}\"\npath = \"{path}\"\nsha256 = \"{hash}\""
+        )
+        .unwrap();
+    }
+    text
+}
+
+pub(super) fn vendor(
     root: &Path,
-    policy: &BuildPolicy,
-    create: Option<&mut DiagBag>,
-) -> io::Result<(Vec<Snapshot>, Option<String>)> {
-    let cwd = env::current_dir()?;
-    let result = (|| {
-        format::enter(root)?;
-        let lock = if create.is_some() {
-            None
-        } else {
-            Some(read(Path::new("silex.lock"))?)
-        };
-        let expected = lock
-            .as_deref()
-            .map(|text| parse_lock(text, policy))
-            .transpose()?;
-        let mut text = String::from("schema_version = 1\n");
-        let mut packages = vec![];
-        for (key, spec) in &policy.dependencies {
-            let path = &spec.path;
-            let files =
-                tree(&root.join(path)).map_err(|e| io::Error::other(format!("{path}: {e}")))?;
-            let hash = digest(&files);
-            if let Some(hashes) = &expected {
-                if hashes[key] != hash {
-                    return Err(io::Error::other(format!(
-                        "silex.lock digest mismatch for {key}"
-                    )));
-                }
-            } else {
-                writeln!(
-                    text,
-                    "\n[[package]]\nname = \"{key}\"\npath = \"{path}\"\nsha256 = \"{hash}\""
+    key: &str,
+    path: &str,
+    budget: &mut usize,
+    d: &mut DiagBag,
+) -> io::Result<Snapshot> {
+    let files = tree(&root.join(path), None, budget)
+        .map_err(|e| io::Error::other(format!("{path}: {e}")))?;
+    // Preserve initial vendor lock creation before semantic admission, except
+    // for root-only grants and attempts to name a workspace from vendor.
+    let mut checks = DiagBag::new();
+    BuildPolicy::check_vendor_lock(&files["silex.toml"], &mut checks, d);
+    for item in checks.items() {
+        if let Some(cap @ ("Sandbox" | "Stdio")) = item.obligation.required_capability.as_deref() {
+            d.push(
+                Diagnostic::error(
+                    ErrorCode::E0503_MANIFEST_CAP_DENIED,
+                    Span::dummy(),
+                    format!("{key} cannot declare a root-only capability"),
                 )
-                .unwrap();
-            }
-            packages.push(Snapshot {
-                key: key.clone(),
-                path: path.clone(),
-                hash,
-                files,
-            });
+                .with_required_capability(cap),
+            );
         }
-        if let Some(d) = create {
-            // Initial snapshots may precede semantic admission. Root-only
-            // grants must still be rejected before publishing a lockfile.
-            for package in &packages {
-                let mut checks = DiagBag::new();
-                BuildPolicy::parse_dependency(
-                    &package.files["silex.toml"],
-                    silex_diag::FileId(0),
-                    &mut checks,
-                );
-                for item in checks.items() {
-                    if let Some(cap @ ("Sandbox" | "Stdio")) =
-                        item.obligation.required_capability.as_deref()
-                    {
-                        d.push(
-                            Diagnostic::error(
-                                ErrorCode::E0503_MANIFEST_CAP_DENIED,
-                                Span::dummy(),
-                                format!("{} cannot declare a root-only capability", package.key),
-                            )
-                            .with_required_capability(cap),
-                        );
-                    }
-                }
-            }
-            if d.has_errors() {
-                return Ok((packages, lock));
-            }
-            return Ok((packages, Some(text)));
-        }
-        Ok((packages, lock))
-    })();
-    env::set_current_dir(cwd)?;
-    result
+    }
+    Ok(Snapshot::new(key, path.into(), files))
+}
+fn standalone(root: &Path, policy: &BuildPolicy, d: &mut DiagBag) -> io::Result<Vec<Snapshot>> {
+    let mut budget = usize::MAX;
+    policy
+        .dependencies
+        .iter()
+        .map(|(key, spec)| {
+            let DepSource::Vendor(path) = &spec.source else {
+                return Err(io::Error::other("workspace required"));
+            };
+            vendor(root, key, path, &mut budget, d)
+        })
+        .collect()
 }
 fn invalid(d: &mut DiagBag, msg: impl Into<String>) {
     d.push(Diagnostic::error(
@@ -246,24 +264,28 @@ fn invalid(d: &mut DiagBag, msg: impl Into<String>) {
         msg.into(),
     ));
 }
-pub(super) fn prepare_lock(
+pub(super) fn publish_lock(
     root: &Path,
-    policy: &BuildPolicy,
-    d: &mut DiagBag,
-) -> io::Result<String> {
-    snapshots(root, policy, Some(d))?
-        .1
-        .ok_or_else(|| io::Error::other("invalid dependency grants"))
-}
-pub(super) fn publish_lock(root: &Path, text: &str) -> io::Result<()> {
+    text: &str,
+    identity: Option<(u64, u64)>,
+) -> io::Result<()> {
     let cwd = env::current_dir()?;
-    let result = format::enter(root).and_then(|()| write_lock(text));
+    let result = format::enter(root).and_then(|()| {
+        if let Some(id) = identity {
+            check_identity(id)?;
+        }
+        write_lock(text)
+    });
     env::set_current_dir(cwd)?;
     result
 }
 pub fn lock(root: &Path, policy: &BuildPolicy, d: &mut DiagBag) {
-    if let Err(e) = prepare_lock(root, policy, d).and_then(|text| publish_lock(root, &text))
-        && !d.has_errors()
+    if let Err(e) = standalone(root, policy, d).and_then(|packages| {
+        if d.has_errors() {
+            return Ok(());
+        }
+        publish_lock(root, &render(&packages), None)
+    }) && !d.has_errors()
     {
         invalid(d, e.to_string());
     }
@@ -271,6 +293,7 @@ pub fn lock(root: &Path, policy: &BuildPolicy, d: &mut DiagBag) {
 pub fn verify(
     root: &Path,
     policy: &BuildPolicy,
+    member: Option<&super::workspace::Member>,
     cache: &mut super::cache::Cache,
     d: &mut DiagBag,
 ) -> Option<(Vec<Snapshot>, Option<String>)> {
@@ -294,9 +317,24 @@ pub fn verify(
         invalid(d, "dependencies require --locked");
         return None;
     }
-    snapshots(root, policy, None)
+    let lock = read_pinned(&root.join("silex.lock"), member.map(|m| m.identity))
         .map_err(|e| invalid(d, e.to_string()))
-        .ok()
+        .ok()?;
+    let packages = match member {
+        Some(m) => m.packages.clone(),
+        None => standalone(root, policy, d)
+            .map_err(|e| invalid(d, e.to_string()))
+            .ok()?,
+    };
+    // Compare the entire sorted record stream, including names and sources.
+    if !lock.lines().eq(render(&packages).lines()) {
+        invalid(
+            d,
+            "missing, unexpected or stale entry or digest mismatch in silex.lock",
+        );
+        return None;
+    }
+    Some((packages, Some(lock)))
 }
 pub fn load(
     packages: Vec<Snapshot>,
@@ -320,9 +358,10 @@ pub fn load(
         key,
         path,
         hash,
-        mut files,
+        files,
     } in packages
     {
+        let mut files = Rc::unwrap_or_clone(files);
         let manifest = files.remove("silex.toml")?;
         let id = s.add_file(format!("{path}/silex.toml"), manifest);
         inputs.push((format!("{path}/silex.toml"), id));
@@ -331,7 +370,7 @@ pub fn load(
             if policy
                 .dependencies
                 .get(name)
-                .is_none_or(|spec| spec.path != edge.path)
+                .is_none_or(|spec| spec.source != edge.source)
             {
                 invalid(d, "dependency edge missing or mismatched in root");
                 return None;

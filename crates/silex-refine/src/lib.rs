@@ -135,7 +135,7 @@ pub struct RefinementProofs<'a> {
     loops: BTreeMap<MonoFnId, Vec<LoopProof>>,
     sites: BTreeMap<Key, &'a HirExpr>,
     windows: BTreeMap<Key, (&'a HirExpr, &'a HirExpr, u8)>,
-    products: BTreeMap<Key, (&'a HirExpr, &'a HirExpr)>,
+    arithmetic: BTreeMap<Key, (&'a HirExpr, &'a HirExpr)>,
 }
 impl RefinementProofs<'_> {
     pub fn recursion_descent_proven(&self, id: MonoFnId) -> bool {
@@ -154,7 +154,7 @@ impl RefinementProofs<'_> {
                 .get(&key(id, e.span))
                 .is_some_and(|x| std::ptr::eq(*x, e))
     }
-    pub fn nonwrapping_product(
+    pub fn nonwrapping_arithmetic(
         &self,
         p: &TypedProgram,
         id: MonoFnId,
@@ -163,8 +163,8 @@ impl RefinementProofs<'_> {
     ) -> bool {
         std::ptr::eq(p, self.program)
             && self
-                .products
-                .get(&key(id, lhs.span))
+                .arithmetic
+                .get(&key(id, rhs.span))
                 .is_some_and(|&(a, b)| std::ptr::eq(a, lhs) && std::ptr::eq(b, rhs))
     }
     pub fn window_elidable(
@@ -290,7 +290,7 @@ pub fn verify_program_with_budget<'a>(
         program: p,
         sites: BTreeMap::new(),
         windows: BTreeMap::new(),
-        products: BTreeMap::new(),
+        arithmetic: BTreeMap::new(),
         forall: BTreeMap::new(),
         loops: BTreeMap::new(),
     };
@@ -1012,16 +1012,37 @@ impl<'a> Verifier<'a, '_> {
                             domain(&args[1].expr.ty.ty, self.p.target_layout),
                         )
                     {
-                        if scaled == solver::WindowProof::Scaled
-                            && let E::Binary {
-                                op: BinOp::Mul,
-                                lhs,
-                                rhs,
-                            } = &args[1].expr.kind
-                        {
-                            self.proofs
-                                .products
-                                .insert(key(self.f.id, lhs.span), (lhs, rhs));
+                        if let solver::WindowProof::Scaled { base, offset } = scaled {
+                            // Follow the proven spine only. Never descend into
+                            // the base or induction expression, even for aliases.
+                            let mut node = &args[1].expr;
+                            for (present, expected, right) in [
+                                (offset, BinOp::Add, false),
+                                (base, BinOp::Add, true),
+                                (true, BinOp::Mul, false),
+                            ] {
+                                if !present {
+                                    continue;
+                                }
+                                let E::Binary { op, lhs, rhs } = &node.kind else {
+                                    break;
+                                };
+                                if *op != expected {
+                                    break;
+                                }
+                                self.proofs
+                                    .arithmetic
+                                    .insert(key(self.f.id, rhs.span), (lhs, rhs));
+                                // The add runs after both operands. Its left
+                                // subtree ran before any guard in the offset.
+                                if !right
+                                    && *op == BinOp::Add
+                                    && !matches!(rhs.kind, E::IntLit { .. } | E::Const(_))
+                                {
+                                    break;
+                                }
+                                node = if right { rhs } else { lhs };
+                            }
                         }
                         self.proofs.windows.insert(
                             key(self.f.id, args[1].expr.span),

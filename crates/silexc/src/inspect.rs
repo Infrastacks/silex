@@ -200,7 +200,12 @@ impl InspectInfo {
             let path = &s.get(m.span.file).unwrap().path;
             let package = if silex_ast::is_embedded_module(&module) {
                 "core"
-            } else if path.starts_with("vendor/") {
+            } else if programs
+                .first()
+                .and_then(|p| p.package_policies.get(&silex_typeck::PackageId::Root))
+                .and_then(|policy| policy.source_owner(path))
+                == Some(m.path[0].name.as_str())
+            {
                 &m.path[0].name
             } else {
                 "root"

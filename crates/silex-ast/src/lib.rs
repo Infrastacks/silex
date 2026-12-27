@@ -367,6 +367,7 @@ pub enum FloatPrim {
 pub enum VectorPrim {
     V4F32,
     V8F32,
+    V8Bf16,
     V8F16,
     V16I8,
     V4I32,
@@ -381,6 +382,7 @@ impl PrimType {
             Self::Float(FloatPrim::F64) => "f64",
             Self::Vector(VectorPrim::V4F32) => "v4f32",
             Self::Vector(VectorPrim::V8F32) => "v8f32",
+            Self::Vector(VectorPrim::V8Bf16) => "v8bf16",
             Self::Vector(VectorPrim::V8F16) => "v8f16",
             Self::Vector(VectorPrim::V16I8) => "v16i8",
             Self::Vector(VectorPrim::V4I32) => "v4i32",

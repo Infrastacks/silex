@@ -567,6 +567,13 @@ numeric_ops! {
     SimdMulAddF32x8, "simd_mul_add_f32x8", [v(V8F32), v(V8F32), v(V8F32)], v(V8F32);
     SimdHaddF32x8, "simd_hadd_f32x8", [v(V8F32)], f(F32);
     SimdSplatI32x4, "simd_splat_i32x4", [i(I32)], v(V4I32);
+    SimdLoadBf16x8, "simd_load_bf16x8", [Ty::Slice(Box::new(f(Bf16))), i(Usize)], v(V8Bf16);
+    SimdStoreBf16x8, "simd_store_bf16x8", [Ty::MutSlice(Box::new(f(Bf16))), i(Usize), v(V8Bf16)], Ty::Unit;
+    SimdBf16x8ToF32x8, "simd_bf16x8_to_f32x8", [v(V8Bf16)], v(V8F32);
+    SimdF32x8ToBf16x8, "simd_f32x8_to_bf16x8", [v(V8F32)], v(V8Bf16);
+    SimdLoadI32x4, "simd_load_i32x4", [Ty::Slice(Box::new(i(I32))), i(Usize)], v(V4I32);
+    SimdStoreI32x4, "simd_store_i32x4", [Ty::MutSlice(Box::new(i(I32))), i(Usize), v(V4I32)], Ty::Unit;
+    SimdAddI32x4, "simd_add_i32x4", [v(V4I32), v(V4I32)], v(V4I32);
     SimdLoadF16x8, "simd_load_f16x8", [Ty::Slice(Box::new(f(F16))), i(Usize)], v(V8F16);
     SimdStoreF16x8, "simd_store_f16x8", [Ty::MutSlice(Box::new(f(F16))), i(Usize), v(V8F16)], Ty::Unit;
     SimdLoadI8x16, "simd_load_i8x16", [Ty::Slice(Box::new(i(I8))), i(Usize)], v(V16I8);
@@ -580,24 +587,69 @@ numeric_ops! {
 }
 
 impl Numeric {
-    pub fn window_width(self) -> Option<u8> {
+    // Classify every operation once so bounds and information-flow checks agree.
+    fn memory(self) -> (Option<u8>, bool) {
         match self {
-            Self::SimdLoadI8x16 => Some(16),
-            Self::SimdLoadF32x4 | Self::SimdStoreF32x4 => Some(4),
+            Self::GpuBarrier
+            | Self::GpuWarpShuffleXor
+            | Self::GpuMma
+            | Self::F16FromBits
+            | Self::F16ToBits
+            | Self::F16ToF32
+            | Self::F32ToF16
+            | Self::Bf16FromBits
+            | Self::Bf16ToBits
+            | Self::Bf16ToF32
+            | Self::F32ToBf16
+            | Self::F32FromBits
+            | Self::F32ToBits
+            | Self::F64FromBits
+            | Self::F64ToBits
+            | Self::F64ToF32
+            | Self::F32ToF64
+            | Self::I32ToF32
+            | Self::U32ToF32
+            | Self::F32ToI32Sat
+            | Self::F32Sqrt
+            | Self::F32Rsqrt
+            | Self::F32Sin
+            | Self::F32Cos
+            | Self::F32Exp
+            | Self::SimdSplatF32x4
+            | Self::SimdAddF32x4
+            | Self::SimdMulF32x4
+            | Self::SimdMulAddF32x4
+            | Self::SimdHaddF32x4
+            | Self::SimdSplatF32x8
+            | Self::SimdAddF32x8
+            | Self::SimdMulF32x8
+            | Self::SimdMulAddF32x8
+            | Self::SimdHaddF32x8
+            | Self::SimdSplatI32x4
+            | Self::SimdBf16x8ToF32x8
+            | Self::SimdF32x8ToBf16x8
+            | Self::SimdAddI32x4
+            | Self::SimdF16x8ToF32x8
+            | Self::SimdF32x8ToF16x8
+            | Self::SimdDotAccI8x16
+            | Self::SimdHaddI32x4
+            | Self::SimdDotI8x16 => (None, false),
+            Self::SimdLoadF32x4 | Self::SimdLoadI32x4 => (Some(4), false),
+            Self::SimdStoreF32x4 | Self::SimdStoreI32x4 => (Some(4), true),
             Self::SimdLoadF32x8
-            | Self::SimdStoreF32x8
+            | Self::SimdLoadBf16x8
             | Self::SimdLoadF16x8
-            | Self::SimdStoreF16x8
-            | Self::SimdDotQ4x16
-            | Self::SimdDotAccQ4x16 => Some(8),
-            _ => None,
+            | Self::SimdDotAccQ4x16
+            | Self::SimdDotQ4x16 => (Some(8), false),
+            Self::SimdStoreF32x8 | Self::SimdStoreBf16x8 | Self::SimdStoreF16x8 => (Some(8), true),
+            Self::SimdLoadI8x16 => (Some(16), false),
         }
     }
+    pub fn window_width(self) -> Option<u8> {
+        self.memory().0
+    }
     pub fn store(self) -> bool {
-        matches!(
-            self,
-            Self::SimdStoreF32x4 | Self::SimdStoreF32x8 | Self::SimdStoreF16x8
-        )
+        self.memory().1
     }
 }
 

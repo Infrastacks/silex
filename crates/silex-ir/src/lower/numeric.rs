@@ -263,12 +263,16 @@ impl Cx<'_, '_> {
                 b.dot(w, args[3], args[4], true)
             }
             SimdLoadF32x4 | SimdLoadF32x8 | SimdLoadF16x8 | SimdLoadI8x16 | SimdStoreF32x4
-            | SimdStoreF32x8 | SimdStoreF16x8 => {
+            | SimdStoreF32x8 | SimdStoreF16x8 | SimdLoadBf16x8 | SimdStoreBf16x8
+            | SimdLoadI32x4 | SimdStoreI32x4 => {
                 let t = match op {
                     SimdLoadF32x4 | SimdStoreF32x4 => V4F32,
                     SimdLoadF32x8 | SimdStoreF32x8 => V8F32,
                     SimdLoadF16x8 | SimdStoreF16x8 => V8F16,
-                    _ => V16I8,
+                    SimdLoadBf16x8 | SimdStoreBf16x8 => Type::V8Bf16,
+                    SimdLoadI32x4 | SimdStoreI32x4 => V4I32,
+                    SimdLoadI8x16 => V16I8,
+                    _ => unreachable!("not a SIMD memory operation"),
                 };
                 let size = i64::from(t.element().bytes());
                 let p = b.window(
@@ -287,7 +291,8 @@ impl Cx<'_, '_> {
                 let t = match op {
                     SimdSplatF32x4 => V4F32,
                     SimdSplatF32x8 => V8F32,
-                    _ => V4I32,
+                    SimdSplatI32x4 => V4I32,
+                    _ => unreachable!("not a SIMD splat"),
                 };
                 let v = b.cv("splat", t, x);
                 b.store(v, out, 0);
@@ -304,15 +309,27 @@ impl Cx<'_, '_> {
                 }
                 lanes[0]
             }
-            SimdF16x8ToF32x8 | SimdF32x8ToF16x8 => {
+            SimdAddI32x4 => {
+                let a = b.load(V4I32, x, 0);
+                let y = b.load(V4I32, args[1], 0);
+                let sum = b.binary("add", a, y);
+                b.store(sum, out, 0);
+                out
+            }
+            SimdF16x8ToF32x8 | SimdF32x8ToF16x8 | SimdBf16x8ToF32x8 | SimdF32x8ToBf16x8 => {
+                let half = if matches!(op, SimdBf16x8ToF32x8 | SimdF32x8ToBf16x8) {
+                    Type::Bf16
+                } else {
+                    Type::F16
+                };
                 for i in 0..8 {
-                    if op == SimdF16x8ToF32x8 {
-                        let h = b.load(Type::F16, x, i * 2);
+                    if matches!(op, SimdF16x8ToF32x8 | SimdBf16x8ToF32x8) {
+                        let h = b.load(half, x, i * 2);
                         let a = b.widen_half(h);
                         b.store(a, out, i * 4);
                     } else {
                         let a = b.load(F32, x, i * 4);
-                        let h = b.narrow_half(a, Type::F16);
+                        let h = b.narrow_half(a, half);
                         b.store(h, out, i * 2);
                     }
                 }

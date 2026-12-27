@@ -2,6 +2,23 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.4.0] - 2026-12-26
+
+### Named Workspace-Member Dependencies, Register-Blocked Quantized SIMD & SPIFFE X.509-SVID Strict mTLS (M82–M85)
+- **Named Workspace-Member Dependencies (`F-023`) & CLI Hygiene (`F-024`) (M82):**
+  - Replaced raw `DependencySpec.path` with explicit `DepSource { Vendor(String), Workspace(String) }` in `silex-typeck`, enabling `[dependencies.<member>] workspace = true` across sibling virtual `[workspace]` members in a flat closure without vendor duplication.
+  - Enforced per-edge capability & alias narrowing across every directed edge in diamond graphs, exact package-root ownership (no `"vendor/"` prefix collisions), single-read `O_NOFOLLOW` source capture shared across hashing and compilation, atomic `O_NOFOLLOW` lockfile writes, strict no-symlink confinement, and closure resource caps (`<= 64` members, `<= 256` directed edges, `<= 256` regular `.sx` files/member, `<= 16 MiB` total captured bytes).
+  - Added `-p` / `--package` workspace dispatch to `silexc inspect` and `silexc verify`, colon-free logical workspace debug paths (`workspace/<rel>/...`) preserving `-g` DWARF builds, and exact 1-to-1 `silex.lock` (`workspace:<rel-path>`) binding (while keeping non-workspace lockfiles bit-for-bit unchanged).
+  - Fixed `F-024`: `silexc --version`, `silexc --version --no-cache`, and `silexc --no-cache --version` print `silexc 2.4.0` and exit `0`; repeated or unknown `--version` flags fail closed with exit `2`.
+- **Register-Blocked Quantized SIMD & `v8bf16`/`v4i32` Inference Primitives (M83):**
+  - Added portable `v8bf16` (`16 B`, element-aligned `2 B`) and 7 new intrinsics (`simd_load_bf16x8`, `simd_store_bf16x8`, `simd_bf16x8_to_f32x8`, `simd_f32x8_to_bf16x8`, `simd_load_i32x4`, `simd_store_i32x4`, `simd_add_i32x4`) with exhaustive `Numeric::store()` / `window_width()` checks, full `@enclave` non-leakage and `@dma_shared` (`E0414`) enforcement, cross-block vector SSA verification, and `E0604` SPIR-V rejection for unsupported packed `v8bf16` / `v4i32` operations.
+  - Added strictly non-wrapping multi-offset scaled-loop bounds & per-node overflow elision (`base + k * c + d` requiring `c > 0`, `N <= c`, `d <= c - N` in `u128`, `n <= USIZE_MAX / c` for target pointer width, `0 <= k < n`, `base <= len`, `n * c <= len - base`, never accepting wrapping `base + n * c <= len`, and respecting left-to-right evaluation order before RHS guards).
+  - Upgraded [benchmarks/systems/q8_matmul.sx](benchmarks/systems/q8_matmul.sx) to a verified 4-column register-blocked `sdot.4s` kernel reaching **`213.72 GOPS`** on `128×128×1024` (`226.72 GOPS` on `64×64×1024`, **1.91× faster** than Clang `-O3` and **3.20× faster** than Rust `-O3`, **0** inner-loop traps) and added [benchmarks/systems/q4_matmul.sx](benchmarks/systems/q4_matmul.sx) (`15.73 GOPS` vs. Clang `-O3` `9.77 GOPS`).
+- **SPIFFE X.509-SVID URI SANs, Strict X.509 EKU Policy & TLS 1.3 Peer Identity Binding (M84):**
+  - Extended `std.crypto.x509` to parse printable ASCII IA5String URI SANs (`0x86`) under the unified `X509_MAX_SANS = 128` cap (while keeping `X509Purpose::Server` strictly `dNSName`/`iPAddress` only), record KeyUsage `cRLSign`, add `x509_valid_spiffe_id` & `x509_extract_spiffe_id` (`X509_MAX_SPIFFE_ID_BYTES = 2048`, `X509_MAX_SPIFFE_TRUST_DOMAIN_BYTES = 255`, full leaf profile check, non-SPIFFE 0-URI `Ok(false)` ordering), add `X509EkuPolicy { Default, RequireExplicit }` with `x509_verify_step_policy` (rejecting absent EKU and `anyExtendedKeyUsage`, including on pinned self-signed leaves), and track `x509_verified_anchor` (`1..=4`, preserving 5+ anchor compatibility for non-SPIFFE callers).
+  - Extended `std.tls` with `tls_server_init_mtls_strict` (domain-separated `mode[1] = 2u8` pin commitment), authenticated `tls_peer_leaf_sha256`, and multi-CA-safe `tls_peer_spiffe_id(..., expected_trust_domain, allowed_anchor_mask, ...)` rejecting cross-CA trust-domain spoofing with `X509Error::Untrusted` and failing closed immediately on `tls_close` / `tls_wire_wipe` — with **`0 B` `TlsWireBuf` growth** (`108,416 B`).
+- **Release Gate (M85):** Bumped workspace and CLI version to `2.4.0`, registered `m82_workspace_deps`, `m83_simd_bf16_blocked`, and `m84_spiffe_eku_mtls` in CI, preserved `#![forbid(unsafe_code)]` across all 10 compiler crates with zero new external dependencies (`44` pinned external crates), updated `docs/BENCHMARKS.md` with verified `v2.4.0` Q8/Q4/PVH measurements, and passed full dual-backend workspace tests + cross-family `Claude Opus 5.6` audits (`0C / 0H`).
+
 ## [2.3.0] - 2026-12-26
 
 ### Vector-Accumulating SIMD, Constant-Time P-256 / TLS 1.3 mTLS, Virtual Workspaces & Bounded `cap Args` (M78–M81)

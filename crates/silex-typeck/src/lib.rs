@@ -22,7 +22,7 @@ use silex_ast::Module;
 use silex_diag::DiagBag;
 
 pub use crate::hir::TypedProgram;
-pub use crate::manifest::{BuildPolicy, DependencySpec, PackageId};
+pub use crate::manifest::{BuildPolicy, DepSource, DependencySpec, PackageId};
 
 /// Check a single module with the default policy and an explicit data model.
 pub fn check_module_for_target(

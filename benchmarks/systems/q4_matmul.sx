@@ -1,0 +1,66 @@
+module systems.q4_matmul
+
+// Each byte holds two biased signed weights, low nibble first.
+fn dot_q4(let a: Slice[i8], let w: Slice[u8], let blocks: usize) -> f32 requires blocks <= 1152921504606846975usize && blocks * 16 <= a.len && blocks * 8 <= w.len {
+    var acc = simd_splat_i32x4(0i32);
+    for k in 0..blocks {
+        let x = simd_load_i8x16(a, k * 16);
+        acc = simd_dot_acc_q4x16(w, k * 8, x, acc);
+    }
+    i32_to_f32(simd_hadd_i32x4(acc))
+}
+
+// The integer C ABI carries bf16 scale bits per column and f32 result bits.
+export "C" fn q4_matmul(
+    let a: Slice[i8],
+    let bt: Slice[u8],
+    let scales: Slice[u16],
+    inout out: MutSlice[u32],
+    let rows: usize,
+    let cols: usize,
+    let blocks: usize
+) {
+    if blocks > 1152921504606846975usize || cols > scales.len {
+        trap();
+    }
+    let m = blocks * 16;
+    let n = blocks * 8;
+    if blocks != 0 && (rows > a.len / m || cols > bt.len / n) {
+        trap();
+    }
+    if cols == 0 {
+        return;
+    }
+    if rows > out.len / cols {
+        trap();
+    }
+    for i in 0..rows {
+        let row = a[i * m..(i + 1) * m];
+        for group in 0..cols / 8 {
+            var h = [bf16_from_bits(0u16); 8];
+            var sums = [i32_to_f32(0i32); 8];
+            for lane in 0..8 {
+                let j = group * 8 + lane;
+                let w = bt[j * n..(j + 1) * n];
+                if blocks * 16 > row.len || blocks * 8 > w.len {
+                    trap();
+                }
+                sums[lane] = dot_q4(row, w, blocks);
+                h[lane] = bf16_from_bits(scales[j]);
+            }
+            let v = simd_bf16x8_to_f32x8(simd_load_bf16x8(h[..], 0usize));
+            let values = simd_mul_f32x8(simd_load_f32x8(sums[..], 0usize), v);
+            simd_store_f32x8(inout sums[..], 0usize, values);
+            for lane in 0..8 {
+                out[i * cols + group * 8 + lane] = f32_to_bits(sums[lane]);
+            }
+        }
+        for j in (cols / 8) * 8..cols {
+            let w = bt[j * n..(j + 1) * n];
+            if blocks * 16 > row.len || blocks * 8 > w.len {
+                trap();
+            }
+            out[i * cols + j] = f32_to_bits(dot_q4(row, w, blocks) * bf16_to_f32(bf16_from_bits(scales[j])));
+        }
+    }
+}

@@ -2,7 +2,7 @@
 
 > Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
 
-**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.3.0`)
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.4.0`)
 
 The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
 
@@ -17,12 +17,14 @@ Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use th
 - [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
 - [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
 - [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
-- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.3.0`.
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.4.0`.
 - [Flagship Standalone Proof (`examples/silex-shell/`)](examples/silex-shell/README.md) — End-to-end capability-isolated proxy, kernel-confined worker, and pure-Silex RFC 8032 Ed25519 receipt signer.
 
 ## Highlights
 
-Silex `v2.3.0` delivers vector-accumulating quantized SIMD (`simd_dot_acc_i8x16`, `simd_dot_acc_q4x16`, `simd_hadd_i32x4`) with sound non-wrapping scaled-loop bounds-check elision (emitting a 5-instruction Apple Silicon `sdot.4s` inner loop with zero bounds traps in [benchmarks/systems/q8_matmul.sx](benchmarks/systems/q8_matmul.sx)), constant-time RFC 6979 ECDSA P-256 signing (`std.crypto.ecdsa`) and TLS 1.3 P-256 + mutual TLS (`std.tls`, verified against live OpenSSL 3.5), X.509 validity timestamps (`F-021`), unified 128-SAN cap (`F-022`), `sha384_wipe`/`tls_wire_wipe`, virtual multi-package `[workspace]` manifests (`E0513_INVALID_WORKSPACE`, `-p`/`--package`), and bounded hosted `cap Args` with tightened `native_verify` symbol checks.
+Silex `v2.4.0` adds named sibling workspace-member dependencies (`workspace = true` in flat closures with per-edge diamond capability checks, single-read `O_NOFOLLOW` capture, `-p`/`--package` on `silexc inspect` & `verify`, and `silexc --version --no-cache` closing `F-023` & `F-024`), register-blocked quantized SIMD & `v8bf16`/`v4i32` inference primitives with strictly non-wrapping `base + k * c + d` bounds/overflow elision (reaching **`213.72 GOPS`** on `128×128×1024` and **`226.72 GOPS`** on `64×64×1024` in [benchmarks/systems/q8_matmul.sx](benchmarks/systems/q8_matmul.sx) — **1.91× faster** than Clang `-O3` and **3.20× faster** than `rustc -C opt-level=3`, with zero inner-loop traps — plus [benchmarks/systems/q4_matmul.sx](benchmarks/systems/q4_matmul.sx)), and standards-compliant SPIFFE X.509-SVID URI SANs (`0x86`), strict EKU mTLS (`tls_server_init_mtls_strict`, `X509EkuPolicy::RequireExplicit`), and multi-CA-safe peer identity getters (`tls_peer_leaf_sha256`, `tls_peer_spiffe_id` with zero `TlsWireBuf` size growth).
+
+Silex `v2.3.0` delivered vector-accumulating quantized SIMD (`simd_dot_acc_i8x16`, `simd_dot_acc_q4x16`, `simd_hadd_i32x4`) with sound non-wrapping scaled-loop bounds-check elision (emitting a 5-instruction Apple Silicon `sdot.4s` inner loop with zero bounds traps in [benchmarks/systems/q8_matmul.sx](benchmarks/systems/q8_matmul.sx)), constant-time RFC 6979 ECDSA P-256 signing (`std.crypto.ecdsa`) and TLS 1.3 P-256 + mutual TLS (`std.tls`, verified against live OpenSSL 3.5), X.509 validity timestamps (`F-021`), unified 128-SAN cap (`F-022`), `sha384_wipe`/`tls_wire_wipe`, virtual multi-package `[workspace]` manifests (`E0513_INVALID_WORKSPACE`, `-p`/`--package`), and bounded hosted `cap Args` with tightened `native_verify` symbol checks.
 
 Silex `v2.2.0` added inference-class systems primitives across both backends: deterministic floating-point & portable SIMD/quantized math (`f32`/`f64`, storage-only `f16`/`bf16`, `v4f32`/`v8f32`/`v8f16`/`v16i8`/`v4i32`, zero-`libm` activations, `simd_dot_i8x16`/`simd_dot_q4x16`, and [benchmarks/systems/q8_matmul.sx](benchmarks/systems/q8_matmul.sx)), GPU workgroup `@gpu_shared` SRAM tiling with uniform `gpu_barrier()`, warp shuffles, MMA, static/simulator data-race checking (`E0219`, `E0237`, `E0238`), a pure-Rust `--freestanding --boot-format=pvh|multiboot2` x86-64 micro-VM image builder ([examples/freestanding_vm/main.sx](examples/freestanding_vm/main.sx), 12 KiB PVH image with 4 KiB hardware `W^X` paging and stack guard page), and `std.crypto`/`std.tls`/`cap Net` hardening (`sha256_wipe`/`sha512_wipe`, `x509_parse_cert`, `tls_client_init_pinned`, `net_tcp_shutdown_write`).
 

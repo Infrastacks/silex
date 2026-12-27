@@ -62,9 +62,13 @@ import std.crypto.x509 {
     X509KeyType,
     X509Step,
     x509_verify_init,
+    x509_verified_anchor,
     X509Purpose,
     x509_local_signature_algorithm,
-    x509_verify_step_purpose
+    X509EkuPolicy,
+    X509Error,
+    x509_extract_spiffe_id,
+    x509_verify_step_policy
 };
 
 pub enum TlsSignKeyKind {
@@ -137,6 +141,8 @@ pub struct TlsWireBuf {
     pinned: bool,
     sign_kind: TlsSignKeyKind,
     require_client_auth: bool,
+    require_client_eku: bool,
+    verified_anchor: u8,
     requested: bool,
     compatible: bool,
     cert_schemes: [usize; 7],
@@ -184,6 +190,8 @@ pub fn tls_wire() -> TlsWireBuf {
         pinned: false,
         sign_kind: TlsSignKeyKind::Ed25519,
         require_client_auth: false,
+        require_client_eku: false,
+        verified_anchor: 0u8,
         requested: false,
         compatible: false,
         cert_schemes: [0usize; 7],
@@ -269,6 +277,8 @@ fn clear_handshake(inout w: TlsWireBuf) {
     secure_zero(inout w.lengths[..]);
     w.pinned = false;
     w.require_client_auth = false;
+    w.require_client_eku = false;
+    w.verified_anchor = 0u8;
     w.sign_kind = TlsSignKeyKind::Ed25519;
     w.requested = false;
     w.compatible = false;
@@ -387,7 +397,9 @@ fn verification_digest(
     if w.server {
         mode[0] = 1u8;
     }
-    if w.require_client_auth {
+    if w.require_client_eku {
+        mode[1] = 2u8;
+    } else if w.require_client_auth {
         mode[1] = 1u8;
     }
     sha256_update(inout h, mode[..]);
@@ -428,6 +440,7 @@ pub fn tls_client_init_pinned(
         inout entropy,
         false,
         false,
+        false,
         TlsSignKeyKind::Ed25519,
         anchors,
         anchor_lengths,
@@ -456,6 +469,7 @@ pub fn tls_client_init_mtls(
         inout entropy,
         false,
         true,
+        false,
         client_sign_kind,
         server_anchors,
         server_anchor_lengths,
@@ -482,6 +496,34 @@ pub fn tls_server_init_mtls(
         inout entropy,
         true,
         true,
+        false,
+        sign_kind,
+        client_anchors,
+        client_anchor_lengths,
+        client_anchors[..0],
+        false,
+        now_utc_secs,
+        d
+    )
+}
+
+pub fn tls_server_init_mtls_strict(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    inout entropy: [u8; 64]@enclave,
+    copy sign_kind: TlsSignKeyKind,
+    let client_anchors: Slice[u8],
+    let client_anchor_lengths: Slice[usize],
+    copy now_utc_secs: u64,
+    let d: cap Declassify
+) -> TlsStep {
+    pinned_init(
+        inout w,
+        inout s,
+        inout entropy,
+        true,
+        true,
+        true,
         sign_kind,
         client_anchors,
         client_anchor_lengths,
@@ -498,6 +540,7 @@ fn pinned_init(
     inout entropy: [u8; 64]@enclave,
     copy server: bool,
     copy mutual: bool,
+    copy strict: bool,
     copy kind: TlsSignKeyKind,
     let anchors: Slice[u8],
     let anchor_lengths: Slice[usize],
@@ -523,6 +566,7 @@ fn pinned_init(
         TlsStep::Continue => {
             w.sign_kind = kind;
             w.require_client_auth = mutual;
+            w.require_client_eku = strict;
             w.pinned = true;
             w.pin = verification_digest(w, anchors, anchor_lengths, host, ip, now_utc_secs);
         },
@@ -2164,13 +2208,18 @@ fn verify_peer(
     if w.server {
         purpose = X509Purpose::Client;
     }
-    match x509_verify_step_purpose(
+    var eku_policy = X509EkuPolicy::Default;
+    if w.require_client_eku {
+        eku_policy = X509EkuPolicy::RequireExplicit;
+    }
+    match x509_verify_step_policy(
         inout w.verifier,
         w.chain[..w.total],
         w.lengths[..w.count],
         anchors,
         anchor_lengths,
         purpose,
+        eku_policy,
         host,
         ip,
         now_utc_secs
@@ -2180,6 +2229,7 @@ fn verify_peer(
             w.leaf = Option::Some(key);
             w.phase = SIGNATURE;
             if w.server {
+                w.verified_anchor = x509_verified_anchor(w.verifier);
                 w.phase = CLIENT_SIGNATURE;
             }
         },
@@ -2188,9 +2238,46 @@ fn verify_peer(
     TlsStep::Continue
 }
 
+// CertificateVerify sets client_verified. OPEN also requires a valid Finished.
+fn authenticated_client(let w: TlsWireBuf) -> bool {
+    w.phase == OPEN && !w.sent_close && w.client_verified && w.count > 0usize && w.total <= w.chain.len && w.lengths[0] > 0usize && w.lengths[0] <= w.total
+}
+
+pub fn tls_peer_leaf_sha256(let w: TlsWireBuf, inout out: [u8; 32]) -> bool {
+    secure_zero(inout out[..]);
+    if !authenticated_client(w) {
+        return false;
+    }
+    out = sha256(w.chain[..w.lengths[0]]);
+    true
+}
+
+// Bit zero authorizes the first configured client anchor for this domain.
+pub fn tls_peer_spiffe_id(
+    let w: TlsWireBuf,
+    let expected_trust_domain: Slice[u8],
+    copy allowed_anchor_mask: u8,
+    inout out: MutSlice[u8],
+    inout out_len: usize
+) -> Result[bool, X509Error] {
+    out_len = 0usize;
+    if !authenticated_client(w) {
+        return Result::Err(X509Error::Path);
+    }
+    if w.verified_anchor < 1u8 || w.verified_anchor > 4u8 || allowed_anchor_mask == 0u8 || (allowed_anchor_mask & (1u8 << (w.verified_anchor - 1u8))) == 0u8 {
+        return Result::Err(X509Error::Untrusted);
+    }
+    x509_extract_spiffe_id(
+        w.chain[..w.lengths[0]],
+        expected_trust_domain,
+        inout out,
+        inout out_len
+    )
+}
+
 pub fn tls_peer_leaf_der(let w: TlsWireBuf, inout out: MutSlice[u8], inout out_len: usize) -> bool {
     out_len = 0usize;
-    if w.phase != OPEN || !w.client_verified || w.lengths[0] > out.len {
+    if !authenticated_client(w) || w.lengths[0] > out.len {
         return false;
     }
     out_len = w.lengths[0];

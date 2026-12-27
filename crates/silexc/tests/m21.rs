@@ -165,7 +165,7 @@ fn collisions() {
 #[test]
 fn package_firewall() {
     use silex_ast::CapKind;
-    use silex_typeck::{BuildPolicy, DependencySpec, PackageId};
+    use silex_typeck::{BuildPolicy, DepSource, DependencySpec, PackageId};
     let mut d = DiagBag::new();
     let inputs = [
         (
@@ -214,7 +214,7 @@ fn package_firewall() {
                 key.into(),
                 DependencySpec {
                     aliases: std::collections::BTreeSet::new(),
-                    path: format!("vendor/{key}"),
+                    source: DepSource::Vendor(format!("vendor/{key}")),
                     capabilities: [CapKind::Net].into(),
                 },
             );
@@ -281,7 +281,12 @@ fn target_and_scope() {
     }
     // The parser cannot distinguish a type projection from an associated
     // constant until the template parameter kind is known.
-    check(&["module m trait A{const N:usize;} struct FixedVec[T,const N:usize]{v:[T;N]} fn f[T:A](let x:FixedVec[u8,T::N]){}"], Some("E0214"));
+    check(
+        &[
+            "module m trait A{const N:usize;} struct FixedVec[T,const N:usize]{v:[T;N]} fn f[T:A](let x:FixedVec[u8,T::N]){}",
+        ],
+        Some("E0214"),
+    );
     {
         let ty = "Arena[T::N]";
         let mut d = DiagBag::new();
@@ -617,4 +622,20 @@ fn constant_providers_are_order_independent() {
             None,
         );
     }
+}
+
+#[test]
+fn stray_dependency_subdirectory_is_not_root_code() {
+    let mut d = DiagBag::new();
+    let policy =
+        silex_typeck::BuildPolicy::parse("[dependencies]\nb=\"vendor/b\"", FileId(0), &mut d)
+            .unwrap();
+    let module = silex_parser::parse_module(FileId(1), "module app", &mut d).unwrap();
+    let modules = [("vendor/b/sub/x.sx".to_owned(), module)];
+    silex_typeck::check_package_with_policy(&modules, policy, false, &mut d);
+    assert!(
+        d.items()
+            .iter()
+            .any(|e| e.code == silex_diag::ErrorCode::E0506_INVALID_MANIFEST)
+    );
 }

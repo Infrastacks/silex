@@ -3,7 +3,10 @@
 //! occupy one 64-bit word each, with the payload in the low bits.
 use super::{I, T, check_kernels};
 use silex_ir::{Instruction, IrFunction, IrProgram, Value};
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 const BUFFER: &str =
     "!spirv.ptr<!spirv.struct<(!spirv.rtarray<i64, stride=8> [0])>, StorageBuffer>";
@@ -563,6 +566,50 @@ pub fn emit_spirv_mlir(ir: &IrProgram) -> Result<String, String> {
         .enumerate()
         .filter(|(_, f)| f.linkage == silex_ir::Linkage::GpuKernel)
     {
+        // Scalarization would erase the distinction between packed vector
+        // windows and the existing private i32 dot accumulators.
+        use silex_ir::IrType::{V4I32, V8Bf16};
+        // Aggregate copies also use V4I32. Only SIMD windows check
+        // the same address addition before forming the final pointer.
+        let mut checked = BTreeSet::new();
+        let mut windows = BTreeSet::new();
+        for block in &f.blocks {
+            let mut dot = None;
+            for inst in &block.insts {
+                let result = inst.outputs.first().copied();
+                let unsupported = match inst.kind {
+                    I::Checked("uadd", p, bytes) => {
+                        checked.insert((p.id, bytes.id));
+                        false
+                    }
+                    I::Binary("add", p, bytes) if checked.contains(&(p.id, bytes.id)) => {
+                        if let Some(addr) = result {
+                            windows.insert(addr.id);
+                        }
+                        false
+                    }
+                    I::Load(ptr, _) => result.is_some_and(|v| {
+                        v.ty == V8Bf16 || (v.ty == V4I32 && windows.contains(&ptr.id))
+                    }),
+                    I::Store(v, ptr, _) => {
+                        v.ty == V8Bf16 || (v.ty == V4I32 && windows.contains(&ptr.id))
+                    }
+                    I::Binary("add", a, _) => a.ty == V4I32 && Some(a) != dot,
+                    _ => false,
+                };
+                if unsupported {
+                    return Err(
+                        "E0604_UNSUPPORTED_TARGET: unsupported packed SIMD operation on SPIR-V"
+                            .into(),
+                    );
+                }
+                dot = if matches!(inst.kind, I::Binary(I::SIMD_DOT_ACC_I8X16, ..)) {
+                    result
+                } else {
+                    None
+                };
+            }
+        }
         let f = &f.scalar_kernel()?;
         if f.locals
             .iter()

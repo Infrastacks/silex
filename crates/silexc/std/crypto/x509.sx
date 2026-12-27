@@ -275,7 +275,29 @@ pub enum X509Purpose {
     Client
 }
 
+pub enum X509EkuPolicy {
+    Default,
+    RequireExplicit
+}
+
+// Temporary offsets into the DER, never retained by the chain verifier.
+struct UriScan {
+    count: usize,
+    start: usize,
+    end: usize
+}
+
+fn uri_scan() -> UriScan {
+    UriScan {
+        count: 0usize,
+        start: 0usize,
+        end: 0usize
+    }
+}
+
 struct Policy {
+    crl_sign: bool,
+    explicit_eku: bool,
     basic: bool,
     ca: bool,
     path: usize,
@@ -293,6 +315,7 @@ fn names(
     let host: Slice[u8],
     copy ip: bool,
     copy client: bool,
+    inout uris: UriScan,
     inout policy: Policy
 ) -> Result[bool, X509Error] {
     var p = seq.off;
@@ -313,6 +336,18 @@ fn names(
             if !client && !ip && matches(b[n.off..n.end], host) {
                 policy.matched = true;
             }
+        } else if n.tag == 134u8 {
+            if n.off == n.end {
+                return Result::Err(X509Error::Extension);
+            }
+            for i in n.off..n.end {
+                if b[i] < 33u8 || b[i] > 126u8 {
+                    return Result::Err(X509Error::Extension);
+                }
+            }
+            uris.count = uris.count + 1;
+            uris.start = n.off;
+            uris.end = n.end;
         } else if n.tag == 135u8 {
             if n.end - n.off != 4usize && n.end - n.off != 16usize {
                 return Result::Err(X509Error::Extension);
@@ -333,6 +368,7 @@ fn extensions(
     let host: Slice[u8],
     copy ip: bool,
     copy client: bool,
+    inout uris: UriScan,
     inout policy: Policy
 ) -> Result[bool, X509Error] {
     let seq = exact(b, wrapper.off, wrapper.end, 48u8)?;
@@ -406,6 +442,7 @@ fn extensions(
             let flags = b[bits.off + 1];
             policy.usage = true;
             policy.sign = (flags & 128u8) != 0u8;
+            policy.crl_sign = (flags & 2u8) != 0u8;
             policy.cert_sign = (flags & 4u8) != 0u8;
             if ((flags & 1u8) != 0u8 || n == 3usize) && (flags & 8u8) == 0u8 {
                 return Result::Err(X509Error::Extension);
@@ -417,12 +454,17 @@ fn extensions(
                 return Result::Err(X509Error::Extension);
             }
             policy.permitted = false;
+            policy.explicit_eku = true;
+            let any_usage = [85u8, 29u8, 37u8, 0u8];
             var required = [43u8, 6u8, 1u8, 5u8, 5u8, 7u8, 3u8, 1u8];
             if client {
                 required[7] = 2u8;
             }
             while i < eku.end {
                 let id = tlv(b, inout i, eku.end, 6u8)?;
+                if ct_eq(b[id.off..id.end], any_usage[..]) {
+                    policy.explicit_eku = false;
+                }
                 if ct_eq(b[id.off..id.end], required[..]) {
                     policy.permitted = true;
                 }
@@ -430,7 +472,7 @@ fn extensions(
         } else if kind == 17u8 {
             policy.san_critical = critical;
             let san = exact(b, value.off, value.end, 48u8)?;
-            let _ = names(b, san, host, ip, client, inout policy)?;
+            let _ = names(b, san, host, ip, client, inout uris, inout policy)?;
         } else if critical {
             return Result::Err(X509Error::Unsupported);
         }
@@ -801,6 +843,20 @@ fn parse(
     copy verify_chain: bool,
     copy client: bool
 ) -> Result[Cert, X509Error] {
+    var uris = uri_scan();
+    parse_with_uris(b, host, ip, now, anchor, verify_chain, client, inout uris)
+}
+
+fn parse_with_uris(
+    let b: Slice[u8],
+    let host: Slice[u8],
+    copy ip: bool,
+    copy now: u64,
+    copy anchor: bool,
+    copy verify_chain: bool,
+    copy client: bool,
+    inout uris: UriScan
+) -> Result[Cert, X509Error] {
     let cert = exact(b, 0usize, b.len, 48u8)?;
     var p = cert.off;
     let tbs = tlv(b, inout p, cert.end, 48u8)?;
@@ -873,6 +929,8 @@ fn parse(
         return Result::Err(X509Error::Key);
     }
     var policy = Policy {
+        crl_sign: false,
+        explicit_eku: false,
         basic: false,
         ca: false,
         path: 5usize,
@@ -888,7 +946,7 @@ fn parse(
             return Result::Err(X509Error::Version);
         }
         let ext = exact(b, i, tbs.end, 163u8)?;
-        let _ = extensions(b, ext, host, ip, client, inout policy)?;
+        let _ = extensions(b, ext, host, ip, client, inout uris, inout policy)?;
     }
     if subject.off == subject.end && (!policy.san_critical || policy.ca) {
         return Result::Err(X509Error::Extension);
@@ -1089,11 +1147,104 @@ pub fn x509_parse_cert(let der: Slice[u8]) -> Result[X509UnverifiedCert, X509Err
     })
 }
 
-fn leaf_key(let current: Cert) -> Result[X509LeafKey, X509Error] {
+pub const X509_MAX_SPIFFE_ID_BYTES: usize = 2048usize;
+
+pub const X509_MAX_SPIFFE_TRUST_DOMAIN_BYTES: usize = 255usize;
+
+fn domain_char(copy c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || c == 45u8
+}
+
+fn trust_domain(let domain: Slice[u8]) -> bool {
+    if domain.len == 0usize || domain.len > X509_MAX_SPIFFE_TRUST_DOMAIN_BYTES {
+        return false;
+    }
+    for i in 0..domain.len {
+        if !domain_char(domain[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+// Return the first path slash, or zero for an invalid workload ID.
+fn spiffe_path(let uri: Slice[u8]) -> usize {
+    let prefix = b"spiffe://";
+    if uri.len <= prefix.len || uri.len > X509_MAX_SPIFFE_ID_BYTES || !ct_eq(uri[..prefix.len], prefix[..]) {
+        return 0usize;
+    }
+    var path = prefix.len;
+    while path < uri.len && uri[path] != 47u8 {
+        path = path + 1;
+    }
+    if path == uri.len || !trust_domain(uri[prefix.len..path]) {
+        return 0usize;
+    }
+    var start = path + 1;
+    for i in start..uri.len + 1 {
+        if i == uri.len || uri[i] == 47u8 {
+            if i == start || (uri[start] == 46u8 && (i - start == 1usize || (i - start == 2usize && uri[start + 1] == 46u8))) {
+                return 0usize;
+            }
+            start = i + 1;
+        } else if !domain_char(lower(uri[i])) {
+            return 0usize;
+        }
+    }
+    path
+}
+
+pub fn x509_valid_spiffe_id(let uri: Slice[u8]) -> bool {
+    spiffe_path(uri) != 0usize
+}
+
+// Standalone leaf parser. This does not establish chain trust. Use only
+// on an already verified leaf, or call tls_peer_spiffe_id for a live peer.
+pub fn x509_extract_spiffe_id(
+    let der: Slice[u8],
+    let expected_trust_domain: Slice[u8],
+    inout out: MutSlice[u8],
+    inout out_len: usize
+) -> Result[bool, X509Error] {
+    out_len = 0usize;
+    if !trust_domain(expected_trust_domain) {
+        return Result::Err(X509Error::Identity);
+    }
+    if der.len == 0usize || der.len > X509_MAX_CERT_BYTES {
+        return Result::Err(X509Error::Bounds);
+    }
+    var uris = uri_scan();
+    let cert = parse_with_uris(der, der[..0], false, 0u64, false, false, true, inout uris)?;
+    if uris.count == 0usize {
+        return Result::Ok(false);
+    }
+    if uris.count != 1usize {
+        return Result::Err(X509Error::Identity);
+    }
+    let policy = cert.policy;
+    if policy.ca || policy.cert_sign || policy.crl_sign || !policy.sign {
+        return Result::Err(X509Error::Usage);
+    }
+    let uri = der[uris.start..uris.end];
+    let path = spiffe_path(uri);
+    if path == 0usize || !ct_eq(uri[9..path], expected_trust_domain) {
+        return Result::Err(X509Error::Identity);
+    }
+    if uri.len > out.len {
+        return Result::Err(X509Error::Bounds);
+    }
+    for i in 0..uri.len {
+        out[i] = uri[i];
+    }
+    out_len = uri.len;
+    Result::Ok(true)
+}
+
+fn leaf_key(let current: Cert, copy require_eku: bool) -> Result[X509LeafKey, X509Error] {
     if !current.policy.matched {
         return Result::Err(X509Error::Identity);
     }
-    if !current.policy.permitted || (current.policy.usage && !current.policy.sign) || current.policy.ca || current.policy.cert_sign {
+    if (require_eku && !current.policy.explicit_eku) || !current.policy.permitted || (current.policy.usage && !current.policy.sign) || current.policy.ca || current.policy.cert_sign {
         return Result::Err(X509Error::Usage);
     }
     let kind = parsed_kind(current);
@@ -1126,7 +1277,14 @@ pub struct X509ChainVerifier {
     pin: usize,
     offset: usize,
     client: bool,
+    require_eku: bool,
+    verified_anchor: u8,
     done: bool
+}
+
+// One-based SPIFFE mask position. Zero means no verified pin in positions 1 through 4.
+pub fn x509_verified_anchor(let state: X509ChainVerifier) -> u8 {
+    state.verified_anchor
 }
 
 pub fn x509_verify_init() -> X509ChainVerifier {
@@ -1139,6 +1297,8 @@ pub fn x509_verify_init() -> X509ChainVerifier {
         pin: 0usize,
         offset: 0usize,
         client: false,
+        require_eku: false,
+        verified_anchor: 0u8,
         done: false
     }
 }
@@ -1173,7 +1333,7 @@ fn advance(
     };
     let leaf = match state.leaf {
         Option::Some(k) => k,
-        Option::None => leaf_key(current)?
+        Option::None => leaf_key(current, state.require_eku)?
     };
     state.current = Option::Some(current);
     state.leaf = Option::Some(leaf);
@@ -1264,17 +1424,49 @@ pub fn x509_verify_step_purpose(
     copy ip: bool,
     copy now_utc_secs: u64
 ) -> X509Step {
+    x509_verify_step_policy(
+        inout state,
+        chain,
+        lengths,
+        anchors,
+        anchor_lengths,
+        purpose,
+        X509EkuPolicy::Default,
+        host,
+        ip,
+        now_utc_secs
+    )
+}
+
+pub fn x509_verify_step_policy(
+    inout state: X509ChainVerifier,
+    let chain: Slice[u8],
+    let lengths: Slice[usize],
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    copy purpose: X509Purpose,
+    copy eku_policy: X509EkuPolicy,
+    let host: Slice[u8],
+    copy ip: bool,
+    copy now_utc_secs: u64
+) -> X509Step {
+    let require_eku = match eku_policy {
+        X509EkuPolicy::Default => false,
+        X509EkuPolicy::RequireExplicit => true
+    };
     let client = match purpose {
         X509Purpose::Client => true,
         X509Purpose::Server => false
     };
     if state.index != 0usize || state.pin != 0usize {
-        if state.client != client {
+        if state.client != client || state.require_eku != require_eku {
             state.done = true;
         }
     }
+    state.require_eku = require_eku;
     state.client = client;
     if state.done {
+        state.verified_anchor = 0u8;
         return X509Step::Err(X509Error::Path);
     }
     match advance(
@@ -1292,6 +1484,10 @@ pub fn x509_verify_step_purpose(
             X509Step::Continue => X509Step::Continue,
             X509Step::Verified(key) => {
                 state.done = true;
+                state.verified_anchor = 0u8;
+                if state.pin >= 1usize && state.pin <= 4usize {
+                    state.verified_anchor = state.pin as u8;
+                }
                 X509Step::Verified(key)
             },
             X509Step::Err(e) => {

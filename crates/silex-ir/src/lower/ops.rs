@@ -129,11 +129,13 @@ impl Cx<'_, '_> {
             });
         }
         Ok(match op {
-            Mul if self
-                .proofs
-                .is_some_and(|pr| pr.nonwrapping_product(self.p, self.f.id, lhs, rhs)) =>
+            Add | Mul
+                if self
+                    .proofs
+                    .is_some_and(|pr| pr.nonwrapping_arithmetic(self.p, self.f.id, lhs, rhs)) =>
             {
-                self.b.binary("mul", input, b)
+                self.b
+                    .binary(if op == Mul { "mul" } else { "add" }, input, b)
             }
             Add | Sub | Mul => {
                 let (value, overflow) = self.overflow(op, input, b, signed);

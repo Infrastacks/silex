@@ -526,12 +526,12 @@ impl Cx<'_, '_> {
         } else if self.f.is_kernel && dst != v && matches!(l.size, 16 | 32) {
             // Kernel aggregates are limited to SIMD temporaries. Keep their full
             // byte footprint explicit for the race checker and device backends.
-            let t = match (l.size, l.align) {
+            let t = l.vector.unwrap_or(match (l.size, l.align) {
                 (32, _) => Type::V8F32,
                 (_, 1) => Type::V16I8,
                 (_, 2) => Type::V8F16,
                 _ => Type::V4I32,
-            };
+            });
             let x = self.b.load(t, v, 0);
             self.b.store(x, dst, 0);
         } else if l.size != 0 && dst != v {

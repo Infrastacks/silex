@@ -4123,6 +4123,7 @@ fn parse_prim_type(name: &str) -> Option<PrimType> {
             "f64" => Some(PrimType::Float(silex_ast::FloatPrim::F64)),
             "v4f32" => Some(PrimType::Vector(silex_ast::VectorPrim::V4F32)),
             "v8f32" => Some(PrimType::Vector(silex_ast::VectorPrim::V8F32)),
+            "v8bf16" => Some(PrimType::Vector(silex_ast::VectorPrim::V8Bf16)),
             "v8f16" => Some(PrimType::Vector(silex_ast::VectorPrim::V8F16)),
             "v16i8" => Some(PrimType::Vector(silex_ast::VectorPrim::V16I8)),
             "v4i32" => Some(PrimType::Vector(silex_ast::VectorPrim::V4I32)),

@@ -12,6 +12,34 @@ fn dot_row(let a_row: Slice[i8], let b_row: Slice[i8], let blocks: usize) -> i32
 
 // Multiply rows of A by rows of transposed B. Each row has blocks * 16
 // signed bytes. The caller supplies row-major output storage.
+fn dot_row_4col(
+    let a_row: Slice[i8],
+    let b0: Slice[i8],
+    let b1: Slice[i8],
+    let b2: Slice[i8],
+    let b3: Slice[i8],
+    let blocks: usize
+) -> v4i32 requires blocks <= 1152921504606846975usize && blocks * 16 <= a_row.len requires blocks * 16 <= b0.len && blocks * 16 <= b1.len requires blocks * 16 <= b2.len && blocks * 16 <= b3.len {
+    var z0 = simd_splat_i32x4(0i32);
+    var z1 = simd_splat_i32x4(0i32);
+    var z2 = simd_splat_i32x4(0i32);
+    var z3 = simd_splat_i32x4(0i32);
+    for k in 0..blocks {
+        let x = simd_load_i8x16(a_row, k * 16);
+        z0 = simd_dot_acc_i8x16(x, simd_load_i8x16(b0, k * 16), z0);
+        z1 = simd_dot_acc_i8x16(x, simd_load_i8x16(b1, k * 16), z1);
+        z2 = simd_dot_acc_i8x16(x, simd_load_i8x16(b2, k * 16), z2);
+        z3 = simd_dot_acc_i8x16(x, simd_load_i8x16(b3, k * 16), z3);
+    }
+    let sums = [
+        simd_hadd_i32x4(z0),
+        simd_hadd_i32x4(z1),
+        simd_hadd_i32x4(z2),
+        simd_hadd_i32x4(z3)
+    ];
+    simd_load_i32x4(sums[..], 0usize)
+}
+
 export "C" fn q8_matmul(
     let a: Slice[i8],
     let bt: Slice[i8],
@@ -36,7 +64,19 @@ export "C" fn q8_matmul(
     }
     for i in 0..rows {
         let a_row = a[i * row_bytes..(i + 1) * row_bytes];
-        for j in 0..cols {
+        for group in 0..cols / 4 {
+            let j = group * 4;
+            let b0 = bt[j * row_bytes..(j + 1) * row_bytes];
+            let b1 = bt[(j + 1) * row_bytes..(j + 2) * row_bytes];
+            let b2 = bt[(j + 2) * row_bytes..(j + 3) * row_bytes];
+            let b3 = bt[(j + 3) * row_bytes..(j + 4) * row_bytes];
+            if blocks * 16 > a_row.len || blocks * 16 > b0.len || blocks * 16 > b1.len || blocks * 16 > b2.len || blocks * 16 > b3.len {
+                trap();
+            }
+            let sums = dot_row_4col(a_row, b0, b1, b2, b3, blocks);
+            simd_store_i32x4(inout out, i * cols + j, sums);
+        }
+        for j in (cols / 4) * 4..cols {
             let b_row = bt[j * row_bytes..(j + 1) * row_bytes];
             if blocks * 16 > a_row.len || blocks * 16 > b_row.len {
                 trap();

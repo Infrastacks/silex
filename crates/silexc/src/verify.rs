@@ -16,16 +16,49 @@ use std::collections::BTreeMap;
 type Policies = BTreeMap<PackageId, BuildPolicy>;
 type Failure = (ErrorCode, String);
 
-fn load(path: &Path, d: &mut DiagBag) -> Option<Policies> {
+fn load(path: &Path, selected: Option<&str>, d: &mut DiagBag) -> Option<Policies> {
+    let member = match super::workspace::resolve(path, selected, "verify", d) {
+        Some(Ok(mut members)) => members.pop(),
+        Some(Err((_, e))) => {
+            if !d.has_errors() {
+                d.push(Diagnostic::error(
+                    ErrorCode::E0513_INVALID_WORKSPACE,
+                    Span::dummy(),
+                    e,
+                ));
+            }
+            return None;
+        }
+        None if selected.is_some() => {
+            d.push(Diagnostic::error(
+                ErrorCode::E0513_INVALID_WORKSPACE,
+                Span::dummy(),
+                "expected workspace",
+            ));
+            return None;
+        }
+        None => None,
+    };
     let path = admission::confined(path).ok()?;
     if path.file_name()? != "silex.toml" || !path.is_file() {
         return None;
     }
     let mut sources = SourceMap::new();
-    let (mut root, dir) =
-        BuildPolicy::discover_with_reader(&path, &mut sources, d, None, lockfile::read_input)?;
+    let (mut root, dir) = if let Some(m) = &member {
+        (m.policy.clone(), Some(m.dir.clone()))
+    } else {
+        BuildPolicy::discover_with_reader(&path, &mut sources, d, None, lockfile::read_input)?
+    };
+    if member.is_none() && root.uses_workspace() {
+        d.push(Diagnostic::error(
+            ErrorCode::E0513_INVALID_WORKSPACE,
+            Span::dummy(),
+            "expected virtual workspace",
+        ));
+        return None;
+    }
     admission::bind_settings(&mut root);
-    let base = path.parent()?;
+    let base = member.as_ref().map_or(path.parent()?, |m| m.dir.as_path());
     if dir.as_deref() != Some(base) || d.has_errors() {
         return None;
     }
@@ -37,7 +70,7 @@ fn load(path: &Path, d: &mut DiagBag) -> Option<Policies> {
     }
     if locked {
         let mut cache = cache::Cache::new(None, true, BuildMode::default());
-        let (packages, _) = lockfile::verify(base, &root, &mut cache, d)?;
+        let (packages, _) = lockfile::verify(base, &root, member.as_ref(), &mut cache, d)?;
         let mut modules = vec![];
         lockfile::load(
             packages,
@@ -114,6 +147,7 @@ fn write_units(w: &mut JsonWriter, key: &str, u: RuntimeUnits) {
 }
 fn verify(args: &[String]) -> Result<String, Failure> {
     let mut exe = None;
+    let mut selected = None;
     let mut manifest = None;
     let mut target = None;
     let mut pin = None;
@@ -121,6 +155,7 @@ fn verify(args: &[String]) -> Result<String, Failure> {
     while let Some(arg) = it.next() {
         let slot = match arg {
             "--no-cache" | "--json" | "--diag=json" => continue,
+            "-p" | "--package" => &mut selected,
             "--manifest" => &mut manifest,
             "--target" => &mut target,
             "--expected-sha256" => &mut pin,
@@ -130,7 +165,9 @@ fn verify(args: &[String]) -> Result<String, Failure> {
             }
             _ => return Err((BINARY, "unexpected verify argument".into())),
         };
-        let code = if arg == "--manifest" {
+        let code = if matches!(arg, "-p" | "--package") {
+            ErrorCode::E0513_INVALID_WORKSPACE
+        } else if arg == "--manifest" {
             MANIFEST
         } else if arg == "--target" {
             TARGET
@@ -149,16 +186,13 @@ fn verify(args: &[String]) -> Result<String, Failure> {
     let manifest =
         manifest.ok_or_else(|| (MANIFEST, "verify requires --manifest silex.toml".into()))?;
     let mut d = DiagBag::new();
-    let policies = load(Path::new(manifest), &mut d).ok_or_else(|| {
+    let policies = load(Path::new(manifest), selected, &mut d).ok_or_else(|| {
+        let code = match d.items().first().map(|item| item.code) {
+            Some(ErrorCode::E0513_INVALID_WORKSPACE) => ErrorCode::E0513_INVALID_WORKSPACE,
+            _ => MANIFEST,
+        };
         (
-            if d.items()
-                .iter()
-                .any(|e| e.code == ErrorCode::E0513_INVALID_WORKSPACE)
-            {
-                ErrorCode::E0513_INVALID_WORKSPACE
-            } else {
-                MANIFEST
-            },
+            code,
             d.items().first().map_or_else(
                 || "invalid manifest or lockfile".into(),
                 |item| item.message.clone(),

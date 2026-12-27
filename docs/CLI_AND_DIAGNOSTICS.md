@@ -5,10 +5,10 @@ Complete reference for `silexc` subcommands, flags, exit codes, package manifest
 ## Subcommands & Flags
 
 ```text
-silexc --version
+silexc --version [--no-cache]
 silexc --explain <CODE>
-silexc verify <executable> --manifest <silex.toml> [--target <triple>] [--expected-sha256 <hex>] [--json] [--diag=json]
-silexc inspect --json <file.sx|dir|silex.toml> [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]
+silexc verify <executable> --manifest <silex.toml> [-p <name>|--package <name>] [--target <triple>] [--expected-sha256 <hex>] [--json] [--diag=json]
+silexc inspect --json [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]
 silexc lock [-p <name>|--package <name>] <dir|silex.toml> [--locked] [--diag=human|json|sarif]
 silexc fmt [-p <name>|--package <name>] [--check] [--diag=human|json] <path...>
 silexc parse <file.sx> [--ast=json|--emit=ast-json] [--diag=human|json]
@@ -21,10 +21,10 @@ silexc test [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--no-cache] [
 
 | Flag | Commands | Description |
 |---|---|---|
-| `--version` | top-level | Print `silexc <version>` and exit `0` |
+| `--version` | top-level | Print `silexc <version>` and exit `0` (accepts optional single `--no-cache` in either order; other flags exit `2`) |
 | `--explain <CODE>` | top-level | Print explanation for a short (`E0412`) or full (`E0412_SPACE_LEAK`) error code |
 | `--cache-dir <path>` | `check`, `build` | Enable opt-in local verification or Clang object cache (`build --release` only) |
-| `-p <name>` / `--package <name>` | `check`, `build`, `test`, `fmt`, `lock` | Select one workspace member by package name. Required for workspace builds and workspace SARIF output. |
+| `-p <name>` / `--package <name>` | `check`, `build`, `test`, `fmt`, `lock`, `inspect`, `verify` | Select one workspace member by package name. Required for workspace builds, `inspect`, `verify`, and workspace SARIF output. |
 | `--no-cache` | `check`, `build`, `test`, `fmt`, `lock`, `verify` | Disable cache reads and writes (required for CI, release, signing, and audit runs) |
 | `--stats` | `check`, `build` | Print `cache: hit\|miss\|disabled\|bypassed` to stderr |
 | `--locked` | `check`, `build`, `test`, `inspect`, `lock` | Require up-to-date `silex.lock`; disables `SILEX_CACHE_DIR` and object cache |
@@ -56,9 +56,9 @@ Use a directory or its `silex.toml` as the input. A virtual manifest contains on
 members = ["tools/reader", "tools/writer"]
 ```
 
-List 1 to 64 clean relative directories. Each needs its own package manifest and name. Names must be unique without regard to ASCII case. Do not use absolute paths, drive prefixes, empty components, `.`, `..`, wildcards or `vendor`. Directory aliases must stay in the workspace and resolve to distinct directories outside vendor trees. Nested workspaces and symlinked member manifests, locks, sources or vendor trees are invalid. Each package uses its own grants, lock and local dependencies. Members cannot depend on each other.
+List 1 to 64 clean relative directories. Each needs its own package manifest and name. Names must be unique without regard to ASCII case. Do not use absolute paths, drive prefixes, empty components, `.`, `..`, wildcards or `vendor`. Symlinks anywhere along the workspace root, member directories, manifests, locks, sources, or vendor trees are rejected (`E0513`). Nested workspaces are invalid. Members may depend on sibling workspace members via `[dependencies.<name>] workspace = true` (where `<name>` matches the target `[package].name` and is a valid module identifier) using a flat closure (`<= 256` total directed edges, `<= 256` regular `.sx` files per member, `<= 16 MiB` total captured bytes); workspace dependency targets cannot declare `vendor/` dependencies or root-only tables (`[config]`, `[policy_aliases]`, `[gpu]`, `[[ffi_imports]]`).
 
-`check`, `test`, `lock` and `fmt` process members in ascending package-name order. Use `-p reader` or `--package reader` to select one exact name. For example, run `silexc build . -p reader --emit=exe --no-cache`. The compiler validates all members before selection. A validation failure leaves every lock unchanged. Invalid workspaces, unknown names and builds without a selection give `E0513`. A single source file and `verify --manifest` require a package policy. A virtual root cannot supply one.
+`check`, `test`, `lock` and `fmt` process members in ascending package-name order. Use `-p reader` or `--package reader` to select one exact name (required for `build`, `inspect`, `verify --manifest`, and `--diag=sarif`). For example, run `silexc build . -p reader --locked --emit=exe --no-cache` and `silexc verify out/reader --manifest silex.toml -p reader --json`. The compiler validates all members and per-edge capability grants before selection. A validation failure leaves every lock unchanged. Invalid workspaces, unknown names, direct invocation of a member with `workspace = true` dependencies outside its workspace, and builds/`inspect`/`verify` on a virtual manifest without `-p` give `E0513`.
 
 For workspace `fmt`, give only the workspace directory or its manifest. Additional inputs give `E0513`. The formatter skips member `vendor/` directories.
 
@@ -79,7 +79,8 @@ On failure, `--json` returns `verified: false`, a short `error_code` and a `mess
 | Code | Cause |
 |---|---|
 | `E0506_INVALID_MANIFEST` | Missing or invalid manifest, vendor graph, lock or dependency grant. The `lock` command retains `E0503` for root-only grants. |
-| `E0604_UNSUPPORTED_TARGET` | Unsupported target or incompatible grants, including Stdio without Sandbox and SPIR-V floating-point addition or multiplication when the serializer cannot enforce separate rounding. |
+| `E0513_INVALID_WORKSPACE` | Invalid virtual workspace manifest, missing `-p`, unknown member, cycle, symlink, or closure cap violation. |
+| `E0604_UNSUPPORTED_TARGET` | Unsupported target or incompatible grants, including Stdio without Sandbox, unsupported SPIR-V packed `v8bf16`/`v4i32` ops, and SPIR-V floating-point addition or multiplication when the serializer cannot enforce separate rounding. |
 | `E0607_BINARY_VERIFY_FAILED` | Invalid image, wrong architecture, unauthorized import or shim, missing or changed policy bytes, or digest mismatch. |
 
 ## Native executables

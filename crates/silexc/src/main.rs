@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `silexc` — Silex v2.3 compiler CLI.
+//! `silexc` — Silex v2.4 compiler CLI.
 
 mod admission;
 mod cache;
@@ -71,9 +71,23 @@ fn main() -> ExitCode {
 }
 fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
     let name = member.map(|m| m.name.as_str());
-    if args == ["--version"] {
+    if args == ["--version"]
+        || args == ["--version", "--no-cache"]
+        || args == ["--no-cache", "--version"]
+    {
         println!("silexc {}", silex_diag::COMPILER_VERSION);
         return ExitCode::SUCCESS;
+    }
+    if args.first().is_some_and(|a| a == "--version")
+        || matches!(args, [a,b,..] if a == "--no-cache" && b == "--version")
+    {
+        eprintln!("Usage: silexc [--no-cache] --version");
+        return ExitCode::from(2);
+    }
+    if matches!(args, [a, ..] if matches!(a.as_str(), "--help" | "-h") && args.len() > 1 && args[1..].iter().any(|s| s == "--version"))
+    {
+        eprintln!("Usage: silexc --help");
+        return ExitCode::from(2);
     }
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_usage();
@@ -171,7 +185,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
             });
             continue;
         }
-        if matches!(cmd, "check" | "build" | "test" | "lock")
+        if matches!(cmd, "check" | "build" | "test" | "lock" | "inspect")
             && matches!(arg.as_str(), "-p" | "--package")
         {
             let Some(value) = iter
@@ -183,7 +197,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
             selected = Some(value.as_str());
             continue;
         }
-        if matches!(cmd, "check" | "build" | "test" | "lock") && arg == "--no-cache" {
+        if matches!(cmd, "check" | "build" | "test" | "lock" | "inspect") && arg == "--no-cache" {
             no_cache = true;
             continue;
         }
@@ -580,7 +594,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
 
     let input_path = Path::new(&input_str);
     if member.is_none()
-        && matches!(cmd, "check" | "build" | "test" | "lock")
+        && matches!(cmd, "check" | "build" | "test" | "lock" | "inspect")
         && let Some(status) = workspace::dispatch(args, input_path, selected, diag_fmt)
     {
         return status;
@@ -1610,7 +1624,7 @@ fn generate_test_runner_c(tests: &[(String, String)], sim: bool, startup: &str) 
 
 fn print_usage() {
     println!(
-        "silexc {} — Silex v2.3 compiler",
+        "silexc {} — Silex v2.4 compiler",
         silex_diag::COMPILER_VERSION
     );
     println!("Usage:");
@@ -1619,11 +1633,11 @@ fn print_usage() {
     );
     println!("  silexc --version");
     println!(
-        "  silexc verify <executable> --manifest <silex.toml> [--target <triple>] [--expected-sha256 <hex>] [--json] [--diag=json]"
+        "  silexc verify <executable> --manifest <silex.toml> [-p <member>] [--target <triple>] [--expected-sha256 <hex>] [--json] [--diag=json]"
     );
     println!("  silexc --explain <CODE>");
     println!(
-        "  silexc inspect --json <file.sx|dir|silex.toml> [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
+        "  silexc inspect --json <file.sx|dir|silex.toml> [-p <member>] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!("  silexc lock <dir|silex.toml> [--locked] [--diag=human|json|sarif]");
     println!("  silexc fmt [--check] [--diag=human|json] <path...>");

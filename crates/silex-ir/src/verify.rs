@@ -1488,6 +1488,53 @@ mod tests {
     use crate::I32;
 
     #[test]
+    fn reject_cross_block_vector() {
+        let mut d = silex_diag::DiagBag::new();
+        let m = silex_parser::parse_module(
+            silex_diag::FileId(0),
+            "module m fn f(let a:Slice[bf16],let flag:bool) {
+                let x=simd_load_bf16x8(a,0usize);
+                if flag {let y=simd_load_bf16x8(a,1usize);}
+            }",
+            &mut d,
+        )
+        .unwrap();
+        let typed = silex_typeck::check_module_with_policy(
+            &m,
+            Some("m.sx".into()),
+            silex_typeck::BuildPolicy::default(),
+            &mut d,
+        )
+        .unwrap();
+        let mut p = crate::lower_program_with_proofs(&typed, None).unwrap();
+        verify_ir(&p).unwrap();
+        let (entry, rest) = p.functions[0].blocks.split_first_mut().unwrap();
+        let first = entry
+            .insts
+            .iter()
+            .find_map(|i| match i.kind {
+                IrInst::Store(v, ..) if v.ty.vector() => Some(v),
+                _ => None,
+            })
+            .unwrap();
+        let second = rest
+            .iter_mut()
+            .flat_map(|b| &mut b.insts)
+            .find_map(|i| match &mut i.kind {
+                IrInst::Store(v, ..) if v.ty.vector() => Some(v),
+                _ => None,
+            })
+            .unwrap();
+        *second = first;
+        assert!(
+            verify_ir(&p)
+                .unwrap_err()
+                .iter()
+                .any(|e| e.contains("vector SSA"))
+        );
+    }
+
+    #[test]
     fn stream_operand_types() {
         let target_layout = silex_ast::TargetLayout::from_triple(Some("wasm32-wasip1")).unwrap();
         let program = IrProgram {

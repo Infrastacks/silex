@@ -598,13 +598,15 @@ fn check_graph(
     // including templates and tests that would otherwise disappear.
     let mut filtered = BTreeMap::new();
     for &(source, m) in modules {
-        let owner = source.and_then(|file| {
-            policy
-                .dependencies
-                .iter()
-                .find(|(_, spec)| std::path::Path::new(file).starts_with(&spec.path))
-        });
-        if let Some((key, _)) = owner {
+        let Ok(owner) = source.map_or(Ok(None), |file| policy.checked_source_owner(file)) else {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0506_INVALID_MANIFEST,
+                m.span,
+                "source in an undeclared dependency subdirectory",
+            ));
+            continue;
+        };
+        if let Some(key) = owner {
             let Some((_, dep)) = policy.loaded_dependencies.get(key) else {
                 diags.push(Diagnostic::error(
                     ErrorCode::E0506_INVALID_MANIFEST,

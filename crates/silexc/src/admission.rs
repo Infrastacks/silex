@@ -165,6 +165,14 @@ pub fn admit(
     if d.has_errors() {
         return None;
     }
+    if member.is_none() && policy.uses_workspace() {
+        d.push(Diagnostic::error(
+            ErrorCode::E0513_INVALID_WORKSPACE,
+            Span::dummy(),
+            "select this member through its virtual workspace",
+        ));
+        return None;
+    }
     if root.is_none() && (locked || cmd == "lock") {
         invalid(d, "expected a project with silex.toml");
         return None;
@@ -213,7 +221,13 @@ pub fn admit(
         }
         package = Some(base);
     }
-    let files = if let Some(folder) = package {
+    let files = if let Some(m) = member {
+        m.files
+            .keys()
+            .filter(|n| *n != "silex.toml")
+            .map(|name| m.dir.join(name))
+            .collect()
+    } else if let Some(folder) = package {
         let collect = || -> io::Result<Vec<PathBuf>> {
             let mut paths = vec![];
             for entry in fs::read_dir(folder)? {
@@ -241,8 +255,10 @@ pub fn admit(
     // semantic admission rejects. Verification never takes this branch.
     let creating = cmd == "lock" && !locked;
     if creating {
-        if let Some(text) = member.and_then(|m| m.lock.as_deref()) {
-            if let Err(e) = lockfile::publish_lock(base, text) {
+        if let Some(m) = member {
+            if let Err(e) =
+                lockfile::publish_lock(base, &lockfile::render(&m.packages), Some(m.identity))
+            {
                 invalid(d, &e.to_string());
             }
         } else {
@@ -255,7 +271,7 @@ pub fn admit(
             manifest_name: None,
         });
     }
-    let (packages, lock) = lockfile::verify(base, &policy, cache, d)?;
+    let (packages, lock) = lockfile::verify(base, &policy, member, cache, d)?;
     if files.is_empty() && cmd != "lock" {
         invalid(d, "no .sx files found");
         return None;
@@ -263,9 +279,13 @@ pub fn admit(
     let mut inputs = vec![];
     let mut parsed = vec![];
     for file in files {
-        let text = lockfile::read_input(&file)
-            .map_err(|_| invalid(d, "cannot read regular source file"))
-            .ok()?;
+        let text = if let Some(m) = member {
+            m.files.get(file.file_name()?.to_str()?)?.clone()
+        } else {
+            lockfile::read_input(&file)
+                .map_err(|_| invalid(d, "cannot read regular source file"))
+                .ok()?
+        };
         let name = normalize(&file, root.as_deref());
         // Preserve the original diagnostic path contract for existing commands.
         let display = if portable {

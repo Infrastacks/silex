@@ -1,4 +1,4 @@
-# Silex Roadmap (`v1.1.0` – `v2.3.0`)
+# Silex Roadmap (`v1.1.0` – `v2.4.0`)
 
 Silex `v1.0.0` delivered the core language, proof engine, dual compiler backends (Cranelift + LLVM/MLIR), zero-unsafe compiler workspace (`#![forbid(unsafe_code)]`), binary verification (`native_verify` / `wasm_verify`), and embedded high-assurance core workflow.
 
@@ -9,6 +9,7 @@ This roadmap charts four releases:
 - **`v2.1.0` (M68–M73):** Compiler & enclave hardening, native `cap Clock`/`cap Rng`, streaming `std.http` & bounded `std.json`, pure-Silex `std.crypto.*`, and sans-I/O RFC 8446 TLS 1.3 (`std.tls`).
 - **`v2.2.0` (M74–M77):** Deterministic floating-point & portable SIMD/quantized math, GPU `@gpu_shared` tiling with barrier/race checking, freestanding PVH/Multiboot2 micro-VM boot harness, and empirical `silex-infer v0.2.0` friction fixes (`F-017`–`F-020`).
 - **`v2.3.0` (M78–M81):** Vector-accumulating quantized SIMD & sound non-wrapping bounds-check elision, constant-time RFC 6979 ECDSA P-256 signing & TLS 1.3 mTLS, X.509 `F-021`/`F-022` + `sha384_wipe`/`tls_wire_wipe`, virtual `[workspace]` manifests (`E0513`), and bounded hosted `cap Args`.
+- **`v2.4.0` (M82–M85):** Named sibling workspace-member dependencies (`F-023`) & `--version --no-cache` (`F-024`), register-blocked quantized SIMD (`213.72 GOPS` `q8_matmul`, `q4_matmul`), `v8bf16`/`v4i32` primitives with strictly non-wrapping multi-offset bounds/overflow elision, and SPIFFE X.509-SVID URI SANs, strict EKU mTLS (`tls_server_init_mtls_strict`) & multi-CA peer identity binding (`tls_peer_spiffe_id`, `tls_peer_leaf_sha256`).
 
 ---
 
@@ -80,3 +81,12 @@ This roadmap charts four releases:
 - **M79 — Constant-Time P-256 Signing, TLS 1.3 mTLS & X.509/TLS Hardening:** `@enclave` constant-time RFC 6979 ECDSA P-256 signing (`ecdsa_p256_public_key`, `ecdsa_p256_sign_rfc6979`), `X509Purpose { Server, Client }`, `F-021` exact validity timestamps, `F-022` unified 128-SAN cap, `sha384_wipe`/`tls_wire_wipe`, TLS 1.3 P-256 server + mTLS (`tls_server_init_mtls`, `tls_client_init_mtls`, `tls_peer_leaf_der`), and live OpenSSL 3.5 interoperability.
 - **M80 — Multi-Package `[workspace]` Manifests & Bounded `cap Args`:** Strict virtual `[workspace]` manifests (`E0513_INVALID_WORKSPACE`, `-p`/`--package`, symlink & `vendor/` confinement), bounded hosted `cap Args` (`cap_args`, `args_count`, `args_copy`, startup exit `126`, strict RFC 3629 UTF-8), and tightened `native_verify` rejecting unknown `__silex_*` symbols.
 - **M81 — `v2.3.0` General Availability:** Version bump to `2.3.0`, CI registration (`m78_simd_perf`, `m79_mtls_p256`, `m80_workspace_args`), verified `v2.3.0` `q8_matmul` benchmarks in `docs/BENCHMARKS.md`, zero external `Cargo.lock` drift (`44` external crates), `#![forbid(unsafe_code)]`, and full dual-backend + cross-family `Claude Opus 5.6` audits.
+
+---
+
+## Release 6: `v2.4.0` — Named Workspace Dependencies, Register-Blocked SIMD & SPIFFE Strict mTLS (M82–M85)
+
+- **M82 — Named Workspace-Member Dependencies (`F-023`) & CLI Hygiene (`F-024`):** Explicit `DepSource { Vendor, Workspace }`, flat sibling `[workspace]` closures without vendor duplication, per-edge diamond capability/alias checks, single-read `O_NOFOLLOW` capture & atomic lock writes, closure resource caps (`<= 64` members, `<= 256` edges, `<= 256` `.sx`/member, `<= 16 MiB`), `-p`/`--package` on `inspect` and `verify`, colon-free debug paths (`-g`), and strict `silexc --version --no-cache`.
+- **M83 — Register-Blocked Quantized SIMD & `v8bf16`/`v4i32` Inference Primitives:** Portable `v8bf16` (align `2`) and 7 new `bf16x8`/`i32x4` intrinsics, exhaustive `Numeric::store()`/`window_width()`, strictly non-wrapping multi-offset `base + k * c + d` bounds/overflow elision (with evaluation-order guard before RHS exits), 4-column register-blocked `q8_matmul.sx` (`213.72 GOPS` on `128×128×1024`, **1.91×** Clang `-O3`), and `q4_matmul.sx`.
+- **M84 — SPIFFE X.509-SVID URI SANs, Strict X.509 EKU Policy & TLS 1.3 Peer Identity Binding:** Primitive URI SAN (`0x86`) under the unified 128-SAN cap, `cRLSign`, `x509_valid_spiffe_id`/`x509_extract_spiffe_id`, `X509EkuPolicy::RequireExplicit` (`x509_verify_step_policy`), `x509_verified_anchor`, `tls_server_init_mtls_strict`, `tls_peer_leaf_sha256`, and multi-CA-safe `tls_peer_spiffe_id` (`0 B` `TlsWireBuf` growth at `108,416 B`).
+- **M85 — `v2.4.0` General Availability:** Version bump to `2.4.0`, CI registration (`m82_workspace_deps`, `m83_simd_bf16_blocked`, `m84_spiffe_eku_mtls`), verified `v2.4.0` Q8/Q4/PVH benchmarks in `docs/BENCHMARKS.md`, zero external `Cargo.lock` drift (`44` external crates), `#![forbid(unsafe_code)]`, and full dual-backend + cross-family `Claude Opus 5.6` audits.
