@@ -157,6 +157,8 @@ pub enum IrInst {
     /// Volatile device operations shared by checked DMA slices and MMIO regions.
     MmioRead(Value),
     MmioWrite(Value, Value),
+    PioIn(Value),
+    PioOut(Value, Value),
     MmioFence,
     /// MMIO width mask before conversion to the target word.
     MmioWidths(i64),

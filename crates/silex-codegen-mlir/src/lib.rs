@@ -50,7 +50,16 @@ pub fn emit_profile_llvm_ir(
     profile: CpuProfile,
     sources: Option<&silex_diag::SourceMap>,
 ) -> Result<String, String> {
-    llvm_ir::emit(ir, target, None, profile, sources)
+    emit_profile_llvm_ir_with_mode(ir, target, profile, sources, false)
+}
+pub fn emit_profile_llvm_ir_with_mode(
+    ir: &silex_ir::IrProgram,
+    target: Option<&str>,
+    profile: CpuProfile,
+    sources: Option<&silex_diag::SourceMap>,
+    freestanding: bool,
+) -> Result<String, String> {
+    llvm_ir::emit(ir, target, None, profile, sources, freestanding)
 }
 pub use mlir::{emit_mlir, emit_mlir_with_mode, try_emit_mlir, try_emit_mlir_with_mode};
 pub fn emit_debug_llvm_ir(
@@ -58,14 +67,14 @@ pub fn emit_debug_llvm_ir(
     target: Option<&str>,
     sources: &silex_diag::SourceMap,
 ) -> Result<String, String> {
-    llvm_ir::emit(ir, target, None, CpuProfile::Baseline, Some(sources))
+    llvm_ir::emit(ir, target, None, CpuProfile::Baseline, Some(sources), false)
 }
 pub fn emit_llvm_ir_with_mode(
     ir: &silex_ir::IrProgram,
     target: Option<&str>,
-    _freestanding: bool,
+    freestanding: bool,
 ) -> Result<String, String> {
-    llvm_ir::emit(ir, target, None, CpuProfile::Baseline, None)
+    llvm_ir::emit(ir, target, None, CpuProfile::Baseline, None, freestanding)
 }
 use silex_diag::{DiagBag, Diagnostic, ErrorCode, Span};
 use silex_typeck::TypedProgram;
@@ -473,7 +482,7 @@ pub fn emit_release_with_cache(
     let (header, caps_json) = silex_codegen_cranelift::render_interface(p, &o.module_name)
         .map_err(|e| fail(e.to_string()))
         .ok()?;
-    let llvm_ir = llvm_ir::emit(&ir, target, None, o.cpu_profile, sources)
+    let llvm_ir = llvm_ir::emit(&ir, target, None, o.cpu_profile, sources, o.freestanding)
         .map_err(&mut fail)
         .ok()?;
     let object = clang_with_cache(&llvm_ir, o, sources.is_some(), compile)

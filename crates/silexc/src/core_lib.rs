@@ -23,6 +23,7 @@ pub(super) const LIBRARY: &[(&str, &str)] = &[
     ("core.ring", include_str!("../core/ring.sx")),
     ("core.collections", include_str!("../core/collections.sx")),
     ("core.sync", include_str!("../core/sync.sx")),
+    ("core.virtq", include_str!("../core/virtq.sx")),
     ("core.dma_ring", include_str!("../core/dma_ring.sx")),
     ("core.dma_mpsc", include_str!("../core/dma_mpsc.sx")),
     ("core.bytes", include_str!("../core/bytes.sx")),

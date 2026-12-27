@@ -169,6 +169,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
     let mut gpu_error = None;
     let mut mode = BuildMode::default();
     let mut boot = None;
+    let mut windows = Vec::new();
     let mut debug = false;
     let mut release = false;
     let mut dev = false;
@@ -180,6 +181,16 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
     let mut emit = None;
     let mut iter = args[1..].iter();
     while let Some(arg) = iter.next() {
+        let (flag, value) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        if matches!(flag, "--boot-mmio" | "--boot-dma-shared") {
+            let value = value
+                .or_else(|| iter.next().map(String::as_str))
+                .unwrap_or("");
+            windows.push((flag, value));
+            continue;
+        }
         if arg == "--boot-format" || arg.starts_with("--boot-format=") {
             boot = Some(if boot.is_some() {
                 ""
@@ -436,6 +447,11 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    if let Err(e) = workspace::boot_windows(&mut mode, &windows, None) {
+        diags.push(*e);
+        emit_diagnostics(diag_fmt, &diags, &sources);
+        return ExitCode::FAILURE;
+    }
     if strict && !emit.split(',').any(|v| matches!(v, "mlir" | "ptx" | "spv")) {
         gpu_error = Some("--require-gpu-tools requires mlir, ptx or spv output");
     }
@@ -648,6 +664,16 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
         emit_diagnostics(diag_fmt, &diags, &sources);
         return ExitCode::FAILURE;
     };
+    let root = programs
+        .iter()
+        .find_map(|p| p.package_policies.get(&silex_typeck::PackageId::Root));
+    if cmd == "build"
+        && let Err(e) = workspace::boot_windows(&mut mode, &[], root)
+    {
+        diags.push(*e);
+        emit_diagnostics(diag_fmt, &diags, &sources);
+        return ExitCode::FAILURE;
+    }
     mode.cpu_profile = cache.mode.cpu_profile;
     if verbose {
         eprintln!("cpu_profile: {}", mode.cpu_profile);
@@ -678,6 +704,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
         matches!(cmd, "check" | "inspect") || allow_caps.is_some(),
         cmd == "test",
         mode,
+        emit,
         &mut diags,
     );
     if diags.has_errors() {
@@ -751,6 +778,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
                 {
                     objects.settings.clone_from(&root.config_digest);
                 }
+                objects.bind_windows(mode.windows);
                 let mode = BuildMode {
                     objects: Some(&objects),
                     sources: debug.then_some(&sources),
@@ -956,6 +984,7 @@ struct BuildMode<'a> {
     sources: Option<&'a SourceMap>,
     release: bool,
     freestanding: bool,
+    windows: silex_codegen_mlir::boot_image::Windows,
     boot: Option<silex_codegen_mlir::boot_image::Format>,
     limit: Option<u64>,
 }
@@ -1198,8 +1227,12 @@ fn build_package(
 
     let mut outputs = StagedOutputs::new(out_dir);
     if let Some(format) = mode.boot {
-        let result =
-            silex_codegen_mlir::boot_image::build(&objects, format, mode.limit.unwrap_or(16384));
+        let result = silex_codegen_mlir::boot_image::build_with_windows(
+            &objects,
+            format,
+            mode.limit.unwrap_or(16384),
+            mode.windows,
+        );
         match result {
             Ok(image) => {
                 if let Err(e) = outputs.stage_mode(package_name, image, true) {
@@ -1698,7 +1731,7 @@ fn print_usage() {
         "  silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
+        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared <size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
     println!(
         "  silexc test <file.sx|dir|silex.toml> [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--diag=human|json]"
@@ -1925,11 +1958,12 @@ fn generate(
         result.wasm_imports = silex_codegen_mlir::checked_wasm_imports(p, &ir, d)?;
     }
     if (wants("llvm-ir") || wants("wasm")) && result.llvm_ir.is_empty() {
-        result.llvm_ir = silex_codegen_mlir::emit_profile_llvm_ir(
+        result.llvm_ir = silex_codegen_mlir::emit_profile_llvm_ir_with_mode(
             &ir,
             o.target_triple.as_deref(),
             mode.cpu_profile,
             mode.sources,
+            mode.freestanding,
         )
         .map_err(|e| {
             d.push(Diagnostic::error(

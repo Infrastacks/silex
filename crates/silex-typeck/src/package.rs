@@ -273,6 +273,7 @@ impl Restrictions<'_> {
                 name,
                 "par_for_chunks" | "thread_spawn" | "thread_join" | "gpu_launch"
             ) || name.starts_with("mmio_")
+                || name.starts_with("pio_")
                 || lookup_intrinsic(name).is_some_and(|k| {
                     k.wasi()
                         || matches!(
@@ -1010,6 +1011,8 @@ fn wasm_intrinsic(k: crate::intrinsics::IntrinsicKind) -> bool {
         | K::MmioRegion
         | K::MmioRead(..)
         | K::MmioWrite(..)
+        | K::PioIn(..)
+        | K::PioOut(..)
         | K::MmioFence
         | K::CapExtract(..)
         | K::ExtractProc

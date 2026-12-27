@@ -1,6 +1,9 @@
 //! Closed-world linker for the x86-64 freestanding compiler object subset.
 //! All address arithmetic after layout is bounded by LIMIT. File offsets in
 //! input objects are never used as machine addresses.
+//! The VMM must supply the static 16 MiB low-memory layout and reserve each
+//! requested MMIO range outside RAM. The stub does not discover the memory map.
+//! PCD | PWT selects UC with the standard x86 reset PAT. The VMM must retain it.
 use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, String>;
@@ -345,7 +348,75 @@ fn relocate(kind: u64, s: u64, a: i64, p: u64) -> Result<[u8; 8]> {
     Ok(v.to_le_bytes())
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Windows {
+    regions: [(u64, u64); 8],
+    count: usize,
+    dma: Option<u64>,
+}
+impl Windows {
+    pub fn dma_bytes(&self) -> Option<u64> {
+        self.dma
+    }
+    pub fn regions(&self) -> &[(u64, u64)] {
+        &self.regions[..self.count]
+    }
+    pub fn push(&mut self, base: u64, size: u64) -> Result<()> {
+        let end = add(base, size)?;
+        if self.count == 8
+            || base < LIMIT
+            || end > 0xffff_f000
+            || size == 0
+            || !base.is_multiple_of(PAGE)
+            || !size.is_multiple_of(PAGE)
+            || base >> 21 != (end - 1) >> 21
+            || self.regions().iter().any(|&(a, n)| base < a + n && a < end)
+            || self.regions().iter().map(|r| r.1).sum::<u64>() + size > 512 * PAGE
+        {
+            return Err(format!(
+                "invalid, overlapping or excessive boot MMIO window {base:#x}:{size:#x}"
+            ));
+        }
+        self.regions[self.count] = (base, size);
+        self.count += 1;
+        Ok(())
+    }
+    pub fn set_dma(&mut self, size: u64) -> Result<()> {
+        if self.dma.is_some() || !(PAGE..=512 * PAGE).contains(&size) || !size.is_multiple_of(PAGE)
+        {
+            return Err("expected one page-aligned DMA size from 4096 to 2097152".into());
+        }
+        self.dma = Some(size);
+        Ok(())
+    }
+    fn tables(&self, tables: u64) -> (u64, Vec<(u64, u64, u64)>) {
+        let mut next = tables + 11 * PAGE;
+        let mut runs = Vec::new();
+        let mut dirs = BTreeMap::from([(0, tables + 2 * PAGE)]);
+        let mut pts = BTreeMap::new();
+        for &(base, size) in self.regions() {
+            let gib = base >> 30;
+            let pd = *dirs.entry(gib).or_insert_with(|| {
+                let page = next;
+                next += PAGE;
+                runs.push((tables + PAGE + 8 * gib, page | 3, 1));
+                page
+            });
+            let pt = *pts.entry(base >> 21).or_insert_with(|| {
+                let page = next;
+                next += PAGE;
+                runs.push((pd + 8 * ((base >> 21) & 511), page | 3, 1));
+                page
+            });
+            runs.push((pt + 8 * ((base >> 12) & 511), base | 0x1b, size / PAGE));
+        }
+        (next, runs)
+    }
+}
+
 struct Layout {
+    dma: Option<(u64, u64)>,
+    runs: Vec<(u64, u64, u64)>,
     ro: u64,
     guard: u64,
     stack: u64,
@@ -391,12 +462,21 @@ impl Layout {
         }
         // Each run fills consecutive 4 KiB PTEs. Leave the guard and all
         // addresses outside the image absent. NX occupies bit 31 of EDX.
-        for (lo, hi, flags, nx) in [
+        let mut ram = vec![
             (BASE, self.ro, 1, 0),
             (self.ro, self.guard, 1, 1),
-            (self.stack, self.tables, 3, 1),
-            (self.tables, self.end, 1, 1),
-        ] {
+            (
+                self.stack,
+                self.dma.map_or(self.tables, |(start, _)| start - PAGE),
+                3,
+                1,
+            ),
+        ];
+        if let Some((start, len)) = self.dma {
+            ram.push((start, start + len, 3, 1));
+        }
+        ram.push((self.tables, self.end, 1, 1));
+        for (lo, hi, flags, nx) in ram {
             imm(&mut c, &[0xbf], self.tables + 3 * PAGE + lo / PAGE * 8);
             imm(&mut c, &[0xb8], lo + flags);
             imm(&mut c, &[0xba], nx << 31);
@@ -405,6 +485,22 @@ impl Layout {
             c.extend([
                 0x89, 0x07, 0x89, 0x57, 4, 0x05, 0, 0x10, 0, 0, 0x83, 0xc7, 8, 0xe2, 0xf1,
             ]);
+        }
+        // Descriptors after the halt loop: destination, low dword, run length.
+        // Only leaf entries have PWT set. Shift that bit into NX in EDX.
+        let patch = c.len() + 1;
+        if !self.runs.is_empty() {
+            imm(&mut c, &[0xbe], 0); // esi = descriptor pointer
+            imm(&mut c, &[0xbb], self.runs.len() as u64);
+            let outer = c.len();
+            c.extend([0xad, 0x97, 0xad, 0x91, 0xad, 0x91]); // edi, eax, ecx
+            c.extend([0x89, 0xc2, 0x83, 0xe2, 8, 0xc1, 0xe2, 28]);
+            c.extend([
+                0x89, 7, 0x89, 0x57, 4, 0x05, 0, 0x10, 0, 0, 0x83, 0xc7, 8, 0xe2, 0xf1,
+            ]);
+            c.extend([0x4b, 0x75, 0]); // dec ebx; jnz outer
+            let end = c.len();
+            c[end - 1] = u8::try_from(256 + outer - end).map_err(|_| "descriptor loop too long")?;
         }
         imm(&mut c, &[0xb8], self.tables);
         c.extend([
@@ -431,6 +527,11 @@ impl Layout {
         let disp = mxcsr + 4 - (c.len() as u64 + 7);
         imm(&mut c, &[0x0f, 0x01, 0x1d], disp); // lidt
         imm(&mut c, &[0xbc], self.data); // mov esp, stack_top (zero extends)
+        if let Some((start, len)) = self.dma {
+            imm(&mut c, &[0xbf], start);
+            imm(&mut c, &[0xbe], len);
+            imm(&mut c, &[0xba], start);
+        }
         let next = BASE + c.len() as u64 + 5;
         imm(
             &mut c,
@@ -438,6 +539,15 @@ impl Layout {
             main.checked_sub(next).ok_or("invalid call target")?,
         );
         c.extend([0xfa, 0xf4, 0xeb, 0xfc]);
+        if !self.runs.is_empty() {
+            let addr = BASE + c.len() as u64;
+            put(&mut c, patch, addr, 4);
+            for &(dst, low, count) in &self.runs {
+                for n in [dst, low, count] {
+                    imm(&mut c, &[], n);
+                }
+            }
+        }
         if c.len() > index(GDT)? {
             return Err("oversized boot code".into());
         }
@@ -538,6 +648,15 @@ impl Layout {
 
 /// Link checked compiler objects, returning no partial bytes on failure.
 pub fn build(inputs: &[(String, Vec<u8>)], format: Format, stack_bytes: u64) -> Result<Vec<u8>> {
+    build_with_windows(inputs, format, stack_bytes, Windows::default())
+}
+
+pub fn build_with_windows(
+    inputs: &[(String, Vec<u8>)],
+    format: Format,
+    stack_bytes: u64,
+    windows: Windows,
+) -> Result<Vec<u8>> {
     let mut objects = inputs
         .iter()
         .map(|(name, b)| Object::parse(b).map_err(|e| format!("{name}: {e}")))
@@ -571,12 +690,16 @@ pub fn build(inputs: &[(String, Vec<u8>)], format: Format, stack_bytes: u64) -> 
         return Err("invalid boot stack size".into());
     }
     let bss = align(place(2, data)?, 4)?;
-    let tables = align(place(3, bss)?, PAGE)?;
-    let end = tables + 11 * PAGE;
-    if end > LIMIT {
+    let tail = align(place(3, bss)?, PAGE)?;
+    let dma = windows.dma.map(|len| (tail + PAGE, len));
+    let tables = dma.map_or(tail, |(start, len)| start + len + PAGE);
+    let (end, runs) = windows.tables(tables);
+    if end >= LIMIT {
         return Err("boot memory limit exceeded".into());
     }
     let layout = Layout {
+        dma,
+        runs,
         ro,
         guard,
         stack,

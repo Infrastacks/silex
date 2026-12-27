@@ -80,6 +80,7 @@ pub fn admit(
     check: bool,
     testing: bool,
     mode: BuildMode,
+    emit: &str,
     d: &mut DiagBag,
 ) {
     let units = units(programs.iter());
@@ -152,6 +153,7 @@ pub fn admit(
             "cannot bound external native I/O frames",
         );
     }
+    let cpu_io = mode.freestanding && !emit.split(',').any(|kind| matches!(kind, "ptx" | "spv"));
     let mut entries = 0;
     for p in programs {
         p.executable = exe;
@@ -162,6 +164,24 @@ pub fn admit(
             );
         }
         for f in &p.mono_fns {
+            if !cpu_io || !p.target_layout.triple.starts_with("x86_64-") {
+                f.body.visit(&mut |e| {
+                    if matches!(
+                        e.kind,
+                        HirExprKind::Call {
+                            callee: Callee::Intrinsic(
+                                IntrinsicKind::PioIn(_) | IntrinsicKind::PioOut(_)
+                            ),
+                            ..
+                        }
+                    ) {
+                        error(
+                            ErrorCode::E0604_UNSUPPORTED_TARGET,
+                            "port I/O requires freestanding x86_64",
+                        );
+                    }
+                });
+            }
             if f.is_export_c
                 && (((exe || testing)
                     && native_verify::guard_import(
@@ -195,15 +215,28 @@ pub fn admit(
                 );
             }
             if exe && f.name == "main" && f.defining_package == silex_typeck::PackageId::Root {
+                use silex_ast::{IntPrim, MemorySpace, ParamMode, PrimType};
+                use silex_typeck::types::SpacedTy;
                 entries += 1;
-                let root = match f.params.as_slice() {
-                    [id] => {
+                let int = |i| Ty::Prim(PrimType::Int(i));
+                let mut expected = vec![(ParamMode::Sink, SpacedTy::host(Ty::RootCap))];
+                if mode.windows.dma_bytes().is_some() {
+                    expected.push((
+                        ParamMode::Inout,
+                        SpacedTy {
+                            ty: Ty::MutSlice(Box::new(int(IntPrim::U8))),
+                            space: MemorySpace::DmaShared,
+                        },
+                    ));
+                    expected.push((ParamMode::Copy, SpacedTy::host(int(IntPrim::U64))));
+                }
+                let root = f.params.len() == expected.len()
+                    && f.params.iter().zip(expected).all(|(id, (mode, ty))| {
                         let param = &f.locals[id.0 as usize];
-                        param.ty == silex_typeck::types::SpacedTy::host(Ty::RootCap)
-                            && param.param_mode == Some(silex_ast::ParamMode::Sink)
-                    }
-                    _ => false,
-                };
+                        param.refinement.is_none()
+                            && param.ty == ty
+                            && param.param_mode == Some(mode)
+                    });
                 let valid = root
                     && !f.is_kernel
                     && !f.is_export_c
@@ -222,7 +255,11 @@ pub fn admit(
                 if !valid {
                     error(
                         ErrorCode::E0607_BINARY_VERIFY_FAILED,
-                        "expected fn main(sink root: RootCap) returning i32 or ()",
+                        if mode.windows.dma_bytes().is_some() {
+                            "expected fn main(sink root: RootCap, inout dma: MutSlice[u8]@dma_shared, copy dma_phys: u64) returning i32 or ()"
+                        } else {
+                            "expected fn main(sink root: RootCap) returning i32 or ()"
+                        },
                     );
                 }
             }

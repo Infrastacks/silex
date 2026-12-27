@@ -611,6 +611,15 @@ impl Pending {
 }
 
 impl Objects {
+    pub fn bind_windows(&mut self, windows: silex_codegen_mlir::boot_image::Windows) {
+        use std::fmt::Write as _;
+        for (base, size) in windows.regions() {
+            write!(self.settings, "|mmio={base}:{size}").unwrap();
+        }
+        if let Some(size) = windows.dma_bytes() {
+            write!(self.settings, "|dma={size}").unwrap();
+        }
+    }
     pub fn new(dir: Option<PathBuf>, output: PathBuf) -> Self {
         let dir = dir.filter(|dir| {
             !std::env::vars_os().any(|(name, _)| {
@@ -740,4 +749,30 @@ fn normalized(path: &Path) -> io::Result<PathBuf> {
 }
 pub fn separate(dir: &Path, out: &Path) -> bool {
     matches!((normalized(dir),normalized(out)),(Ok(a),Ok(b)) if !a.starts_with(&b)&&!b.starts_with(&a))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn boot_windows_change_object_key() {
+    use silex_codegen_mlir::{CpuProfile, boot_image::Windows};
+    let call = ClangInvocation {
+        cpu_profile: CpuProfile::Baseline,
+        program: "clang".into(),
+        argv: vec![],
+        version: b"clang",
+        llvm_ir: b"identical IR",
+        debug: false,
+    };
+    let key = |base, size, dma| {
+        let mut windows = Windows::default();
+        windows.push(base, size).unwrap();
+        windows.set_dma(dma).unwrap();
+        let mut objects = Objects::new(None, PathBuf::new());
+        objects.bind_windows(windows);
+        object_key(&call, Path::new("clang"), "binary", &objects.settings).unwrap()
+    };
+    let original = key(0xd000_0000, 4096, 4096);
+    assert_ne!(original, key(0xd001_0000, 4096, 4096));
+    assert_ne!(original, key(0xd000_0000, 8192, 4096));
+    assert_ne!(original, key(0xd000_0000, 4096, 8192));
 }

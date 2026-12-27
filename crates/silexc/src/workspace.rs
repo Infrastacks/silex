@@ -729,3 +729,55 @@ pub fn fmt(args: &[String], member: Option<&Member>) -> ExitCode {
     }
     format::command(collection, &args[1..], None)
 }
+
+pub fn boot_windows(
+    mode: &mut super::BuildMode,
+    cli: &[(&str, &str)],
+    policy: Option<&BuildPolicy>,
+) -> Result<(), Box<Diagnostic>> {
+    use silex_typeck::manifest::boot_number;
+    let mmio = policy.and_then(|p| p.boot_mmio.as_deref());
+    let dma = policy.and_then(|p| p.dma_shared_bytes);
+    if cli.is_empty() && mmio.is_none() && dma.is_none() {
+        return Ok(());
+    }
+    if mode.boot.is_none() {
+        return Err(Box::new(Diagnostic::error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            Span::dummy(),
+            "boot windows require a freestanding x86_64 PVH or Multiboot2 image",
+        )));
+    }
+    let invalid = |msg: String| {
+        Box::new(Diagnostic::error(
+            ErrorCode::E0609_BOOT_IMAGE_LINK_FAILED,
+            Span::dummy(),
+            msg,
+        ))
+    };
+    for &(base, size) in mmio.unwrap_or_default() {
+        mode.windows.push(base, size).map_err(invalid)?;
+    }
+    if let Some(size) = dma {
+        mode.windows.set_dma(size).map_err(invalid)?;
+    }
+    for &(flag, arg) in cli {
+        let bad = || invalid(format!("invalid {flag} value"));
+        if flag == "--boot-mmio" {
+            let (base, size) = arg.split_once(':').ok_or_else(bad)?;
+            let base = if base.starts_with("0x") {
+                boot_number(base)
+            } else {
+                u64::from_str_radix(base, 16).ok()
+            };
+            mode.windows
+                .push(base.ok_or_else(bad)?, boot_number(size).ok_or_else(bad)?)
+                .map_err(invalid)?;
+        } else {
+            mode.windows
+                .set_dma(boot_number(arg).ok_or_else(bad)?)
+                .map_err(invalid)?;
+        }
+    }
+    Ok(())
+}

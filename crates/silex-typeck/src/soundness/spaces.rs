@@ -442,6 +442,17 @@ impl Context<'_> {
                     if a.is_inout {
                         self.storage(v);
                     }
+                    if matches!(callee, Callee::Intrinsic(k) if k.mmio()) && v.ty.space != Host {
+                        self.d.push(
+                            silex_diag::Diagnostic::error(
+                                E0401_SPACE_MISMATCH,
+                                v.span,
+                                "device I/O requires @host operands",
+                            )
+                            .with_expected_actual("@host", format!("@{}", v.ty.space.as_str())),
+                        );
+                        continue;
+                    }
                     let to = match callee {
                         Callee::ParForChunks(id) if i < 3 => {
                             if i == 2 {
@@ -624,6 +635,8 @@ impl Context<'_> {
                             | K::WasiFdClose
                             | K::MmioRead(..)
                             | K::MmioWrite(..)
+                            | K::PioIn(..)
+                            | K::PioOut(..)
                             | K::MmioFence
                             | K::SpscNew
                             | K::SpscSplit

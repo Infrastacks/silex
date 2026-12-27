@@ -81,8 +81,22 @@ exit:
   ret void
 }
 ";
+pub(super) fn port_template(
+    bits: u16,
+    write: bool,
+) -> Result<(&'static str, &'static str), String> {
+    match (bits, write) {
+        (8, false) => Ok(("inb $1, $0", "={al},N{dx},~{memory}")),
+        (16, false) => Ok(("inw $1, $0", "={ax},N{dx},~{memory}")),
+        (32, false) => Ok(("inl $1, $0", "={eax},N{dx},~{memory}")),
+        (8, true) => Ok(("outb $0, $1", "{al},N{dx},~{memory}")),
+        (16, true) => Ok(("outw $0, $1", "{ax},N{dx},~{memory}")),
+        (32, true) => Ok(("outl $0, $1", "{eax},N{dx},~{memory}")),
+        _ => Err("invalid port width".into()),
+    }
+}
 pub fn emit_llvm_ir(ir: &IrProgram, target: Option<&str>) -> Result<String, String> {
-    emit(ir, target, None, crate::CpuProfile::Baseline, None)
+    emit(ir, target, None, crate::CpuProfile::Baseline, None, false)
 }
 pub(crate) fn emit(
     ir: &IrProgram,
@@ -90,6 +104,7 @@ pub(crate) fn emit(
     sim: Option<&silex_typeck::TypedProgram>,
     profile: crate::CpuProfile,
     sources: Option<&silex_diag::SourceMap>,
+    freestanding: bool,
 ) -> Result<String, String> {
     let triple =
         silex_ir::canonical_target(target).map_err(|e| format!("E0604_UNSUPPORTED_TARGET: {e}"))?;
@@ -644,6 +659,28 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     }
                     Op::WasiRandomGet(ptr, len) => {
                         format!("call i32 @__silex_random_get(i32 {ptr}, i32 {len})")
+                    }
+                    Op::PioIn(..) | Op::PioOut(..)
+                        if !freestanding || !triple.starts_with("x86_64-") =>
+                    {
+                        return Err(
+                            "E0604_UNSUPPORTED_TARGET: port I/O requires freestanding x86_64"
+                                .into(),
+                        );
+                    }
+                    Op::PioIn(p) => {
+                        let (asm, constraints) = port_template(ty().bits().into(), false)?;
+                        format!(
+                            r#"call {} asm sideeffect "{asm}", "{constraints}"(i16 {p})"#,
+                            ty()
+                        )
+                    }
+                    Op::PioOut(p, v) => {
+                        let (asm, constraints) = port_template(v.ty.bits().into(), true)?;
+                        format!(
+                            r#"call void asm sideeffect "{asm}", "{constraints}"({} {v}, i16 {p})"#,
+                            v.ty
+                        )
                     }
                     Op::MmioRead(a) => format!(
                         "load volatile {}, ptr {}, align {}",
