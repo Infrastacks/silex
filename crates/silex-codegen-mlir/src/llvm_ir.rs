@@ -82,13 +82,13 @@ exit:
 }
 ";
 pub fn emit_llvm_ir(ir: &IrProgram, target: Option<&str>) -> Result<String, String> {
-    emit(ir, target, None, false, None)
+    emit(ir, target, None, crate::CpuProfile::Baseline, None)
 }
 pub(crate) fn emit(
     ir: &IrProgram,
     target: Option<&str>,
     sim: Option<&silex_typeck::TypedProgram>,
-    _freestanding: bool,
+    profile: crate::CpuProfile,
     sources: Option<&silex_diag::SourceMap>,
 ) -> Result<String, String> {
     let triple =
@@ -264,7 +264,17 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
             writeln!(text, "declare {t} @llvm.bswap.{t}({t})").unwrap();
         }
     }
-    let apple_dot = triple == "aarch64-apple-darwin";
+    if !profile.supports(triple) {
+        return Err("E0604_UNSUPPORTED_TARGET: incompatible CPU profile".into());
+    }
+    let arm_dot = triple == "aarch64-apple-darwin" || profile == crate::CpuProfile::Armv8Dotprod;
+    let x86 = triple.starts_with("x86_64-");
+    let avx = profile == crate::CpuProfile::X86_64V3;
+    let madd = if avx {
+        "llvm.x86.avx2.pmadd.wd"
+    } else {
+        "llvm.x86.sse2.pmadd.wd"
+    };
     let sdot = "llvm.aarch64.neon.sdot.v4i32.v16i8";
     let mut declared = std::collections::BTreeSet::new();
     for inst in ir
@@ -273,7 +283,19 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.insts)
     {
-        if apple_dot
+        if x86
+            && matches!(inst.kind, Op::Binary(Op::SIMD_DOT_ACC_I8X16, ..))
+            && declared.insert(madd)
+        {
+            let n = if avx { 16 } else { 8 };
+            writeln!(
+                text,
+                "declare <{} x i32> @{madd}(<{n} x i16>, <{n} x i16>)",
+                n / 2
+            )
+            .unwrap();
+        }
+        if arm_dot
             && matches!(inst.kind, Op::Binary(Op::SIMD_DOT_ACC_I8X16, ..))
             && declared.insert(sdot)
         {
@@ -645,9 +667,9 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         format!("ptrtoint ptr {g} to {word}")
                     }
                     // Verification pairs the dot with exactly one adjacent add.
-                    Op::Binary(Op::SIMD_DOT_ACC_I8X16, ..) if apple_dot => continue,
+                    Op::Binary(Op::SIMD_DOT_ACC_I8X16, ..) if arm_dot => continue,
                     Op::Binary("add", _, acc)
-                        if apple_dot
+                        if arm_dot
                             && ordinal > 0
                             && let Op::Binary(Op::SIMD_DOT_ACC_I8X16, x, y) =
                                 block.insts[ordinal - 1].kind =>
@@ -655,6 +677,34 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         format!(
                             "call <4 x i32> @{sdot}(<4 x i32> {acc}, <16 x i8> {x}, <16 x i8> {y})"
                         )
+                    }
+                    Op::Binary(Op::SIMD_DOT_ACC_I8X16, x, y) if x86 => {
+                        // Each pmaddwd lane covers two consecutive signed bytes.
+                        // Pair adjacent lanes again, including across the SSE halves.
+                        let pairs = if avx {
+                            for (name, v) in [("a", x), ("b", y)] {
+                                writeln!(text, "  {tmp}{name} = sext <16 x i8> {v} to <16 x i16>")
+                                    .unwrap();
+                            }
+                            writeln!(text,"  {tmp}p = call <8 x i32> @{madd}(<16 x i16> {tmp}a, <16 x i16> {tmp}b)").unwrap();
+                            format!("<8 x i32> {tmp}p, <8 x i32> poison")
+                        } else {
+                            for (half, start) in [("lo", 0), ("hi", 8)] {
+                                let mask = (start..start + 8)
+                                    .map(|i| format!("i32 {i}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                for (name, v) in [("a", x), ("b", y)] {
+                                    writeln!(text,"  {tmp}{name}{half}8 = shufflevector <16 x i8> {v}, <16 x i8> poison, <8 x i32> <{mask}>").unwrap();
+                                    writeln!(text,"  {tmp}{name}{half} = sext <8 x i8> {tmp}{name}{half}8 to <8 x i16>").unwrap();
+                                }
+                                writeln!(text,"  {tmp}{half} = call <4 x i32> @{madd}(<8 x i16> {tmp}a{half}, <8 x i16> {tmp}b{half})").unwrap();
+                            }
+                            format!("<4 x i32> {tmp}lo, <4 x i32> {tmp}hi")
+                        };
+                        writeln!(text,"  {tmp}even = shufflevector {pairs}, <4 x i32> <i32 0, i32 2, i32 4, i32 6>").unwrap();
+                        writeln!(text,"  {tmp}odd = shufflevector {pairs}, <4 x i32> <i32 1, i32 3, i32 5, i32 7>").unwrap();
+                        format!("add <4 x i32> {tmp}even, {tmp}odd")
                     }
                     Op::Binary(Op::SIMD_DOT_ACC_I8X16, x, y) => {
                         for (name, v) in [("a", x), ("b", y)] {

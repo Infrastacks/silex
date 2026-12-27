@@ -99,6 +99,30 @@ pub fn compile(
     proofs: Option<&silex_refine::RefinementProofs<'_>>,
     budget: &mut crate::DataBudget,
 ) -> Res<IrProgram> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                compile_inner(p, proofs, budget).map_err(|e| e.to_string())
+            })
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+    })
+    .unwrap_or_else(|_| Err("E0113_NESTING_LIMIT_EXCEEDED: could not reserve bounded IR stack".into()))
+    .map_err(Into::into)
+}
+
+fn compile_inner(
+    p: &TypedProgram,
+    proofs: Option<&silex_refine::RefinementProofs<'_>>,
+    budget: &mut crate::DataBudget,
+) -> Res<IrProgram> {
+    if p.mono_fns.iter().any(|f| !f.within_depth_limit()) {
+        return Err("E0113_NESTING_LIMIT_EXCEEDED: IR input depth exceeds 128".into());
+    }
     if p.mono_fns.iter().any(MonoFn::has_unresolved_types) {
         return Err("unresolved type at IR boundary".into());
     }
@@ -208,11 +232,18 @@ pub fn compile(
             if slot.size > 96 * 1024 {
                 return Err("E0238_GPU_SHARED_BUDGET: shared allocation exceeds 96 KiB".into());
             }
-            let start = end.next_multiple_of(slot.align);
+            let start = end
+                .checked_next_multiple_of(slot.align)
+                .ok_or("shared alignment overflow")?;
             if let Some(last) = previous {
-                last.size += start - end;
+                last.size = last
+                    .size
+                    .checked_add(start - end)
+                    .ok_or("shared padding overflow")?;
             }
-            end = start + slot.size;
+            end = start
+                .checked_add(slot.size)
+                .ok_or("shared allocation overflow")?;
             previous = Some(slot);
         }
         secure_exits(&mut fun);

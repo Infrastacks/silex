@@ -189,6 +189,25 @@ pub fn admit(
     if d.has_errors() {
         return None;
     }
+    let profile = cache.cli_profile.or(policy.cpu_profile).unwrap_or_default();
+    if cmd != "lock"
+        && (!profile.supports(layout.triple)
+            || (profile != super::CpuProfile::Baseline
+                && (cache.mode.freestanding
+                    || cache.mode.boot.is_some()
+                    || (matches!(cmd, "build" | "test") && !cache.mode.release))))
+    {
+        d.push(Diagnostic::error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            Span::dummy(),
+            format!(
+                "CPU profile {profile} requires a matching hosted release target, got {}",
+                layout.triple
+            ),
+        ));
+        return None;
+    }
+    cache.mode.cpu_profile = profile;
     if member.is_none() && policy.uses_workspace() {
         d.push(Diagnostic::error(
             ErrorCode::E0513_INVALID_WORKSPACE,

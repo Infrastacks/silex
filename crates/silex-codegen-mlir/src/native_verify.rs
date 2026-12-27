@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod executable;
 pub use executable::{
     record_elf_startup, verify_executable_units, verify_linked_program, verify_native_executable,
-    verify_policy_image,
+    verify_policy_image, verify_profile_image,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -77,6 +77,36 @@ fn ct_helper(name: &str) -> bool {
             | "__silex_ct_barrier_u64"
             | "__silex_ct_select_u64"
     )
+}
+pub fn cpu_guard(profile: crate::CpuProfile, target: &str) -> Option<&'static str> {
+    match (profile, target) {
+        (crate::CpuProfile::X86_64V3, "x86_64-unknown-linux-gnu") => {
+            Some("__silex_cpu_guard_x86_64_v3")
+        }
+        (crate::CpuProfile::Armv8Dotprod, "aarch64-unknown-linux-gnu") => {
+            Some("__silex_cpu_guard_armv8_dotprod")
+        }
+        _ => None,
+    }
+}
+pub fn guard_import(profile: crate::CpuProfile, target: &str, name: &str) -> bool {
+    cpu_guard(profile, target).is_some()
+        && (matches!(name, "write" | "_exit")
+            || (profile == crate::CpuProfile::Armv8Dotprod && name == "getauxval"))
+}
+// Bits 0..9 encode runtime units. Preserve the profile across strip.
+pub fn profile_flags(profile: crate::CpuProfile) -> u64 {
+    match profile {
+        crate::CpuProfile::Baseline => 0,
+        crate::CpuProfile::X86_64V3 => 1 << 10,
+        crate::CpuProfile::Armv8Dotprod => 1 << 11,
+    }
+}
+fn check_import(name: &str) -> Check<()> {
+    if name.starts_with("llvm.") || name.starts_with("_llvm.") {
+        return Err(format!("undefined LLVM intrinsic {name}"));
+    }
+    Ok(())
 }
 fn check_symbol(name: &str) -> Check<()> {
     if name.starts_with("__silex_") && !ct_helper(name) {
@@ -1125,6 +1155,7 @@ impl<'a> Symbols<'a> {
                         matches!(bind, 1 | 2) && !name.is_empty(),
                         "invalid undefined symbol",
                     )?;
+                    check_import(name)?;
                     self.imports.insert(name);
                 } else if bind == 0 {
                     require(idx < count || idx == 0xfff1, "invalid local section")?;
@@ -1232,6 +1263,7 @@ impl<'a> Symbols<'a> {
                 .ok_or("missing Mach-O prefix")?;
             match ty {
                 1 if idx == 0 && sym.word(8, true)? == 0 => {
+                    check_import(name)?;
                     self.imports.insert(name);
                 }
                 15 if code[idx - 1] && sym.short(6)? & 0x80 == 0 => self.define(name, member)?,
@@ -1520,6 +1552,22 @@ mod tests {
         b[STR + 32] = u8::try_from(names.len()).unwrap();
         b.extend(names);
         b
+    }
+    #[test]
+    fn undefined_intrinsics_are_never_ffi() {
+        for name in ["llvm.bad", "_llvm.bad"] {
+            let mut object = elf();
+            object.truncate(422);
+            object.extend(name.as_bytes());
+            object.push(0);
+            object[STR + 32] = u8::try_from(object.len() - 400).unwrap();
+            let mut allowed = expected();
+            allowed.externs.insert(name.into());
+            rejects(
+                verify_native_object(&object, ELF, &allowed),
+                "undefined LLVM intrinsic",
+            );
+        }
     }
     #[test]
     fn elf_policy() {

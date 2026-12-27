@@ -307,6 +307,7 @@ error_codes! {
     E0602_REPR_C_PADDING => "Make C layout padding explicit.",
     E0605_CODEGEN_ERROR => "Check GPU dispatch, target support and validator tools.",
     E0603_CODEGEN_ERROR => "Check the backend diagnostic and target configuration.",
+    W0701_VACUOUS_REQUIRES => "Remove or relax conflicting requires clauses so that at least one input can satisfy them.",
     W0601_LARGE_HOST_STACK => "The estimated call chain may exhaust the host stack. Reduce local storage or increase the stack available to this entry point.",
     E0606_STACK_BUDGET_EXCEEDED => "Thread arguments and results each permit 65536 bytes and 4096-byte alignment. Static stack usage exceeds the budget or cannot be bounded. Remove recursion and calls to external functions, reduce local allocations, or increase --max-stack-bytes. The default is 4096 bytes on 32-bit targets and 16384 bytes on 64-bit bare-metal targets. The estimate reserves 256 bytes per function for sequential memory move, arena clear, zeroize, constant-time and DMA helpers, and for 64-bit division or remainder on 32-bit targets. Freestanding ELF builds also check each machine frame in .stack_sizes. Allow additional space for interrupts and runtime code.",
     E0607_BINARY_VERIFY_FAILED => "Native verification failed. Check the target, capability grants, symbols, archive index and executable loader. Only standard startup code is allowed. No artifacts were published.",
@@ -347,11 +348,19 @@ fn unique_explained_codes() {
                 && number[2..].bytes().all(|b| b.is_ascii_digit())
         );
         assert!(names.insert(name) && numbers.insert(number), "{name}");
+        assert_eq!(code.is_warning(), number.starts_with('W'));
         assert!(!code.explanation().trim().is_empty());
     }
 }
 
 impl ErrorCode {
+    pub const fn is_warning(self) -> bool {
+        matches!(
+            self,
+            Self::W0601_LARGE_HOST_STACK | Self::W0701_VACUOUS_REQUIRES
+        )
+    }
+
     pub const fn default_obligation_kind(self) -> ObligationKind {
         match self {
             Self::E0901_FMT_INVALID_INPUT
@@ -462,7 +471,8 @@ impl ErrorCode {
             | Self::E0806_GENERIC_FFI_FORBIDDEN
             | Self::E0807_INVALID_LAYOUT_ATTR
             | Self::E0603_CODEGEN_ERROR => ObligationKind::Abi,
-            Self::E0701_REFINEMENT_TIMEOUT
+            Self::W0701_VACUOUS_REQUIRES
+            | Self::E0701_REFINEMENT_TIMEOUT
             | Self::E0702_REFINEMENT_UNPROVEN
             | Self::E0705_LOOP_INVARIANT_ENTRY
             | Self::E0707_DECREASES_DESCENT
@@ -496,7 +506,11 @@ impl Diagnostic {
     pub fn error(code: ErrorCode, span: Span, message: impl Into<String>) -> Self {
         Self {
             code,
-            severity: Severity::Error,
+            severity: if code.is_warning() {
+                Severity::Warning
+            } else {
+                Severity::Error
+            },
             message: message.into(),
             span,
             labels: Vec::new(),
@@ -557,6 +571,8 @@ pub struct HostStack {
 #[derive(Debug, Default, Clone)]
 pub struct DiagBag {
     items: Vec<Diagnostic>,
+    // Shared by all consumers of a generic declaration, including initializers.
+    requires: std::collections::HashMap<Span, bool>,
     pub artifact_path: Option<String>,
     pub host_stack: Vec<HostStack>,
 }
@@ -570,8 +586,41 @@ impl DiagBag {
         self.items.push(diag);
     }
 
+    pub fn record_requires(&mut self, span: Span, contradiction: bool) {
+        let code = ErrorCode::W0701_VACUOUS_REQUIRES;
+        match self.requires.entry(span) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(contradiction);
+                if contradiction {
+                    self.push(
+                        Diagnostic::error(code, span, "no input satisfies these requires clauses")
+                            .with_suggested_fix(code.explanation()),
+                    );
+                }
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if *e.get() && !contradiction {
+                    e.insert(false);
+                    self.items
+                        .retain(|item| item.code != code || item.span != span);
+                }
+            }
+        }
+    }
+
     pub fn extend(&mut self, other: Self) {
-        self.items.extend(other.items);
+        for item in other.items {
+            if item.code == ErrorCode::W0701_VACUOUS_REQUIRES {
+                self.record_requires(item.span, true);
+            } else {
+                self.push(item);
+            }
+        }
+        for (span, contradiction) in other.requires {
+            if !contradiction {
+                self.record_requires(span, false);
+            }
+        }
         self.host_stack.extend(other.host_stack);
     }
 
@@ -757,6 +806,25 @@ pub fn write_properties(w: &mut JsonWriter, d: &Diagnostic) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vacuity_warning_across_consumers() {
+        let mut sm = SourceMap::new();
+        let span = Span::new(sm.add_file("m.sx", "false"), 0, 5);
+        let mut bag = DiagBag::new();
+        bag.record_requires(span, true);
+        bag.record_requires(span, true);
+        assert_eq!(bag.warning_count(), 1);
+        assert!(!bag.has_errors());
+        let json = bag.render_json(&sm);
+        assert!(json.contains("\"severity\":\"warning\""));
+        assert!(json.contains(ErrorCode::W0701_VACUOUS_REQUIRES.explanation()));
+        let mut feasible = DiagBag::new();
+        feasible.record_requires(span, false);
+        bag.extend(feasible);
+        bag.record_requires(span, true);
+        assert_eq!(bag.warning_count(), 0);
+    }
 
     #[test]
     fn diag_json_matches_schema_v1() {

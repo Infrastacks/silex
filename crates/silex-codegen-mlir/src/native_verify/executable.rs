@@ -1,5 +1,6 @@
 //! Check the linked image independently of the relocatable object format.
 use super::{Check, Reader, RuntimeUnits, fs_import, net_import, reactor_import, require};
+use crate::CpuProfile;
 use silex_typeck::intrinsics::FsOp::{Close, Open, Pread, Pwrite, Read, Sync, Write};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -62,7 +63,7 @@ pub fn verify_native_executable(bytes: &[u8], target: &str, fs: bool) -> Check<(
     )
 }
 pub fn verify_executable_units(bytes: &[u8], target: &str, units: RuntimeUnits) -> Check<()> {
-    verify_image(bytes, target, units, None, None).map(|_| ())
+    verify_image(bytes, target, units, None, None, CpuProfile::Baseline).map(|_| ())
 }
 
 pub fn verify_linked_program(
@@ -81,6 +82,7 @@ pub fn verify_linked_program(
         units,
         None,
         units.sandbox.then_some(descriptor),
+        CpuProfile::Baseline,
     )
     .map(|_| ())
 }
@@ -92,6 +94,24 @@ pub fn verify_policy_image(
     policy: &[u8],
     sandbox: &[u8],
 ) -> Check<(RuntimeUnits, usize)> {
+    verify_profile_image(
+        bytes,
+        target,
+        authorized,
+        policy,
+        sandbox,
+        CpuProfile::Baseline,
+    )
+}
+pub fn verify_profile_image(
+    bytes: &[u8],
+    target: &str,
+    authorized: RuntimeUnits,
+    policy: &[u8],
+    sandbox: &[u8],
+    profile: CpuProfile,
+) -> Check<(RuntimeUnits, usize)> {
+    require(profile.supports(target), "unsupported CPU profile")?;
     require(
         !policy.is_empty() && authorized.sandbox != sandbox.is_empty(),
         "invalid descriptors",
@@ -102,6 +122,7 @@ pub fn verify_policy_image(
         authorized,
         Some(policy),
         authorized.sandbox.then_some(sandbox),
+        profile,
     )
 }
 
@@ -181,6 +202,7 @@ fn verify_image(
     authorized: RuntimeUnits,
     policy: Option<&[u8]>,
     descriptor: Option<&[u8]>,
+    profile: CpuProfile,
 ) -> Check<(RuntimeUnits, usize)> {
     if let Some(data) = descriptor {
         let [version, flags, lo, hi, entries @ ..] = data else {
@@ -236,10 +258,19 @@ fn verify_image(
                 "incorrect startup index",
             )?;
         }
-        Some(RuntimeUnits::from_flags(data.word(0, true)?)?)
+        let flags = data.word(0, true)?;
+        require(
+            (flags & (3 << 10)) as u64 == super::profile_flags(profile),
+            "incorrect CPU profile",
+        )?;
+        Some(RuntimeUnits::from_flags(flags & !(3 << 10))?)
     } else {
         None
     };
+    require(
+        profile == CpuProfile::Baseline || indexed.is_some(),
+        "missing CPU profile index",
+    )?;
     if image.stripped {
         require(
             indexed.is_some() && policy.is_some(),
@@ -383,7 +414,9 @@ fn verify_image(
     if policy.is_none() {
         require(linked == authorized, "incorrect linked units")?;
     }
-    let expected = runtime_symbols(linked);
+    let mut expected = runtime_symbols(linked);
+    let guard = super::cpu_guard(profile, target);
+    expected.extend(guard);
     require(
         if image.stripped {
             shims.is_subset(&expected)
@@ -394,6 +427,7 @@ fn verify_image(
     )?;
     let count = image.imports.len();
     for name in image.imports {
+        super::check_import(name)?;
         let crt = if target.ends_with("darwin") {
             name == "dyld_stub_binder"
         } else {
@@ -432,7 +466,9 @@ fn verify_image(
                     | "__chkstk_darwin"
             )
         };
+        let guard_import = super::guard_import(profile, target, name);
         if !(crt
+            || guard_import
             || platform_import
                 && (args && super::args_import(name)
                     || clock && super::clock_import(name)
@@ -784,6 +820,7 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
                 continue;
             }
             if sym.short(6)? == 0 {
+                super::check_import(name)?;
                 if kind == 11 || name.starts_with("__silex_") {
                     image.imports.insert(name);
                 }

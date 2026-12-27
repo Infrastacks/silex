@@ -45,7 +45,7 @@ impl Cx<'_, '_> {
                     }
                     if let Ty::Arena { capacity } = ty.ty {
                         let ptr = self.locals[i];
-                        self.init_arena(ptr, capacity);
+                        self.init_arena(ptr, capacity)?;
                         if ty.space == silex_ast::MemorySpace::Enclave {
                             self.arenas.push((ptr, capacity));
                         }
@@ -61,9 +61,9 @@ impl Cx<'_, '_> {
                     let dst = self.place(target)?;
                     if let Ty::Arena { capacity } = target.ty.ty {
                         if target.ty.space == silex_ast::MemorySpace::Enclave {
-                            self.wipe(dst, capacity);
+                            self.wipe(dst, capacity)?;
                         } else {
-                            self.init_arena(dst, capacity);
+                            self.init_arena(dst, capacity)?;
                         }
                         continue;
                     }
@@ -87,7 +87,7 @@ impl Cx<'_, '_> {
                 }
                 S::Break | S::Continue => {
                     let (end, step, base) = *self.loops.last().ok_or("jump outside loop")?;
-                    self.cleanup(base);
+                    self.cleanup(base)?;
                     self.jump(if matches!(stmt.kind, S::Break) {
                         end
                     } else {
@@ -105,7 +105,7 @@ impl Cx<'_, '_> {
         };
         // Function exits copy the result before wiping the entire frame.
         if !function_body {
-            self.cleanup(depth);
+            self.cleanup(depth)?;
         }
         self.arenas.truncate(depth);
         self.b.span = previous;
@@ -296,7 +296,12 @@ impl Cx<'_, '_> {
                 }
                 let stride = usize::try_from(layout(self.p, elem)?.size)?;
                 for (i, item) in items.iter().enumerate() {
-                    self.encode(item, elem, &mut out[i * stride..])?;
+                    let off = i.checked_mul(stride).ok_or("array offset overflow")?;
+                    self.encode(
+                        item,
+                        elem,
+                        out.get_mut(off..).ok_or("array offset outside layout")?,
+                    )?;
                 }
             }
             (ConstVal::Struct { fields, id: actual }, Ty::Struct { id, args })
@@ -504,7 +509,9 @@ impl Cx<'_, '_> {
                 for (i, item) in items.iter().enumerate() {
                     let el = layout(self.p, &item.ty.ty)?;
                     let off = if matches!(ty, Ty::Array { .. }) {
-                        u64::try_from(i)? * el.size
+                        u64::try_from(i)?
+                            .checked_mul(el.size)
+                            .ok_or("array offset overflow")?
                     } else {
                         repr.fields[i]
                     };

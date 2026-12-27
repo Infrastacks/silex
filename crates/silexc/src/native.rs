@@ -10,7 +10,23 @@ use silex_typeck::{
 };
 use std::{fmt::Write as _, io};
 
+use super::CpuProfile;
 use native_verify::RuntimeUnits;
+
+pub fn guard_call(profile: CpuProfile) -> String {
+    silex_codegen_mlir::entry_startup(profile, silex_ir::HOST, "", "")
+}
+
+pub fn guard_driver(cmd: &mut Command, dir: &Path, profile: CpuProfile) -> io::Result<()> {
+    if native_verify::cpu_guard(profile, silex_ir::HOST).is_some() {
+        // Only the entry and the guard are C inputs. The module is already an object.
+        let source = dir.join("cpu.c");
+        fs::write(&source, silex_codegen_mlir::CPU_RUNTIME)?;
+        cmd.args(silex_codegen_mlir::startup_flags(profile))
+            .arg(source);
+    }
+    Ok(())
+}
 pub fn units<'a>(programs: impl IntoIterator<Item = &'a TypedProgram>) -> RuntimeUnits {
     let mut units = RuntimeUnits::default();
     for p in programs {
@@ -137,7 +153,13 @@ pub fn admit(
         }
         for f in &p.mono_fns {
             if f.is_export_c
-                && ((units.args && native_verify::args_import(&f.name))
+                && (((exe || testing)
+                    && native_verify::guard_import(
+                        mode.cpu_profile,
+                        p.target_layout.triple,
+                        &f.name,
+                    ))
+                    || (units.args && native_verify::args_import(&f.name))
                     || (units.clock && native_verify::clock_import(&f.name))
                     || (units.rng && native_verify::rng_import(&f.name, p.target_layout.triple))
                     || (units.fs && native_verify::fs_import(&f.name))
@@ -295,6 +317,7 @@ fn link(
     unit: bool,
     descriptor: &[u8],
     policy: &[u8],
+    profile: CpuProfile,
 ) -> io::Result<Vec<u8>> {
     let dir = TempDirGuard::create("silex-exe")?;
     let entry = dir.0.join("entry.c");
@@ -312,7 +335,7 @@ fn link(
 #endif
 "#,
     );
-    let flags = units.flags();
+    let flags = units.flags() | native_verify::profile_flags(profile);
     writeln!(
         source,
         r#"SX_SECTION("__sx_units") static const uint64_t silex_units[5] = {{{flags},0,0,0,0}};"#
@@ -346,6 +369,7 @@ fn link(
     } else if units.proc && cfg!(target_os = "linux") {
         init = "struct sigaction a={0}; a.sa_handler=SIG_IGN; if(sigemptyset(&a.sa_mask)||sigaction(SIGPIPE,&a,0)) _exit(126);";
     }
+    let startup = silex_codegen_mlir::entry_startup(profile, silex_ir::HOST, copy_args, init);
     let (ret, call) = if unit {
         ("void", "silex_main();return 0;")
     } else {
@@ -353,11 +377,12 @@ fn link(
     };
     write!(
         source,
-        "extern {ret} silex_main(void); int main({params}){{{copy_args}{init}{call}}}"
+        "extern {ret} silex_main(void); int main({params}){{{startup}{call}}}"
     )
     .unwrap();
     fs::write(&entry, source)?;
     let mut cmd = silex_codegen_mlir::clang_driver(None)?;
+    guard_driver(&mut cmd, &dir.0, profile)?;
     cmd.args(["-std=c11", "-fPIE", "-O2"]).arg(entry);
     if cfg!(target_os = "macos") {
         cmd.arg("-Wl,-exported_symbol,_main");
@@ -393,6 +418,7 @@ pub fn stage(
     name: &str,
     objects: &[(String, Vec<u8>)],
     proofs: &[silex_refine::RefinementProofs<'_>],
+    profile: CpuProfile,
     d: &mut DiagBag,
 ) -> Option<()> {
     let units = units(proofs.iter().map(silex_refine::RefinementProofs::program));
@@ -430,18 +456,25 @@ pub fn stage(
         ));
     })
     .ok()?;
-    let bytes = link(objects, units, unit, &descriptor, &policy)
+    let bytes = link(objects, units, unit, &descriptor, &policy, profile)
         .map_err(|e| d.push(fail(e)))
         .ok()?;
     verified(
-        native_verify::verify_policy_image(&bytes, silex_ir::HOST, units, &policy, &descriptor)
-            .and_then(|(linked, _)| {
-                if linked == units {
-                    Ok(())
-                } else {
-                    Err("missing runtime unit".into())
-                }
-            }),
+        native_verify::verify_profile_image(
+            &bytes,
+            silex_ir::HOST,
+            units,
+            &policy,
+            &descriptor,
+            profile,
+        )
+        .and_then(|(linked, _)| {
+            if linked == units {
+                Ok(())
+            } else {
+                Err("missing runtime unit".into())
+            }
+        }),
         d,
     )?;
     outputs

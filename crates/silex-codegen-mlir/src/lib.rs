@@ -29,20 +29,43 @@ mod debug;
 mod llvm_ir;
 mod mlir;
 pub use llvm_ir::emit_llvm_ir;
+pub use silex_typeck::manifest::CpuProfile;
+pub const CPU_RUNTIME: &str = include_str!("silex_rt_cpu.c");
+pub fn entry_startup(profile: CpuProfile, target: &str, copy_args: &str, init: &str) -> String {
+    let guard = native_verify::cpu_guard(profile, target).map_or_else(String::new, |name| {
+        format!("extern void {name}(void); {name}();")
+    });
+    format!("{guard}{copy_args}{init}")
+}
+pub fn startup_flags(profile: CpuProfile) -> &'static [&'static str] {
+    match profile {
+        CpuProfile::Baseline => &[],
+        CpuProfile::X86_64V3 => &["-march=x86-64", "-mno-avx", "-mno-avx2", "-mno-avx512f"],
+        CpuProfile::Armv8Dotprod => &["-march=armv8-a"],
+    }
+}
+pub fn emit_profile_llvm_ir(
+    ir: &silex_ir::IrProgram,
+    target: Option<&str>,
+    profile: CpuProfile,
+    sources: Option<&silex_diag::SourceMap>,
+) -> Result<String, String> {
+    llvm_ir::emit(ir, target, None, profile, sources)
+}
 pub use mlir::{emit_mlir, emit_mlir_with_mode, try_emit_mlir, try_emit_mlir_with_mode};
 pub fn emit_debug_llvm_ir(
     ir: &silex_ir::IrProgram,
     target: Option<&str>,
     sources: &silex_diag::SourceMap,
 ) -> Result<String, String> {
-    llvm_ir::emit(ir, target, None, false, Some(sources))
+    llvm_ir::emit(ir, target, None, CpuProfile::Baseline, Some(sources))
 }
 pub fn emit_llvm_ir_with_mode(
     ir: &silex_ir::IrProgram,
     target: Option<&str>,
-    freestanding: bool,
+    _freestanding: bool,
 ) -> Result<String, String> {
-    llvm_ir::emit(ir, target, None, freestanding, None)
+    llvm_ir::emit(ir, target, None, CpuProfile::Baseline, None)
 }
 use silex_diag::{DiagBag, Diagnostic, ErrorCode, Span};
 use silex_typeck::TypedProgram;
@@ -60,6 +83,7 @@ pub enum OptLevel {
 }
 #[derive(Debug, Clone)]
 pub struct ReleaseCodegenOptions {
+    pub cpu_profile: CpuProfile,
     pub freestanding: bool,
     pub max_stack_bytes: Option<u64>,
     pub target_triple: Option<String>,
@@ -70,6 +94,7 @@ impl Default for ReleaseCodegenOptions {
     fn default() -> Self {
         Self {
             target_triple: None,
+            cpu_profile: CpuProfile::Baseline,
             freestanding: false,
             max_stack_bytes: None,
             module_name: "silex".into(),
@@ -207,6 +232,7 @@ fn versioned_driver(target: Option<&str>) -> std::io::Result<(Command, Vec<u8>)>
 
 /// Exact native compilation inputs after driver configuration.
 pub struct ClangInvocation<'a> {
+    pub cpu_profile: CpuProfile,
     pub program: std::ffi::OsString,
     pub argv: Vec<std::ffi::OsString>,
     pub version: &'a [u8],
@@ -241,6 +267,15 @@ fn clang_with_cache(
     ) {
         cmd.arg("-mno-outline-atomics");
     }
+    match o.cpu_profile {
+        CpuProfile::Baseline => (),
+        CpuProfile::X86_64V3 => {
+            cmd.arg("-march=x86-64-v3");
+        }
+        CpuProfile::Armv8Dotprod => {
+            cmd.arg("-march=armv8-a+dotprod");
+        }
+    }
     if measure_stack(o) {
         cmd.arg("-fstack-size-section");
     }
@@ -263,6 +298,7 @@ fn clang_with_cache(
     let program = cmd.get_program().to_owned();
     let args = cmd.get_args().map(ToOwned::to_owned).collect::<Vec<_>>();
     let invocation = ClangInvocation {
+        cpu_profile: o.cpu_profile,
         program,
         argv: args,
         version: &version,
@@ -400,6 +436,16 @@ pub fn emit_release_with_cache(
     ) -> std::io::Result<Vec<u8>>,
 ) -> Option<ReleaseArtifacts> {
     silex_ir::check_target(p, o.target_triple.as_deref(), false, d)?;
+    if !o.cpu_profile.supports(p.target_layout.triple)
+        || (o.freestanding && o.cpu_profile != CpuProfile::Baseline)
+    {
+        d.push(Diagnostic::error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            Span::dummy(),
+            "unsupported CPU profile for release target",
+        ));
+        return None;
+    }
     if p.target_layout.is_wasm() {
         d.push(Diagnostic::error(
             ErrorCode::E0604_UNSUPPORTED_TARGET,
@@ -426,7 +472,7 @@ pub fn emit_release_with_cache(
     let (header, caps_json) = silex_codegen_cranelift::render_interface(p, &o.module_name)
         .map_err(|e| fail(e.to_string()))
         .ok()?;
-    let llvm_ir = llvm_ir::emit(&ir, target, None, o.freestanding, sources)
+    let llvm_ir = llvm_ir::emit(&ir, target, None, o.cpu_profile, sources)
         .map_err(&mut fail)
         .ok()?;
     let object = clang_with_cache(&llvm_ir, o, sources.is_some(), compile)

@@ -43,12 +43,18 @@ fn wrap(x: i128, (lo, hi): Range) -> i128 {
     if bits > hi { bits - mask - 1 } else { bits }
 }
 pub fn exact(op: &str, x: i128, y: i128, d: Range) -> Option<i128> {
-    let bits = (d.1 - d.0).count_ones();
+    let bits = d.1.checked_sub(d.0)?.count_ones();
     Some(wrap(
         match op {
-            "+" => x + y,
-            "-" => x - y,
-            "*" => x.wrapping_mul(y),
+            "+" => x.checked_add(y)?,
+            "-" => x.checked_sub(y)?,
+            // Unsigned 64-bit products can exceed i128. Reduce in the
+            // target bit-vector domain only after computing the full product.
+            "*" if x >= 0 && y >= 0 => {
+                let product = x.cast_unsigned().checked_mul(y.cast_unsigned())?;
+                (product & d.1.checked_sub(d.0)?.cast_unsigned()).cast_signed()
+            }
+            "*" => x.checked_mul(y)?,
             "/" => x.checked_div(y)?,
             "%" => x.checked_rem(y)?,
             "&" | "&&" => x & y,

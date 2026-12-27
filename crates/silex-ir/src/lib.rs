@@ -205,7 +205,9 @@ pub fn lower_with_budget(
     compile_verified(p, proofs, budget)
         .map_err(|e| {
             d.push(Diagnostic::error(
-                if e.starts_with("E0219") {
+                if e.starts_with("E0113") {
+                    ErrorCode::E0113_NESTING_LIMIT_EXCEEDED
+                } else if e.starts_with("E0219") {
                     ErrorCode::E0219_GPU_DATA_RACE
                 } else if e.starts_with("E0237") {
                     ErrorCode::E0237_GPU_BARRIER_DIVERGENCE

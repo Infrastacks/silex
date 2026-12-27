@@ -103,7 +103,7 @@ impl Builder<'_> {
         size: i64,
         proven: bool,
         kernel: bool,
-    ) -> Value {
+    ) -> super::Res<Value> {
         let (p, len, index) = (args[0], args[1], args[2]);
         self.endpoint(index, len, proven);
         let remaining = match (proven, count) {
@@ -120,7 +120,7 @@ impl Builder<'_> {
         // Device entry points do not validate the header.
         if proven && !kernel {
             let bytes = self.imm("mul", index, size);
-            return self.binary("add", p, bytes);
+            return Ok(self.binary("add", p, bytes));
         }
         // Ensure the last byte of the window fits even for forged lengths.
         let limit = if len.ty == I64 {
@@ -128,16 +128,23 @@ impl Builder<'_> {
         } else {
             u64::from(u32::MAX)
         };
-        let last = limit / (size.cast_unsigned()) - (count.cast_unsigned() - 1);
+        let tail_bytes = count
+            .checked_mul(size)
+            .and_then(|n| n.checked_sub(1))
+            .ok_or("SIMD extent overflow")?;
+        let last = limit
+            .checked_sub(u64::try_from(tail_bytes)?)
+            .and_then(|v| v.checked_div(size.cast_unsigned()))
+            .ok_or("invalid SIMD extent")?;
         let max = self.iconst(len.ty, last.cast_signed());
         self.endpoint(index, max, false);
         let bytes = self.imm("mul", index, size);
         let (addr, overflow) = self.checked("uadd", p, bytes);
         self.guard(overflow, TrapReason::AddressOverflow);
-        let tail = self.iconst(len.ty, count * size - 1);
+        let tail = self.iconst(len.ty, tail_bytes);
         let (_, overflow) = self.checked("uadd", addr, tail);
         self.guard(overflow, TrapReason::AddressOverflow);
-        self.binary("add", p, bytes)
+        Ok(self.binary("add", p, bytes))
     }
     fn dot(&mut self, a: Value, b: Value, mut acc: Value, q4: bool) -> Value {
         for k in 0..8 {
@@ -231,7 +238,7 @@ impl Cx<'_, '_> {
             SimdDotAccI8x16 | SimdDotAccQ4x16 => {
                 let (a, y, acc) = match (op, args) {
                     (SimdDotAccQ4x16, [_, _, _, y, acc]) => {
-                        let w = b.window(args, 8, 1, proven, self.f.is_kernel);
+                        let w = b.window(args, 8, 1, proven, self.f.is_kernel)?;
                         // The window guard can split the block for enclave cleanup.
                         let raw = b.load(Type::V8I8, w, 0);
                         let a = b.one(V16I8, IrInst::Cast(IrInst::SIMD_UNPACK_Q4X16, raw));
@@ -249,7 +256,7 @@ impl Cx<'_, '_> {
             }
             SimdDotI8x16 => b.dot(x, args[1], args[2], false),
             SimdDotQ4x16 => {
-                let w = b.window(args, 8, 1, proven, self.f.is_kernel);
+                let w = b.window(args, 8, 1, proven, self.f.is_kernel)?;
                 b.dot(w, args[3], args[4], true)
             }
             SimdLoadF32x4 | SimdLoadF32x8 | SimdLoadF16x8 | SimdLoadI8x16 | SimdStoreF32x4
@@ -271,7 +278,7 @@ impl Cx<'_, '_> {
                     size,
                     proven,
                     self.f.is_kernel,
-                );
+                )?;
                 let (src, dst) = if op.store() { (args[3], p) } else { (p, out) };
                 let v = b.load(t, src, 0);
                 b.store(v, dst, 0);

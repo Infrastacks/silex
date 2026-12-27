@@ -843,7 +843,7 @@ fn check(
             {
                 let Some([start, sub, count, end]) = index
                     .checked_sub(1)
-                    .and_then(|first| b.insts.get(first..index + 3))
+                    .and_then(|first| b.insts.get(first..)?.get(..4))
                 else {
                     return Err("incomplete proven SIMD window");
                 };
@@ -860,8 +860,10 @@ fn check(
                 elidable: false,
             } = i.kind
             {
-                let compare = b.insts.get(index + 1).ok_or("missing bounds compare")?;
-                let guarded = match b.insts.get(index + 2) {
+                let [_, compare, rest @ ..] = &b.insts[index..] else {
+                    return Err("missing bounds compare");
+                };
+                let guarded = match rest.first() {
                     Some(guard) => {
                         matches!(guard.kind,IrInst::TrapIf{cond,reason:TrapReason::Bounds} if compare.outputs.as_slice()==[cond])
                     }

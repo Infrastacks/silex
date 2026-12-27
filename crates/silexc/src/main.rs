@@ -17,7 +17,9 @@ use silex_codegen_cranelift::{
     CodegenOptions, bundle_archive, emit_all_with_proofs, merge_caps_json, merge_headers,
 };
 use silex_codegen_mlir::native_verify;
-use silex_codegen_mlir::{ReleaseArtifacts, ReleaseCodegenOptions, emit_release_with_cache};
+use silex_codegen_mlir::{
+    CpuProfile, ReleaseArtifacts, ReleaseCodegenOptions, emit_release_with_cache,
+};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -172,6 +174,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
     let mut dev = false;
     let mut out = None;
     let mut target = None;
+    let mut cli_profile = None;
     let mut allow_caps = None;
     let mut pkg_name_override: Option<String> = None;
     let mut emit = None;
@@ -231,6 +234,21 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
                 }
                 _ => (),
             }
+        }
+        if matches!(cmd, "build" | "check" | "inspect" | "test")
+            && let Some(name) = arg.strip_prefix("--cpu-profile=")
+        {
+            let Ok(profile) = name.parse::<CpuProfile>() else {
+                diags.push(Diagnostic::error(
+                    ErrorCode::E0604_UNSUPPORTED_TARGET,
+                    Span::dummy(),
+                    "unknown CPU profile",
+                ));
+                emit_diagnostics(diag_fmt, &diags, &sources);
+                return ExitCode::FAILURE;
+            };
+            cli_profile = Some(profile);
+            continue;
         }
         if matches!(cmd, "build" | "check" | "inspect") {
             if arg == "--freestanding" {
@@ -453,12 +471,6 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
         emit_diagnostics(diag_fmt, &diags, &sources);
         return ExitCode::from(2);
     }
-    let test_opts = TestOptions {
-        release,
-        sim,
-        strict,
-        emit,
-    };
     if layout.is_wasm()
         && mode
             .limit
@@ -613,6 +625,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
             .map(PathBuf::from);
     }
     let mut cache = cache::Cache::new(cache_dir, locked, mode);
+    cache.cli_profile = cli_profile;
     let checked = admission::admit(
         input_path,
         (cmd, allow_caps, member),
@@ -635,6 +648,10 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
         emit_diagnostics(diag_fmt, &diags, &sources);
         return ExitCode::FAILURE;
     };
+    mode.cpu_profile = cache.mode.cpu_profile;
+    if verbose {
+        eprintln!("cpu_profile: {}", mode.cpu_profile);
+    }
     if cache.status == "hit" {
         if diag_fmt != DiagFormat::Human {
             emit_diagnostics(diag_fmt, &diags, &sources);
@@ -680,11 +697,22 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
             }
             "test" => {
                 return run_tests(
-                    test_opts, &programs, &proofs, diag_fmt, &mut diags, &sources,
+                    TestOptions {
+                        cpu_profile: mode.cpu_profile,
+                        release,
+                        sim,
+                        strict,
+                        emit,
+                    },
+                    &programs,
+                    &proofs,
+                    diag_fmt,
+                    &mut diags,
+                    &sources,
                 );
             }
             "inspect" => {
-                if let Some(snapshot) = info.render(&proofs, &mut diags)
+                if let Some(snapshot) = info.render(mode.cpu_profile, &proofs, &mut diags)
                     && !diags.has_errors()
                 {
                     if diag_fmt == DiagFormat::Sarif && !args.iter().any(|arg| arg == "--json") {
@@ -819,7 +847,14 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
             );
         }
     }
-    if !diags.items().is_empty() || diag_fmt != DiagFormat::Human {
+    if cmd == "build"
+        && let DiagFormat::Json(name) = diag_fmt
+    {
+        // The diagnostic crate owns the schema. Add driver metadata only to builds.
+        let mut report = diags.render_json(&sources);
+        report.insert_str(1, &format!(r#""cpu_profile":"{}", "#, mode.cpu_profile));
+        workspace::json(name, &report);
+    } else if !diags.items().is_empty() || diag_fmt != DiagFormat::Human {
         emit_diagnostics(diag_fmt, &diags, &sources);
     }
     if diags.has_errors() {
@@ -916,6 +951,7 @@ fn module_stem(prog: &TypedProgram, idx: usize) -> String {
 
 #[derive(Default, Clone, Copy)]
 struct BuildMode<'a> {
+    cpu_profile: CpuProfile,
     objects: Option<&'a cache::Objects>,
     sources: Option<&'a SourceMap>,
     release: bool,
@@ -1184,7 +1220,15 @@ fn build_package(
             }
         }
     } else if emit.split(',').any(|k| k == "exe")
-        && native::stage(&mut outputs, package_name, &objects, proofs, diags).is_none()
+        && native::stage(
+            &mut outputs,
+            package_name,
+            &objects,
+            proofs,
+            mode.cpu_profile,
+            diags,
+        )
+        .is_none()
     {
         return false;
     }
@@ -1243,6 +1287,7 @@ fn build_package(
 }
 
 struct TestOptions<'a> {
+    cpu_profile: CpuProfile,
     release: bool,
     sim: bool,
     strict: bool,
@@ -1250,6 +1295,7 @@ struct TestOptions<'a> {
 }
 fn run_tests(
     TestOptions {
+        cpu_profile,
         release,
         sim,
         strict,
@@ -1381,6 +1427,7 @@ fn run_tests(
             &proofs[idx],
             &opts,
             BuildMode {
+                cpu_profile,
                 release,
                 ..BuildMode::default()
             },
@@ -1438,7 +1485,7 @@ fn run_tests(
     // Whole-module objects include ordinary functions. Retain their runtime
     // symbols. The test effect check and child sandbox use only allowed grants.
     units.stdio = false;
-    let mut startup = String::new();
+    let mut startup = native::guard_call(cpu_profile);
     if units.sandbox {
         let mut policy = BuildPolicy::default();
         policy.capabilities.insert(silex_ast::CapKind::Sandbox);
@@ -1473,6 +1520,7 @@ fn run_tests(
         ErrorCode::E0608_NATIVE_RT_LINK_FAILED
     };
     let compile_out = match silex_codegen_mlir::clang_driver(None).and_then(|mut cmd| {
+        native::guard_driver(&mut cmd, tmp_dir, cpu_profile)?;
         native::runtimes(&mut cmd, tmp_dir, units)?;
         if sim {
             cmd.arg("-pthread");
@@ -1633,23 +1681,23 @@ fn print_usage() {
     );
     println!("  silexc --version");
     println!(
-        "  silexc verify <executable> --manifest <silex.toml> [-p <member>] [--target <triple>] [--expected-sha256 <hex>] [--json] [--diag=json]"
+        "  silexc verify <executable> --manifest <silex.toml> [-p <member>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--expected-sha256 <hex>] [--json] [--diag=json]"
     );
     println!("  silexc --explain <CODE>");
     println!(
-        "  silexc inspect --json <file.sx|dir|silex.toml> [-p <member>] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
+        "  silexc inspect --json <file.sx|dir|silex.toml> [-p <member>] [--locked] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!("  silexc lock <dir|silex.toml> [--locked] [--diag=human|json|sarif]");
     println!("  silexc fmt [--check] [--diag=human|json] <path...>");
     println!("  silexc parse <file.sx> [--ast=json|--emit=ast-json] [--diag=human|json]");
     println!(
-        "  silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
+        "  silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--freestanding] [--boot-format=pvh|multiboot2] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
+        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc test <file.sx|dir|silex.toml> [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--diag=human|json]"
+        "  silexc test <file.sx|dir|silex.toml> [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--diag=human|json]"
     );
     println!(
         "  build/test: --require-gpu-tools validates selected GPU outputs (default mlir,ptx,spv)"
@@ -1785,6 +1833,7 @@ fn generate(
         emit_release_with_cache(
             p,
             &ReleaseCodegenOptions {
+                cpu_profile: mode.cpu_profile,
                 target_triple: o.target_triple.clone(),
                 freestanding: mode.freestanding,
                 max_stack_bytes: mode.limit,
@@ -1848,15 +1897,12 @@ fn generate(
         result.wasm_imports = silex_codegen_mlir::checked_wasm_imports(p, &ir, d)?;
     }
     if (wants("llvm-ir") || wants("wasm")) && result.llvm_ir.is_empty() {
-        result.llvm_ir = if let Some(sources) = mode.sources {
-            silex_codegen_mlir::emit_debug_llvm_ir(&ir, o.target_triple.as_deref(), sources)
-        } else {
-            silex_codegen_mlir::emit_llvm_ir_with_mode(
-                &ir,
-                o.target_triple.as_deref(),
-                mode.freestanding,
-            )
-        }
+        result.llvm_ir = silex_codegen_mlir::emit_profile_llvm_ir(
+            &ir,
+            o.target_triple.as_deref(),
+            mode.cpu_profile,
+            mode.sources,
+        )
         .map_err(|e| {
             d.push(Diagnostic::error(
                 if p.target_layout.is_wasm() {

@@ -17,7 +17,8 @@ pub fn directory_error(err: &io::Error) -> super::Diagnostic {
 
 pub struct Cache {
     pub locked: bool,
-    mode: BuildMode<'static>,
+    pub mode: BuildMode<'static>,
+    pub cli_profile: Option<super::CpuProfile>,
     dir: Option<PathBuf>,
     pending: Option<storage::Entry>,
     pub status: &'static str,
@@ -28,6 +29,7 @@ impl Cache {
             dir,
             locked,
             mode,
+            cli_profile: None,
             pending: None,
             status: "disabled",
         }
@@ -54,6 +56,11 @@ impl Cache {
         field(&mut key, "schema", SCHEMA.as_bytes());
         field(&mut key, "compiler", BUILD.as_bytes());
         field(&mut key, "target", layout.triple.as_bytes());
+        field(
+            &mut key,
+            "cpu_profile",
+            self.mode.cpu_profile.name().as_bytes(),
+        );
         field(
             &mut key,
             "layout",
@@ -691,6 +698,7 @@ fn object_key(
     let mut key = Vec::new();
     field(&mut key, "settings", settings.as_bytes());
     field(&mut key, "schema", OBJECT_SCHEMA.as_bytes());
+    field(&mut key, "cpu_profile", call.cpu_profile.name().as_bytes());
     field(&mut key, "build", BUILD.as_bytes());
     field(
         &mut key,

@@ -576,7 +576,52 @@ fn check_graph(
     target_layout: silex_ast::TargetLayout,
     diags: &mut DiagBag,
 ) -> Option<Vec<TypedProgram>> {
+    let span = modules
+        .first()
+        .map_or_else(silex_diag::Span::dummy, |(_, m)| m.span);
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                check_graph_inner(modules, core, policy, include_tests, target_layout, diags)
+            })
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+    })
+    .unwrap_or_else(|_| {
+        diags.push(Diagnostic::error(
+            silex_diag::ErrorCode::E0113_NESTING_LIMIT_EXCEEDED,
+            span,
+            "could not reserve bounded type-checker stack",
+        ));
+        None
+    })
+}
+
+fn check_graph_inner(
+    modules: &[Input<'_>],
+    core: &[Module],
+    policy: BuildPolicy,
+    include_tests: bool,
+    target_layout: silex_ast::TargetLayout,
+    diags: &mut DiagBag,
+) -> Option<Vec<TypedProgram>> {
+    use silex_ast::depth::{Bounded, MAX_AST_DEPTH};
     const MAX_ROUNDS: usize = 32;
+    // Validate before resolution, cloning, or any recursive soundness pass.
+    for module in modules.iter().map(|(_, m)| *m).chain(core) {
+        if !module.within(MAX_AST_DEPTH) {
+            diags.push(Diagnostic::error(
+                silex_diag::ErrorCode::E0113_NESTING_LIMIT_EXCEEDED,
+                module.span,
+                "type checking supports up to 128 nested expressions, patterns or types",
+            ));
+            return None;
+        }
+    }
     if !target_layout.valid() {
         diags.push(Diagnostic::error(
             silex_diag::ErrorCode::E0604_UNSUPPORTED_TARGET,

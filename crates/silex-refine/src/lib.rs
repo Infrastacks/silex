@@ -263,6 +263,31 @@ pub fn verify_program_with_budget<'a>(
     d: &mut DiagBag,
     steps: usize,
 ) -> Option<RefinementProofs<'a>> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn_scoped(scope, || verify_program_with_budget_inner(p, d, steps))
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+    })
+    .unwrap_or_else(|_| {
+        d.push(Diagnostic::error(
+            ErrorCode::E0113_NESTING_LIMIT_EXCEEDED,
+            Span::dummy(),
+            "could not reserve bounded refinement stack",
+        ));
+        None
+    })
+}
+
+fn verify_program_with_budget_inner<'a>(
+    p: &'a TypedProgram,
+    d: &mut DiagBag,
+    steps: usize,
+) -> Option<RefinementProofs<'a>> {
     if d.has_errors() {
         return None;
     }
@@ -278,8 +303,16 @@ pub fn verify_program_with_budget<'a>(
         ));
         return None;
     }
+    if let Some(f) = p.mono_fns.iter().find(|f| !f.within_depth_limit()) {
+        d.push(Diagnostic::error(
+            ErrorCode::E0113_NESTING_LIMIT_EXCEEDED,
+            f.span,
+            "refinement depth exceeds 128",
+        ));
+        return None;
+    }
     if let Some(initializers) = &p.initializers {
-        verify_program_with_budget(initializers, d, steps)?;
+        verify_program_with_budget_inner(initializers, d, steps)?;
     }
     check_recursion_edges(p, d);
     if d.has_errors() {
@@ -344,6 +377,11 @@ pub fn verify_program_with_budget<'a>(
         }
         let entry: Vec<_> = f.params.iter().map(|&id| cx.local(id)).collect();
         cx.clauses(&f.contracts.requires, &entry, &[], None, None);
+        if let Some((_, span)) = f.contracts.requires.first() {
+            let impossible =
+                cx.solver.vacuity(&cx.state.facts) == solver::Vacuity::ProvedContradiction;
+            cx.d.record_requires(*span, impossible);
+        }
         cx.capture_old(&f.contracts, &entry);
         cx.entry_measure = f
             .contracts

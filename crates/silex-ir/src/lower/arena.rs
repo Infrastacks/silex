@@ -3,22 +3,31 @@ use silex_typeck::layout::ARENA_BASE_ALIGN;
 
 impl Cx<'_, '_> {
     // Fresh slices are readable. Initialize the data as well as the offset.
-    pub(super) fn init_arena(&mut self, ptr: Value, capacity: u64) {
-        self.b
-            .effect(IrInst::InitArena(ptr, capacity + ARENA_BASE_ALIGN));
+    pub(super) fn init_arena(&mut self, ptr: Value, capacity: u64) -> Res<()> {
+        self.b.effect(IrInst::InitArena(
+            ptr,
+            capacity
+                .checked_add(ARENA_BASE_ALIGN)
+                .ok_or("arena size overflow")?,
+        ));
+        Ok(())
     }
-    pub(super) fn cleanup(&mut self, depth: usize) {
+    pub(super) fn cleanup(&mut self, depth: usize) -> Res<()> {
         for i in (depth..self.arenas.len()).rev() {
             let (ptr, capacity) = self.arenas[i];
-            self.wipe(ptr, capacity);
+            self.wipe(ptr, capacity)?;
             self.b.effect(IrInst::EndArena(ptr));
         }
+        Ok(())
     }
-    pub(super) fn wipe(&mut self, ptr: Value, capacity: u64) {
+    pub(super) fn wipe(&mut self, ptr: Value, capacity: u64) -> Res<()> {
         self.b.effect(IrInst::VolatileZeroize {
             ptr,
-            len: capacity + ARENA_BASE_ALIGN,
+            len: capacity
+                .checked_add(ARENA_BASE_ALIGN)
+                .ok_or("arena size overflow")?,
         });
+        Ok(())
     }
     pub(super) fn arena_call(
         &mut self,
@@ -37,9 +46,9 @@ impl Cx<'_, '_> {
         if k == K::ArenaReset {
             let zero = self.zero();
             if arena.ty.space == silex_ast::MemorySpace::Enclave {
-                self.wipe(ptr, capacity);
+                self.wipe(ptr, capacity)?;
             } else {
-                self.init_arena(ptr, capacity);
+                self.init_arena(ptr, capacity)?;
             }
             return Ok(zero);
         }

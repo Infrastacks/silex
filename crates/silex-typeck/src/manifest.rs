@@ -46,9 +46,50 @@ pub enum PackageId {
     Dep { key: String, lock_digest: String },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CpuProfile {
+    #[default]
+    Baseline,
+    X86_64V3,
+    Armv8Dotprod,
+}
+impl CpuProfile {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::X86_64V3 => "x86-64-v3",
+            Self::Armv8Dotprod => "armv8-dotprod",
+        }
+    }
+    pub fn supports(self, target: &str) -> bool {
+        match self {
+            Self::Baseline => true,
+            Self::X86_64V3 => target == "x86_64-unknown-linux-gnu",
+            Self::Armv8Dotprod => {
+                matches!(target, "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin")
+            }
+        }
+    }
+}
+impl std::fmt::Display for CpuProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+impl std::str::FromStr for CpuProfile {
+    type Err = &'static str;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        [Self::Baseline, Self::X86_64V3, Self::Armv8Dotprod]
+            .into_iter()
+            .find(|p| p.name() == name)
+            .ok_or("unknown CPU profile")
+    }
+}
+
 /// Authoritative root build policy parsed from `silex.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildPolicy {
+    pub cpu_profile: Option<CpuProfile>,
     pub max_shared_bytes: Option<u64>,
     pub config: BTreeMap<String, silex_ast::Literal>,
     pub policy_aliases: BTreeMap<String, String>,
@@ -614,6 +655,7 @@ impl BuildPolicy {
                     continue;
                 }
                 section = match name {
+                    "build" if !vendored => Section::Build,
                     "config" if !vendored => Section::Config,
                     "policy_aliases" if !vendored => Section::Aliases,
                     "dependencies" => Section::Dependencies,
@@ -735,6 +777,19 @@ impl BuildPolicy {
                         invalid(line_span, diags, "invalid or duplicate dependency");
                     }
                 }
+                Section::Build if key == "cpu_profile" => {
+                    if let Some(name) = parse_toml_string(val, line_span, diags) {
+                        match name.parse() {
+                            Ok(profile) => policy.cpu_profile = Some(profile),
+                            Err(e) => diags.push(Diagnostic::error(
+                                ErrorCode::E0604_UNSUPPORTED_TARGET,
+                                line_span,
+                                e,
+                            )),
+                        }
+                    }
+                }
+                Section::Build => invalid(line_span, diags, "unknown build setting"),
                 Section::Package => match key {
                     "name" => {
                         if let Some(s) = parse_toml_string(val, line_span, diags) {
@@ -979,6 +1034,7 @@ impl BuildPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
+    Build,
     Gpu,
     Config,
     Aliases,

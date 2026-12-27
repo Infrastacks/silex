@@ -365,30 +365,139 @@ impl TypedProgram {
         caps
     }
 }
+// HIR may include implicit conversions and generated nodes. Validate it
+// before the first recursive analysis, including for direct library callers.
+const HIR_LIMIT: usize = silex_ast::depth::MAX_AST_DEPTH;
+impl HirPattern {
+    fn check_depth(&self, n: usize) -> Option<()> {
+        let n = n.checked_sub(1)?;
+        match &self.kind {
+            HirPatternKind::EnumVariant { args, .. } => {
+                for p in args {
+                    p.check_depth(n)?;
+                }
+            }
+            HirPatternKind::Struct { fields, .. } => {
+                for (_, p) in fields {
+                    p.check_depth(n)?;
+                }
+            }
+            _ => (),
+        }
+        Some(())
+    }
+}
+impl ContractTerm {
+    fn check_depth(&self, n: usize) -> Option<()> {
+        let n = n.checked_sub(1)?;
+        match self {
+            Self::Forall {
+                target,
+                start,
+                end,
+                atoms,
+                ..
+            } => {
+                target.check_depth(n)?;
+                start.check_depth(n)?;
+                end.check_depth(n)?;
+                for (_, t) in atoms {
+                    t.check_depth(n)?;
+                }
+            }
+            Self::Field(t, ..) | Self::Old(t) | Self::Unary(_, t, _) => t.check_depth(n)?,
+            Self::Binary(_, x, y, _) => {
+                x.check_depth(n)?;
+                y.check_depth(n)?;
+            }
+            _ => (),
+        }
+        Some(())
+    }
+}
+impl MonoFn {
+    pub fn within_depth_limit(&self) -> bool {
+        let mut valid = true;
+        let mut inspect = |e: &HirExpr| {
+            valid &= e.ty.ty.within_depth(HIR_LIMIT);
+            match &e.kind {
+                HirExprKind::While {
+                    invariants,
+                    decreases,
+                    ..
+                } => {
+                    valid &= invariants
+                        .iter()
+                        .chain(decreases)
+                        .all(|(t, _)| t.check_depth(HIR_LIMIT).is_some());
+                }
+                HirExprKind::ForRange { invariants, .. } => {
+                    valid &= invariants
+                        .iter()
+                        .all(|(t, _)| t.check_depth(HIR_LIMIT).is_some());
+                }
+                _ => (),
+            }
+        };
+        self.body.walk(&mut inspect, HIR_LIMIT).is_some()
+            && self
+                .refinement
+                .iter()
+                .chain(self.locals.iter().filter_map(|l| l.refinement.as_ref()))
+                .all(|e| e.walk(&mut inspect, HIR_LIMIT).is_some())
+            && valid
+            && self.ret.ty.within_depth(HIR_LIMIT)
+            && self
+                .type_args
+                .iter()
+                .chain(self.locals.iter().map(|l| &l.ty.ty))
+                .all(|ty| ty.within_depth(HIR_LIMIT))
+            && self
+                .contracts
+                .requires
+                .iter()
+                .chain(&self.contracts.ensures)
+                .chain(&self.contracts.decreases)
+                .all(|(t, _)| t.check_depth(HIR_LIMIT).is_some())
+    }
+}
 impl HirBlock {
     pub fn visit(&self, visit: &mut impl FnMut(&HirExpr)) {
+        let _ = self.walk(visit, usize::MAX);
+    }
+    fn walk(&self, visit: &mut impl FnMut(&HirExpr), remaining: usize) -> Option<()> {
         use HirStmtKind as S;
         for s in &self.stmts {
+            if remaining <= HIR_LIMIT
+                && let S::Let { pattern, .. } = &s.kind
+            {
+                pattern.check_depth(HIR_LIMIT)?;
+            }
             match &s.kind {
                 S::Let { init, .. }
                 | S::Var { init, .. }
                 | S::Expr(init)
-                | S::Return(Some(init)) => init.visit(visit),
+                | S::Return(Some(init)) => init.walk(visit, remaining)?,
                 S::Assign { target, value } => {
-                    target.visit(visit);
-                    value.visit(visit);
+                    target.walk(visit, remaining)?;
+                    value.walk(visit, remaining)?;
                 }
                 S::Break | S::Continue | S::Return(None) => (),
             }
         }
         if let Some(e) = &self.tail {
-            e.visit(visit);
+            e.walk(visit, remaining)?;
         }
+        Some(())
     }
 }
 impl HirExpr {
     pub(crate) fn visit(&self, visit: &mut impl FnMut(&Self)) {
+        let _ = self.walk(visit, usize::MAX);
+    }
+    fn walk(&self, visit: &mut impl FnMut(&Self), remaining: usize) -> Option<()> {
         use HirExprKind as E;
+        let remaining = remaining.checked_sub(1)?;
         visit(self);
         match &self.kind {
             E::ArrayRepeat { value, .. }
@@ -397,10 +506,10 @@ impl HirExpr {
             | E::Try(value)
             | E::Field { base: value, .. }
             | E::SliceLen { base: value }
-            | E::Cast { expr: value, .. } => value.visit(visit),
+            | E::Cast { expr: value, .. } => value.walk(visit, remaining)?,
             E::ArrayLit(es) | E::StructLit { fields: es, .. } | E::EnumCtor { args: es, .. } => {
                 for e in es {
-                    e.visit(visit);
+                    e.walk(visit, remaining)?;
                 }
             }
             E::Binary { lhs, rhs, .. }
@@ -408,50 +517,53 @@ impl HirExpr {
                 base: lhs,
                 index: rhs,
             } => {
-                lhs.visit(visit);
-                rhs.visit(visit);
+                lhs.walk(visit, remaining)?;
+                rhs.walk(visit, remaining)?;
             }
             E::Call { args, .. } => {
                 for a in args {
-                    a.expr.visit(visit);
+                    a.expr.walk(visit, remaining)?;
                 }
             }
             E::Slice {
                 base, start, end, ..
             } => {
-                base.visit(visit);
+                base.walk(visit, remaining)?;
                 for e in start.iter().chain(end) {
-                    e.visit(visit);
+                    e.walk(visit, remaining)?;
                 }
             }
-            E::Block(b) | E::Loop { body: b } => b.visit(visit),
+            E::Block(b) | E::Loop { body: b } => b.walk(visit, remaining)?,
             E::If {
                 cond,
                 then_block,
                 else_branch,
             } => {
-                cond.visit(visit);
-                then_block.visit(visit);
+                cond.walk(visit, remaining)?;
+                then_block.walk(visit, remaining)?;
                 if let Some(e) = else_branch {
-                    e.visit(visit);
+                    e.walk(visit, remaining)?;
                 }
             }
             E::Match { scrutinee, arms } => {
-                scrutinee.visit(visit);
+                scrutinee.walk(visit, remaining)?;
                 for a in arms {
-                    a.body.visit(visit);
+                    if remaining <= HIR_LIMIT {
+                        a.pattern.check_depth(HIR_LIMIT)?;
+                    }
+                    a.body.walk(visit, remaining)?;
                 }
             }
             E::While { cond, body, .. } => {
-                cond.visit(visit);
-                body.visit(visit);
+                cond.walk(visit, remaining)?;
+                body.walk(visit, remaining)?;
             }
             E::ForRange {
                 start, end, body, ..
             } => {
-                start.visit(visit);
-                end.visit(visit);
-                body.visit(visit);
+                start.walk(visit, remaining)?;
+                end.walk(visit, remaining)?;
+                body.walk(visit, remaining)?;
             }
             E::IntLit { .. }
             | E::BoolLit(_)
@@ -462,6 +574,7 @@ impl HirExpr {
             | E::Const(_)
             | E::Error => (),
         }
+        Some(())
     }
 }
 

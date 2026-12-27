@@ -143,6 +143,29 @@ impl SpacedTy {
 }
 
 impl Ty {
+    pub(crate) fn within_depth(&self, n: usize) -> bool {
+        let Some(n) = n.checked_sub(1) else {
+            return false;
+        };
+        match self {
+            Self::ThreadHandle(t)
+            | Self::Spsc(_, t, _)
+            | Self::ProjectedArray { elem: t, .. }
+            | Self::Array { elem: t, .. }
+            | Self::Slice(t)
+            | Self::MutSlice(t)
+            | Self::Option(t) => t.within_depth(n),
+            Self::Struct { args, .. } | Self::Enum { args, .. } => {
+                args.iter().all(|t| t.within_depth(n))
+            }
+            Self::AssocProj { receiver, args, .. } => {
+                receiver.within_depth(n) && args.iter().all(|t| t.within_depth(n))
+            }
+            Self::Result { ok, err } => ok.within_depth(n) && err.within_depth(n),
+            _ => true,
+        }
+    }
+
     pub(crate) fn unresolved(&self) -> bool {
         match self {
             Self::Error

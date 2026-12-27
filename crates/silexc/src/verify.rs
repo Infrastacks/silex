@@ -151,8 +151,19 @@ fn verify(args: &[String]) -> Result<String, Failure> {
     let mut manifest = None;
     let mut target = None;
     let mut pin = None;
+    let mut profile = None;
     let mut it = args.iter().map(String::as_str);
     while let Some(arg) = it.next() {
+        if let Some(name) = arg.strip_prefix("--cpu-profile=") {
+            if profile.is_some() {
+                return Err((TARGET, "duplicate --cpu-profile".into()));
+            }
+            profile = Some(
+                name.parse::<super::CpuProfile>()
+                    .map_err(|e| (TARGET, e.into()))?,
+            );
+            continue;
+        }
         let slot = match arg {
             "--no-cache" | "--json" | "--diag=json" => continue,
             "-p" | "--package" => &mut selected,
@@ -189,6 +200,7 @@ fn verify(args: &[String]) -> Result<String, Failure> {
     let policies = load(Path::new(manifest), selected, &mut d).ok_or_else(|| {
         let code = match d.items().first().map(|item| item.code) {
             Some(ErrorCode::E0513_INVALID_WORKSPACE) => ErrorCode::E0513_INVALID_WORKSPACE,
+            Some(TARGET) => TARGET,
             _ => MANIFEST,
         };
         (
@@ -209,6 +221,12 @@ fn verify(args: &[String]) -> Result<String, Failure> {
             "expected a supported hosted executable target".into(),
         ));
     }
+    let profile = profile
+        .or(policies[&PackageId::Root].cpu_profile)
+        .unwrap_or_default();
+    if !profile.supports(target) {
+        return Err((TARGET, "incompatible CPU profile".into()));
+    }
     let units = authorized(&policies)?;
     let policy =
         native_verify::policy_descriptor_from_policies(&policies).map_err(|e| (MANIFEST, e))?;
@@ -220,7 +238,7 @@ fn verify(args: &[String]) -> Result<String, Failure> {
         return Err((BINARY, "executable SHA-256 mismatch".into()));
     }
     let (linked, count) =
-        native_verify::verify_policy_image(&bytes, target, units, &policy, &sandbox)
+        native_verify::verify_profile_image(&bytes, target, units, &policy, &sandbox, profile)
             .map_err(|e| (BINARY, e))?;
     let mut w = JsonWriter::new();
     w.begin_object();
@@ -236,6 +254,7 @@ fn verify(args: &[String]) -> Result<String, Failure> {
     w.field_str("executable", exe);
     w.field_str("sha256", &digest);
     w.field_str("target", target);
+    w.field_str("cpu_profile", profile.name());
     w.field_str("manifest", manifest);
     write_units(&mut w, "authorized_units", units);
     write_units(&mut w, "linked_units", linked);

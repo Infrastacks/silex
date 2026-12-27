@@ -469,6 +469,7 @@ impl InspectInfo {
 
     pub fn render(
         mut self,
+        profile: super::CpuProfile,
         proofs: &[silex_refine::RefinementProofs<'_>],
         d: &mut DiagBag,
     ) -> Option<String> {
@@ -603,6 +604,7 @@ impl InspectInfo {
         w.begin_object();
         w.field_u64("schema_version", 1);
         w.field_str("compiler_version", silex_diag::COMPILER_VERSION);
+        w.field_str("cpu_profile", profile.name());
         w.key("target");
         w.begin_object();
         w.field_str("triple", target.triple);

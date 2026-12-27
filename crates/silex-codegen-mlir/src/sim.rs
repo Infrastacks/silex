@@ -177,7 +177,7 @@ fn compile(
             return Err("reserved simulator symbol".into());
         }
     }
-    let mut ll = llvm_ir::emit(&ir, None, Some(p), false, None)?;
+    let mut ll = llvm_ir::emit(&ir, None, Some(p), crate::CpuProfile::Baseline, None)?;
     for (i, f) in p.mono_fns.iter().enumerate() {
         if f.origin_fn < p.root_first_fn || !f.name.starts_with("sim_test_") || f.is_kernel {
             continue;

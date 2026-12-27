@@ -12,8 +12,14 @@ fn range(op: &str, (low, high): Range, (rhs_min, rhs_max): Range, width: Range) 
         return exact(op, low, rhs_min, width).map_or(width, |x| (x, x));
     }
     let r = match op {
-        "+" => (low + rhs_min, high + rhs_max),
-        "-" => (low - rhs_max, high - rhs_min),
+        "+" => match (low.checked_add(rhs_min), high.checked_add(rhs_max)) {
+            (Some(l), Some(h)) => (l, h),
+            _ => return width,
+        },
+        "-" => match (low.checked_sub(rhs_max), high.checked_sub(rhs_min)) {
+            (Some(l), Some(h)) => (l, h),
+            _ => return width,
+        },
         "cast" => (low, high),
         "*" if rhs_min == rhs_max => {
             let (Some(x), Some(y)) = (low.checked_mul(rhs_min), high.checked_mul(rhs_min)) else {
@@ -97,12 +103,19 @@ pub struct Solver {
     contract_steps: usize,
     join_steps: usize,
     witness_steps: usize,
+    vacuity_steps: usize,
     window_steps: usize,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum WindowProof {
     Endpoints,
     Scaled { base: bool, offset: bool },
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Vacuity {
+    ProvedContradiction,
+    Satisfiable,
+    UnknownOrTimeout,
 }
 pub enum Answer {
     Proven,
@@ -123,6 +136,7 @@ impl Solver {
             contract_steps: steps,
             join_steps: steps,
             witness_steps: steps,
+            vacuity_steps: steps,
             window_steps: steps,
         }
     }
@@ -135,6 +149,22 @@ impl Solver {
         std::mem::swap(&mut self.steps, &mut self.contract_steps);
         answer
     }
+    pub(super) fn vacuity(&mut self, facts: &[(Id, bool)]) -> Vacuity {
+        // solve only reads the DAG. Do not intern false: that would charge
+        // contract fuel and change node IDs and later table costs.
+        let goal = self.nodes.len();
+        self.nodes.push((Node::Lit(0), (0, 0)));
+        std::mem::swap(&mut self.steps, &mut self.vacuity_steps);
+        let answer = self.solve(facts, goal, true);
+        std::mem::swap(&mut self.steps, &mut self.vacuity_steps);
+        self.nodes.pop();
+        match answer {
+            Ok(Answer::Proven) => Vacuity::ProvedContradiction,
+            Ok(Answer::Model(_)) => Vacuity::Satisfiable,
+            _ => Vacuity::UnknownOrTimeout,
+        }
+    }
+
     // A counterexample to false witnesses a feasible path. Keep this optional
     // inspection query from consuming the budget for later proof obligations.
     pub(super) fn has_path_witness(&mut self, facts: &[(Id, bool)]) -> bool {
@@ -500,7 +530,7 @@ impl Solver {
                 || size == 0
                 || stride < size
                 || stride > maximum
-                || delta > stride - size
+                || delta.checked_add(size).is_none_or(|end| end > stride)
                 || self.nodes[k].1.0 < 0
             {
                 return Ok(None);
@@ -1042,8 +1072,22 @@ impl Solver {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, Solver, exact, range};
+    use super::{Answer, Solver, Vacuity, exact, range};
     use super::{strict_decrement, strict_increment};
+    #[test]
+    fn vacuity_isolated_even_on_timeout() {
+        let mut s = Solver::new(1000);
+        let zero = s.lit(0);
+        let before = (s.steps, s.contract_steps, s.witness_steps, s.nodes.len());
+        assert_eq!(s.vacuity(&[]), Vacuity::Satisfiable);
+        assert_eq!(s.vacuity(&[(zero, true)]), Vacuity::ProvedContradiction);
+        s.vacuity_steps = 0;
+        assert_eq!(s.vacuity(&[(zero, true)]), Vacuity::UnknownOrTimeout);
+        assert_eq!(
+            before,
+            (s.steps, s.contract_steps, s.witness_steps, s.nodes.len())
+        );
+    }
     #[test]
     fn window_preserves_mandatory_fuel() {
         let mut s = Solver::new(1000);

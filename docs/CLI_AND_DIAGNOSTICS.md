@@ -28,7 +28,8 @@ silexc test [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--no-cache] [
 | `--no-cache` | `check`, `build`, `test`, `fmt`, `lock`, `verify` | Disable cache reads and writes (required for CI, release, signing, and audit runs) |
 | `--stats` | `check`, `build` | Print `cache: hit\|miss\|disabled\|bypassed` to stderr |
 | `--locked` | `check`, `build`, `test`, `inspect`, `lock` | Require up-to-date `silex.lock`; disables `SILEX_CACHE_DIR` and object cache |
-| `--target <triple>` | `check`, `build`, `inspect` | Target triple (default: host) |
+| `--target <triple>` | `check`, `build`, `inspect`, `verify` | Target triple (default: host) |
+| `--cpu-profile=<name>` | `check`, `build`, `inspect`, `test`, `verify` | Select target ISA profile (`baseline`, `x86-64-v3`, `armv8-dotprod`; default `baseline` or `[build] cpu_profile` in `silex.toml`). Non-baseline profiles require hosted `--release` output on a matching architecture (else `E0604`). Hosted executables embed a baseline startup CPU guard; `--emit=obj` and `--emit=lib` carry no guard and require a compatible host CPU at link/runtime. |
 | `--freestanding` | `check`, `build`, `inspect` | Freestanding mode (required for bare-metal; requires `--release` for `build`) |
 | `--max-stack-bytes <N>` | `check`, `build`, `inspect` | Positive static stack limit (default: 4096 on 32-bit, 16384 on 64-bit bare metal) |
 | `--dev` / `--release` | `build`, `test` | Select Cranelift dev or LLVM/MLIR release backend (mutually exclusive) |
@@ -242,6 +243,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (110 
 | `E0607_BINARY_VERIFY_FAILED` | `abi` | Native verification failed. Check the target, capability grants, symbols, archive index and executable loader. Only standard startup code is allowed. No artifacts were published. |
 | `E0608_NATIVE_RT_LINK_FAILED` | `abi` | Check the native Clang toolchain, SDK and runtime link. |
 | `E0609_BOOT_IMAGE_LINK_FAILED` | `abi` | Check freestanding ELF sections, relocations, undefined symbols, and boot memory limits. |
+| `W0701_VACUOUS_REQUIRES` | `refinement` | The `requires` preconditions are statically contradictory across every concrete instance (vacuously satisfiable proof). This warning does not stop the build; fix or remove the contradictory precondition. |
 | `E0701_REFINEMENT_TIMEOUT` | `refinement` | Simplify the refinement to fit the proof budget. |
 | `E0702_REFINEMENT_UNPROVEN` | `refinement` | Establish the required predicate on every path. |
 | `E0703_REFINEMENT_INVALID_PREDICATE` | `refinement` | Use a supported refinement expression. |
