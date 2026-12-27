@@ -158,6 +158,20 @@ fn compile(
     module: usize,
     tests: &mut Vec<(String, String)>,
 ) -> Result<Vec<u8>, String> {
+    if ir.functions.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                matches!(
+                    i.kind,
+                    silex_ir::IrInst::ParForChunks { .. } | silex_ir::IrInst::ThreadSpawn { .. }
+                )
+            })
+        })
+    }) {
+        return Err(
+            "E0604_UNSUPPORTED_TARGET: --gpu=sim does not support parallel host threads".into(),
+        );
+    }
     if p.root_generics
         .iter()
         .any(|name| name.starts_with("sim_test_"))

@@ -269,8 +269,10 @@ impl Restrictions<'_> {
         };
         let name = n.name.as_str();
         let Some(functions) = self.wasm_functions else {
-            return (matches!(name, "thread_spawn" | "thread_join" | "gpu_launch")
-                || name.starts_with("mmio_")
+            return (matches!(
+                name,
+                "par_for_chunks" | "thread_spawn" | "thread_join" | "gpu_launch"
+            ) || name.starts_with("mmio_")
                 || lookup_intrinsic(name).is_some_and(|k| {
                     k.wasi()
                         || matches!(
@@ -306,6 +308,7 @@ impl Restrictions<'_> {
                 | "dma_atomic_fetch_add_u64"
                 | "dma_atomic_cas_u32"
                 | "dma_atomic_cas_u64"
+                | "par_for_chunks"
                 | "thread_spawn"
                 | "thread_join"
                 | "gpu_launch"

@@ -105,7 +105,7 @@ impl DmaFlow {
                 ..
             } if is_dma_source(*k) => self.edges.entry(Destination::Device).or_default().push(to),
             E::Call {
-                callee: Callee::MonoFn(id) | Callee::ThreadSpawn(id),
+                callee: Callee::MonoFn(id) | Callee::ParForChunks(id) | Callee::ThreadSpawn(id),
                 ..
             } => self
                 .edges
@@ -443,9 +443,30 @@ impl Context<'_> {
                         self.storage(v);
                     }
                     let to = match callee {
+                        Callee::ParForChunks(id) if i < 3 => {
+                            if i == 2 {
+                                let f = &self.p.mono_fns[id.0 as usize];
+                                self.effects.dma.record(
+                                    self.f.id,
+                                    v,
+                                    Destination::Local(*id, f.params[0]),
+                                );
+                                self.effects.dma.record(
+                                    self.f.id,
+                                    v,
+                                    Destination::Local(*id, f.params[1]),
+                                );
+                            }
+                            Host
+                        }
                         Callee::ThreadSpawn(_) if i == 0 => Host,
-                        Callee::MonoFn(id) | Callee::ThreadSpawn(id) => {
-                            let i = i - usize::from(matches!(callee, Callee::ThreadSpawn(_)));
+                        Callee::MonoFn(id) | Callee::ParForChunks(id) | Callee::ThreadSpawn(id) => {
+                            // The worker name is absent from HIR. Output at 3 maps to parameter 1.
+                            let i = match callee {
+                                Callee::ParForChunks(_) => i - 2,
+                                Callee::ThreadSpawn(_) => i - 1,
+                                _ => i,
+                            };
                             let f = &self.p.mono_fns[id.0 as usize];
                             let param = Destination::Local(*id, f.params[i]);
                             self.effects.dma.record(self.f.id, v, param);
@@ -651,7 +672,8 @@ impl Context<'_> {
                     self.flow(
                         v,
                         to,
-                        a.is_inout
+                        matches!(callee, Callee::ParForChunks(_))
+                            || a.is_inout
                             || v.ty.ty.has_mut_view(&self.env)
                             || matches!(v.ty.ty, Ty::Arena { .. }),
                     );

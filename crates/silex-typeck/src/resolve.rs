@@ -2304,6 +2304,17 @@ fn resolve_fn_in<'a>(
             "kernel parameters cannot have refinements",
         ));
     }
+    if f.is_kernel
+        && params
+            .iter()
+            .any(|p| p.ty.ty == Ty::Cap(crate::types::CapPolicyId::THREAD))
+    {
+        diags.push(Diagnostic::error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            f.span,
+            "GPU kernels cannot use hosted threads",
+        ));
+    }
     if f.is_kernel && resolved.target_layout.is_32bit() {
         diags.push(Diagnostic::error(
             ErrorCode::E0604_UNSUPPORTED_TARGET,

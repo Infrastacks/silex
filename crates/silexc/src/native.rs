@@ -176,7 +176,10 @@ pub fn admit(
                     || (units.net && native_verify::net_import(&f.name))
                     || (units.reactor && native_verify::reactor_import(&f.name))
                     || (units.proc && native_verify::proc_import(&f.name, p.target_layout.triple))
-                    || (units.thread && native_verify::thread_import(&f.name))
+                    || (units.thread
+                        && (native_verify::thread_import(&f.name)
+                            || f.name == "__silex_par_for_chunks"
+                            || f.name.starts_with("__silex_par_trampoline_")))
                     || (units.sandbox
                         && native_verify::sandbox_import(&f.name, p.target_layout.triple))
                     || (units.stdio && native_verify::stdio_import(&f.name))

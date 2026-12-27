@@ -234,10 +234,24 @@ pub fn compile(
                     Op::DmaAtomicCas(..) | Op::AtomicCas(..) => {
                         b.ins().atomic_cas(flags, args[0], args[1], args[2])
                     }
-                    Op::ThreadSpawn { .. } | Op::ThreadJoin { .. } => {
+                    Op::ParForChunks { .. } | Op::ThreadSpawn { .. } | Op::ThreadJoin { .. } => {
                         use silex_typeck::intrinsics::ThreadOp;
                         let mut sig = module.make_signature();
                         let (op, mut inputs, sizes) = match &inst.kind {
+                            Op::ParForChunks {
+                                trampoline_idx,
+                                elem_size,
+                                ..
+                            } => {
+                                let target = module.declare_func_in_func(
+                                    ids[*trampoline_idx].ok_or("missing parallel trampoline")?,
+                                    b.func,
+                                );
+                                sig.returns.push(AbiParam::new(I32));
+                                let mut inputs = vec![b.ins().func_addr(I64, target)];
+                                inputs.extend(args);
+                                (ThreadOp::ParForChunks, inputs, vec![elem_size])
+                            }
                             Op::ThreadSpawn {
                                 trampoline_idx,
                                 arg_size,

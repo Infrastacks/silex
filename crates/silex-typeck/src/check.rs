@@ -550,7 +550,16 @@ impl ProgramChecker<'_> {
                         "cannot copy a mutable view",
                     ));
                 }
-                if p.mode == ParamMode::Copy && !pty.ty.is_error() && !env.is_copy(&pty.ty) {
+                // A direct host Thread token is erased at the ABI. Allow the
+                // copy parameter spelling without making capabilities Copy data.
+                let thread_token = !sig.is_export_c
+                    && !sig.is_kernel
+                    && p.ty == SpacedTy::host(Ty::Cap(crate::types::CapPolicyId::THREAD));
+                if p.mode == ParamMode::Copy
+                    && !pty.ty.is_error()
+                    && !env.is_copy(&pty.ty)
+                    && !thread_token
+                {
                     // Keep the ownership diagnostic and report the ABI violation
                     // here because type errors prevent the later ABI pass.
                     if sig.is_export_c {
@@ -3424,11 +3433,36 @@ impl FnChecker<'_, '_> {
             };
         };
 
-        if matches!(ident.name.as_str(), "thread_spawn" | "thread_join") {
+        if matches!(
+            ident.name.as_str(),
+            "par_for_chunks" | "thread_spawn" | "thread_join"
+        ) {
             use crate::types::{CapPolicyId, SpscRole};
-            if ident.name == "thread_spawn"
+            let parallel = ident.name == "par_for_chunks";
+            let target_layout = self.type_env().target_layout;
+            if parallel
+                && (self.is_kernel
+                    || target_layout.is_wasm()
+                    || target_layout.is_bare_metal()
+                    || target_layout.is_32bit())
+            {
+                diags.push(Diagnostic::error(
+                    ErrorCode::E0604_UNSUPPORTED_TARGET,
+                    span,
+                    "par_for_chunks requires a 64-bit hosted CPU",
+                ));
+            }
+            let parts = match args {
+                [cap, n, len, target, rest @ ..] if parallel && !n.is_inout && !len.is_inout => {
+                    Some((cap, target, rest, Some((n, len))))
+                }
+                [cap, target, rest @ ..] if ident.name == "thread_spawn" => {
+                    Some((cap, target, rest, None))
+                }
+                _ => None,
+            };
+            if let Some((cap, target, rest, counts)) = parts
                 && type_args.is_empty()
-                && let [cap, target, rest @ ..] = args
                 && !target.is_inout
                 && !cap.is_inout
                 && let ExprKind::Ident(name) = &target.expr.kind
@@ -3437,6 +3471,7 @@ impl FnChecker<'_, '_> {
             {
                 let sig = &self.prog.resolved.fn_sigs[id.0 as usize];
                 let env = self.type_env();
+                let word = Ty::Prim(PrimType::Int(IntPrim::Usize));
                 if !sig.is_kernel
                     && !sig.is_export_c
                     && sig.type_params.is_empty()
@@ -3445,34 +3480,97 @@ impl FnChecker<'_, '_> {
                     && sig.refinement.is_none()
                     && sig.ret.space == MemorySpace::Host
                     && env.worker_data(&sig.ret.ty, false)
-                    && sig.params.iter().all(|p| {
-                        p.refinement.is_none()
-                            && p.ty.space == MemorySpace::Host
-                            && env.worker_data(&p.ty.ty, true)
-                            && match p.mode {
-                                ParamMode::Let => {
-                                    env.is_copy(&p.ty.ty) || matches!(p.ty.ty, Ty::Cap(_))
+                    && sig
+                        .params
+                        .iter()
+                        .all(|p| p.refinement.is_none() && p.ty.space == MemorySpace::Host)
+                    && if parallel {
+                        sig.ret.ty == Ty::Unit
+                            && (2..=10).contains(&sig.params.len())
+                            && sig.params.iter().enumerate().all(|(i, p)| {
+                                let ty = &p.ty.ty;
+                                let input = matches!(p.mode, ParamMode::Let | ParamMode::Copy);
+                                match (i, ty) {
+                                    (0, _) => input && *ty == word,
+                                    (1, Ty::MutSlice(u)) => {
+                                        p.mode == ParamMode::Inout
+                                            && env.worker_data(u, false)
+                                            && crate::layout::checked(&env, u)
+                                                .is_ok_and(|l| l.size > 0)
+                                    }
+                                    (1, _) => false,
+                                    (_, Ty::Slice(t)) => {
+                                        p.mode == ParamMode::Let && env.worker_data(t, false)
+                                    }
+                                    _ => {
+                                        input
+                                            && env.is_copy(ty)
+                                            && env.worker_data(ty, false)
+                                            && crate::layout::checked(&env, ty)
+                                                .is_ok_and(|l| l.size <= 256)
+                                    }
                                 }
-                                ParamMode::Sink => matches!(
-                                    p.ty.ty,
-                                    Ty::Spsc(SpscRole::Producer | SpscRole::Consumer, ..)
-                                        | Ty::Struct { .. }
-                                        | Ty::Enum { .. }
-                                        | Ty::Array { .. }
-                                        | Ty::Option(_)
-                                        | Ty::Result { .. }
-                                ),
-                                _ => false,
-                            }
-                    })
+                            })
+                    } else {
+                        sig.params.iter().all(|p| {
+                            env.worker_data(&p.ty.ty, true)
+                                && match p.mode {
+                                    ParamMode::Let => {
+                                        env.is_copy(&p.ty.ty) || matches!(p.ty.ty, Ty::Cap(_))
+                                    }
+                                    ParamMode::Sink => matches!(
+                                        p.ty.ty,
+                                        Ty::Spsc(SpscRole::Producer | SpscRole::Consumer, ..)
+                                            | Ty::Struct { .. }
+                                            | Ty::Enum { .. }
+                                            | Ty::Array { .. }
+                                            | Ty::Option(_)
+                                            | Ty::Result { .. }
+                                    ),
+                                    _ => false,
+                                }
+                        })
+                    }
                 {
                     let cap_ty = Ty::Cap(CapPolicyId::THREAD);
                     let expr = self.check_expr(&cap.expr, Some(&cap_ty), diags);
                     self.expect_type_eq(&cap_ty, &expr.ty.ty, cap.span, diags);
+                    let mut prefix = vec![HirCallArg {
+                        mode: ParamMode::Let,
+                        is_inout: false,
+                        expr,
+                        span: cap.span,
+                    }];
+                    let index = counts.map(|(n, len)| {
+                        for a in [n, len] {
+                            let expr = self.check_expr(&a.expr, Some(&word), diags);
+                            self.expect_type_eq(&word, &expr.ty.ty, a.span, diags);
+                            prefix.push(HirCallArg {
+                                mode: ParamMode::Let,
+                                is_inout: false,
+                                expr,
+                                span: a.span,
+                            });
+                        }
+                        // Check the implicit index with the ordinary argument checker.
+                        (
+                            &target.expr,
+                            false,
+                            HirExpr {
+                                kind: HirExprKind::IntLit {
+                                    ty: IntPrim::Usize,
+                                    value: 0,
+                                    negative: false,
+                                },
+                                ty: SpacedTy::host(word),
+                                span: target.span,
+                            },
+                        )
+                    });
                     let call = self.check_fn_call_inner(
                         id,
                         rest,
-                        None,
+                        index,
                         &[],
                         &[],
                         None,
@@ -3489,15 +3587,20 @@ impl FnChecker<'_, '_> {
                             _ => None,
                         }
                     {
-                        args.insert(
-                            0,
-                            HirCallArg {
-                                mode: ParamMode::Let,
-                                is_inout: false,
-                                expr,
-                                span: cap.span,
-                            },
-                        );
+                        args.splice(..usize::from(parallel), prefix);
+                        if parallel {
+                            return HirExpr {
+                                kind: HirExprKind::Call {
+                                    callee: Callee::ParForChunks(mid),
+                                    args,
+                                },
+                                ty: SpacedTy::host(Ty::Result {
+                                    ok: Box::new(Ty::Unit),
+                                    err: Box::new(Ty::Prim(PrimType::Int(IntPrim::I32))),
+                                }),
+                                span,
+                            };
+                        }
                         return HirExpr {
                             kind: HirExprKind::Call {
                                 callee: Callee::ThreadSpawn(mid),
@@ -3531,7 +3634,9 @@ impl FnChecker<'_, '_> {
                     };
                 }
             }
-            let message = if ident.name == "thread_spawn" {
+            let message = if parallel {
+                "par_for_chunks requires a concrete unrefined host worker, nonempty element layout and at most eight safe inputs"
+            } else if ident.name == "thread_spawn" {
                 "thread_spawn requires a Thread capability and a concrete, unrefined host worker with transferable arguments"
             } else {
                 "thread_join requires one thread handle"

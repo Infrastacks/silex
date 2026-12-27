@@ -668,6 +668,27 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> Result<St
                         "cf.cond_br {}, ^trap, ^ok{key}\n  ^ok{key}:",
                         predicate(&mut text, &key, *cond)
                     ),
+                    Op::ParForChunks {
+                        trampoline_idx,
+                        args: [n, len, out, count, ctx],
+                        elem_size,
+                        ..
+                    } => {
+                        let ty = "(i64, i64, i64, i64) -> ()";
+                        if shims.insert("__silex_par_for_chunks") {
+                            writeln!(globals,"  func.func private @__silex_par_for_chunks({ty}, i64, i64, i64, i64, i64, i64) -> i32").unwrap();
+                        }
+                        writeln!(
+                            text,
+                            "    {tmp}fn = func.constant @{} : {ty}",
+                            ir.functions[*trampoline_idx].name
+                        )
+                        .unwrap();
+                        writeln!(text, "    {tmp}size = arith.constant {elem_size} : i64").unwrap();
+                        format!(
+                            "func.call @__silex_par_for_chunks({tmp}fn, {n}, {len}, {out}, {count}, {ctx}, {tmp}size) : ({ty}, i64, i64, i64, i64, i64, i64) -> i32"
+                        )
+                    }
                     Op::ThreadSpawn {
                         trampoline_idx,
                         arg_ptr,

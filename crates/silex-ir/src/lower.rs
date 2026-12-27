@@ -111,7 +111,9 @@ pub fn compile(
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             })
     })
-    .unwrap_or_else(|_| Err("E0113_NESTING_LIMIT_EXCEEDED: could not reserve bounded IR stack".into()))
+    .unwrap_or_else(|_| {
+        Err("E0113_NESTING_LIMIT_EXCEEDED: could not reserve bounded IR stack".into())
+    })
     .map_err(Into::into)
 }
 
@@ -257,20 +259,30 @@ fn compile_inner(
         .flat_map(|f| &mut f.blocks)
         .flat_map(|b| &mut b.insts)
     {
-        if let IrInst::ThreadSpawn {
-            worker_idx,
-            trampoline_idx,
-            ..
-        } = &mut inst.kind
+        let (worker, trampoline, parallel) = match &mut inst.kind {
+            IrInst::ParForChunks {
+                worker_idx,
+                trampoline_idx,
+                ..
+            } => (*worker_idx, trampoline_idx, true),
+            IrInst::ThreadSpawn {
+                worker_idx,
+                trampoline_idx,
+                ..
+            } => (*worker_idx, trampoline_idx, false),
+            _ => continue,
+        };
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            trampolines.entry((worker, parallel))
         {
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                trampolines.entry(*worker_idx)
-            {
-                entry.insert(base + extra.len());
-                extra.push(thread_trampoline(p, *worker_idx)?);
-            }
-            *trampoline_idx = trampolines[worker_idx];
+            entry.insert(base + extra.len());
+            extra.push(if parallel {
+                par_trampoline(p, worker)?
+            } else {
+                thread_trampoline(p, worker)?
+            });
         }
+        *trampoline = trampolines[&(worker, parallel)];
     }
     functions.extend(extra);
     Ok(IrProgram {
@@ -281,6 +293,71 @@ fn compile_inner(
         module_path: p.module_path.clone(),
         source_file: p.source_file.clone(),
     })
+}
+pub fn par_trampoline(p: &TypedProgram, index: usize) -> Res<IrFunction> {
+    let worker = index
+        .checked_sub(p.extern_fns.len())
+        .and_then(|n| p.mono_fns.get(n))
+        .ok_or("invalid parallel worker")?;
+    let packed = silex_typeck::layout::par_layout(p, worker)?;
+    let mut fun = signature(
+        p,
+        format!("__silex_par_trampoline_{index}"),
+        Linkage::InternalC,
+        &SpacedTy::unit(),
+        std::iter::empty(),
+    )?;
+    fun.span = worker.span;
+    let params = [0, 1, 2, 3].map(|id| Value {
+        id,
+        ty: I64,
+        space: MemorySpace::Host,
+    });
+    fun.params = params.to_vec();
+    fun.pointers = vec![false, true, false, true];
+    fun.param_signed = vec![false; 4];
+    fun.blocks.push(IrBlock::default());
+    let mut b = Builder {
+        fun: &mut fun,
+        space: MemorySpace::Host,
+        current: 0,
+        next: 4,
+        span: worker.span,
+    };
+    let mut args = params[..3].to_vec();
+    for (id, off) in worker.params.iter().skip(2).zip(packed.fields) {
+        let local = &worker.locals[id.0 as usize];
+        let ty = &local.ty.ty;
+        let l = layout(p, ty)?;
+        if l.size == 0 {
+            continue;
+        }
+        let addr = b.imm("add", params[3], i64::try_from(off)?);
+        if matches!(ty, Ty::Slice(_)) {
+            args.push(b.load(I64, addr, 0));
+            args.push(b.load(I64, addr, 8));
+        } else if let Some(t) = l.scalar {
+            args.push(b.load(t, addr, 0));
+        } else if local.param_mode == Some(ParamMode::Copy) {
+            // A copy parameter can be mutated by this invocation only.
+            let ptr = b.fresh(I64);
+            b.fun.locals.push(Slot {
+                ptr,
+                size: l.size,
+                align: l.align,
+                arena: false,
+                shared: false,
+            });
+            let size = b.iconst(I64, i64::try_from(l.size)?);
+            b.effect(IrInst::Move(ptr, addr, size));
+            args.push(ptr);
+        } else {
+            args.push(addr);
+        }
+    }
+    b.effect(IrInst::Call(index, args));
+    b.end(IrTerminator::Return(None));
+    Ok(fun)
 }
 pub fn thread_trampoline(p: &TypedProgram, index: usize) -> Res<IrFunction> {
     let worker = index

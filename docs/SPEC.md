@@ -461,6 +461,25 @@ Join each handle exactly once. A handle is linear and scoped. It cannot leave th
 
 The runtime has 64 slots and a 2 MiB stack per worker. The argument block and result can each use up to 65,536 bytes with power-of-two alignment through 4,096 bytes. The compiler checks both limits after monomorphization and reports `E0606` for an excessive transfer. Zero-byte transfers need no allocation. Join checks the handle generation, result layout and completion flag, copies the result, then wipes and frees both buffers. An invalid transfer, exhausted table or thread failure terminates the process with status 125.
 
+#### Scoped parallel chunks
+
+On a 64-bit hosted CPU, use `par_for_chunks` with a `Thread` grant. The caller shares the work and waits for all workers before the call returns.
+
+```silex
+fn fill(let i: usize, inout chunk: MutSlice[usize], copy bias: usize) {
+    for j in 0..chunk.len { chunk[j] = i + bias; }
+}
+fn run(let t: cap Thread, inout out: MutSlice[usize]) -> Result[(), i32] {
+    par_for_chunks(t, 4usize, 2usize, fill, inout out, 10usize)
+}
+```
+
+An internal host caller can take `let t: cap Thread` or `copy t: cap Thread`. The thread count includes the caller. Use 1 through 64 threads and a positive chunk length. Invalid counts or lengths give `Err(22)`. An empty output with valid arguments gives `Ok(())` without a worker call. Each nonempty chunk gets a zero-based index. Only the last chunk can be shorter than the requested length. Execution order can vary.
+
+Use a concrete host function with no parameter or return refinement and no `requires` clause. Its first parameter is a `let` or `copy` index of type `usize`. Its second parameter is the exclusive output chunk. Its return type is `()`. The element size must be positive. Pass up to eight more arguments. Each can be a shared `let Slice[T]` or a `let` or `copy` value of at most 256 bytes. Elements and values must be copyable host data without capabilities, handles, atomics, scoped storage or refined fields. A shared slice can come from `mmap_as_slice(m)`. Keep the mapping open until the call returns. Shared inputs must be disjoint from the output.
+
+The process has 64 extra worker slots for parallel chunks and 64 separate slots for spawned threads. When slots or threads are unavailable, the caller and any workers already started complete all chunks. A failed join terminates the process with status 126. The compiler requires a known, non-recursive stack estimate. The limit is 1,572,864 bytes for worker threads and 6,291,456 bytes for hosted entry points that reach this operation. The estimate includes the trampoline and the worker on the caller's stack.
+
 Use `atomic_u32_new` or `atomic_u64_new` to initialize an enclave cell, for example `let a: AtomicU64@enclave = atomic_u64_new(0u64);`. Load, store and fetch-add preserve the cell's space. Enclave compare-and-swap is forbidden. Storage that contains an atomic cell must keep the same space through a borrow, including through a slice, array, struct or enum.
 
 ### DMA word access and GPU transfers

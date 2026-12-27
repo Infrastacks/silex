@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const HELPER_BYTES: u64 = 256;
 
 fn call(i: &IrInst) -> Option<(usize, usize)> {
-    if let IrInst::Call(to, args) = i {
+    if let IrInst::ParForChunks { trampoline_idx, .. } = i {
+        Some((*trampoline_idx, 7))
+    } else if let IrInst::Call(to, args) = i {
         Some((*to, args.len()))
     } else {
         None
@@ -143,7 +145,7 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
         // New instructions must account for any helper frames they require.
         helper |= block.insts.iter().any(|i| match i.kind {
             // The helper frame covers the aligned clock slot and host call spills.
-            IrInst::Host(..) | IrInst::Fs(..) | IrInst::ThreadSpawn{..} | IrInst::ThreadJoin{..} | IrInst::Proc(..) | IrInst::Net(..) | IrInst::WasiClockTimeGet(..)
+            IrInst::Host(..) | IrInst::Fs(..) | IrInst::ParForChunks{..} | IrInst::ThreadSpawn{..} | IrInst::ThreadJoin{..} | IrInst::Proc(..) | IrInst::Net(..) | IrInst::WasiClockTimeGet(..)
             | IrInst::WasiRandomGet(..)
             | IrInst::WasiFdRead(..)
             | IrInst::WasiFdWrite(..)
@@ -218,7 +220,23 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
                 .checked_add(slot.size)
         })?
         .checked_next_multiple_of(16)?;
-    Some((bytes, if helper { HELPER_BYTES } else { 0 }))
+    // The caller keeps 64 pthread IDs, attributes, state and the claim
+    // loop live while it invokes the trampoline on its own stack.
+    let parallel = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i.kind, IrInst::ParForChunks { .. }));
+    Some((
+        bytes,
+        if parallel {
+            2048
+        } else if helper {
+            HELPER_BYTES
+        } else {
+            0
+        },
+    ))
 }
 
 // Generated helper calls have no IR call edge. Their stack is live in
@@ -280,6 +298,7 @@ pub fn verify_measured_stack_budget(
                 i.kind,
                 IrInst::Host(..)
                     | IrInst::Fs(..)
+                    | IrInst::ParForChunks { .. }
                     | IrInst::ThreadSpawn { .. }
                     | IrInst::ThreadJoin { .. }
                     | IrInst::Proc(..)
@@ -381,6 +400,54 @@ pub struct FunctionStack {
     pub max_call_chain_bytes: Option<u64>,
 }
 
+// Parallel workers execute on the caller too. Propagate that requirement
+// backwards through ordinary calls, including cycles with no finite bound.
+pub(crate) fn verify_parallel_stacks(ir: &IrProgram) -> Result<(), String> {
+    let mut parents = vec![vec![]; ir.functions.len()];
+    let mut pending = vec![];
+    let mut roots = vec![];
+    for (id, f) in ir.functions.iter().enumerate() {
+        if matches!(f.linkage, Linkage::Entry | Linkage::ExportC) || f.source_name == "main" {
+            roots.push((id, false, false));
+        }
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            match i.kind {
+                IrInst::Call(to, _) => parents[to].push(id),
+                IrInst::ThreadSpawn { trampoline_idx, .. } => {
+                    roots.push((trampoline_idx, true, false));
+                }
+                IrInst::ParForChunks { trampoline_idx, .. } => {
+                    pending.push(id);
+                    roots.push((trampoline_idx, true, true));
+                }
+                _ => {}
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut parallel = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if parallel.insert(id) {
+            pending.extend(&parents[id]);
+        }
+    }
+    let report = compute_stack_report(ir);
+    for (id, thread, worker) in roots {
+        let limit = if thread { 1_572_864 } else { 6_291_456 };
+        if (worker || parallel.contains(&id))
+            && report[id].max_call_chain_bytes.is_none_or(|n| n > limit)
+        {
+            return Err(format!(
+                "E0606_STACK_BUDGET_EXCEEDED: {} needs a known non-recursive parallel call chain within {limit} bytes",
+                ir.functions[id].source_name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Report host stacks separately: a spawned worker owns its own stack.
 pub fn report_host_stack(ir: &IrProgram, d: &mut DiagBag) {
     let report = compute_stack_report(ir);
@@ -390,7 +457,12 @@ pub fn report_host_stack(ir: &IrProgram, d: &mut DiagBag) {
             entries.insert((false, id, id));
         }
         for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-            if let IrInst::ThreadSpawn {
+            if let IrInst::ParForChunks {
+                worker_idx,
+                trampoline_idx,
+                ..
+            }
+            | IrInst::ThreadSpawn {
                 worker_idx,
                 trampoline_idx,
                 ..

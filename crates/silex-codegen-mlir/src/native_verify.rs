@@ -108,6 +108,10 @@ fn check_import(name: &str) -> Check<()> {
     }
     Ok(())
 }
+fn par_symbol(name: &str) -> bool {
+    name.strip_prefix("__silex_par_trampoline_")
+        .is_some_and(|n| n.parse::<usize>().is_ok_and(|i| i.to_string() == n))
+}
 fn check_symbol(name: &str) -> Check<()> {
     if name.starts_with("__silex_") && !ct_helper(name) {
         static KNOWN: std::sync::LazyLock<BTreeSet<&'static str>> =
@@ -245,6 +249,7 @@ pub fn thread_import(name: &str) -> bool {
         || matches!(
             name,
             "pthread_create"
+                | "pthread_setcancelstate"
                 | "pthread_join"
                 | "pthread_attr_init"
                 | "pthread_attr_setstacksize"
@@ -586,8 +591,13 @@ pub fn authorized_expected(
     if p.executable {
         sandbox_descriptor([p])?;
     }
-    for f in &ir.functions {
-        check_symbol(&f.name)?;
+    let mut trampolines = BTreeSet::new();
+    for (index, f) in ir.functions.iter().enumerate() {
+        if par_symbol(&f.name) {
+            trampolines.insert(index);
+        } else {
+            check_symbol(&f.name)?;
+        }
     }
     let mut expected = expected_from_ir(ir);
     require(
@@ -607,7 +617,9 @@ pub fn authorized_expected(
             i.kind.native_call().is_some()
                 || matches!(
                     i.kind,
-                    IrInst::ThreadSpawn { .. } | IrInst::ThreadJoin { .. }
+                    IrInst::ParForChunks { .. }
+                        | IrInst::ThreadSpawn { .. }
+                        | IrInst::ThreadJoin { .. }
                 )
         }) {
             continue;
@@ -620,6 +632,7 @@ pub fn authorized_expected(
             function.source_name == f.name && function.span == f.span,
             "native function mismatch",
         )?;
+        let mut parallel = std::collections::HashSet::new();
         let mut workers = std::collections::HashSet::new();
         let mut joins = std::collections::HashSet::new();
         let mut process = std::collections::HashSet::new();
@@ -630,15 +643,23 @@ pub fn authorized_expected(
             if let HirExprKind::Call { callee, args } = &e.kind
                 && policy_granted(p, f, &silex_ast::CapKind::Thread)
             {
+                let thread = args.first().is_some_and(|a| {
+                    a.expr.ty == silex_typeck::types::SpacedTy::host(Ty::Cap(
+                        silex_typeck::types::CapPolicyId::THREAD,
+                    ))
+                });
                 match callee {
-                    Callee::ThreadSpawn(id)
-                        if args.first().is_some_and(|a| {
-                            a.expr.ty
-                                == silex_typeck::types::SpacedTy::host(Ty::Cap(
-                                    silex_typeck::types::CapPolicyId::THREAD,
-                                ))
-                        }) =>
+                    Callee::ParForChunks(id)
+                        if thread
+                            && let Some(out) = args.get(3)
+                            && out.is_inout
+                            && let Ty::MutSlice(u) = &out.expr.ty.ty
+                            && let Ok(l) = silex_ir::layout(p, u)
+                            && l.size > 0 =>
                     {
+                        parallel.insert((e.span, p.extern_fns.len() + id.0 as usize, l.size));
+                    }
+                    Callee::ThreadSpawn(id) if thread => {
                         workers.insert((e.span, p.extern_fns.len() + id.0 as usize));
                     }
                     Callee::ThreadJoin if let Ok(l) = silex_ir::layout(p, &e.ty.ty) => {
@@ -772,6 +793,49 @@ pub fn authorized_expected(
                 }
         };
         for inst in insts() {
+            if let IrInst::ParForChunks {
+                trampoline_idx,
+                worker_idx,
+                args,
+                elem_size,
+            } = &inst.kind
+            {
+                require(
+                    parallel.contains(&(inst.span, *worker_idx, *elem_size))
+                        && *trampoline_idx >= p.extern_fns.len() + p.mono_fns.len(),
+                    "unauthorized parallel worker",
+                )?;
+                let worker = p
+                    .mono_fns
+                    .get(*worker_idx - p.extern_fns.len())
+                    .ok_or("missing parallel worker")?;
+                let layout =
+                    silex_typeck::layout::par_layout(p, worker).map_err(|e| e.to_string())?;
+                require(
+                    transfer_slot(&args[4], layout.size, layout.align),
+                    "invalid parallel context",
+                )?;
+                let tr = ir
+                    .functions
+                    .get(*trampoline_idx)
+                    .ok_or("missing parallel trampoline")?;
+                let canonical =
+                    silex_ir::par_trampoline(p, *worker_idx).map_err(|e| e.to_string())?;
+                require(
+                    tr.linkage == Linkage::InternalC
+                        && tr.name == canonical.name
+                        && tr.params == canonical.params
+                        && tr.pointers == canonical.pointers
+                        && tr.ret.is_none()
+                        && tr.sret.is_none()
+                        && tr.locals == canonical.locals
+                        && tr.blocks == canonical.blocks,
+                    "invalid parallel trampoline",
+                )?;
+                trampolines.remove(trampoline_idx);
+                expected.externs.insert("__silex_par_for_chunks".into());
+                continue;
+            }
             if let IrInst::ThreadSpawn {
                 arg_ptr,
                 trampoline_idx,
@@ -904,6 +968,7 @@ pub fn authorized_expected(
             expected.externs.insert(op.symbol().into());
         }
     }
+    require(trampolines.is_empty(), "orphan parallel trampoline")?;
     Ok(expected)
 }
 
@@ -1142,11 +1207,23 @@ impl<'a> Symbols<'a> {
             for (i, b) in bytes.0.chunks_exact(symbol).enumerate() {
                 let sym = Reader(b);
                 let name = strtab.name(sym.uint(0)?)?;
-                check_symbol(name)?;
+                if !par_symbol(name) {
+                    check_symbol(name)?;
+                }
                 let at = if wide { 4 } else { 12 };
                 let bind = b[at] >> 4;
                 let ty = b[at] & 15;
                 let idx = sym.short(at + 2)?;
+                if par_symbol(name) {
+                    require(
+                        bind == 0
+                            && ty == 2
+                            && idx != 0
+                            && idx < count
+                            && section(idx)?.word(8, wide)? & 4 != 0,
+                        "invalid local trampoline",
+                    )?;
+                }
                 require(
                     ty != 10 && idx != 0xfff2 && (bind == 0) == (i < first_global),
                     "invalid ELF symbol",
@@ -1249,7 +1326,10 @@ impl<'a> Symbols<'a> {
         )?;
         for sym in r.table(cmd.uint(8)?, cmd.uint(12)?, 16)? {
             let raw = strings.name(sym.uint(0)?)?;
-            check_symbol(raw.strip_prefix('_').unwrap_or(raw))?;
+            let local = raw.strip_prefix('_').unwrap_or(raw);
+            if !par_symbol(local) {
+                check_symbol(local)?;
+            }
             let ty = sym.0[4];
             let idx = usize::from(sym.0[5]);
             require(ty & 0xf0 == 0, "private or debug Mach-O symbol")?;
@@ -1261,6 +1341,9 @@ impl<'a> Symbols<'a> {
             }
             if ty & 0x0e == 0x0e {
                 require(idx > 0 && idx <= code.len(), "invalid Mach-O section")?;
+            }
+            if par_symbol(local) {
+                require(ty == 14 && code[idx - 1], "invalid Mach-O trampoline")?;
             }
             if ty & 1 == 0 {
                 require(matches!(ty, 14 | 2), "invalid local symbol")?;

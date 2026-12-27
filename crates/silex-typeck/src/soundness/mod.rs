@@ -170,6 +170,13 @@ pub(super) fn check_program(p: &TypedProgram, d: &mut DiagBag) {
     for f in &p.mono_fns {
         f.body.visit(&mut |e| {
             if let crate::hir::HirExprKind::Call {
+                callee: crate::hir::Callee::ParForChunks(id),
+                ..
+            } = e.kind
+            {
+                effects.workers.insert(id);
+            }
+            if let crate::hir::HirExprKind::Call {
                 callee: crate::hir::Callee::ThreadSpawn(id),
                 ..
             } = e.kind

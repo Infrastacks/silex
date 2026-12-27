@@ -190,7 +190,11 @@ pub(super) fn runtime_symbols(units: RuntimeUnits) -> BTreeSet<&'static str> {
         );
     }
     if thread {
-        expected.extend(["__silex_thread_spawn", "__silex_thread_join"]);
+        expected.extend([
+            "__silex_thread_spawn",
+            "__silex_thread_join",
+            "__silex_par_for_chunks",
+        ]);
     }
     if sandbox {
         expected.insert("__silex_sandbox_init");
@@ -365,7 +369,9 @@ fn verify_image(
     }
     let mut shims = BTreeSet::new();
     for name in image.defined.keys() {
-        if name.starts_with("__silex_") && !super::ct_helper(name) {
+        if super::par_symbol(name) {
+            require(authorized.thread, "parallel trampoline without Thread")?;
+        } else if name.starts_with("__silex_") && !super::ct_helper(name) {
             shims.insert(*name);
         }
     }
@@ -544,6 +550,9 @@ fn macho(r: Reader<'_>) -> Check<Image<'_>> {
                     // Apple strip leaves this STAB marker in the local symbol table.
                     if sym.0[4] == 0x3c && raw == "radr://5614542" {
                         continue;
+                    }
+                    if super::par_symbol(name) {
+                        require(sym.0[4] == 14, "nonlocal parallel trampoline")?;
                     }
                     match sym.0[4] & 0xe {
                         0 => {
@@ -820,6 +829,12 @@ fn elf<'a>(r: Reader<'a>, machine: usize, interp: &str) -> Check<Image<'a>> {
             let name = names.name(sym.uint(0)?)?;
             if name.is_empty() {
                 continue;
+            }
+            if super::par_symbol(name) {
+                require(
+                    kind == 2 && sym.0[4] == 2 && sym.short(6)? != 0,
+                    "nonlocal parallel trampoline",
+                )?;
             }
             if sym.short(6)? == 0 {
                 super::check_import(name)?;

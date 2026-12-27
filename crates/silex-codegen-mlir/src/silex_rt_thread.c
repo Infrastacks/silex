@@ -91,3 +91,90 @@ void __silex_thread_join(uint64_t handle, uintptr_t dst, size_t size, size_t ali
     s->state = s->generation == UINT32_MAX ? RETIRED : FREE;
     check(pthread_mutex_unlock(&lock));
 }
+
+#include <errno.h>
+
+enum { PAR_MAX_THREADS = 64, PAR_MAX_ARGS = 8 };
+static atomic_size_t par_busy;
+typedef void (*par_trampoline)(size_t, void *, size_t, const void *);
+struct silex_par_state {
+    atomic_size_t next_chunk;
+    size_t num_chunks, chunk_len, out_len, elem_size;
+    void *out_ptr;
+    const void *ctx;
+    par_trampoline run;
+};
+
+static size_t par_reserve(size_t want) {
+    size_t busy = atomic_load_explicit(&par_busy, memory_order_relaxed);
+    for (;;) {
+        size_t free_slots = PAR_MAX_THREADS - busy;
+        size_t n = want < free_slots ? want : free_slots;
+        if (!n || atomic_compare_exchange_weak_explicit(
+                &par_busy, &busy, busy + n, memory_order_relaxed, memory_order_relaxed))
+            return n;
+    }
+}
+
+// The terminal value is a sentinel, even when it is SIZE_MAX.
+static size_t par_claim(struct silex_par_state *st) {
+    size_t idx = atomic_load_explicit(&st->next_chunk, memory_order_relaxed);
+    while (idx < st->num_chunks && !atomic_compare_exchange_weak_explicit(
+            &st->next_chunk, &idx, idx + 1, memory_order_relaxed, memory_order_relaxed)) {}
+    return idx;
+}
+
+static void silex_par_claim_loop(struct silex_par_state *st) {
+    for (;;) {
+        size_t idx = par_claim(st);
+        if (idx >= st->num_chunks) break;
+        size_t start = idx * st->chunk_len;
+        size_t rem = st->out_len - start;
+        size_t take = st->chunk_len < rem ? st->chunk_len : rem;
+        st->run(idx, (uint8_t *)st->out_ptr + start * st->elem_size, take, st->ctx);
+    }
+}
+
+static void *par_worker(void *opaque) {
+    check(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL));
+    silex_par_claim_loop(opaque);
+    return NULL;
+}
+
+#ifndef SILEX_PAR_TEST_HOOKS
+#define par_create pthread_create
+#define par_join pthread_join
+#endif
+
+int32_t __silex_par_for_chunks(par_trampoline run, size_t threads, size_t chunk_len,
+                               uintptr_t out, size_t len, uintptr_t ctx, size_t elem_size) {
+    if (!threads || threads > PAR_MAX_THREADS || !chunk_len || !elem_size || !run)
+        return EINVAL;
+    if (!len) return 0;
+    if (!out || len > SIZE_MAX / elem_size) return EINVAL;
+    size_t chunks = (len - 1) / chunk_len + 1;
+    struct silex_par_state st = {0, chunks, chunk_len, len, elem_size,
+                                 (void *)out, (const void *)ctx, run};
+    pthread_t ids[PAR_MAX_THREADS];
+    int old_cancel;
+    check(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel));
+    size_t reserved = par_reserve((threads < chunks ? threads : chunks) - 1);
+    size_t spawned = 0;
+    pthread_attr_t attr;
+    if (reserved && !pthread_attr_init(&attr)) {
+        if (!pthread_attr_setstacksize(&attr, 2 * 1024 * 1024)) {
+            while (spawned < reserved) {
+                if (par_create(&ids[spawned], &attr, par_worker, &st)) break;
+                ++spawned;
+            }
+        }
+        pthread_attr_destroy(&attr);
+    }
+    atomic_fetch_sub_explicit(&par_busy, reserved - spawned, memory_order_relaxed);
+    silex_par_claim_loop(&st);
+    for (size_t i = 0; i < spawned; ++i)
+        if (par_join(ids[i], NULL)) _exit(126);
+    atomic_fetch_sub_explicit(&par_busy, spawned, memory_order_relaxed);
+    check(pthread_setcancelstate(old_cancel, NULL));
+    return 0;
+}

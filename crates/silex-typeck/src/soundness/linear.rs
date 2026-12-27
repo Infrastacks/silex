@@ -466,7 +466,7 @@ impl Graph<'_, '_> {
     }
     fn call(&mut self, c: &Callee, args: &[HirCallArg], s: Span) {
         use IntrinsicKind as K;
-        if let Callee::MonoFn(id) | Callee::ThreadSpawn(id) = c {
+        if let Callee::MonoFn(id) | Callee::ParForChunks(id) | Callee::ThreadSpawn(id) = c {
             self.cx
                 .effects
                 .callers
@@ -478,7 +478,10 @@ impl Graph<'_, '_> {
             }
         }
         if match c {
-            Callee::ThreadSpawn(_) | Callee::ThreadJoin | Callee::ExternFn(_) => true,
+            Callee::ParForChunks(_)
+            | Callee::ThreadSpawn(_)
+            | Callee::ThreadJoin
+            | Callee::ExternFn(_) => true,
             Callee::MonoFn(_) | Callee::PolymorphicFn(_) => false,
             Callee::Intrinsic(k) => match k {
                 K::AtomicLoad(..)

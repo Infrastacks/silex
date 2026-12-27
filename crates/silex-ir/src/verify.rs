@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 impl IrInst {
     pub fn inputs(&self) -> Vec<Value> {
         match self {
+            Self::ParForChunks { args, .. } => args.to_vec(),
             Self::ThreadSpawn { arg_ptr, .. } => vec![*arg_ptr],
             Self::ThreadJoin {
                 handle, ret_ptr, ..
@@ -272,7 +273,8 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
                 && matches!(args.as_slice(),[fd,ptr,len,out] if fd.space==Host && ptr.space==Enclave && len.space==Enclave && out.space==Host)
                 && i.outputs.iter().all(|v| v.space == Host)
         }
-        I::ThreadSpawn { .. }
+        I::ParForChunks { .. }
+        | I::ThreadSpawn { .. }
         | I::ThreadJoin { .. }
         | I::Host(..)
         | I::Fs(..)
@@ -512,6 +514,34 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
             }
         }
 
+        IrInst::ParForChunks {
+            trampoline_idx,
+            worker_idx,
+            args,
+            elem_size,
+        } => {
+            crate::TARGETS.contains(&program.target_layout.triple)
+                && results == [crate::I32]
+                && *elem_size > 0
+                && args
+                    .iter()
+                    .all(|a| a.ty == I64 && a.space == MemorySpace::Host)
+                && program.functions.get(*worker_idx).is_some_and(|f| {
+                    f.linkage == Linkage::InternalFast && f.ret.is_none() && f.sret.is_none()
+                })
+                && program.functions.get(*trampoline_idx).is_some_and(|f| {
+                    f.linkage == Linkage::InternalC
+                        && f.name == format!("__silex_par_trampoline_{worker_idx}")
+                        && f.ret.is_none()
+                        && f.sret.is_none()
+                        && f.blocks.len()==1
+                        && matches!(f.blocks[0].insts.last().map(|i|&i.kind),Some(IrInst::Call(id,_)) if id==worker_idx)
+                        && f.pointers == [false, true, false, true]
+                        && f.params
+                            .iter()
+                            .all(|a| a.ty == I64 && a.space == MemorySpace::Host)
+                })
+        }
         IrInst::ThreadSpawn {
             arg_ptr,
             trampoline_idx,
@@ -1163,6 +1193,7 @@ fn check(
                 | IrInst::Store(..)
                 | IrInst::AtomicStore(..)
                 | IrInst::AtomicFetchAdd(..)
+                | IrInst::ParForChunks { .. }
                 | IrInst::ThreadJoin { .. }
                 | IrInst::Move(..)
                 | IrInst::Call(..)
@@ -1228,6 +1259,7 @@ fn check(
                 | IrInst::AtomicCas(..)
                 | IrInst::Host(..)
                 | IrInst::Fs(..)
+                | IrInst::ParForChunks { .. }
                 | IrInst::ThreadSpawn { .. }
                 | IrInst::ThreadJoin { .. }
                 | IrInst::Proc(..)
@@ -1296,6 +1328,23 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
     if !program.target_layout.valid() || program.source_triple != program.target_layout.triple {
         return Err(vec!["E0604_UNSUPPORTED_TARGET: invalid IR layout".into()]);
     }
+    let mut parallel = false;
+    for f in &program.functions {
+        if f.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.kind, IrInst::ParForChunks { .. }))
+        {
+            if f.linkage == Linkage::GpuKernel
+                || !crate::TARGETS.contains(&program.target_layout.triple)
+            {
+                return Err(vec![
+                    "E0604_UNSUPPORTED_TARGET: par_for_chunks requires a 64-bit hosted CPU".into(),
+                ]);
+            }
+            parallel = true;
+        }
+    }
     if program.target_layout.is_wasm() && program.functions.iter().any(wasm_forbidden) {
         return Err(vec![
             "E0604_UNSUPPORTED_TARGET: WASM requires host-only pure compute IR".into(),
@@ -1348,6 +1397,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     | IrInst::CtEqBytes(..)
                     | IrInst::Host(..)
                     | IrInst::Fs(..)
+                    | IrInst::ParForChunks { .. }
                     | IrInst::ThreadSpawn { .. }
                     | IrInst::ThreadJoin { .. }
                     | IrInst::Proc(..)
@@ -1424,6 +1474,9 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
     if !errors.is_empty() {
         return Err(errors);
     }
+    if parallel {
+        crate::stack_budget::verify_parallel_stacks(program).map_err(|e| vec![e])?;
+    }
     crate::gpu_check::check(program, limit)
         .map_err(|code| vec![format!("{code} {}", code.explanation())])
 }
@@ -1463,6 +1516,7 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::CtEqBytes(..)
             | Op::Host(..)
             | Op::Fs(..)
+            | Op::ParForChunks { .. }
             | Op::ThreadSpawn { .. }
             | Op::ThreadJoin { .. }
             | Op::Proc(..)

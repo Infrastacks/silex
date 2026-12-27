@@ -284,6 +284,44 @@ impl Cx<'_, '_> {
             }
         }
         let id = match callee {
+            Callee::ParForChunks(id) => {
+                let worker = &self.p.mono_fns[id.0 as usize];
+                let packed = silex_typeck::layout::par_layout(self.p, worker)?;
+                let ctx = self.slot(&packed)?;
+                let Ty::MutSlice(elem) = &args[3].expr.ty.ty else {
+                    return Err("invalid chunk output".into());
+                };
+                let elem_size = layout(self.p, elem)?.size;
+                let mut inputs = values[4..].iter().copied();
+                for (a, off) in args[4..].iter().zip(packed.fields) {
+                    let ty = &a.expr.ty.ty;
+                    let field = layout(self.p, ty)?;
+                    if field.size == 0 {
+                        continue;
+                    }
+                    let dst = self.offset(ctx, off);
+                    let v = inputs.next().ok_or("missing parallel input")?;
+                    if matches!(ty, Ty::Slice(_)) {
+                        self.pair(dst, v, inputs.next().ok_or("missing slice length")?);
+                    } else {
+                        self.put(dst, v, &field);
+                    }
+                }
+                let errno = self.b.one(
+                    super::I32,
+                    IrInst::ParForChunks {
+                        trampoline_idx: usize::MAX,
+                        worker_idx: self.p.extern_fns.len() + id.0 as usize,
+                        args: [values[0], values[1], values[2], values[3], ctx],
+                        elem_size,
+                    },
+                );
+                let failed = self.b.icmp_imm("ne", errno, 0);
+                self.b.store(failed, result, 0);
+                self.b
+                    .store(errno, result, i32::try_from(repr.variants[1][0])?);
+                return Ok(result);
+            }
             Callee::ThreadSpawn(id) => {
                 let worker = &self.p.mono_fns[id.0 as usize];
                 let (packed, r) = silex_typeck::layout::thread_layout(self.p, worker)?;

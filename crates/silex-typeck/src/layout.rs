@@ -115,8 +115,14 @@ pub fn valid_transfer(size: u64, align: u64) -> bool {
     size <= THREAD_MAX_TRANSFER && align.is_power_of_two() && align <= THREAD_MAX_ALIGN
 }
 pub fn thread_layout(p: &TypedProgram, worker: &crate::hir::MonoFn) -> Res<(Layout, Layout)> {
+    Ok((argument_layout(p, worker, 0)?, layout(p, &worker.ret.ty)?))
+}
+pub fn par_layout(p: &TypedProgram, worker: &crate::hir::MonoFn) -> Res<Layout> {
+    argument_layout(p, worker, 2)
+}
+fn argument_layout(p: &TypedProgram, worker: &crate::hir::MonoFn, skip: usize) -> Res<Layout> {
     let mut args = Layout::plain(0, 1);
-    for id in &worker.params {
+    for id in worker.params.iter().skip(skip) {
         let field = layout(p, &worker.locals[id.0 as usize].ty.ty)?;
         args.align = args.align.max(field.align);
         let off = round(args.size, field.align)?;
@@ -126,7 +132,7 @@ pub fn thread_layout(p: &TypedProgram, worker: &crate::hir::MonoFn) -> Res<(Layo
             .ok_or("thread argument overflow")?;
     }
     args.size = round(args.size, args.align)?;
-    Ok((args, layout(p, &worker.ret.ty)?))
+    Ok(args)
 }
 fn round(size: u64, a: u64) -> Res<u64> {
     Ok(size.checked_add(a - 1).ok_or("layout overflow")? & !(a - 1))

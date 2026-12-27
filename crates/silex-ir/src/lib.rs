@@ -7,7 +7,7 @@ mod fmt;
 mod ir;
 mod layout;
 mod lower;
-pub use lower::thread_trampoline;
+pub use lower::{par_trampoline, thread_trampoline};
 mod stack_budget;
 mod verify;
 pub use ir::*;
@@ -215,9 +215,7 @@ pub fn lower_with_budget(
                     ErrorCode::E0238_GPU_SHARED_BUDGET
                 } else if e.contains("E0604_UNSUPPORTED_TARGET") {
                     ErrorCode::E0604_UNSUPPORTED_TARGET
-                } else if p.target_layout.default_max_stack_bytes().is_some()
-                    && e.starts_with("stack ")
-                {
+                } else if e.starts_with("E0606") || e.starts_with("stack ") {
                     ErrorCode::E0606_STACK_BUDGET_EXCEEDED
                 } else if budget.0 > DATA_LIMIT {
                     ErrorCode::E0801_COMPTIME_FUEL_EXCEEDED

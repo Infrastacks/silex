@@ -206,6 +206,7 @@ fn check_recursion_edges(p: &TypedProgram, d: &mut DiagBag) {
                     match callee {
                         Callee::ThreadSpawn(id) if *id == f.id => calls.push(None),
                         Callee::MonoFn(id)
+                        | Callee::ParForChunks(id)
                         | Callee::ThreadSpawn(id)
                         | Callee::Intrinsic(silex_typeck::intrinsics::IntrinsicKind::GpuLaunch(
                             id,
@@ -1026,7 +1027,14 @@ impl<'a> Verifier<'a, '_> {
                     Callee::Intrinsic(silex_typeck::intrinsics::IntrinsicKind::GpuLaunch(id)) => {
                         (Some(&self.p.mono_fns[id.0 as usize]), 3)
                     }
-                    _ => (None, 0),
+                    // Check worker bodies separately. A chunk postcondition does
+                    // not hold for the whole output, especially on invalid input.
+                    Callee::ParForChunks(_)
+                    | Callee::ThreadSpawn(_)
+                    | Callee::ThreadJoin
+                    | Callee::ExternFn(_)
+                    | Callee::PolymorphicFn(_)
+                    | Callee::Intrinsic(_) => (None, 0),
                 };
                 let mut values = vec![];
                 for arg in args {

@@ -64,6 +64,13 @@ pub enum TrapReason {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrInst {
+    ParForChunks {
+        trampoline_idx: usize,
+        worker_idx: usize,
+        // Thread count, chunk length, output address and length, context address.
+        args: [Value; 5],
+        elem_size: u64,
+    },
     ThreadSpawn {
         trampoline_idx: usize,
         worker_idx: usize,

@@ -1745,7 +1745,22 @@ fn verify_all<'a>(
         .map(|p| {
             let proof = silex_refine::verify_program(p, d)?;
             let stack = limit.is_some() || p.target_layout.default_max_stack_bytes().is_some();
-            if stack || p.mono_fns.iter().any(|f| f.is_kernel) {
+            if stack
+                || p.mono_fns.iter().any(|f| {
+                    use silex_typeck::hir::{Callee, HirExprKind};
+                    let mut needs_ir = f.is_kernel;
+                    f.body.visit(&mut |e| {
+                        needs_ir |= matches!(
+                            e.kind,
+                            HirExprKind::Call {
+                                callee: Callee::ParForChunks(_),
+                                ..
+                            }
+                        );
+                    });
+                    needs_ir
+                })
+            {
                 let ir = silex_ir::lower_checked(p, Some(&proof), d)?;
                 if stack {
                     silex_ir::verify_stack_budget(&ir, limit, d)?;

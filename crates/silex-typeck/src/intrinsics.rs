@@ -332,12 +332,14 @@ impl NetOp {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThreadOp {
+    ParForChunks,
     Spawn,
     Join,
 }
 impl ThreadOp {
     pub fn symbol(self) -> &'static str {
         match self {
+            Self::ParForChunks => "__silex_par_for_chunks",
             Self::Spawn => "__silex_thread_spawn",
             Self::Join => "__silex_thread_join",
         }

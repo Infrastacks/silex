@@ -32,7 +32,10 @@ pub(crate) fn check_block(p: &TypedProgram, caps: &[CapKind], s: Span, d: &mut D
 }
 impl Context<'_> {
     pub(super) fn authority(&mut self, c: &Callee, args: &[HirCallArg], s: Span) {
-        if matches!(c, Callee::ThreadSpawn(_) | Callee::ThreadJoin) {
+        if matches!(
+            c,
+            Callee::ParForChunks(_) | Callee::ThreadSpawn(_) | Callee::ThreadJoin
+        ) {
             self.grant(crate::types::CapPolicyId::THREAD, s);
         }
         if self.program_uses_confidential_gpu {

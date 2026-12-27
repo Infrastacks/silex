@@ -305,6 +305,14 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
             )
             .unwrap();
         }
+        if matches!(inst.kind, Op::ParForChunks { .. }) && declared.insert("__silex_par_for_chunks")
+        {
+            writeln!(
+                text,
+                "declare i32 @__silex_par_for_chunks(ptr, i64, i64, i64, i64, i64, i64)"
+            )
+            .unwrap();
+        }
         if matches!(inst.kind, Op::ThreadSpawn { .. }) && declared.insert("__silex_thread_spawn") {
             writeln!(
                 text,
@@ -560,6 +568,15 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         .unwrap();
                         format!("extractvalue {{ {}, i1 }} {tmp}pair, 0", x.ty)
                     }
+                    Op::ParForChunks {
+                        trampoline_idx,
+                        args: [n, len, out, count, ctx],
+                        elem_size,
+                        ..
+                    } => format!(
+                        "call i32 @__silex_par_for_chunks(ptr @{}, i64 {n}, i64 {len}, i64 {out}, i64 {count}, i64 {ctx}, i64 {elem_size})",
+                        ir.functions[*trampoline_idx].name
+                    ),
                     Op::ThreadSpawn {
                         trampoline_idx,
                         arg_ptr,
