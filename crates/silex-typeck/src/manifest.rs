@@ -89,6 +89,8 @@ impl std::str::FromStr for CpuProfile {
 /// Authoritative root build policy parsed from `silex.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildPolicy {
+    pub boot_mmio: Option<Vec<(u64, u64)>>,
+    pub dma_shared_bytes: Option<u64>,
     pub cpu_profile: Option<CpuProfile>,
     pub max_shared_bytes: Option<u64>,
     pub config: BTreeMap<String, silex_ast::Literal>,
@@ -147,7 +149,7 @@ pub fn has_root_tables(content: &str) -> bool {
         let line = strip_comment(line).trim();
         line.strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
-            .is_some_and(|s| matches!(s.trim(), "config" | "policy_aliases" | "gpu"))
+            .is_some_and(|s| matches!(s.trim(), "config" | "policy_aliases" | "gpu" | "boot"))
             || line
                 .strip_prefix("[[")
                 .and_then(|s| s.strip_suffix("]]"))
@@ -655,6 +657,22 @@ impl BuildPolicy {
                     continue;
                 }
                 section = match name {
+                    "boot" if !vendored => Section::Boot,
+                    "boot" => {
+                        // Lock creation normally defers semantic errors. Reject privileged
+                        // settings before a vendor snapshot can enter the lock.
+                        let target = if let Document::VendorLock(fatal) = &mut mode {
+                            &mut **fatal
+                        } else {
+                            &mut *diags
+                        };
+                        invalid(
+                            line_span,
+                            target,
+                            "[boot] is restricted to the root package",
+                        );
+                        Section::Unknown
+                    }
                     "build" if !vendored => Section::Build,
                     "config" if !vendored => Section::Config,
                     "policy_aliases" if !vendored => Section::Aliases,
@@ -777,6 +795,25 @@ impl BuildPolicy {
                         invalid(line_span, diags, "invalid or duplicate dependency");
                     }
                 }
+                Section::Boot => match key {
+                    "mmio" => {
+                        policy.boot_mmio = boot_regions(val);
+                        if policy.boot_mmio.is_none() {
+                            invalid(
+                                line_span,
+                                diags,
+                                "expected an array of { base, size } tables",
+                            );
+                        }
+                    }
+                    "dma_shared_bytes" => {
+                        policy.dma_shared_bytes = boot_number(val);
+                        if policy.dma_shared_bytes.is_none() {
+                            invalid(line_span, diags, "expected DMA byte count");
+                        }
+                    }
+                    _ => invalid(line_span, diags, "unknown boot setting"),
+                },
                 Section::Build if key == "cpu_profile" => {
                     if let Some(name) = parse_toml_string(val, line_span, diags) {
                         match name.parse() {
@@ -1034,6 +1071,7 @@ impl BuildPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
+    Boot,
     Build,
     Gpu,
     Config,
@@ -1321,6 +1359,41 @@ fn invalid(span: Span, d: &mut DiagBag, message: &str) {
         span,
         message,
     ));
+}
+
+/// Parse boot window sizes and addresses without signed conversions.
+pub fn boot_number(s: &str) -> Option<u64> {
+    let (digits, radix) = s.strip_prefix("0x").map_or((s, 10), |v| (v, 16));
+    if digits
+        .split('_')
+        .any(|part| part.is_empty() || !part.chars().all(|c| c.is_digit(radix)))
+    {
+        return None;
+    }
+    u64::from_str_radix(&digits.replace('_', ""), radix).ok()
+}
+
+fn boot_regions(s: &str) -> Option<Vec<(u64, u64)>> {
+    let mut rest = s.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let mut regions = Vec::new();
+    while !rest.is_empty() {
+        let (body, tail) = rest.strip_prefix('{')?.split_once('}')?;
+        let mut base = None;
+        let mut size = None;
+        for (key, value) in inline_fields(body)? {
+            match key {
+                "base" if base.is_none() => base = Some(boot_number(value)?),
+                "size" if size.is_none() => size = Some(boot_number(value)?),
+                _ => return None,
+            }
+        }
+        regions.push((base?, size?));
+        rest = tail.trim();
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?.trim();
+        }
+    }
+    Some(regions)
 }
 
 // Keep commas in capability arrays and quoted path names.

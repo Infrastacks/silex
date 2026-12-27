@@ -1,0 +1,85 @@
+module main
+import core.virtq {
+    Virtq,
+    Used,
+    virtq_close,
+    virtq_init
+};
+
+// Build with --release --emit=exe --freestanding --target=x86_64-unknown-none-elf
+// --boot-format=pvh. The manifest grants Unsafe and defines the boot windows.
+//
+// VirtIO input device, modern MMIO transport. The boot loader supplies
+// identity-mapped DMA memory. Queue 0 receives eight-byte input events.
+fn queue_address(let r: MmioRegion, copy reg: u64, copy addr: u64, let u: cap Unsafe) {
+    mmio_write_u32(r, reg, (addr & 0xffffffffu64) as u32);
+    mmio_write_u32(r, reg + 4u64, (addr >> 32u64) as u32);
+}
+
+fn main(
+    sink root: RootCap,
+    inout dma: MutSlice[u8]@dma_shared,
+    copy dma_phys: u64
+) -> i32 {
+    let u = cap_unsafe(root);
+    let r = mmio_region(0xd0000000u64, 0x4000u64, ReadWrite, u8 | u16 | u32);
+    if mmio_read_u32(r, 0u64) != 0x74726976u32 || mmio_read_u32(r, 4u64) != 2u32 || mmio_read_u32(r, 8u64) != 18u32 {
+        return 1i32;
+    }
+    mmio_write_u32(r, 0x70u64, 0u32);
+    if mmio_read_u32(r, 0x70u64) != 0u32 {
+        return 2i32;
+    }
+    mmio_write_u32(r, 0x70u64, 1u32);
+    mmio_write_u32(r, 0x70u64, 3u32);
+    // Require VERSION_1. Negotiate no optional features.
+    mmio_write_u32(r, 0x14u64, 1u32);
+    if (mmio_read_u32(r, 0x10u64) & 1u32) == 0u32 {
+        mmio_write_u32(r, 0x70u64, 131u32);
+        return 3i32;
+    }
+    mmio_write_u32(r, 0x24u64, 0u32);
+    mmio_write_u32(r, 0x20u64, 0u32);
+    mmio_write_u32(r, 0x24u64, 1u32);
+    mmio_write_u32(r, 0x20u64, 1u32);
+    mmio_write_u32(r, 0x70u64, 11u32);
+    if (mmio_read_u32(r, 0x70u64) & 8u32) == 0u32 {
+        return 4i32;
+    }
+    // Select VIRTIO_INPUT_CFG_ID_DEVIDS and sample the bus type.
+    mmio_write_u8(r, 0x101u64, 0u8);
+    mmio_write_u8(r, 0x100u64, 3u8);
+    let bus = mmio_read_u16(r, 0x108u64);
+    mmio_write_u32(r, 0x30u64, 0u32);
+    if mmio_read_u32(r, 0x44u64) != 0u32 || mmio_read_u32(r, 0x34u64) < 16u32 {
+        mmio_write_u32(r, 0x70u64, 139u32);
+        return 5i32;
+    }
+    let init = virtq_init[16](inout dma, dma_phys, 0u16);
+    var q = match sink init {
+        Result::Ok(x) => sink x,
+        Result::Err(_) => return 6i32
+    };
+    mmio_write_u32(r, 0x38u64, 16u32);
+    queue_address(r, 0x80u64, dma_phys, u);
+    queue_address(r, 0x90u64, dma_phys + 256u64, u);
+    queue_address(r, 0xa0u64, dma_phys + 296u64, u);
+    mmio_fence();
+    mmio_write_u32(r, 0x44u64, 1u32);
+    mmio_write_u32(r, 0x70u64, 15u32);
+    match (inout q).submit(inout dma, 0u16, 512, 8u32, true) {
+        Result::Ok(_) => (),
+        Result::Err(_) => {
+            virtq_close[16](sink q);
+            return 7i32;
+        }
+    };
+    mmio_write_u32(r, 0x50u64, 0u32);
+    pio_out_u8(0x3f8u16, 86u8);
+    let result = (inout q).poll_used(dma);
+    virtq_close[16](sink q);
+    match result {
+        Result::Ok(_) => 0i32,
+        Result::Err(_) => 8i32
+    }
+}

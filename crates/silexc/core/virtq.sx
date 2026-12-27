@@ -1,0 +1,150 @@
+module core.virtq
+
+// Split queue for Q single-buffer requests. Use the same coherent DMA window
+// throughout. Private state protects against hostile shared-ring contents.
+// Physical DMA isolation requires a platform IOMMU or hypervisor.
+// Reserve both event fields and round each ring up to four bytes.
+fn used_offset(copy size: usize) -> usize {
+    (18 * size + 9) / 4 * 4
+}
+
+@repr(C) struct Descriptor {
+    pub addr: u64,
+    pub len: u32,
+    pub flags: u16,
+    pub next: u16
+}
+
+@repr(C) pub struct Used {
+    pub id: u32,
+    pub len: u32
+}
+
+pub linear struct Virtq[const Q: usize] {
+    dma_phys: u64,
+    dma_len: usize,
+    in_flight: [bool; Q],
+    shadow_len: [u32; Q],
+    shadow_device_writable: [bool; Q],
+    outstanding: u16,
+    last_avail_idx: u16,
+    last_used_idx: u16
+}
+
+// Initialize only while the device is idle. A fresh queue starts at zero.
+pub fn virtq_init[const Q: usize](
+    inout dma: MutSlice[u8]@dma_shared,
+    copy dma_phys: u64,
+    copy initial: u16
+) -> Result[Virtq[Q], u32] {
+    if Q == 0 || Q > 256 || (Q & (Q - 1)) != 0 {
+        return Result::Err(1u32);
+    }
+    let avail = Q * 16;
+    let used = used_offset(Q);
+    if dma.len < used + 8 * Q + 8 || (dma_phys & 15u64) != 0u64 || (dma.len as u64) > 18446744073709551615u64 - dma_phys {
+        return Result::Err(1u32);
+    }
+    dma_write_pod[u16](inout dma, avail, 0u16);
+    dma_write_pod[u16](inout dma, avail + 2, initial);
+    dma_write_pod[u16](inout dma, used, 0u16);
+    dma_write_pod[u16](inout dma, used + 2, initial);
+    dma_fence();
+    Result::Ok(Virtq[Q] {
+        dma_phys: dma_phys,
+        dma_len: dma.len,
+        in_flight: [false; Q],
+        shadow_len: [0u32; Q],
+        shadow_device_writable: [false; Q],
+        outstanding: 0u16,
+        last_avail_idx: initial,
+        last_used_idx: initial
+    })
+}
+
+pub fn virtq_close[const Q: usize](sink q: Virtq[Q]) {
+    let Virtq {
+        dma_phys,
+        dma_len,
+        in_flight,
+        shadow_len,
+        shadow_device_writable,
+        outstanding,
+        last_avail_idx,
+        last_used_idx
+    }
+    = sink q;
+}
+
+impl[const Q: usize] Virtq[Q] {
+    pub fn submit(
+        inout self,
+        inout dma: MutSlice[u8]@dma_shared,
+        copy id: u16,
+        copy payload_offset: usize,
+        copy payload_len: u32,
+        copy device_writable: bool
+    ) -> Result[(), u32] {
+        if dma.len != self.dma_len || (id as usize) >= Q || payload_offset < used_offset(Q) + 8 * Q + 8 || payload_offset > dma.len {
+            return Result::Err(1u32);
+        }
+        let i = id as usize;
+        if self.in_flight[i] || payload_len == 0u32 || (payload_len as usize) > dma.len - payload_offset {
+            return Result::Err(1u32);
+        }
+        let addr = self.dma_phys + (payload_offset as u64);
+        let flags = if device_writable {
+            2u16
+        } else {
+            0u16
+        };
+        dma_write_pod[Descriptor](
+            inout dma,
+            i * 16,
+            Descriptor {
+                addr: addr,
+                len: payload_len,
+                flags: flags,
+                next: 0u16
+            }
+        );
+        let slot = (self.last_avail_idx & ((Q - 1) as u16)) as usize;
+        dma_write_pod[u16](inout dma, 16 * Q + 4 + slot * 2, id);
+        self.in_flight[i] = true;
+        self.shadow_len[i] = payload_len;
+        self.shadow_device_writable[i] = device_writable;
+        self.outstanding = self.outstanding + 1u16;
+        self.last_avail_idx = wrapping_add_u16(self.last_avail_idx, 1u16);
+        dma_fence();
+        dma_write_pod[u16](inout dma, 16 * Q + 2, self.last_avail_idx);
+        dma_fence();
+        Result::Ok(())
+    }
+    pub fn poll_used(inout self, let dma: Slice[u8]@dma_shared) -> Result[Option[Used], u32] {
+        if dma.len != self.dma_len {
+            return Result::Err(1u32);
+        }
+        let idx = dma_read_pod[u16](dma, used_offset(Q) + 2);
+        let delta = wrapping_sub_u16(idx, self.last_used_idx);
+        if delta == 0u16 {
+            return Result::Ok(Option::None);
+        }
+        if delta > self.outstanding {
+            return Result::Err(2u32);
+        }
+        dma_fence();
+        let slot = (self.last_used_idx & ((Q - 1) as u16)) as usize;
+        let used = dma_read_pod[Used](dma, used_offset(Q) + 4 + slot * 8);
+        if used.id >= (Q as u32) {
+            return Result::Err(2u32);
+        }
+        let i = used.id as usize;
+        if !self.in_flight[i] || used.len > self.shadow_len[i] || (!self.shadow_device_writable[i] && used.len != 0u32) {
+            return Result::Err(2u32);
+        }
+        self.last_used_idx = wrapping_add_u16(self.last_used_idx, 1u16);
+        self.outstanding = self.outstanding - 1u16;
+        self.in_flight[i] = false;
+        Result::Ok(Option::Some(used))
+    }
+}

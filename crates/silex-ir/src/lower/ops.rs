@@ -647,17 +647,19 @@ impl Cx<'_, '_> {
                     let c = self.b.icmp_imm("eq", *v, 0);
                     self.trap(c);
                 }
-                for v in &input[2..4] {
-                    let c = self.b.icmp_imm("ugt", *v, 3);
+                for (v, max) in [(input[2], 3), (input[3], 15)] {
+                    let c = self.b.icmp_imm("ugt", v, max);
                     self.trap(c);
                 }
                 let (_, overflow) = self.b.checked("uadd", input[0], input[1]);
                 self.trap(overflow);
-                let wide = self.b.imm("and", input[3], 2);
-                let wide = self.b.icmp_imm("ne", wide, 0);
-                let a = self.b.iconst(self.word, 7);
-                let b = self.b.iconst(self.word, 3);
-                let mask = self.b.one(self.word, IrInst::Select(wide, a, b));
+                let mut mask = self.b.iconst(self.word, 0);
+                for (bit, alignment) in [(8, 2), (1, 4), (2, 8)] {
+                    let enabled = self.b.imm("and", input[3], bit);
+                    let enabled = self.b.icmp_imm("ne", enabled, 0);
+                    let wider = self.b.iconst(self.word, alignment - 1);
+                    mask = self.b.one(self.word, IrInst::Select(enabled, wider, mask));
+                }
                 let bad = self.b.binary("and", input[0], mask);
                 let bad = self.b.icmp_imm("ne", bad, 0);
                 self.trap(bad);
@@ -669,9 +671,28 @@ impl Cx<'_, '_> {
                 }
                 out
             }
+            K::PioIn(i) => {
+                let ty = match i {
+                    IntPrim::U8 => I8,
+                    IntPrim::U16 => Type::Int(16),
+                    IntPrim::U32 => I32,
+                    _ => return Err("invalid port width".into()),
+                };
+                self.b.one(ty, IrInst::PioIn(input[0]))
+            }
+            K::PioOut(_) => {
+                self.b.effect(IrInst::PioOut(input[0], input[1]));
+                out
+            }
             K::MmioRead(i) | K::MmioWrite(i) => {
                 let write = matches!(kind, K::MmioWrite(_));
-                let width = if i == IntPrim::U32 { 4 } else { 8 };
+                let (width, bit, ty) = match i {
+                    IntPrim::U8 => (1, 4, I8),
+                    IntPrim::U16 => (2, 8, Type::Int(16)),
+                    IntPrim::U32 => (4, 1, I32),
+                    IntPrim::U64 => (8, 2, I64),
+                    _ => return Err("invalid MMIO width".into()),
+                };
                 let offset = self.mmio_word(input[1]);
                 let stride = i32::from(self.word.bytes());
                 let base = self.b.one(self.word, IrInst::Load(input[0], 0));
@@ -681,7 +702,7 @@ impl Cx<'_, '_> {
                 let allowed = self.b.imm("and", perm, if write { 2 } else { 1 });
                 let bad = self.b.icmp_imm("eq", allowed, 0);
                 self.trap(bad);
-                let allowed = self.b.imm("and", widths, if width == 4 { 1 } else { 2 });
+                let allowed = self.b.imm("and", widths, bit);
                 let bad = self.b.icmp_imm("eq", allowed, 0);
                 self.trap(bad);
                 let addr = self.checked_device_address(base, len, offset, width, width);
@@ -689,8 +710,7 @@ impl Cx<'_, '_> {
                     self.b.emit(IrInst::MmioWrite(addr, input[2]), vec![]);
                     out
                 } else {
-                    self.b
-                        .one(if width == 4 { I32 } else { I64 }, IrInst::MmioRead(addr))
+                    self.b.one(ty, IrInst::MmioRead(addr))
                 }
             }
             K::SpscNew | K::SpscSplit | K::SpscPush | K::SpscPop => {

@@ -312,6 +312,12 @@ pub fn compile(
                     | Op::WasiFdClose(..) => {
                         return Err("WASI requires LLVM wasm32-wasip1".into());
                     }
+                    Op::PioIn(..) | Op::PioOut(..) => {
+                        return Err(
+                            "E0604_UNSUPPORTED_TARGET: port I/O requires freestanding x86_64"
+                                .into(),
+                        );
+                    }
                     Op::MmioRead(_) | Op::MmioWrite(..) | Op::MmioFence => {
                         let id = mmio[mmio_index(inst).unwrap()].unwrap();
                         let f = module.declare_func_in_func(id, b.func);
@@ -730,13 +736,15 @@ fn mmio_index(inst: &silex_ir::Instruction) -> Option<usize> {
             8 => 5,
             16 => 6,
             32 => 0,
-            _ => 1,
+            64 => 1,
+            _ => unreachable!("verified MMIO width"),
         }),
         Op::MmioWrite(_, v) => Some(match v.ty.bits() {
             8 => 7,
             16 => 8,
             32 => 2,
-            _ => 3,
+            64 => 3,
+            _ => unreachable!("verified MMIO width"),
         }),
         Op::MmioFence => Some(4),
         _ => None,
@@ -781,7 +789,8 @@ fn mmio_helper(module: &mut ObjectModule, n: usize) -> Res<cranelift_module::Fun
         5 | 7 => I8,
         6 | 8 => cranelift_codegen::ir::types::I16,
         0 | 2 => I32,
-        _ => I64,
+        1 | 3 | 4 => I64,
+        _ => unreachable!("invalid MMIO helper"),
     };
     if matches!(n, 0 | 1 | 5 | 6) {
         sig.returns.push(AbiParam::new(word));

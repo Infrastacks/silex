@@ -20,12 +20,14 @@ impl IrInst {
             Self::WasiClockTimeGet(a, b) | Self::WasiRandomGet(a, b) => vec![*a, *b],
             Self::DmaAtomicLoad(a, _)
             | Self::AtomicLoad(a, _)
+            | Self::PioIn(a)
             | Self::MmioRead(a)
             | Self::WasiFdClose(a, _) => vec![*a],
             Self::DmaAtomicStore(a, b, _)
             | Self::AtomicStore(a, b, _)
             | Self::DmaAtomicFetchAdd(a, b, _)
             | Self::AtomicFetchAdd(a, b, _)
+            | Self::PioOut(a, b)
             | Self::MmioWrite(a, b) => {
                 vec![*a, *b]
             }
@@ -297,6 +299,8 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
         | I::MmioRead(..)
         | I::MmioWrite(..)
         | I::MmioWidths(_)
+        | I::PioIn(..)
+        | I::PioOut(..)
         | I::MmioFence => {
             !kernel
                 && i.kind
@@ -395,7 +399,7 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
     use crate::AtomicOrdering::{AcqRel, Acquire, Release};
     let results = types(&i.outputs);
     match &i.kind {
-        IrInst::MmioWidths(1..=3) => results == [I64],
+        IrInst::MmioWidths(1..=15) => results == [I64],
         IrInst::MmioWidths(_)
         | IrInst::DmaAtomicLoad(_, Release | AcqRel)
         | IrInst::AtomicLoad(_, Release | AcqRel)
@@ -690,6 +694,17 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         }
         IrInst::DmaAtomicStore(a, v, _) | IrInst::AtomicStore(a, v, _) => {
             a.ty == program.word() && matches!(v.ty, IrType::Int(32 | 64)) && results.is_empty()
+        }
+        IrInst::PioIn(port) => {
+            program.target_layout.triple.starts_with("x86_64-")
+                && port.ty == IrType::Int(16)
+                && matches!(results.as_slice(), [IrType::Int(8 | 16 | 32)])
+        }
+        IrInst::PioOut(port, v) => {
+            program.target_layout.triple.starts_with("x86_64-")
+                && port.ty == IrType::Int(16)
+                && matches!(v.ty, IrType::Int(8 | 16 | 32))
+                && results.is_empty()
         }
         IrInst::MmioRead(a) => {
             a.ty == program.word()
@@ -1275,6 +1290,8 @@ fn check(
                 | IrInst::WasiFdClose(..)
                 | IrInst::MmioRead(..)
                 | IrInst::MmioWrite(..)
+                | IrInst::PioIn(..)
+                | IrInst::PioOut(..)
                 | IrInst::MmioFence
                 | IrInst::MmioWidths(..)
                 | IrInst::Const(..)
@@ -1411,6 +1428,8 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     | IrInst::WasiFdReadHandle(..)
                     | IrInst::WasiFdWriteHandle(..)
                     | IrInst::WasiFdClose(..)
+                    | IrInst::PioIn(..)
+                    | IrInst::PioOut(..)
                     | IrInst::MmioFence
                     | IrInst::Const(..)
                     | IrInst::Bytes(..)
@@ -1499,6 +1518,8 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::MmioRead(..)
             | Op::MmioWrite(..)
             | Op::MmioWidths(..)
+            | Op::PioIn(..)
+            | Op::PioOut(..)
             | Op::MmioFence
             | Op::DmaCopyFrom { .. }
             | Op::DmaCopyTo { .. }

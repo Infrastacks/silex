@@ -4450,6 +4450,15 @@ impl FnChecker<'_, '_> {
         use crate::types::CapPolicyId;
         use silex_ast::CapPolicy;
         let triple = self.type_env().target_layout.triple;
+        if matches!(kind, IntrinsicKind::PioIn(_) | IntrinsicKind::PioOut(_))
+            && (self.is_kernel || !triple.starts_with("x86_64-"))
+        {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0604_UNSUPPORTED_TARGET,
+                span,
+                "port I/O requires freestanding x86_64",
+            ));
+        }
         if let IntrinsicKind::Numeric(op) = kind
             && (triple == "riscv32imac-unknown-none-elf"
                 || triple == "thumbv7em-none-eabihf"
@@ -4733,21 +4742,15 @@ impl FnChecker<'_, '_> {
                         "ReadWrite" => 3,
                         _ => 0,
                     },
-                    (3, ExprKind::Ident(n)) => match n.name.as_str() {
-                        "u32" => 1,
-                        "u64" => 2,
-                        _ => 0,
-                    },
+                    (3, _) => mmio_mask(&a.expr).unwrap_or(0),
                     (
-                        3,
-                        ExprKind::Binary {
-                            op: BinOp::BitOr,
-                            lhs,
-                            rhs,
-                        },
-                    ) if matches!((&lhs.kind,&rhs.kind),(ExprKind::Ident(l),ExprKind::Ident(r)) if matches!((l.name.as_str(),r.name.as_str()),("u32","u64")|("u64","u32"))) => {
-                        3
-                    }
+                        2,
+                        ExprKind::Literal(Literal::Int {
+                            value,
+                            negative: false,
+                            ..
+                        }),
+                    ) if (1..=3).contains(value) => *value,
                     _ => 0,
                 };
                 if i == 3 && value & 2 != 0 && self.type_env().target_layout.is_32bit() {
@@ -6513,4 +6516,27 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
         "trap" => Builtin::Trap,
         _ => return None,
     })
+}
+
+fn mmio_mask(e: &Expr) -> Option<u128> {
+    match &e.kind {
+        ExprKind::Ident(n) => match n.name.as_str() {
+            "u32" => Some(1),
+            "u64" => Some(2),
+            "u8" => Some(4),
+            "u16" => Some(8),
+            _ => None,
+        },
+        ExprKind::Literal(Literal::Int {
+            value,
+            negative: false,
+            ..
+        }) if (1..=15).contains(value) => Some(*value),
+        ExprKind::Binary {
+            op: BinOp::BitOr,
+            lhs,
+            rhs,
+        } => Some(mmio_mask(lhs)? | mmio_mask(rhs)?),
+        _ => None,
+    }
 }

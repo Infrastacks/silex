@@ -371,6 +371,8 @@ pub enum IntrinsicKind {
     WasiFdClose,
     MmioRead(IntPrim),
     MmioWrite(IntPrim),
+    PioIn(IntPrim),
+    PioOut(IntPrim),
     MmioFence,
     CtEq,
     CtSelect,
@@ -484,7 +486,12 @@ impl IntrinsicKind {
     pub fn mmio(self) -> bool {
         matches!(
             self,
-            Self::MmioRegion | Self::MmioRead(_) | Self::MmioWrite(_) | Self::MmioFence
+            Self::MmioRegion
+                | Self::MmioRead(_)
+                | Self::MmioWrite(_)
+                | Self::PioIn(_)
+                | Self::PioOut(_)
+                | Self::MmioFence
         )
     }
     pub fn atomic_access(self) -> bool {
@@ -709,6 +716,16 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "wasi_fd_write" => return Some(IntrinsicKind::WasiFdWrite),
         "wasi_random_get" => return Some(IntrinsicKind::WasiRandomGet),
         "mmio_region" => return Some(IntrinsicKind::MmioRegion),
+        "mmio_read_u8" => return Some(IntrinsicKind::MmioRead(IntPrim::U8)),
+        "mmio_read_u16" => return Some(IntrinsicKind::MmioRead(IntPrim::U16)),
+        "mmio_write_u8" => return Some(IntrinsicKind::MmioWrite(IntPrim::U8)),
+        "mmio_write_u16" => return Some(IntrinsicKind::MmioWrite(IntPrim::U16)),
+        "pio_in_u8" => return Some(IntrinsicKind::PioIn(IntPrim::U8)),
+        "pio_in_u16" => return Some(IntrinsicKind::PioIn(IntPrim::U16)),
+        "pio_in_u32" => return Some(IntrinsicKind::PioIn(IntPrim::U32)),
+        "pio_out_u8" => return Some(IntrinsicKind::PioOut(IntPrim::U8)),
+        "pio_out_u16" => return Some(IntrinsicKind::PioOut(IntPrim::U16)),
+        "pio_out_u32" => return Some(IntrinsicKind::PioOut(IntPrim::U32)),
         "mmio_read_u32" => return Some(IntrinsicKind::MmioRead(IntPrim::U32)),
         "mmio_read_u64" => return Some(IntrinsicKind::MmioRead(IntPrim::U64)),
         "mmio_write_u32" => return Some(IntrinsicKind::MmioWrite(IntPrim::U32)),
@@ -1228,6 +1245,11 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
         K::AtomicCas(i, ..) => sig(
             vec![shared(Ty::Atomic(i)), p_copy(int_ty(i)), p_copy(int_ty(i))],
             int_ty(i),
+        ),
+        K::PioIn(i) => sig(vec![p_copy(int_ty(IntPrim::U16))], int_ty(i)),
+        K::PioOut(i) => sig(
+            vec![p_copy(int_ty(IntPrim::U16)), p_copy(int_ty(i))],
+            Ty::Unit,
         ),
         K::MmioRegion => sig(vec![word(); 4], Ty::MmioRegion),
         K::MmioRead(i) => sig(vec![shared(Ty::MmioRegion), word()], int_ty(i)),

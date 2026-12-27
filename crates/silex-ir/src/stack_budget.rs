@@ -163,7 +163,7 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
             // Cranelift uses opaque calls for volatile transfers and fences.
             | IrInst::MmioRead(..)
             | IrInst::MmioWrite(..)
-            | IrInst::MmioFence
+            | IrInst::PioIn(..) | IrInst::PioOut(..) | IrInst::MmioFence
             | IrInst::DmaCopyFrom { .. }
             | IrInst::DmaCopyTo { .. } => true,
             IrInst::Binary("udiv" | "sdiv" | "urem" | "srem", a, _) => {

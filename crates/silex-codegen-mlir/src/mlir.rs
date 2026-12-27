@@ -80,7 +80,7 @@ pub fn try_emit_mlir(ir: &IrProgram) -> Result<String, String> {
     try_emit_mlir_with_mode(ir, false)
 }
 
-pub fn try_emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> Result<String, String> {
+pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<String, String> {
     let target = ir.target_layout.triple;
     silex_ir::verify_ir(ir).map_err(|errors| errors.join("\n"))?;
     let gpu = ir.functions.iter().any(|f| f.linkage == Linkage::GpuKernel);
@@ -410,6 +410,30 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> Result<St
                     | Op::WasiFdWriteHandle(..)
                     | Op::WasiFdClose(..) => {
                         return Err("unsupported WASI instruction in MLIR".into());
+                    }
+                    Op::PioIn(..) | Op::PioOut(..)
+                        if !freestanding || !target.starts_with("x86_64-") =>
+                    {
+                        return Err(
+                            "E0604_UNSUPPORTED_TARGET: port I/O requires freestanding x86_64"
+                                .into(),
+                        );
+                    }
+                    Op::PioIn(p) => {
+                        let (asm, constraints) =
+                            super::llvm_ir::port_template(ty().bits().into(), false)?;
+                        format!(
+                            r#"llvm.inline_asm has_side_effects "{asm}", "{constraints}" {p} : (i16) -> {}"#,
+                            ty()
+                        )
+                    }
+                    Op::PioOut(p, v) => {
+                        let (asm, constraints) =
+                            super::llvm_ir::port_template(v.ty.bits().into(), true)?;
+                        format!(
+                            r#"llvm.inline_asm has_side_effects "{asm}", "{constraints}" {v}, {p} : ({}, i16) -> ()"#,
+                            v.ty
+                        )
                     }
                     Op::MmioRead(a) => format!(
                         "llvm.load volatile {} {{alignment = {} : i64}} : !llvm.ptr -> {}",

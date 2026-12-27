@@ -1,0 +1,10 @@
+[package]
+name = "freestanding_virtio"
+version = "0.1.0"
+
+[policy]
+capabilities = ["Unsafe"]
+
+[boot]
+mmio = [{ base = 0xd0000000, size = 16384 }]
+dma_shared_bytes = 16384
