@@ -168,7 +168,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (110 
 | `E0201_SECOND_CLASS_FORBIDDEN` | `mvs_alias` | Keep borrowed views within their permitted scope. |
 | `E0202_TYPE_MISMATCH` | `type` | Make the expression type agree with the expected type. |
 | `E0203_ALIAS_CONFLICT` | `mvs_alias` | Separate overlapping borrows before mutation. |
-| `E0204_BORROWED_MUTATION` | `mvs_alias` | End the live borrow before changing its root. |
+| `E0204_BORROWED_MUTATION` | `mvs_alias` | End the live borrow before changing its root or closing a snapshot. |
 | `E0205_MUT_SLICE_FROM_IMMUT` | `mvs_alias` | Create a mutable slice from writable storage. |
 | `E0206_SECOND_CLASS_ASSIGN` | `mvs_alias` | Do not store a borrowed view in this location. |
 | `E0207_BORROW_OUTLIVES_ROOT` | `mvs_alias` | Keep the root alive for the entire borrow. |
@@ -229,7 +229,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (110 
 | `E0507_CAP_ESCALATION` | `capability` | Attenuation must preserve or reduce authority. |
 | `E0508_CAP_UNAUTHORIZED` | `capability` | The build policy does not authorize this capability. |
 | `E0509_INVALID_CAP_POLICY` | `capability` | Check policy arguments, their canonical order and the package name. |
-| `E0510_FS_CAP_MISMATCH` | `capability` | Use the exact file handle root and mode. Writes require ReadWrite. |
+| `E0510_FS_CAP_MISMATCH` | `capability` | Use the exact file handle root and mode. Writes require ReadWrite. A snapshot requires ReadOnly and keeps the same root. |
 | `E0511_NET_CAP_MISMATCH` | `capability` | Use a matching network policy with an explicit host and port for restricted native operations. |
 | `E0512_INVALID_CONFIG` | `capability` | Use a literal key with a matching value in the root config table. |
 | `E0513_INVALID_WORKSPACE` | `capability` | Use a valid virtual `[workspace]` manifest with clean, unique, confined member directories. |

@@ -418,6 +418,7 @@ impl Source<'_> {
             | K::ProcHandle(..)
             | K::NetHandle(..)
             | K::FileHandle(_)
+            | K::MmapRo(_)
             | K::WasiFd(_)
             | K::Arena { .. }) => Term::leaf(format!("{k:?}")),
         }

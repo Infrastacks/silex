@@ -1835,6 +1835,7 @@ fn infer_pair(
         (BaseTypeKind::NetHandle(k, p), BaseTypeKind::NetHandle(l, a)) if k == l && p == a => {
             Some(())
         }
+        (BaseTypeKind::MmapRo(p), BaseTypeKind::MmapRo(a)) if p == a => Some(()),
         (BaseTypeKind::FileHandle(p), BaseTypeKind::FileHandle(a)) if p == a => Some(()),
         (BaseTypeKind::WasiFd(p), BaseTypeKind::WasiFd(a)) if p == a => Some(()),
         _ => None,

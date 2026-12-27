@@ -455,6 +455,7 @@ fn check_type_once(
         | Ty::ProcHandle(..)
         | Ty::NetHandle(..)
         | Ty::FileHandle(_)
+        | Ty::MmapRo(_)
         | Ty::WasiFd(_)
         | Ty::MmioRegion
         | Ty::Arena { .. }

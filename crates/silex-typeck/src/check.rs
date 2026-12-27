@@ -740,6 +740,16 @@ impl FnChecker<'_, '_> {
                 self.prog.resolved.policies.borrow().resolve(*id)
             );
         }
+        if let Ty::MmapRo(id) = ty {
+            return self
+                .prog
+                .resolved
+                .policies
+                .borrow()
+                .resolve(*id)
+                .to_string()
+                .replacen("Fs[ReadOnly, ", "MmapRo[", 1);
+        }
         if let Ty::FileHandle(id) = ty {
             return self
                 .prog
@@ -926,7 +936,10 @@ impl FnChecker<'_, '_> {
             return true;
         }
         diags.push(Diagnostic::error(
-            if matches!((expected, actual), (Ty::FileHandle(_), Ty::FileHandle(_))) {
+            if matches!(
+                (expected, actual),
+                (Ty::FileHandle(_), Ty::FileHandle(_)) | (Ty::MmapRo(_), Ty::MmapRo(_))
+            ) {
                 ErrorCode::E0510_FS_CAP_MISMATCH
             } else if matches!((expected, actual), (Ty::NetHandle(..), Ty::NetHandle(..))) {
                 ErrorCode::E0511_NET_CAP_MISMATCH
@@ -4424,6 +4437,7 @@ impl FnChecker<'_, '_> {
             kind,
             IntrinsicKind::Host(_)
                 | IntrinsicKind::Proc(_)
+                | IntrinsicKind::MmapAsSlice
                 | IntrinsicKind::Fs(_)
                 | IntrinsicKind::Net(_)
         ) && (self.type_env().target_layout.is_wasm()
@@ -4433,6 +4447,21 @@ impl FnChecker<'_, '_> {
                 ErrorCode::E0604_UNSUPPORTED_TARGET,
                 span,
                 "native I/O requires a hosted target",
+            ));
+        }
+        if self.is_kernel
+            && matches!(
+                kind,
+                IntrinsicKind::MmapAsSlice
+                    | IntrinsicKind::Fs(
+                        crate::intrinsics::FsOp::MmapRo | crate::intrinsics::FsOp::MmapClose
+                    )
+            )
+        {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0604_UNSUPPORTED_TARGET,
+                span,
+                "GPU kernels cannot use mapped snapshots",
             ));
         }
         let mut sig = intrinsic_sig(kind, self.type_env().target_layout);
@@ -4793,13 +4822,23 @@ impl FnChecker<'_, '_> {
                         "secure_zero requires host or enclave storage",
                     ));
                 }
+            } else if kind == IntrinsicKind::MmapAsSlice {
+                if !matches!(a_hir.ty.ty, Ty::MmapRo(_)) {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0202_TYPE_MISMATCH,
+                        arg.span,
+                        "expected MmapRo",
+                    ));
+                }
             } else if let IntrinsicKind::Fs(op) = kind
                 && hir_args.is_empty()
             {
                 use crate::intrinsics::FsOp;
                 let id = match (&a_hir.ty.ty, op) {
-                    (Ty::Cap(id), FsOp::Open) => Some(*id),
-                    (Ty::FileHandle(id), op) if op != FsOp::Open => Some(*id),
+                    (Ty::Cap(id), FsOp::Open) | (Ty::MmapRo(id), FsOp::MmapClose) => Some(*id),
+                    (Ty::FileHandle(id), op) if !matches!(op, FsOp::Open | FsOp::MmapClose) => {
+                        Some(*id)
+                    }
                     _ => None,
                 };
                 let policies = self.prog.resolved.policies.borrow();
@@ -4807,12 +4846,21 @@ impl FnChecker<'_, '_> {
                     && let CapPolicy::Fs { mode, .. } = policies.resolve(id)
                 {
                     read_only = *mode == silex_ast::FsMode::ReadOnly;
-                    if read_only && op.writes() {
+                    if !op.allows_mode(*mode) {
                         diags.push(Diagnostic::error(
                             ErrorCode::E0510_FS_CAP_MISMATCH,
                             arg.span,
-                            "operation requires ReadWrite",
+                            if read_only {
+                                "operation requires ReadWrite"
+                            } else {
+                                "snapshot requires ReadOnly"
+                            },
                         ));
+                    }
+                    if op == FsOp::MmapRo
+                        && let Ty::Result { ok, .. } = &mut sig.ret.ty
+                    {
+                        **ok = Ty::MmapRo(id);
                     }
                     if op == FsOp::Open
                         && let Ty::Result { ok, .. } = &mut sig.ret.ty
@@ -4928,6 +4976,7 @@ impl FnChecker<'_, '_> {
                     k,
                     IntrinsicKind::Host(_)
                         | IntrinsicKind::Proc(_)
+                        | IntrinsicKind::MmapAsSlice
                         | IntrinsicKind::Fs(_)
                         | IntrinsicKind::Net(_)
                 ) =>

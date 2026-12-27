@@ -4,9 +4,11 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 enum {
+    SX_EBADF = 9, SX_ENOMEM = 12, SX_EFBIG = 27,
     SX_EPERM = 1, SX_ENOENT = 2, SX_EIO = 5, SX_EAGAIN = 11, SX_EACCES = 13,
     SX_EEXIST = 17, SX_EXDEV = 18, SX_ENOTDIR = 20, SX_EISDIR = 21,
     SX_EINVAL = 22, SX_EMFILE = 24, SX_ELOOP = 40, SX_EOVERFLOW = 75,
@@ -20,6 +22,7 @@ enum {
 static int portable(int e) {
     switch (e) {
 #define MAP(code) case code: return SX_##code
+        MAP(EBADF); MAP(ENOMEM); MAP(EFBIG);
         MAP(EPERM); MAP(ENOENT); MAP(EIO); MAP(EAGAIN); MAP(EACCES);
         MAP(EEXIST); MAP(EXDEV); MAP(ENOTDIR); MAP(EISDIR); MAP(EINVAL);
         MAP(EMFILE); MAP(ELOOP); MAP(EOVERFLOW); MAP(EMSGSIZE);
@@ -258,4 +261,82 @@ int __silex_fs_sync(int fd) {
 int __silex_fs_close(int fd) {
     if (fd < 3) return SX_EINVAL;
     return close(fd) ? portable(errno) : 0;
+}
+
+#define MMAP_RO_MAX_BYTES 4294967296ULL
+
+static void release_snapshot(void *buf, size_t len) {
+    if (munmap(buf, len) != 0) _exit(126);
+}
+
+int32_t __silex_fs_mmap_close(uint64_t ptr, size_t len) {
+    if (!ptr || !len) return SX_EINVAL;
+    release_snapshot((void *)(uintptr_t)ptr, len);
+    return 0;
+}
+
+// A file-backed mapping can change or fault after verification. Copy into
+// private anonymous storage and seal it before publishing either output.
+int32_t __silex_fs_mmap_ro(int32_t fd, size_t max_bytes, uint64_t *out_ptr, size_t *out_len) {
+    if (out_ptr) *out_ptr = 0;
+    if (out_len) *out_len = 0;
+    if (fd < 3) return SX_EBADF;
+
+    int error = SX_EINVAL;
+    void *buf = MAP_FAILED;
+    size_t len = 0;
+    struct stat st;
+    if (!out_ptr || !out_len || !max_bytes || (uint64_t)max_bytes > MMAP_RO_MAX_BYTES)
+        goto done;
+    if (fstat(fd, &st)) {
+        error = portable(errno);
+        goto done;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0) goto done;
+    if ((uint64_t)st.st_size > (uint64_t)max_bytes || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
+        error = SX_EFBIG;
+        goto done;
+    }
+    len = (size_t)st.st_size;
+    buf = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) {
+        error = portable(errno);
+        goto done;
+    }
+    if (!buf) {
+        error = SX_ENOMEM;
+        goto done;
+    }
+    for (size_t off = 0; off < len;) {
+        size_t step = len - off;
+        if (step > 0x7ffff000ULL) step = (size_t)0x7ffff000ULL;
+        ssize_t n = pread(fd, (uint8_t *)buf + off, step, (off_t)off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            error = n ? portable(errno) : SX_EIO;
+            goto done;
+        }
+        off += (size_t)n;
+    }
+    uint8_t probe;
+    ssize_t r;
+    do {
+        r = pread(fd, &probe, 1, (off_t)len);
+    } while (r < 0 && errno == EINTR);
+    if (r != 0) {
+        error = r < 0 ? portable(errno) : SX_EIO;
+        goto done;
+    }
+    error = mprotect(buf, len, PROT_READ) ? portable(errno) : 0;
+done:
+    if (error && buf != MAP_FAILED) release_snapshot(buf, len);
+    if (close(fd) && !error) {
+        error = portable(errno);
+        release_snapshot(buf, len);
+    }
+    if (!error) {
+        *out_ptr = (uint64_t)(uintptr_t)buf;
+        *out_len = len;
+    }
+    return error;
 }

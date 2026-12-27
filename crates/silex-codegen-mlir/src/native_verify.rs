@@ -287,6 +287,7 @@ pub fn verify_runtime_imports(bytes: &[u8], target: &str, unit: &str) -> Check<(
     symbols.object(Reader(bytes), target, 0)?;
     for name in symbols.imports {
         if !match unit {
+            "fs" => fs_import(name),
             "args" => args_import(name),
             "clock" => clock_import(name),
             "rng" => rng_import(name, target),
@@ -447,7 +448,11 @@ fn policy_granted(
 pub fn fs_import(name: &str) -> bool {
     matches!(
         name,
-        "open"
+        "mmap"
+            | "munmap"
+            | "mprotect"
+            | "_exit"
+            | "open"
             | "openat"
             | "read"
             | "write"
@@ -735,14 +740,18 @@ pub fn authorized_expected(
                 {
                     *id
                 }
-                (_, Some(Ty::FileHandle(id))) if *op != FsOp::Open => *id,
+                (FsOp::MmapRo, Some(Ty::FileHandle(id)))
+                    if matches!(&e.ty.ty, Ty::Result { ok, .. } if **ok == Ty::MmapRo(*id)) => *id,
+                (FsOp::MmapClose, Some(Ty::MmapRo(id))) |
+                (FsOp::Read | FsOp::ReadEnclave | FsOp::Write | FsOp::Pread
+                    | FsOp::Pwrite | FsOp::Sync | FsOp::Close, Some(Ty::FileHandle(id))) => *id,
                 _ => return,
             };
             let policy = p.policies.resolve(id);
             let silex_ast::CapKind::Fs { mode, .. } = policy else {
                 return;
             };
-            if (!op.writes() || *mode == silex_ast::FsMode::ReadWrite)
+            if op.allows_mode(*mode)
                 && silex_ir::fs_anchor(p, f, policy).is_some()
             {
                 admitted.insert((*op, policy));

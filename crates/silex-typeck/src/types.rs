@@ -54,6 +54,7 @@ pub enum Ty {
     ProcHandle(silex_ast::ProcHandle, CapPolicyId),
     NetHandle(silex_ast::NetHandle, CapPolicyId),
     FileHandle(CapPolicyId),
+    MmapRo(CapPolicyId),
     WasiFd(String),
     MmioRegion,
     Arena {
@@ -248,6 +249,7 @@ impl Ty {
             | Self::ProcHandle(..)
             | Self::NetHandle(..)
             | Self::FileHandle(_)
+            | Self::MmapRo(_)
             | Self::WasiFd(_)
             | Self::MmioRegion
             | Self::Arena { .. }
@@ -324,6 +326,7 @@ impl Ty {
             | Self::ProcHandle(..)
             | Self::NetHandle(..)
             | Self::FileHandle(_)
+            | Self::MmapRo(_)
             | Self::WasiFd(_)
             | Self::MmioRegion
             | Self::Arena { .. }
@@ -424,6 +427,7 @@ impl Ty {
             | Self::ProcHandle(..)
             | Self::NetHandle(..)
             | Self::FileHandle(_)
+            | Self::MmapRo(_)
             | Self::WasiFd(_)
             | Self::MmioRegion
             | Self::Arena { .. }
@@ -448,6 +452,7 @@ impl Ty {
             Self::Spsc(r, t, n) => format!("Spsc{r:?}[{}, {n}]", t.display_name(structs, enums)),
             Self::ProcHandle(kind, id) => format!("{kind:?} #{}", id.0),
             Self::NetHandle(kind, id) => format!("{kind:?} #{}", id.0),
+            Self::MmapRo(id) => format!("MmapRo #{}", id.0),
             Self::FileHandle(id) => format!("FileHandle #{}", id.0),
             Self::WasiFd(root) => format!("WasiFd[Root({root:?})]"),
             Self::MmioRegion => "MmioRegion".into(),
@@ -739,6 +744,7 @@ impl<'a> TypeEnv<'a> {
             | Ty::ProcHandle(..)
             | Ty::NetHandle(..)
             | Ty::FileHandle(_)
+            | Ty::MmapRo(_)
             | Ty::WasiFd(_) => true,
             Ty::Prim(_)
             | Ty::Unit
@@ -760,7 +766,11 @@ impl<'a> TypeEnv<'a> {
     pub(crate) fn os_handle_brands(&self, ty: &Ty) -> std::collections::BTreeSet<CapPolicyId> {
         let ids = std::cell::RefCell::new(std::collections::BTreeSet::new());
         self.contains_storage(ty, 0, |t| {
-            if let Ty::ProcHandle(_, id) | Ty::FileHandle(id) | Ty::NetHandle(_, id) = t {
+            if let Ty::ProcHandle(_, id)
+            | Ty::FileHandle(id)
+            | Ty::MmapRo(id)
+            | Ty::NetHandle(_, id) = t
+            {
                 ids.borrow_mut().insert(*id);
             }
             false
@@ -779,13 +789,14 @@ impl<'a> TypeEnv<'a> {
                     | Ty::ProcHandle(..)
                     | Ty::NetHandle(..)
                     | Ty::FileHandle(_)
+                    | Ty::MmapRo(_)
                     | Ty::WasiFd(_)
             )
         })
     }
     pub fn requires_host(&self, ty: &Ty) -> bool {
         self.contains_storage(ty, 0, |t| {
-            matches!(t, Ty::Spsc(..) | Ty::MmioRegion)
+            matches!(t, Ty::Spsc(..) | Ty::MmioRegion | Ty::MmapRo(_))
                 || matches!(t,Ty::Struct{id,..} if self.structs[id.0 as usize].name=="ProcExit")
         })
     }
@@ -814,8 +825,28 @@ impl<'a> TypeEnv<'a> {
             Ty::Spsc(SpscRole::Producer | SpscRole::Consumer, elem, _) => {
                 !argument || !self.spsc_element(elem)
             }
-            _ => true,
+            Ty::MmapRo(_)
+            | Ty::FileHandle(_)
+            | Ty::NetHandle(..)
+            | Ty::ProcHandle(..)
+            | Ty::ThreadHandle(_)
+            | Ty::WasiFd(_)
+            | Ty::Spsc(..)
+            | Ty::Atomic(_)
+            | Ty::Arena { .. }
+            | Ty::MmioRegion
+            | Ty::RootCap
+            | Ty::Never
+            | Ty::Error
+            | Ty::Slice(_)
+            | Ty::MutSlice(_)
+            | Ty::ProjectedArray { .. }
+            | Ty::AssocProj { .. }
+            | Ty::TypeParam(_) => true,
         }) && (argument || self.is_copy(t))
+    }
+    pub fn contains_mmap_ro(&self, ty: &Ty) -> bool {
+        self.contains_storage(ty, 0, |t| matches!(t, Ty::MmapRo(_)))
     }
     pub fn contains_spsc(&self, ty: &Ty) -> bool {
         self.contains_storage(ty, 0, |t| matches!(t, Ty::Spsc(..)))
@@ -930,6 +961,7 @@ impl<'a> TypeEnv<'a> {
             | Ty::ProcHandle(..)
             | Ty::NetHandle(..)
             | Ty::FileHandle(_)
+            | Ty::MmapRo(_)
             | Ty::WasiFd(_)
             | Ty::MmioRegion
             | Ty::Arena { .. }
@@ -991,6 +1023,7 @@ impl<'a> TypeEnv<'a> {
             | Ty::ProcHandle(..)
             | Ty::NetHandle(..)
             | Ty::FileHandle(_)
+            | Ty::MmapRo(_)
             | Ty::WasiFd(_)
             | Ty::MmioRegion
             | Ty::Arena { .. }

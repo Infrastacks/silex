@@ -696,6 +696,17 @@ impl<'r> TypeLookup<'r, '_> {
                 }
                 Ty::NetHandle(*kind, self.resolved.policies.borrow_mut().intern(k))
             }
+            BaseTypeKind::MmapRo(k) => {
+                let target = self.resolved.target_layout;
+                if target.pointer_bytes != 8 || target.is_bare_metal() || target.is_wasm() {
+                    diags.push(Diagnostic::error(
+                        ErrorCode::E0604_UNSUPPORTED_TARGET,
+                        ast_ty.span,
+                        "MmapRo requires a 64-bit hosted native target",
+                    ));
+                }
+                Ty::MmapRo(self.resolved.policies.borrow_mut().intern(k))
+            }
             BaseTypeKind::FileHandle(k) => {
                 if self.resolved.target_layout.is_bare_metal()
                     || self.resolved.target_layout.is_wasm()
@@ -2109,6 +2120,7 @@ fn finite_definitions(resolved: &ResolvedModule<'_>, diags: &mut DiagBag) -> boo
             | Ty::ProcHandle(..)
             | Ty::NetHandle(..)
             | Ty::FileHandle(_)
+            | Ty::MmapRo(_)
             | Ty::WasiFd(_)
             | Ty::MmioRegion
             | Ty::Arena { .. }
@@ -2344,6 +2356,18 @@ fn resolve_fn_in<'a>(
         }
         ty
     });
+    if f.is_kernel
+        && (resolved.type_env().contains_mmap_ro(&ret.ty)
+            || params
+                .iter()
+                .any(|p| resolved.type_env().contains_mmap_ro(&p.ty.ty)))
+    {
+        diags.push(Diagnostic::error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            f.span,
+            "GPU kernels cannot use mapped snapshots",
+        ));
+    }
     let id = FnId(u32::try_from(resolved.fn_sigs.len()).expect("too many functions"));
     if !type_params.is_empty() {
         resolved.generic_decls.insert(id, f);

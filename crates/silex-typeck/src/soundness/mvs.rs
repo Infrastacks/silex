@@ -125,6 +125,25 @@ impl Loan {
                 self.parents.insert(root, true);
             }
             E::Call {
+                callee: crate::hir::Callee::Intrinsic(crate::intrinsics::IntrinsicKind::MmapAsSlice),
+                args,
+            } => {
+                if let Some(root) = place(&args[0].expr) {
+                    let parent = &loans[root.root_index()];
+                    self.storage.extend(&parent.storage);
+                    for (p, w) in &parent.parents {
+                        *self.parents.entry(p.clone()).or_default() |= *w;
+                    }
+                    self.parents.entry(root).or_default();
+                } else {
+                    cx.err(
+                        E0207_BORROW_OUTLIVES_ROOT,
+                        e.span,
+                        "snapshot view needs a stable owner",
+                    );
+                }
+            }
+            E::Call {
                 callee: crate::hir::Callee::Intrinsic(crate::intrinsics::IntrinsicKind::ArenaAlloc),
                 args,
             } => {

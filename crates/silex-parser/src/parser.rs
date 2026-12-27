@@ -2231,6 +2231,23 @@ impl Parser<'_> {
                             span: start.merge(self.tokens[self.pos - 1].span),
                         };
                     }
+                    if ident.name == "MmapRo" {
+                        let Some(policy) = self.policy_args("MmapRo") else {
+                            self.error(
+                                ErrorCode::E0509_INVALID_CAP_POLICY,
+                                start,
+                                "expected MmapRo[Root(path)]",
+                            );
+                            return BaseType {
+                                kind: BaseTypeKind::Unit,
+                                span: start,
+                            };
+                        };
+                        return BaseType {
+                            kind: BaseTypeKind::MmapRo(policy),
+                            span: start.merge(self.tokens[self.pos - 1].span),
+                        };
+                    }
                     if ident.name == "FileHandle" {
                         let Some(policy @ CapKind::Fs { .. }) = self.policy_args("Fs") else {
                             self.error(
@@ -2353,6 +2370,10 @@ impl Parser<'_> {
             return None;
         };
         self.bump();
+        // MmapRo is a handle spelling, never a capability name.
+        if name == "MmapRo" {
+            return None;
+        }
         self.policy_args(&name)
     }
     fn policy_args(&mut self, name: &str) -> Option<CapKind> {
@@ -2361,11 +2382,18 @@ impl Parser<'_> {
         if self.eat(&LBracket).is_none() {
             return CapKind::parse(name);
         }
-        let Ident(first) = self.peek().clone() else {
-            return None;
+        let direct_alias = name == "MmapRo" && matches!(self.peek(), TokenKind::At);
+        let first = if direct_alias {
+            "Root".to_owned()
+        } else {
+            let Ident(first) = self.peek().clone() else {
+                return None;
+            };
+            self.bump();
+            first
         };
-        self.bump();
         let mode = match (name, first.as_str()) {
+            ("MmapRo", "Root") => Some(FsMode::ReadOnly),
             ("Gpu", "Confidential") => {
                 self.eat(&RBracket)?;
                 return Some(CapKind::GpuConfidential);
@@ -2384,7 +2412,7 @@ impl Parser<'_> {
             }
             _ => return None,
         };
-        let direct = mode.is_some() && matches!(self.peek(), TokenKind::At);
+        let direct = direct_alias || name == "Fs" && matches!(self.peek(), TokenKind::At);
         if !direct {
             self.eat(&LParen)?;
         }

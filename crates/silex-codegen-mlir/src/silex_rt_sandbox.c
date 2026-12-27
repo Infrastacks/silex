@@ -85,6 +85,7 @@ static int confine(const uint8_t *p) {
     return rc ? SX_EPERM : 0;
 }
 #else
+#include <sys/mman.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -96,17 +97,19 @@ STUB(restrict_self, 446)
 #ifdef __x86_64__
 STUB(install_filter, 317)
 #define ARCH AUDIT_ARCH_X86_64
+enum { Map = 9, Protect = 10 };
 // read write pread64 pwrite64 close fstat newfstatat fcntl fsync ftruncate openat2
-// brk mmap munmap mprotect rt_sigaction rt_sigprocmask rt_sigreturn clock_gettime
+// brk munmap rt_sigaction rt_sigprocmask rt_sigreturn clock_gettime
 // exit exit_group getpid gettid futex sched_yield rseq restart_syscall
 static const unsigned core[] = {0,1,17,18,3,5,262,72,74,77,437,
-    12,9,11,10,13,14,15,228,60,231,39,186,202,24,334,219};
+    12,11,13,14,15,228,60,231,39,186,202,24,334,219};
 #else
 STUB(install_filter, 277)
 #define ARCH AUDIT_ARCH_AARCH64
+enum { Map = 222, Protect = 226 };
 // Same order as the x86_64 table.
 static const unsigned core[] = {63,64,67,68,57,80,79,25,82,46,437,
-    214,222,215,226,134,135,139,113,93,94,172,178,98,124,293,128};
+    214,215,134,135,139,113,93,94,172,178,98,124,293,128};
 #endif
 
 static int filter(int allow_thread, int allow_rng) {
@@ -126,6 +129,17 @@ static int filter(int allow_thread, int allow_rng) {
     EMIT(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x40000000, 0, 1));
     EMIT(DENY);
 #endif
+    // Both supported audit architectures are little endian. Linux takes
+    // prot from the low word. High bits cannot hide an executable mapping.
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error unsupported seccomp argument byte order
+#endif
+    EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, Map, 1, 0));
+    EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, Protect, 0, 4));
+    EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])));
+    EMIT(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 1));
+    EMIT(DENY);
+    EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     if (allow_rng) {
 #ifdef __x86_64__
         enum { Random = 318 };

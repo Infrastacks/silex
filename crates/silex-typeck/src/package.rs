@@ -211,9 +211,12 @@ impl Restrictions<'_> {
         match &ty.kind {
             K::WasiFd(_) if self.wasm_functions.is_none() => Some(ty.span),
             K::Cap(cap) if self.wasi && wasi_cap(cap) => None,
-            K::RootCap | K::ProcHandle(..) | K::NetHandle(..) | K::FileHandle(_) | K::Cap(_) => {
-                Some(ty.span)
-            }
+            K::RootCap
+            | K::ProcHandle(..)
+            | K::NetHandle(..)
+            | K::FileHandle(_)
+            | K::MmapRo(_)
+            | K::Cap(_) => Some(ty.span),
             K::Named { name, .. }
                 if name.name == "ThreadHandle"
                     || (self.wasm_functions.is_none() && name.name == "MmioRegion")
@@ -279,6 +282,7 @@ impl Restrictions<'_> {
                                 | K::Proc(_)
                                 | K::Net(_)
                                 | K::Host(_)
+                                | K::MmapAsSlice
                                 | K::Fs(_)
                                 | K::Declassify
                         )
@@ -996,6 +1000,7 @@ fn wasm_intrinsic(k: crate::intrinsics::IntrinsicKind) -> bool {
         | K::AtomicFetchAdd(..)
         | K::AtomicCas(..)
         | K::Host(_)
+        | K::MmapAsSlice
         | K::Fs(_)
         | K::Proc(_)
         | K::Net(_)

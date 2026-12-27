@@ -554,6 +554,7 @@ impl Graph<'_, '_> {
                 | K::FromBeBytes(..)
                 | K::ToBeBytes(..)
                 | K::FromLeBytes(..)
+                | K::MmapAsSlice
                 | K::ToLeBytes(..) => false,
             },
         } {
@@ -569,7 +570,7 @@ impl Graph<'_, '_> {
             }
             if matches!(
                 c,
-                Callee::Intrinsic(K::Host(_) | K::Fs(_) | K::Proc(_) | K::Net(_))
+                Callee::Intrinsic(K::Host(_) | K::MmapAsSlice | K::Fs(_) | K::Proc(_) | K::Net(_))
             ) {
                 if let Ty::Cap(k) = e.ty.ty {
                     self.cx.grant(k, s);

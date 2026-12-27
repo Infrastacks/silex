@@ -130,7 +130,17 @@ pub fn admit(
             "incompatible process, filesystem, sandbox or network grants across packages",
         );
     }
-    if any && mode.freestanding {
+    // A borrowed descriptor alone does not link the Fs runtime.
+    if mode.freestanding
+        && (any
+            || programs.iter().any(|p| {
+                let env = silex_typeck::types::TypeEnv::new(&p.structs, &p.enums);
+                p.mono_fns.iter().any(|f| {
+                    env.contains_mmap_ro(&f.ret.ty)
+                        || f.locals.iter().any(|l| env.contains_mmap_ro(&l.ty.ty))
+                })
+            }))
+    {
         error(
             ErrorCode::E0604_UNSUPPORTED_TARGET,
             "native I/O requires a hosted target",
@@ -303,7 +313,7 @@ fn runtime(dir: &Path, name: &str, text: &str, net: bool) -> io::Result<PathBuf>
     run(cmd.arg("-c").arg(source).arg("-o").arg(&object))?;
     if matches!(
         name,
-        "args" | "clock" | "rng" | "proc" | "sandbox" | "stdio" | "thread"
+        "args" | "clock" | "rng" | "fs" | "proc" | "sandbox" | "stdio" | "thread"
     ) {
         native_verify::verify_runtime_imports(&fs::read(&object)?, silex_ir::HOST, name)
             .map_err(io::Error::other)?;

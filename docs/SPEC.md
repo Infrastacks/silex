@@ -306,11 +306,21 @@ Declare the widest permitted root in the package manifest. For example, use `cap
 
 Each operation returns `Result[T, i32]`. Use the `u32` flags `FS_OPEN_READ` (1), `FS_OPEN_WRITE` (2), `FS_OPEN_CREATE` (4), `FS_OPEN_EXCL` (8), `FS_OPEN_TRUNC` (16) and `FS_OPEN_APPEND` (32). Combine them with `|`. Select read or write or both. Creation, exclusive creation, truncation and append require write. Exclusive creation requires create. Append excludes truncation and positioned writes. Write flags, writes and sync require ReadWrite. New files use mode `0600`. A transfer is limited to `0x7fff_f000` bytes. The offset plus the original length must fit in a signed 64-bit integer.
 
-Portable errors are EPERM (1), ENOENT (2), EIO (5), E2BIG (7), EAGAIN (11), EACCES (13), EEXIST (17), EXDEV (18), ENOTDIR (20), EISDIR (21), EINVAL (22), EMFILE (24), EPIPE (32), ENOSYS (38), ELOOP (40), EOVERFLOW (75), EMSGSIZE (90), ETIMEDOUT (110), ECONNREFUSED (111) and EOTHER (255).
+Portable errors are EPERM (1), ENOENT (2), EIO (5), E2BIG (7), EBADF (9), EAGAIN (11), ENOMEM (12), EACCES (13), EEXIST (17), EXDEV (18), ENOTDIR (20), EISDIR (21), EINVAL (22), EMFILE (24), EFBIG (27), EPIPE (32), ENOSYS (38), ELOOP (40), EOVERFLOW (75), EMSGSIZE (90), ETIMEDOUT (110), ECONNREFUSED (111) and EOTHER (255).
 
 The runtime copies paths before use. Roots can contain up to 256 bytes and relative paths up to 4096 bytes. NUL, backslash, empty components, dot and double dot are invalid. Use canonical absolute roots without symlinks. Linux requires `openat2` (kernel 5.6 or later) and fails closed if unavailable. macOS uses `O_NOFOLLOW_ANY` for the base and checks each child directory and device. Use `/private/tmp` in place of its symlink. Only regular files are permitted. Writes require a single link. The runtime checks the opened descriptor before truncation.
 
 Protect the directory tree from concurrent changes by untrusted host processes. Use OS isolation and a mount that disallows devices. The runtime alone cannot prevent hostile same-filesystem directory renames, device swaps between checks, or new hard links after validation. Pure test blocks have no root authority. Run native I/O integration tests as [host executables](CLI_AND_DIAGNOSTICS.md#native-executables).
+
+#### Read-only snapshots
+
+On 64-bit hosted targets, `fs_mmap_ro(sink h, max_bytes)` consumes a confined ReadOnly file handle on success or failure. It returns `Result[MmapRo[Root(p)], i32]` with the same filesystem root. You can use a policy alias such as `MmapRo[@weights_root]`. The linear host descriptor holds a pointer and a length in 16 bytes.
+
+Set the byte limit from 1 through 4,294,967,296. An invalid limit or an empty file gives EINVAL. A file larger than the limit gives EFBIG. The runtime copies the file into private anonymous memory and checks for EOF. Premature EOF or a detected increase in size gives EIO. Concurrent writes during the copy can produce a mix of old and new data. The runtime makes the copy read-only before it returns. Later changes to the file cannot change the copy.
+
+Use `mmap_as_slice(m)` to borrow a host `Slice[u8]` from a named owner. You can pass the view to a function or a SIMD operation. Keep the owner alive until the last use of all derived views. Do not return the view or send it to a worker. Call `mmap_close(sink m)` once on every path or transfer ownership. It returns `Result[(), i32]`. An unexpected unmap failure terminates the process with exit code 126.
+
+Under Sandbox, Linux returns EPERM for `mmap` or `mprotect` with `PROT_EXEC`.
 
 ### Native networking and Reactor
 

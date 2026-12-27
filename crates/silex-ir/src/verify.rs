@@ -617,17 +617,24 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         }
         IrInst::Fs(op, policy, args) => {
             use crate::I32;
-            use silex_typeck::intrinsics::FsOp::{Close, Open, Pread, Pwrite, Read, Sync, Write};
+            use silex_typeck::intrinsics::FsOp::{
+                Close, MmapClose, MmapRo, Open, Pread, Pwrite, Read, Sync, Write,
+            };
             let abi: &[_] = match op {
                 Open => &[I32, I64, I64, I64, I64, I64, I64, I32, I64],
-                Read | silex_typeck::intrinsics::FsOp::ReadEnclave | Write => &[I32, I64, I64, I64],
+                Read | silex_typeck::intrinsics::FsOp::ReadEnclave | Write | MmapRo => {
+                    &[I32, I64, I64, I64]
+                }
                 Pread | Pwrite => &[I32, I64, I64, I64, I64],
+                MmapClose => &[I64, I64],
                 Sync | Close => &[I32],
             };
             crate::TARGETS.contains(&program.target_layout.triple)
                 && results == [I32]
                 && args.iter().map(|a| a.ty).eq(abi.iter().copied())
-                && matches!(policy,silex_ast::CapKind::Fs{mode,root} if silex_ast::valid_fs_root(root) && (!op.writes() || *mode==silex_ast::FsMode::ReadWrite))
+                && program.target_layout.pointer_bytes == 8
+                && matches!(policy, silex_ast::CapKind::Fs {mode,root}
+                    if silex_ast::valid_fs_root(root) && op.allows_mode(*mode))
         }
         IrInst::WasiFdClose(fd, root) => {
             silex_ast::valid_fs_root(root) && fd.ty == crate::I32 && results == [crate::I32]

@@ -404,6 +404,11 @@ impl Cx<'_, '_> {
         repr: &Layout,
     ) -> Res<Value> {
         Ok(match kind {
+            K::MmapAsSlice => {
+                // Both representations are {ptr, len}. Copy only the descriptor.
+                self.put(out, input[0], repr);
+                out
+            }
             K::Numeric(op) => self.numeric(op, input, args, out, repr)?,
             K::ArenaNew | K::ArenaAlloc | K::ArenaReset | K::ArenaUsed | K::ArenaRemaining => {
                 return Err("arena operation outside its storage context".into());
@@ -510,7 +515,9 @@ impl Cx<'_, '_> {
                     }
                     (K::Fs(op), input) => {
                         use silex_typeck::intrinsics::FsOp;
-                        let (Ty::Cap(id) | Ty::FileHandle(id)) = args[0].expr.ty.ty else {
+                        let (Ty::Cap(id) | Ty::FileHandle(id) | Ty::MmapRo(id)) =
+                            args[0].expr.ty.ty
+                        else {
                             return Err("missing filesystem policy".into());
                         };
                         let policy = self.p.policies.resolve(id);
@@ -528,10 +535,16 @@ impl Cx<'_, '_> {
                             }
                             prefix.extend(values);
                             values = prefix;
-                        } else if op != FsOp::Close {
+                        } else if op == FsOp::MmapClose {
+                            values =
+                                vec![self.b.load(I64, input[0], 0), self.b.load(I64, input[0], 8)];
+                        } else if !matches!(op, FsOp::Close | FsOp::MmapRo) {
                             values[0] = self.b.load(I32, values[0], 0);
                         }
-                        if !matches!(op, FsOp::Close | FsOp::Sync) {
+                        if op == FsOp::MmapRo {
+                            let dst = self.offset(out, repr.variants[0][0]);
+                            values.extend([dst, self.offset(dst, 8)]);
+                        } else if !matches!(op, FsOp::Close | FsOp::Sync | FsOp::MmapClose) {
                             values.push(self.offset(out, repr.variants[0][0]));
                         }
                         (IrInst::Fs(op, policy.clone(), values), None)

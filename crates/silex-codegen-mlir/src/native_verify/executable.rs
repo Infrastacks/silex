@@ -142,6 +142,8 @@ pub(super) fn runtime_symbols(units: RuntimeUnits) -> BTreeSet<&'static str> {
     let mut expected = if fs {
         [
             Open,
+            silex_typeck::intrinsics::FsOp::MmapRo,
+            silex_typeck::intrinsics::FsOp::MmapClose,
             Read,
             silex_typeck::intrinsics::FsOp::ReadEnclave,
             Write,

@@ -336,6 +336,7 @@ pub enum BaseTypeKind {
     ProcHandle(ProcHandle, CapKind),
     NetHandle(NetHandle, CapKind),
     FileHandle(CapKind),
+    MmapRo(CapKind),
     WasiFd(String),
     Named {
         name: Ident,

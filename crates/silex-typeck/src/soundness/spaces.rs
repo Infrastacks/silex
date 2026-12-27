@@ -587,6 +587,7 @@ impl Context<'_> {
                         Callee::ThreadJoin
                         | Callee::Intrinsic(
                             K::Host(_)
+                            | K::MmapAsSlice
                             | K::Fs(_)
                             | K::Proc(_)
                             | K::Net(_)

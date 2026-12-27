@@ -286,7 +286,9 @@ fn compute(
                 ARENA_BASE_ALIGN,
             ));
         }
-        Ty::Slice(_) | Ty::MutSlice(_) => return Ok(Layout::plain(2 * word, align)),
+        Ty::MmapRo(_) | Ty::Slice(_) | Ty::MutSlice(_) => {
+            return Ok(Layout::plain(2 * word, align));
+        }
         Ty::Array { elem, len } => {
             let e = child(elem)?;
             let mut array = Layout::plain(
