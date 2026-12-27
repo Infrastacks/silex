@@ -235,10 +235,23 @@ static void modules(void) {
     malformed(HEAD SIG "rw4\n" ENTRY ".param .u64 arg0)\n");
     malformed(HEAD SIG "rw4\n" ENTRY ".param .u32 arg0, .param .u64 arg1)\n");
     malformed(HEAD SIG "ro3\n" ENTRY TWO ")\n");
+    malformed(HEAD SIG "ro0\n" ENTRY TWO ")\n");
+    malformed(HEAD SIG "ro64\n" ENTRY TWO ")\n");
+    malformed(HEAD "// silex.abi.v2 k block=0:0:0 none\n" ENTRY ")\n");
+    malformed(HEAD SIG "none\n\n" ENTRY ")\n");
+    malformed(HEAD SIG "none\n");
     malformed(HEAD SIG "rw4,\n" ENTRY TWO ")\n");
     malformed(HEAD " " SIG "none\n" ENTRY ")\n");
     malformed(HEAD "// silex.abi.v2 other block=0:64:0 none\n" ENTRY ")\n");
     malformed(HEAD "// silex.abi.v2 k block=0:9999999999999:0 none\n" ENTRY ")\n");
+    {
+        char mix65[4096]=HEAD SIG "u64";
+        for(int i=1;i<63;i++) strcat(mix65,",u64");
+        strcat(mix65,",ro4\n" ENTRY ".param .u64 arg0");
+        for(int i=1;i<65;i++) sprintf(mix65+strlen(mix65),", .param .u64 arg%d",i);
+        strcat(mix65,")\n");
+        malformed(mix65);
+    }
     char excess[4096]=HEAD SIG "u64";
     for(int i=1;i<65;i++) strcat(excess,",u64");
     strcat(excess,"\n" ENTRY ".param .u64 arg0");
