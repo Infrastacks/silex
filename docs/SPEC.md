@@ -1,8 +1,8 @@
-# Silex language specification v2.6.0
+# Silex language specification v2.7.0
 
-## v2.6 Implementation Parity Matrix
+## v2.7 Implementation Parity Matrix
 
-The compiler and all ten Cargo workspace packages share version `2.6.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
+The compiler and all ten Cargo workspace packages share version `2.7.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
 
 | Area | Implemented in silexc | Deferred or limited |
 |---|---|---|
@@ -17,7 +17,7 @@ The compiler and all ten Cargo workspace packages share version `2.6.0`. The CLI
 | Static traits (M21) | Struct and enum bounds, associated constants such as `H::DIGEST_LEN` and default trait methods | No vtables or implicit receivers |
 | Scoped storage (M22) | `@scoped` structs, typed `arena_alloc_slice` and arena-backed `SliceVec` | Views cannot outlive their storage |
 | WebAssembly (M23, M28) | Release builds for `wasm32-unknown-unknown` and `wasm32-wasip1`, final module import and export checks, 4,096-byte default stack budget | Zero imports on wasm32-unknown-unknown. Only authorized Clock, Rng and Fs calls on wasm32-wasip1 |
-| Compiler reports (M24) | `inspect --json` schema 1 reports target layout, types, traits, functions and stack estimates. SARIF 2.1.0 uses UTF-16 columns | Unknown frame and call chain sizes are null |
+| Compiler reports (M24, M97, M98) | `inspect --json` schema 1 reports target layout, `cpu_profile` (`baseline` \| `x86-64-v3` \| `armv8-dotprod`), types, traits, functions and stack estimates; `check`/`build --diag=json` emit `W0701_VACUOUS_REQUIRES` on proved contradictory `requires` clauses; SARIF 2.1.0 uses UTF-16 columns | Unknown frame and call chain sizes are null; `--emit=obj`/`lib` under non-baseline `--cpu-profile` carry no startup guard and require a compatible host CPU |
 | Systems benchmarks (M25) | Native framed codec and state root. Hosted Linux CI verifies the ELF32 RISC-V object and strict WASM execution | No RV32 board execution |
 | Native verification (M26) | Automatic ELF32, ELF64 and ARM64 Mach-O checks for objects and archives before publication | Does not verify a downstream linked executable |
 | Function contracts (M27) | Call-site proofs, return proofs and slice bounds check elimination | No general theorem proving |

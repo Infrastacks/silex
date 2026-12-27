@@ -1,0 +1,16 @@
+[package]
+name = "par_q4_matmul"
+version = "0.1.0"
+
+[policy]
+capabilities = [
+    "Sandbox",
+    "Thread",
+    "Clock",
+    "Stdio",
+    "Args",
+    "Fs[ReadOnly, @weights]",
+]
+
+[policy_aliases]
+weights = "/weights"

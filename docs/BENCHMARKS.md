@@ -1,5 +1,33 @@
 # Silex benchmarks
 
+## Silex v2.7.0 Multi-Core `MmapRo` + `par_for_chunks` Quantized SIMD Benchmarks
+
+Measured on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.7.0`), `rustc 1.96.1`, and Apple Clang 21.0.0 using [`benchmarks/run_par_q4_matmul.py`](../benchmarks/run_par_q4_matmul.py), [`benchmarks/run_bf16_matmul.py`](../benchmarks/run_bf16_matmul.py), [`benchmarks/run_q4_matmul.py`](../benchmarks/run_q4_matmul.py), and [`benchmarks/run_v2_2_benchmarks.py`](../benchmarks/run_v2_2_benchmarks.py) (`SILEX_CACHE_DIR=""`, `--no-cache`, bit-exact checksum/output parity verified across Silex `--dev`, Silex `--release`, Clang `-O3`, and Rust `-C opt-level=3`):
+
+### 1. Multi-Core Sandboxed `MmapRo` + `par_for_chunks` `Q4_0` Matrix Multiply (`benchmarks/par_q4_matmul/par_q4_matmul.sx`, M95+M96+M99)
+
+Standalone kernel-confined (`Sandbox` + `Fs[ReadOnly]` + `Thread` + `Clock` + `Stdio` + `Args`) binary (`70,168 B`, zero heap, zero external crates, zero `unsafe`) loading `512 KiB` packed `Q4_0` weights via `fs_mmap_ro` (`mmap_as_slice(m)` → `Slice[u8]@host`) and fanning out 4-column register-blocked `dot_q4_4col` across `256×1024, K=1024` (`536.87 M` ops/iter, `64` disjoint 4-row chunks):
+
+| Threads | Silex `v2.7.0` `--release` (GOPS) | Scaling vs 1T | Clang `-O3 -pthread` (GOPS) | Rust `-C opt-level=3` (GOPS) | Silex vs Clang / Rust |
+|---:|---:|---:|---:|---:|---|
+| 1 | **110.74** | 1.00× | 31.20 | 31.20 | **3.55×** Clang / **3.55×** Rust |
+| 2 | **216.09** | 1.95× | 60.48 | 59.99 | **3.57×** Clang / **3.60×** Rust |
+| 4 | **420.38** | 3.80× | 119.54 | 118.87 | **3.52×** Clang / **3.54×** Rust |
+| 8 | **709.93** | **6.41×** | 209.98 | 186.72 | **3.38×** Clang / **3.80×** Rust |
+
+*Silex `--dev` (Cranelift) parity check:* `4.02 GOPS` (1T) / `15.03 GOPS` (4T) with bit-exact FNV-1a checksum parity against Silex `--release`, Clang `-O3 -pthread`, and Rust `-C opt-level=3`.
+
+### 2. Single-Core `bf16`, `Q4_0`, `Q8_0` & PVH Micro-VM Zero-Regression Check (`silexc 2.7.0`)
+
+| Kernel / Image | Matrix / Target | Stripped `.o` / Image | Silex `v2.7.0` `--release` | Baseline Comparison |
+|---|---|---:|---:|---|
+| `bf16_matmul.sx` | `128×128×512` | **2,040 B** | **41.23 GFLOPS** | **4.83×** Clang (`8.53`), **7.81×** Rust (`5.28`) |
+| `q4_matmul.sx` | `64×64×1024` | **1,968 B** | **107.78 GOPS** | **14.55×** Clang (`7.41`), **3.81×** Rust (`28.32`) |
+| `q8_matmul.sx` | `128×128×1024` | **1,376 B** | **145.26 GOPS** *(post-8T thermal)* | **1.40×** Clang (`103.88`), **2.74×** Rust (`53.09`) |
+| `freestanding_vm/main.sx` | `x86_64-unknown-none-elf` PVH | **12,288 B (12 KiB)** | `43.94 ms` compile | 4 KiB hardware `W^X` paging + stack guard page |
+
+---
+
 ## Silex v2.6.0 Portable `bf16` C-ABI, Register-Only `SIMD_BF16X8_TO_F32X8`, & Quantized SIMD Benchmarks
 
 Measured on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.6.0`), `rustc 1.96.1`, and Apple Clang 21.0.0 using [`benchmarks/run_bf16_matmul.py`](../benchmarks/run_bf16_matmul.py), [`benchmarks/run_q4_matmul.py`](../benchmarks/run_q4_matmul.py), and [`benchmarks/run_v2_2_benchmarks.py`](../benchmarks/run_v2_2_benchmarks.py) (`SILEX_CACHE_DIR=""`, `--no-cache`, bit-exact output parity verified against C/Rust reference implementations):

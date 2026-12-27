@@ -1,6 +1,6 @@
 # Silex Language Guide
 
-This guide tours Silex (`v2.6.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
+This guide tours Silex (`v2.7.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
 
 ---
 
@@ -443,19 +443,70 @@ kernel fn scale_tile(
 }
 ```
 
-### 11.4 Freestanding Micro-VM Images & Virtual Workspaces (`v2.2`–`v2.6`)
+### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.7`)
 
 - **Freestanding PVH / Multiboot2 images:** Compile bare-metal x86-64 kernels with `silexc build examples/freestanding_vm/main.sx --freestanding --release --emit=exe --target=x86_64-unknown-none-elf --boot-format=pvh --no-cache` (pure-Rust ELF64 builder, 4 KiB hardware `W^X` paging, unmapped 4 KiB stack guard page, `12,288 B` bootable image).
 - **Virtual `[workspace]` manifests (`E0513`):** Declare `[workspace] members = [...]` with sibling `[dependencies.<name>] workspace = true` in flat closures, select a member with `-p <name>`, and format explicit `.sx` files or clean explicit nested virtual manifests (`silexc fmt --check <stage>/silex.toml`) with full confinement.
+- **Target ISA profiles (`--cpu-profile`):** Select `--cpu-profile=x86-64-v3` (AVX2 `vpmaddwd`) or `--cpu-profile=armv8-dotprod` (Linux `sdot.4s`) on hosted `--release` builds (or `[build] cpu_profile = "..."` in `silex.toml`). Hosted executables embed a strictly baseline startup CPU guard before `__silex_sandbox_init`; `--emit=obj` and `--emit=lib` carry no guard and require a compatible host CPU.
+
+### 11.5 Read-Only Snapshot Mapping (`MmapRo`) & Scoped Multi-Core Parallelism (`par_for_chunks`) (`v2.7`)
+
+Load large read-only datasets or quantized model weights into an immutable-after-load private anonymous snapshot (`MmapRo[Root(p)]`) and fan out verified `@host` workers across disjoint `MutSlice` chunks with zero heap `Arc` and strict join-before-return guarantees. Define a concrete `@host` worker taking `(chunk_idx, inout dst, let shared...)`:
+
+```sx
+module par_worker_tour
+
+fn scale_chunk(copy chunk_idx: usize, inout dst: MutSlice[i32], let weights: Slice[u8], copy factor: i32) {
+    let base = chunk_idx * 4usize;
+    for i in 0..dst.len {
+        let idx = base + i;
+        if idx < weights.len {
+            dst[i] = (weights[idx] as i32) * factor;
+        }
+    }
+}
+```
+
+With `capabilities = ["Thread", "Fs[ReadOnly, Root(\"/weights\")]"]` in `silex.toml`, pass `mmap_as_slice(m)` directly into `par_for_chunks` and close `m` once after join:
+
+```sx,ignore
+module par_mmap_tour
+
+fn run_parallel_snapshot(
+    let t: cap Thread,
+    sink h: FileHandle[ReadOnly, Root("/weights")],
+    inout out: MutSlice[i32]
+) -> Result[(), i32] {
+    let m = fs_mmap_ro(sink h, 67108864usize)?;
+    let res = par_for_chunks(t, 4usize, 4usize, scale_chunk, inout out, mmap_as_slice(m), 3i32);
+    let closed = mmap_close(sink m);
+    match closed {
+        Ok(_) => res,
+        Err(e) => Result::Err(e),
+    }
+}
+```
+
+Attempting to close `MmapRo` while a borrowed `mmap_as_slice` view is still live is rejected at compile time (`E0204`):
+
+```sx,compile_fail
+module mmap_uaf_fail
+
+fn bad_close(sink m: MmapRo[Root("/weights")]) -> u8 {
+    let s = mmap_as_slice(m);
+    let _ = mmap_close(sink m);
+    s[0]
+}
+```
 
 ---
 
-## 12. Known Limitations (`v2.6.0`)
+## 12. Known Limitations (`v2.7.0`)
 
-The following features are intentionally out of scope for `v2.6.0`:
+The following features are intentionally out of scope for `v2.7.0`:
 
 - **TLS 1.2, 0-RTT, PSK resumption & client-side SPIFFE server-SVID verification:** `std.tls` implements RFC 8446 TLS 1.3 with X25519, AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, ChaCha20-Poly1305/SHA-256, Ed25519 and constant-time RFC 6979 P-256 signing, mutual TLS (`tls_server_init_mtls`, `tls_server_init_mtls_strict`, `tls_client_init_mtls`), strict EKU enforcement (`X509EkuPolicy::RequireExplicit`), immediate fail-closed `tls_close`, `tls_peer_anchor_index`, server-side multi-CA-safe SPIFFE X.509-SVID extraction (`tls_peer_spiffe_id`, `tls_peer_leaf_sha256`), and offline RFC 5280 DER CRL verification with authenticated metadata (`x509_verify_crl`, `x509_verify_crl_with_meta`, `x509_verify_crl_issuer`); HelloRetryRequest, 0-RTT, PSK resumption, post-handshake auth, and TLS-client server-SVID verification remain out of scope.
-- **Scoped multi-core slice sharing, read-only `mmap`, and x86-64 VNNI target profiles:** Planned for `v2.7.0` (`docs/ROADMAP.md`).
+- **x86-64 AVX-VNNI / AVX-512 VNNI & live hardware GPU / PVH unikernel I/O:** Deferred to `v2.8.0` (`docs/ROADMAP.md`) until LLVM 22+ stabilizes VNNI intrinsic operand signatures and `silex_gpu_rt.h` ABI v2 + PVH MMIO/TEE hooks are finalized.
 - **Packed SIMD on SPIR-V:** Portable SIMD supports `v4f32`, `v8f32`, `v8f16`, `v8bf16`, `v16i8`, and `v4i32` on CPU backends with strictly non-wrapping scaled-loop bounds/overflow elision; unsupported packed `v8bf16` and `v4i32` operations on SPIR-V reject upfront with `E0604_UNSUPPORTED_TARGET`.
 - **Open-world dynamic dispatch (vtables):** Silex provides bounded closed-world `dyn Trait[T1, T2, ...]` (`1..=64` concrete types, zero heap) rather than open-world heap vtables.
 - **Existential quantifiers (`exists`):** Only single-view `@host` universal range contracts `(forall i in lo..hi: P)` are supported (no nested `forall`, no multi-array relational quantifiers, no non-`@host` quantifiers).

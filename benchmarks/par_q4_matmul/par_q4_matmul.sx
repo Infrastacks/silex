@@ -1,0 +1,207 @@
+module systems.par_q4_matmul
+
+const ROWS: usize = 256usize;
+const COLS: usize = 1024usize;
+const BLOCKS: usize = 64usize;
+const K: usize = 1024usize;
+const PACKED_ROW: usize = 512usize;
+const CHUNK_ROWS: usize = 4usize;
+const CHUNK_LEN: usize = 4096usize;
+
+fn dot_q4_4col(
+    let a_row: Slice[i8],
+    let b0: Slice[u8],
+    let b1: Slice[u8],
+    let b2: Slice[u8],
+    let b3: Slice[u8],
+    let blocks: usize
+) -> v4i32 requires blocks <= 1152921504606846975usize && blocks * 16 <= a_row.len requires blocks * 8 <= b0.len && blocks * 8 <= b1.len requires blocks * 8 <= b2.len && blocks * 8 <= b3.len {
+    var acc0 = simd_splat_i32x4(0i32);
+    var acc1 = simd_splat_i32x4(0i32);
+    var acc2 = simd_splat_i32x4(0i32);
+    var acc3 = simd_splat_i32x4(0i32);
+    for k in 0..blocks {
+        let a_vec = simd_load_i8x16(a_row, k * 16);
+        acc0 = simd_dot_acc_q4x16(b0, k * 8, a_vec, acc0);
+        acc1 = simd_dot_acc_q4x16(b1, k * 8, a_vec, acc1);
+        acc2 = simd_dot_acc_q4x16(b2, k * 8, a_vec, acc2);
+        acc3 = simd_dot_acc_q4x16(b3, k * 8, a_vec, acc3);
+    }
+    let sums = [
+        simd_hadd_i32x4(acc0),
+        simd_hadd_i32x4(acc1),
+        simd_hadd_i32x4(acc2),
+        simd_hadd_i32x4(acc3)
+    ];
+    simd_load_i32x4(sums[..], 0usize)
+}
+
+fn par_q4_worker(
+    copy chunk_idx: usize,
+    inout out_chunk: MutSlice[i32],
+    let a: Slice[i8],
+    let w: Slice[u8]
+) {
+    let row_base = chunk_idx * CHUNK_ROWS;
+    let rows_here = out_chunk.len / COLS;
+    if row_base + rows_here > ROWS || a.len < ROWS * K || w.len < COLS * PACKED_ROW {
+        trap();
+    }
+    for r in 0..rows_here {
+        let row_idx = row_base + r;
+        let a_row = a[row_idx * K..(row_idx + 1) * K];
+        for group in 0..COLS / 4 {
+            let j = group * 4;
+            let b0 = w[j * PACKED_ROW..(j + 1) * PACKED_ROW];
+            let b1 = w[(j + 1) * PACKED_ROW..(j + 2) * PACKED_ROW];
+            let b2 = w[(j + 2) * PACKED_ROW..(j + 3) * PACKED_ROW];
+            let b3 = w[(j + 3) * PACKED_ROW..(j + 4) * PACKED_ROW];
+            if BLOCKS * 16 > a_row.len || BLOCKS * 8 > b0.len || BLOCKS * 8 > b1.len || BLOCKS * 8 > b2.len || BLOCKS * 8 > b3.len {
+                trap();
+            }
+            let totals = dot_q4_4col(a_row, b0, b1, b2, b3, BLOCKS);
+            simd_store_i32x4(inout out_chunk[..], r * COLS + j, totals);
+        }
+    }
+}
+
+fn parse_usize(let bytes: Slice[u8]) -> usize {
+    var acc = 0usize;
+    for i in 0..bytes.len {
+        let ch = bytes[i];
+        if ch < 48u8 || ch > 57u8 {
+            return 0usize;
+        }
+        acc = acc * 10usize + ((ch - 48u8) as usize);
+    }
+    acc
+}
+
+fn put_u64_le(inout dst: MutSlice[u8], copy off: usize, copy v: u64) {
+    for i in 0..8usize {
+        dst[off + i] = ((v >> ((i * 8usize) as u64)) & 255u64) as u8;
+    }
+}
+
+fn main(sink root: RootCap) -> i32 {
+    let t = cap_thread(root);
+    let clk = cap_clock(root);
+    let args = cap_args(root);
+    let stdio_cap = cap_stdio(root);
+    let fs: cap Fs[ReadOnly,@weights] = cap_fs(root);
+    var threads = 1usize;
+    var iters = 1usize;
+    var arg_buf = [0u8; 32];
+    if args_count(args) >= 1usize {
+        match args_copy(args, 0usize, inout arg_buf[..]) {
+            Ok(n) => {
+                let parsed = parse_usize(arg_buf[..n]);
+                if parsed > 0usize {
+                    threads = parsed;
+                }
+            },
+            Err(_) => return 10i32,
+        }
+    }
+    if args_count(args) >= 2usize {
+        match args_copy(args, 1usize, inout arg_buf[..]) {
+            Ok(n) => {
+                let parsed = parse_usize(arg_buf[..n]);
+                if parsed > 0usize {
+                    iters = parsed;
+                }
+            },
+            Err(_) => return 11i32,
+        }
+    }
+    let path = b"weights.q4";
+    let opened = fs_open(fs, path[..], FS_OPEN_READ);
+    let fh = match sink opened {
+        Ok(h) => sink h,
+        Err(e) => return e
+    };
+    let mapped = fs_mmap_ro(sink fh, 4194304usize);
+    let m = match sink mapped {
+        Ok(x) => sink x,
+        Err(e) => return e
+    };
+    var a = [0i8; 262144];
+    for i in 0..262144usize {
+        let byte = ((i * 37usize + i / 13usize) & 255usize) as i32;
+        a[i] = (if byte >= 128i32 {
+            byte - 256i32
+        } else {
+            byte
+        }) as i8;
+    }
+    var out = [0i32; 262144];
+    let w = mmap_as_slice(m);
+    // Warmup pass before timing.
+    let warm = par_for_chunks(t, threads, CHUNK_LEN, par_q4_worker, inout out[..], a[..], w);
+    match warm {
+        Ok(_) => {},
+        Err(e) => {
+            let _ = mmap_close(sink m);
+            return e;
+        },
+    }
+    let t0 = match clock_monotonic_ns(clk) {
+        Ok(ns) => ns,
+        Err(e) => {
+            let _ = mmap_close(sink m);
+            return e;
+        },
+    };
+    for it in 0..iters {
+        let _ = it;
+        let step = par_for_chunks(t, threads, CHUNK_LEN, par_q4_worker, inout out[..], a[..], w);
+        match step {
+            Ok(_) => {},
+            Err(e) => {
+                let _ = mmap_close(sink m);
+                return e;
+            },
+        }
+    }
+    let t1 = match clock_monotonic_ns(clk) {
+        Ok(ns) => ns,
+        Err(e) => {
+            let _ = mmap_close(sink m);
+            return e;
+        },
+    };
+    let closed = mmap_close(sink m);
+    match closed {
+        Ok(_) => {},
+        Err(e) => return e,
+    }
+    var checksum = 2166136261u64;
+    for i in 0..262144usize {
+        let v = out[i] as i64;
+        let bits = (if v < 0i64 {
+            v + 4294967296i64
+        } else {
+            v
+        }) as u64;
+        checksum = ((checksum ^ bits) * 16777619u64) & 4294967295u64;
+    }
+    let taken = stdio_take(sink stdio_cap);
+    let pair = match sink taken {
+        Ok(p) => sink p,
+        Err(e) => return e
+    };
+    let StdioPair {
+        stdin,
+        stdout
+    }
+    = sink pair;
+    var input: Stdin = sink stdin;
+    var output: Stdout = sink stdout;
+    var report = [0u8; 16];
+    put_u64_le(inout report[..], 0usize, checksum);
+    put_u64_le(inout report[..], 8usize, t1 - t0);
+    let _ = stdout_write(inout output, report[..]);
+    let _ = stdin_close(sink input);
+    let _ = stdout_close(sink output);
+    0i32
+}
