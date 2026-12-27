@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `silexc` — Silex v2.5 compiler CLI.
+//! `silexc` — Silex v2.6 compiler CLI.
 
 mod admission;
 mod cache;
@@ -1624,7 +1624,7 @@ fn generate_test_runner_c(tests: &[(String, String)], sim: bool, startup: &str) 
 
 fn print_usage() {
     println!(
-        "silexc {} — Silex v2.5 compiler",
+        "silexc {} — Silex v2.6 compiler",
         silex_diag::COMPILER_VERSION
     );
     println!("Usage:");
@@ -1882,8 +1882,20 @@ fn generate(
             })
             .ok()?;
     }
-    if wants("mlir") && result.mlir_text.is_empty() {
-        result.mlir_text = silex_codegen_mlir::emit_mlir_with_mode(&ir, mode.freestanding);
+    if wants("mlir") {
+        result.mlir_text = silex_codegen_mlir::try_emit_mlir_with_mode(&ir, mode.freestanding)
+            .map_err(|e| {
+                d.push(Diagnostic::error(
+                    if ir.target_layout.triple.starts_with("wasm32") {
+                        ErrorCode::E0604_UNSUPPORTED_TARGET
+                    } else {
+                        ErrorCode::E0603_CODEGEN_ERROR
+                    },
+                    Span::dummy(),
+                    e,
+                ));
+            })
+            .ok()?;
     }
     Some(result)
 }

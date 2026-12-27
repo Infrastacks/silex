@@ -694,6 +694,12 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         writeln!(text,"  {tmp} = call {pair} @llvm.{op}.with.overflow.{t}({t} {x}, {t} {y})\n  {} = extractvalue {pair} {tmp}, 0\n  {tmp}function = extractvalue {pair} {tmp}, 1\n  {} = zext i1 {tmp}function to i8",inst.outputs[0],inst.outputs[1]).unwrap();
                         continue;
                     }
+                    Op::Cast(Op::SIMD_BF16X8_TO_F32X8, x) => {
+                        let shift = ["i32 16"; 8].join(", ");
+                        writeln!(text, "  {tmp}z = zext <8 x i16> {x} to <8 x i32>").unwrap();
+                        writeln!(text, "  {tmp}s = shl <8 x i32> {tmp}z, <{shift}>").unwrap();
+                        format!("bitcast <8 x i32> {tmp}s to <8 x float>")
+                    }
                     Op::Cast(Op::SIMD_UNPACK_Q4X16, x) => {
                         let mask = ["i8 15"; 8].join(", ");
                         let shift = ["i8 4"; 8].join(", ");

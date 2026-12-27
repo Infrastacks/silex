@@ -234,6 +234,7 @@ pub fn sandbox_import(name: &str, target: &str) -> bool {
         || matches!(
             name,
             "fstat"
+                | "setrlimit"
                 | "dup2"
                 | "_exit"
                 | "write"

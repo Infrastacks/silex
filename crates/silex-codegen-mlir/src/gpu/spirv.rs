@@ -592,6 +592,9 @@ pub fn emit_spirv_mlir(ir: &IrProgram) -> Result<String, String> {
                         }
                         false
                     }
+                    // Private BF16 slots are packed too. Reject before scalarization
+                    // erases their vector type and the storage distinction.
+                    I::Cast(I::SIMD_BF16X8_TO_F32X8, _) => true,
                     I::Load(ptr, _) => result.is_some_and(|v| {
                         v.ty == V8Bf16 || (v.ty == V4I32 && windows.contains(&ptr.id))
                     }),

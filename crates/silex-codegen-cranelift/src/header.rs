@@ -1,5 +1,5 @@
 use crate::Res;
-use silex_ast::{IntPrim, ParamMode, PrimType};
+use silex_ast::{FloatPrim, IntPrim, ParamMode, PrimType};
 use silex_typeck::{
     TypedProgram,
     types::{EnumId, Ty},
@@ -76,6 +76,7 @@ impl Header<'_> {
     fn ty(&mut self, t: &Ty) -> Res<String> {
         Ok(match t {
             Ty::Unit => "void".into(),
+            Ty::Prim(PrimType::Float(FloatPrim::Bf16)) => "uint16_t".into(),
             Ty::Prim(PrimType::Bool) => "bool".into(),
             Ty::Prim(PrimType::Int(i)) => integer(*i).into(),
             Ty::Enum { id, .. } => {

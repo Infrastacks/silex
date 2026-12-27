@@ -276,6 +276,9 @@ impl std::fmt::Debug for Value {
 }
 
 impl IrInst {
+    /// Widen eight BF16 storage lanes to their exact F32 bit patterns.
+    pub const SIMD_BF16X8_TO_F32X8: &'static str = "SimdBf16x8ToF32x8";
+
     /// Unpack eight biased Q4 bytes, low nibble first.
     pub const SIMD_UNPACK_Q4X16: &'static str = "SimdUnpackQ4x16";
 
@@ -350,7 +353,7 @@ fn scalarize_from<'a>(
             }
             continue;
         }
-        let mut emit = |kind| {
+        let mut typed = |ty, kind| {
             let result = Value {
                 id: *next,
                 ty,
@@ -364,6 +367,20 @@ fn scalarize_from<'a>(
             });
             Ok::<_, &'static str>(result)
         };
+        if let Cast(IrInst::SIMD_BF16X8_TO_F32X8, src) = i.kind {
+            if src.ty != IrType::V8Bf16 || v.ty != IrType::V8F32 || src.space != v.space {
+                return Err("invalid BF16 widening");
+            }
+            let shift = typed(I32, IrInst::Const(16))?;
+            for j in 0..8 {
+                let h = *lanes.get(&(src.id, j)).ok_or("missing BF16 lane")?;
+                let wide = typed(I32, Cast("zext", h))?;
+                let bits = typed(I32, Binary("shl", wide, shift))?;
+                lanes.insert((v.id, j), typed(IrType::F32, Cast("bitcast", bits))?);
+            }
+            continue;
+        }
+        let mut emit = |kind| typed(ty, kind);
         if let Cast(IrInst::SIMD_UNPACK_Q4X16, raw) = i.kind {
             if raw.ty != IrType::V8I8 || v.ty != IrType::V16I8 || raw.space != v.space {
                 return Err("invalid Q4 unpack");
@@ -437,6 +454,10 @@ impl IrFunction {
             // Each of four groups needs eight extensions, four products and
             // two partial sums in addition to the usual output lane.
             for i in &b.insts {
+                if matches!(i.kind, IrInst::Cast(IrInst::SIMD_BF16X8_TO_F32X8, _)) {
+                    // One shared shift count and two integer temporaries per lane.
+                    next = next.checked_add(17).ok_or("vector ID overflow")?;
+                }
                 if matches!(i.kind, IrInst::Cast(IrInst::SIMD_UNPACK_Q4X16, _)) {
                     next = next.checked_add(19).ok_or("vector ID overflow")?;
                 }

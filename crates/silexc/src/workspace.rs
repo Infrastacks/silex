@@ -287,18 +287,14 @@ fn validate(
             }
         }
     }
-    members.retain(chosen);
+    // fmt needs every member for preflight, even outside the selected closure.
+    if cmd != "fmt" {
+        members.retain(chosen);
+    }
     Ok(members)
 }
 
-fn validate_member(
-    root: &Path,
-    path: &str,
-    d: &mut DiagBag,
-    dirs: &mut BTreeSet<(u64, u64)>,
-    names: &mut BTreeSet<String>,
-    manifest_budget: &mut usize,
-) -> Result<Member, String> {
+fn member_directory(root: &Path, path: &str) -> Result<(PathBuf, fs::Metadata), String> {
     if path.contains(['\\', ':', '*', '?', '"'])
         || path.chars().any(char::is_control)
         || path
@@ -322,6 +318,21 @@ fn validate_member(
     if !meta.is_dir() {
         return Err("expected a directory".into());
     }
+    Ok((dir, meta))
+}
+
+fn validate_member(
+    root: &Path,
+    path: &str,
+    d: &mut DiagBag,
+    dirs: &mut BTreeSet<(u64, u64)>,
+    names: &mut BTreeSet<String>,
+    manifest_budget: &mut usize,
+) -> Result<Member, String> {
+    let (dir, meta) = member_directory(root, path)?;
+    let relative = dir
+        .strip_prefix(root)
+        .map_err(|_| "member escapes workspace")?;
     if !dirs.insert((meta.dev(), meta.ino())) {
         return Err("duplicate member directory".into());
     }
@@ -440,7 +451,13 @@ fn fmt_root(
             format!("{}: {e}", input.display()),
         )
     };
-    let meta = fs::symlink_metadata(input).map_err(&mut io_error)?;
+    // A trailing slash must not turn a bare system alias into a fmt root.
+    let meta = if source {
+        fs::symlink_metadata(input)
+    } else {
+        fs::symlink_metadata(input.components().collect::<PathBuf>())
+    }
+    .map_err(&mut io_error)?;
     if source && !meta.is_file() {
         return Err(io_error(io::Error::other("expected a regular .sx file")));
     }
@@ -512,6 +529,17 @@ fn discover(
                 }
                 continue;
             }
+            if is_manifest && workspace.is_some() && !package && !vendor {
+                // Only an explicit virtual manifest can cross a disjoint workspace.
+                // Check canonical paths in both directions at every outer root.
+                for path in paths {
+                    let (member, _) = member_directory(dir, &path).map_err(|e| (true, e))?;
+                    if member.starts_with(&root) || root.starts_with(&member) {
+                        return Err((true, SELECT_MEMBER.into()));
+                    }
+                }
+                continue;
+            }
             if package
                 || workspace.is_some()
                 || is_manifest
@@ -543,13 +571,14 @@ fn discover(
     }
     let root = file.parent().unwrap();
     admission::validate_root(root, true).map_err(|e| (true, e.to_string()))?;
-    let members = validate(root, paths, selected, cmd, d).map_err(|e| (true, e))?;
+    let mut members = validate(root, paths, selected, cmd, d).map_err(|e| (true, e))?;
     if fmt {
         for m in &members {
-            collection
+            format::Collection::default()
                 .preflight(input, &m.dir, Some(m))
                 .map_err(|e| (true, e.to_string()))?;
         }
+        members.retain(|m| selected.is_none_or(|key| key == m.name));
     }
     Ok(Some(members))
 }

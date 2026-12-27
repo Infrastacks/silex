@@ -1,5 +1,38 @@
 # Silex benchmarks
 
+## Silex v2.6.0 Portable `bf16` C-ABI, Register-Only `SIMD_BF16X8_TO_F32X8`, & Quantized SIMD Benchmarks
+
+Measured on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.6.0`), `rustc 1.96.1`, and Apple Clang 21.0.0 using [`benchmarks/run_bf16_matmul.py`](../benchmarks/run_bf16_matmul.py), [`benchmarks/run_q4_matmul.py`](../benchmarks/run_q4_matmul.py), and [`benchmarks/run_v2_2_benchmarks.py`](../benchmarks/run_v2_2_benchmarks.py) (`SILEX_CACHE_DIR=""`, `--no-cache`, bit-exact output parity verified against C/Rust reference implementations):
+
+### 1. Register-Blocked `v8bf16` Matrix Multiply (`benchmarks/systems/bf16_matmul.sx`, M90)
+
+| Implementation | Matrix (`M×N×K`) | Stripped `.o` | Throughput | Notes |
+|---|---|---:|---:|---|
+| Silex `v2.6.0` `--dev` (Cranelift) | `128×128×512` | 9,720 B | 1.02 GFLOPS | `2.27×` over `v2.5.0`; bit-exact RNE parity (`1×1`, `1×4`, `1×5`, `±inf` narrowing overflow, 2-byte aligned offsets) |
+| Silex `v2.6.0` `--release` (LLVM `-O3`) | `128×128×512` | **2,040 B** | **41.15 GFLOPS** | Direct `Slice[bf16]` C-ABI (`uint16_t*`), register-only `SIMD_BF16X8_TO_F32X8` (`align 2`), 4-col blocking, 0 inner-loop bounds traps |
+| Clang C (`-O3 -ffp-contract=off`) | `128×128×512` | — | 8.56 GFLOPS | Unfused `mul + add` reference |
+| Rust (`-C opt-level=3`) | `128×128×512` | — | 5.26 GFLOPS | Unfused `mul + add` reference |
+
+**Measured M90 impact vs. `v2.5.0`:** Enabling portable `Slice[bf16]`/`MutSlice[bf16]` C-ABI (`uint16_t*`), replacing the 8-lane scalar widen loop with register-only `IrInst::SIMD_BF16X8_TO_F32X8` (`zext <8 x i16> -> shl 16 -> bitcast <8 x float>`, `align 2`), and upgrading `bf16_matmul.sx` to 4-column register blocking lifts `128×128×512` throughput **`9.96×`** over `v2.5.0` (`4.13` → **`41.15 GFLOPS`**) — **`4.81×`** faster than Clang `-O3` (`8.56 GFLOPS`) and **`7.82×`** faster than `rustc -C opt-level=3` (`5.26 GFLOPS`), with 100% bit-exact RNE parity across both backends.
+
+### 2. Vectorized Register-Blocked `Q4_0` & `Q8_0` Matrix Multiply (Zero-Regression Check)
+
+| Kernel & Implementation | Matrix (`M×N×K`) | Compile (`--no-cache`) | Stripped `.o` | Latency (p50 / p99) | Throughput |
+|---|---|---:|---:|---:|---:|
+| `q4_matmul.sx` Silex `v2.6.0` `--release` | `64×64×1024` | — | **1,968 B** | — | **105.57 GOPS** (`11.33×` Clang, `3.85×` Rust) |
+| `q8_matmul.sx` Silex `v2.6.0` `--release` | `64×64×1024` | 48.87 ms | **1,376 B** | **35.00 / 89.00 µs** | **239.67 GOPS** (`2.11×` Clang, `3.57×` Rust) |
+| `q8_matmul.sx` Silex `v2.6.0` `--release` | `128×128×1024` | 48.87 ms | **1,376 B** | **155.00 / 157.00 µs** | **216.48 GOPS** (`1.92×` Clang, `3.23×` Rust) |
+| `q8_matmul.sx` Clang C (`-O3`) | `128×128×1024` | — | — | 298.00 / 325.00 µs | 112.60 GOPS |
+| `q8_matmul.sx` Rust (`-C opt-level=3`) | `128×128×1024` | — | — | 500.00 / 512.00 µs | 67.11 GOPS |
+
+### 3. Freestanding x86-64 PVH Micro-VM Image (`examples/freestanding_vm/main.sx`)
+
+| Target & Format | Compile (`--no-cache`) | Final Bootable Image Size | Notes |
+|---|---:|---:|---|
+| `x86_64-unknown-none-elf` `--freestanding --release --emit=exe --boot-format=pvh` | 38.94 ms | **12,288 B (12 KiB)** | Pure-Rust ELF64 builder, zero external linker, 4 KiB hardware `W^X` paging + unmapped stack guard page |
+
+---
+
 ## Silex v2.5.0 Vectorized Q4 Unpack, Register-Blocked Quantized SIMD & `v8bf16` Benchmarks
 
 Measured on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.5.0`), `rustc 1.96.1`, and Apple Clang 21.0.0 using [`benchmarks/run_q4_matmul.py`](../benchmarks/run_q4_matmul.py), [`benchmarks/run_bf16_matmul.py`](../benchmarks/run_bf16_matmul.py), and [`benchmarks/run_v2_2_benchmarks.py`](../benchmarks/run_v2_2_benchmarks.py) (`SILEX_CACHE_DIR=""`, `--no-cache`, bit-exact output parity verified against C/Rust reference implementations):

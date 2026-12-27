@@ -484,6 +484,9 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
             }
             let t = results[0];
             match *op {
+                IrInst::SIMD_BF16X8_TO_F32X8 => {
+                    a.ty == IrType::V8Bf16 && t == IrType::V8F32 && a.space == i.outputs[0].space
+                }
                 IrInst::SIMD_UNPACK_Q4X16 => {
                     a.ty == IrType::V8I8 && t == IrType::V16I8 && a.space == i.outputs[0].space
                 }

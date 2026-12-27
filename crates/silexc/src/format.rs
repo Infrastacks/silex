@@ -321,19 +321,17 @@ fn run(
         let path = cwd.join(arg);
         #[cfg(target_os = "macos")]
         let path = {
-            let mut resolved = path;
-            if Path::new(arg).is_absolute() {
-                for prefix in [Path::new("/tmp"), Path::new("/var")] {
-                    if let Ok(rest) = resolved.strip_prefix(prefix)
-                        && !rest.as_os_str().is_empty()
-                        && fs::symlink_metadata(prefix)?.uid() == 0
-                    {
-                        resolved = fs::canonicalize(prefix)?.join(rest);
-                        break;
-                    }
-                }
+            let prefix: PathBuf = path.components().take(2).collect();
+            if Path::new(arg).is_absolute()
+                && let Ok(rest) = path.strip_prefix(&prefix)
+                && !rest.as_os_str().is_empty()
+                && let Some(target) =
+                    super::admission::macos_system_alias(&prefix, &fs::symlink_metadata(&prefix)?)
+            {
+                target.join(rest)
+            } else {
+                path
             }
-            resolved
         };
         collection
             .collect(&path, 0, source(Path::new(arg)), Scope::Direct)

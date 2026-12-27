@@ -369,7 +369,7 @@ fn portable_debug() {
                 "!llvm.dbg.cu",
                 "FullDebug",
                 "/silex",
-                "silexc 2.5.0",
+                "silexc 2.6.0",
                 "!DILocation(line: 3,",
                 "!DILocation(line: 6,",
             ] {

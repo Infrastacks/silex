@@ -70,7 +70,7 @@ pub unsafe extern "C" fn bf16_matmul(
 """
 
 
-def compare(libs, rows, cols, blocks, iterations=0, edge=None):
+def compare(libs, rows, cols, blocks, iterations=0, edge=None, offset=False):
     k = blocks * 8
     rng = random.Random(86)
 
@@ -78,16 +78,27 @@ def compare(libs, rows, cols, blocks, iterations=0, edge=None):
         return (ct.c_uint16 * n)(*(rng.randrange(0x3b00, 0x4300) |
                                    (rng.getrandbits(1) << 15) for _ in range(n)))
 
+    def buffer(n, values=()):
+        array = ct.c_uint16 * n
+        if not offset:
+            return array(*values)
+        storage = ct.create_string_buffer(2 * n + 16)
+        start = (2 - ct.addressof(storage)) % 16
+        view = array.from_buffer(storage, start)
+        view[:len(values)] = values
+        return view
+
     if edge:
         left, right, expected = edge
-        a, b = (ct.c_uint16 * k)(*left), (ct.c_uint16 * k)(*right)
-        reference = [expected]
+        a = buffer(k, left)
+        b = buffer(cols * k, (right + [0] * (k - len(right))) * cols)
+        reference = [expected] * cols
     else:
         print(f"BF16 {rows}x{cols}, K={k}")
         a, b = matrix(rows * k), matrix(cols * k)
         reference = None
     for name, lib in libs.items():
-        out = (ct.c_uint16 * (rows * cols))()
+        out = buffer(rows * cols, [0xdead] * (rows * cols))
         fn = lib.bf16_matmul
         fn.restype = None
         fn.argtypes = [ct.c_void_p, ct.c_size_t] * 3 + [ct.c_size_t] * 3
@@ -113,11 +124,16 @@ def main():
         for edge in [
             ([0x3f80, 0x3b80], [0x3f80, 0x3f80], 0x3f80),
             ([0x3f81, 0x3b80], [0x3f80, 0x3f80], 0x3f82),
+            ([0x7f7f, 0x7b00], [0x3f80, 0x3f80], 0x7f80),
+            ([0xff7f, 0xfb00], [0x3f80, 0x3f80], 0xff80),
             ([0x7f7f], [0x4000], 0x7f80),
             ([0x0080], [0x3f00], 0x0040),
             ([0xff81], [0x3f80], 0x7fc0),
         ]:
-            compare(libs, 1, 1, 1, edge=edge)
+            for cols in (1, 4, 5):
+                for offset in (False, True):
+                    compare(libs, 1, cols, 1, edge=edge, offset=offset)
+        print("BF16 edge cases passed for 1x1, 1x4, 1x5, including 2-byte offsets")
         compare(libs, 5, 13, 3)
         compare(libs, 2, 3, 65)
         compare(libs, 128, 128, 64, 21)

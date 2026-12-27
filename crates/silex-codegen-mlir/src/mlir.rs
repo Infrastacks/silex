@@ -71,12 +71,16 @@ fn arithmetic(op: &str) -> &str {
 pub fn emit_mlir(ir: &IrProgram) -> String {
     emit_mlir_with_mode(ir, false)
 }
-pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
+pub fn emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> String {
     // Preserve the text API's empty result for invalid or unsupported IR.
-    try_emit_mlir(ir).unwrap_or_default()
+    try_emit_mlir_with_mode(ir, freestanding).unwrap_or_default()
 }
 
-fn try_emit_mlir(ir: &IrProgram) -> Result<String, String> {
+pub fn try_emit_mlir(ir: &IrProgram) -> Result<String, String> {
+    try_emit_mlir_with_mode(ir, false)
+}
+
+pub fn try_emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> Result<String, String> {
     let target = ir.target_layout.triple;
     silex_ir::verify_ir(ir).map_err(|errors| errors.join("\n"))?;
     let gpu = ir.functions.iter().any(|f| f.linkage == Linkage::GpuKernel);
@@ -493,6 +497,24 @@ fn try_emit_mlir(ir: &IrProgram) -> Result<String, String> {
                         let flag = inst.outputs[1];
                         writeln!(text,"    {tmp}a = arith.{ext} {x} : {width} to {wide}\n    {tmp}b = arith.{ext} {y} : {width} to {wide}\n    {tmp} = arith.{operation} {tmp}a, {tmp}b : {wide}\n    {value} = arith.trunci {tmp} : {wide} to {width}\n    {tmp}c = arith.{ext} {value} : {width} to {wide}\n    {tmp}d = arith.cmpi ne, {tmp}, {tmp}c : {wide}\n    {flag} = arith.extui {tmp}d : i1 to i8").unwrap();
                         continue;
+                    }
+                    Op::Cast(Op::SIMD_BF16X8_TO_F32X8, x) => {
+                        writeln!(
+                            text,
+                            "    {tmp}z = arith.extui {x} : vector<8xi16> to vector<8xi32>"
+                        )
+                        .unwrap();
+                        writeln!(
+                            text,
+                            "    {tmp}n = arith.constant dense<16> : vector<8xi32>"
+                        )
+                        .unwrap();
+                        writeln!(
+                            text,
+                            "    {tmp}s = arith.shli {tmp}z, {tmp}n : vector<8xi32>"
+                        )
+                        .unwrap();
+                        format!("vector.bitcast {tmp}s : vector<8xi32> to vector<8xf32>")
                     }
                     Op::Cast(Op::SIMD_UNPACK_Q4X16, x) => {
                         for (name, n, lanes) in [("mask", 15, 8), ("shift", 4, 8), ("bias", 8, 16)]

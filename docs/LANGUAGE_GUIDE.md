@@ -1,6 +1,6 @@
 # Silex Language Guide
 
-This guide tours Silex (`v2.4.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
+This guide tours Silex (`v2.6.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
 
 ---
 
@@ -196,11 +196,11 @@ test "associated type bound" {
 ```
 
 Key rules for `type Item: Bound;`:
-- Bounds must name user-declared traits (there is no built-in `Copy` trait in `v1.0.0`).
+- Bounds may name user-declared traits or the compiler-owned `Copy` marker trait (user declarations/implementations of `Copy` are rejected with `E0235_BUILTIN_TRAIT_FORBIDDEN`).
 - Each bound is proved once per `impl` at declaration time in the `impl`'s own parameter context; missing satisfaction fails with `E0228_TRAIT_CONTRACT_MISMATCH`.
 - Associated-type equalities, projections, or const arguments inside a declaration bound fail closed with `E0233_UNSUPPORTED_ASSOC_PROJECTION`.
 - `T: A[X = U]` rewrites `T::X` to `U` and does **not** implicitly synthesize `U: B`; declare `U: B` explicitly.
-- Passing `T::X` to a generic parameter bounded by `B` is supported; direct method calls on `T::X` values are deferred to `v1.1+`.
+- Passing `T::X` to a generic parameter bounded by `B`, chaining projections (`T::A::B`, up to 16 hops), and calling trait methods directly on `T::X` are all supported (M57).
 
 ---
 
@@ -354,12 +354,109 @@ The root path exists only at compile time; at runtime the trusted WASI launcher 
 
 ---
 
-## 11. Known Limitations (`v2.4.0`)
+## 11. Flagship `v2.1`–`v2.6` Capabilities Tour
 
-The following features are intentionally out of scope for `v2.4.0`:
+### 11.1 Portable Quantized SIMD & `bf16` Storage C-ABI (`v2.2`–`v2.6`)
 
-- **TLS 1.2, 0-RTT, PSK resumption & client-side SPIFFE server-SVID verification:** `std.tls` implements RFC 8446 TLS 1.3 with X25519, AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, ChaCha20-Poly1305/SHA-256, Ed25519 and constant-time RFC 6979 P-256 signing, mutual TLS (`tls_server_init_mtls`, `tls_server_init_mtls_strict`, `tls_client_init_mtls`), strict EKU enforcement (`X509EkuPolicy::RequireExplicit`), and server-side multi-CA-safe SPIFFE X.509-SVID peer extraction (`tls_peer_spiffe_id`, `tls_peer_leaf_sha256`); HelloRetryRequest, 0-RTT, PSK resumption, post-handshake auth, and TLS-client server-SVID verification remain out of scope.
-- **Packed SIMD on SPIR-V:** Portable SIMD supports `v4f32`, `v8f32`, `v8f16`, `v8bf16`, `v16i8`, and `v4i32` (`simd_load`/`store_bf16x8`, `simd_bf16x8_to_f32x8`, `simd_f32x8_to_bf16x8`, `simd_load`/`store`/`add_i32x4`, `simd_dot_acc_i8x16`/`q4x16`, `simd_hadd_i32x4`) on CPU backends with strictly non-wrapping scaled-loop bounds/overflow elision; unsupported packed `v8bf16` and `v4i32` window/add operations on SPIR-V reject upfront with `E0604_UNSUPPORTED_TARGET`.
+Silex provides fixed-width SIMD (`v4f32`, `v8f32`, `v8f16`, `v8bf16`, `v16i8`, `v4i32`) with bounds-check elision on verified `base + k * c + d` windows and portable `uint16_t*` C-ABI slices for `bf16` (`Slice[bf16]` / `MutSlice[bf16]` / `inout bf16`; by-value `let`/`copy`/`-> bf16` and `@enclave` `bf16` C boundaries reject with `E0601`):
+
+```sx
+module simd_bf16_tour
+
+fn dot_bf16(
+    let a: Slice[bf16],
+    let b: Slice[bf16],
+    let blocks: usize
+) -> f32 requires blocks <= 64usize && blocks * 8 <= a.len && blocks * 8 <= b.len {
+    var acc = simd_splat_f32x8(i32_to_f32(0i32));
+    for k in 0..blocks {
+        let x = simd_bf16x8_to_f32x8(simd_load_bf16x8(a, k * 8));
+        let y = simd_bf16x8_to_f32x8(simd_load_bf16x8(b, k * 8));
+        acc = simd_add_f32x8(acc, simd_mul_f32x8(x, y));
+    }
+    simd_hadd_f32x8(acc)
+}
+
+export "C" fn bf16_dot_entry(
+    let a: Slice[bf16],
+    let b: Slice[bf16],
+    inout out: MutSlice[bf16],
+    let blocks: usize
+) {
+    if blocks > 64usize || out.len == 0usize {
+        trap();
+    }
+    let width = blocks * 8usize;
+    if width > a.len || width > b.len {
+        trap();
+    }
+    out[0] = f32_to_bf16(dot_bf16(a, b, blocks));
+}
+```
+
+### 11.2 Pure-Silex `std.crypto.x509` Authenticated CRL Metadata & `std.tls` (`v2.1`–`v2.6`)
+
+Pure-Silex sans-I/O `std.tls` and `std.crypto.x509` require no C crypto dependencies. Use `x509_verify_crl_issuer` at startup/reload against an independently pinned v3 CA (`BasicConstraints.cA = true` + `KeyUsage` `keyCertSign` & `cRLSign`), `x509_verify_crl_with_meta` at connection time, and `x509_crl_number_cmp` (after verifying `has_crl_number`) for atomic per-issuer rollback protection:
+
+```sx
+module crl_meta_tour
+
+import std.crypto.x509 {X509CrlMetadata, X509Error, x509_crl_number_cmp, x509_verify_crl_issuer};
+
+fn check_crl_freshness(
+    let issuer_der: Slice[u8],
+    let crl_der: Slice[u8],
+    copy now_utc_secs: u64,
+    let prev: X509CrlMetadata
+) -> Result[X509CrlMetadata, X509Error] {
+    let meta = x509_verify_crl_issuer(issuer_der, crl_der, now_utc_secs)?;
+    if prev.has_crl_number {
+        if !meta.has_crl_number || x509_crl_number_cmp(meta.crl_number, prev.crl_number) <= 0i32 {
+            return Result::Err(X509Error::Usage);
+        }
+    }
+    Result::Ok(meta)
+}
+```
+
+### 11.3 Workgroup `@gpu_shared` Tiling, Uniform Barriers & Race Checking (`v2.2`)
+
+GPU kernels can declare workgroup-local `@gpu_shared` SRAM (`E0238` budget, automatic entry/exit zeroing) and synchronize with uniform `gpu_barrier()` (`E0237` divergence check, `E0219` static race check):
+
+```sx
+module gpu_shared_tour
+
+kernel fn scale_tile(
+    let input: Slice[f32]@gpu,
+    inout output: MutSlice[f32]@gpu
+) {
+    let tid = gpu_thread_id_x();
+    let gid = gpu_block_id_x() * gpu_block_dim_x() + tid;
+    var tile: [f32; 64]@gpu_shared;
+    if tid < 64usize && gid < input.len {
+        tile[tid] = input[gid];
+    }
+    gpu_barrier();
+    if tid < 64usize && gid < output.len {
+        output[gid] = tile[tid];
+    }
+}
+```
+
+### 11.4 Freestanding Micro-VM Images & Virtual Workspaces (`v2.2`–`v2.6`)
+
+- **Freestanding PVH / Multiboot2 images:** Compile bare-metal x86-64 kernels with `silexc build examples/freestanding_vm/main.sx --freestanding --release --emit=exe --target=x86_64-unknown-none-elf --boot-format=pvh --no-cache` (pure-Rust ELF64 builder, 4 KiB hardware `W^X` paging, unmapped 4 KiB stack guard page, `12,288 B` bootable image).
+- **Virtual `[workspace]` manifests (`E0513`):** Declare `[workspace] members = [...]` with sibling `[dependencies.<name>] workspace = true` in flat closures, select a member with `-p <name>`, and format explicit `.sx` files or clean explicit nested virtual manifests (`silexc fmt --check <stage>/silex.toml`) with full confinement.
+
+---
+
+## 12. Known Limitations (`v2.6.0`)
+
+The following features are intentionally out of scope for `v2.6.0`:
+
+- **TLS 1.2, 0-RTT, PSK resumption & client-side SPIFFE server-SVID verification:** `std.tls` implements RFC 8446 TLS 1.3 with X25519, AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, ChaCha20-Poly1305/SHA-256, Ed25519 and constant-time RFC 6979 P-256 signing, mutual TLS (`tls_server_init_mtls`, `tls_server_init_mtls_strict`, `tls_client_init_mtls`), strict EKU enforcement (`X509EkuPolicy::RequireExplicit`), immediate fail-closed `tls_close`, `tls_peer_anchor_index`, server-side multi-CA-safe SPIFFE X.509-SVID extraction (`tls_peer_spiffe_id`, `tls_peer_leaf_sha256`), and offline RFC 5280 DER CRL verification with authenticated metadata (`x509_verify_crl`, `x509_verify_crl_with_meta`, `x509_verify_crl_issuer`); HelloRetryRequest, 0-RTT, PSK resumption, post-handshake auth, and TLS-client server-SVID verification remain out of scope.
+- **Scoped multi-core slice sharing, read-only `mmap`, and x86-64 VNNI target profiles:** Planned for `v2.7.0` (`docs/ROADMAP.md`).
+- **Packed SIMD on SPIR-V:** Portable SIMD supports `v4f32`, `v8f32`, `v8f16`, `v8bf16`, `v16i8`, and `v4i32` on CPU backends with strictly non-wrapping scaled-loop bounds/overflow elision; unsupported packed `v8bf16` and `v4i32` operations on SPIR-V reject upfront with `E0604_UNSUPPORTED_TARGET`.
 - **Open-world dynamic dispatch (vtables):** Silex provides bounded closed-world `dyn Trait[T1, T2, ...]` (`1..=64` concrete types, zero heap) rather than open-world heap vtables.
 - **Existential quantifiers (`exists`):** Only single-view `@host` universal range contracts `(forall i in lo..hi: P)` are supported (no nested `forall`, no multi-array relational quantifiers, no non-`@host` quantifiers).
 - **ISR channels & `@enclave` CAS:** Standalone `--emit=exe` binaries support `cap Thread` (`thread_spawn`/`thread_join` with scoped `ThreadHandle[R]`), cross-thread `SpscChannel` handoff, and `@enclave` `AtomicU32`/`AtomicU64` (`new`/`load`/`store`/`fetch_add`); ISR `SpscChannel` handoff and `@enclave atomic_cas` remain out of scope.

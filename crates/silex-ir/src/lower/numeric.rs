@@ -306,14 +306,20 @@ impl Cx<'_, '_> {
                 b.store(sum, out, 0);
                 out
             }
-            SimdF16x8ToF32x8 | SimdF32x8ToF16x8 | SimdBf16x8ToF32x8 | SimdF32x8ToBf16x8 => {
-                let half = if matches!(op, SimdBf16x8ToF32x8 | SimdF32x8ToBf16x8) {
+            SimdBf16x8ToF32x8 => {
+                let v = b.load(Type::V8Bf16, x, 0);
+                let wide = b.cv(IrInst::SIMD_BF16X8_TO_F32X8, V8F32, v);
+                b.store(wide, out, 0);
+                out
+            }
+            SimdF16x8ToF32x8 | SimdF32x8ToF16x8 | SimdF32x8ToBf16x8 => {
+                let half = if op == SimdF32x8ToBf16x8 {
                     Type::Bf16
                 } else {
                     Type::F16
                 };
                 for i in 0..8 {
-                    if matches!(op, SimdF16x8ToF32x8 | SimdBf16x8ToF32x8) {
+                    if op == SimdF16x8ToF32x8 {
                         let h = b.load(half, x, i * 2);
                         let a = b.widen_half(h);
                         b.store(a, out, i * 4);

@@ -29,7 +29,7 @@ mod debug;
 mod llvm_ir;
 mod mlir;
 pub use llvm_ir::emit_llvm_ir;
-pub use mlir::{emit_mlir, emit_mlir_with_mode};
+pub use mlir::{emit_mlir, emit_mlir_with_mode, try_emit_mlir, try_emit_mlir_with_mode};
 pub fn emit_debug_llvm_ir(
     ir: &silex_ir::IrProgram,
     target: Option<&str>,
@@ -88,6 +88,7 @@ pub struct ReleaseArtifacts {
     pub caps_json: String,
     pub ir_text: String,
     pub llvm_ir: String,
+    /// Populated on demand via [`try_emit_mlir_with_mode`]; left empty by release object emission.
     pub mlir_text: String,
     pub ptx: String,
     pub spv: String,
@@ -472,7 +473,7 @@ pub fn emit_release_with_cache(
         caps_json,
         ir_text: ir.to_text(),
         llvm_ir,
-        mlir_text: mlir::emit_mlir_with_mode(&ir, o.freestanding),
+        mlir_text: String::new(),
         ..Default::default()
     })
 }

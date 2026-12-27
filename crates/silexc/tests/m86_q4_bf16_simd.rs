@@ -352,7 +352,36 @@ fn gpu_unpack_uses_only_byte_lanes() {
         spv.matches(" : i64 to i8\n").count(),
         base.matches(" : i64 to i8\n").count() + 8
     );
-    assert!(spv.contains("spirv.ShiftRightLogical"));
+    for (name, suffix, count) in [
+        ("spirv.BitwiseAnd", " : i8", 8),
+        ("spirv.ShiftRightLogical", " : i8, i8", 8),
+        ("spirv.ISub", " : i8", 16),
+    ] {
+        assert_eq!(
+            spv.lines()
+                .filter(|l| l.contains(name) && l.ends_with(suffix))
+                .count(),
+            count
+        );
+    }
+    let ptx = silex_codegen_mlir::emit_ptx(&p).unwrap();
+    let base = silex_codegen_mlir::emit_ptx(&control).unwrap();
+    for (op, count) in [("ld.global.u8", 8), ("shr.u64", 8)] {
+        assert_eq!(
+            ptx.matches(op).count(),
+            base.matches(op).count() + count,
+            "{op}"
+        );
+    }
+    // Exclude pointer arithmetic. Each biased subtraction wraps to one byte.
+    let lines: Vec<_> = ptx.lines().collect();
+    assert_eq!(
+        lines
+            .windows(2)
+            .filter(|w| w[0].contains("sub.u64") && w[1].ends_with(", 255;"))
+            .count(),
+        16
+    );
     assert!(silex_codegen_mlir::emit_mlir(&p).contains("vector<8xi8>"));
 }
 
@@ -366,21 +395,19 @@ fn bf16_source() -> &'static str {
 #[test]
 fn verified_bf16_windows() {
     let p = ir(bf16_source());
-    let f = p
-        .functions
-        .iter()
-        .find(|f| f.source_name == "dot_bf16")
-        .unwrap();
     let ll = silex_codegen_mlir::emit_llvm_ir(&p, None).unwrap();
-    let body = ll
-        .split_once(&format!("@{}(", f.name))
-        .unwrap()
-        .1
-        .split_once("\n}")
-        .unwrap()
-        .0;
-    assert!(!body.contains("label %trap,") && !body.contains("with.overflow"));
-    assert!(body.contains("fmul <8 x float>") && body.contains("fadd <8 x float>"));
+    for name in ["dot_bf16_4col", "dot_bf16_1col"] {
+        let f = p.functions.iter().find(|f| f.source_name == name).unwrap();
+        let body = ll
+            .split_once(&format!("@{}(", f.name))
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(!body.contains("label %trap,") && !body.contains("with.overflow"));
+        assert!(body.contains("fmul <8 x float>") && body.contains("fadd <8 x float>"));
+    }
 }
 
 fn bf16_dot(a: &[u16], b: &[u16]) -> u16 {
@@ -420,13 +447,13 @@ fn bf16_matrix_and_rounding() {
     for (name, values) in [("a", &a), ("b", &b)] {
         let items = values
             .iter()
-            .map(|x| format!("{x}u16"))
+            .map(|x| format!("bf16_from_bits({x}u16)"))
             .collect::<Vec<_>>()
             .join(",");
         writeln!(src, "let {name}=[{items}];").unwrap();
     }
     src.push_str(
-        "var out=[0u16;65]; bf16_matmul(a[..],b[..],inout out[..],5usize,13usize,3usize);",
+        "var out=[bf16_from_bits(0u16);65]; bf16_matmul(a[..],b[..],inout out[..],5usize,13usize,3usize);",
     );
     for (i, row) in a.chunks_exact(24).enumerate() {
         for (j, col) in b.chunks_exact(24).enumerate() {
@@ -434,9 +461,37 @@ fn bf16_matrix_and_rounding() {
             if i == 0 && j < 5 {
                 assert_eq!(want, [0x3f80, 0x3f82, 0x7f80, 1, 0x7fc0][j]);
             }
-            writeln!(src, "if out[{}]!={want}u16 {{return 1i32;}}", i * 13 + j).unwrap();
+            writeln!(
+                src,
+                "if bf16_to_bits(out[{}])!={want}u16 {{return 1i32;}}",
+                i * 13 + j
+            )
+            .unwrap();
         }
     }
     src.push_str("0i32}");
     execute(&src, false);
+}
+
+#[test]
+fn bf16_dimension_traps() {
+    for args in [
+        "1usize,1usize,2305843009213693952usize",
+        "18446744073709551615usize,2usize,0usize",
+        "2usize,1usize,1usize",
+        "1usize,2usize,1usize",
+    ] {
+        execute(
+            &format!(
+                "{} fn main(sink root:RootCap)->i32 {{
+            let a=[bf16_from_bits(0u16);8];
+            var out=[bf16_from_bits(0u16);2];
+            bf16_matmul(a[..],a[..],inout out[..],{args});
+            0i32
+        }}",
+                bf16_source()
+            ),
+            true,
+        );
+    }
 }

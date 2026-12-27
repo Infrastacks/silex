@@ -1,17 +1,22 @@
 ---
 name: silex
-description: Write, inspect, and repair Silex v1.0.0 systems code. Use for .sx modules, ownership, memory spaces, capability policies, target layouts, and compiler diagnostics.
+description: Write, inspect, and repair Silex v2.6.0 systems code. Use for .sx modules, ownership, memory spaces, capability policies, SIMD/GPU, std.tls/x509, virtual workspaces, target layouts, and compiler diagnostics.
 ---
 
-# Silex (`v1.0.0`)
+# Silex (`v2.6.0`)
 
 Read the project manifest and the relevant public docs: `docs/GETTING_STARTED.md`, `docs/LANGUAGE_GUIDE.md`, `docs/CLI_AND_DIAGNOSTICS.md`, `docs/SECURITY_ARCHITECTURE.md`, and `docs/SPEC.md`. Keep authority and storage explicit.
 
-Run `silexc --version` to check that you use `silexc 1.0.0` with this guide.
+Run `silexc --version --no-cache` to check that you use `silexc 2.6.0` with this guide.
 
 ## Verification and device code
 
-- Use `trait Container { type Item: Hashable; }` to attach single-level user-declared trait bounds to associated types. Bounds are proved once per `impl` in the trait's defining module (`E0228` on failure; `E0233` on equalities, projections, or const args inside a declaration bound). Pass `T::X` to a generic parameter bounded by `B`; direct method calls on `T::X` and built-in `Copy` bounds are deferred to `v1.1+`.
+- Use `trait Container { type Item: Hashable; }` to attach user-declared trait bounds or the compiler-owned `Copy` marker trait (`E0235` forbids user declarations/impls of `Copy`). Bounds are proved once per `impl` (`E0228` on failure; `E0233` on equalities/projections/const args inside a declaration bound). Projection chains (`T::A::B`, up to 16 hops), direct trait method calls on `T::X`, and closed-world `dyn Trait[T1, ...]` (`1..=64` concrete types) are supported.
+- **Portable quantized SIMD & `bf16` C-ABI (`v2.2`–`v2.6`):** Use `v4f32`, `v8f32`, `v8f16`, `v8bf16`, `v16i8`, `v4i32`, `simd_dot_acc_i8x16`/`q4x16`, `simd_load_bf16x8`, `simd_bf16x8_to_f32x8`, and `simd_f32x8_to_bf16x8` with non-wrapping `base + k * c + d` loop contracts (`n <= USIZE_MAX / c`) for zero-trap LLVM `-O3` inner loops. At C boundaries (`export "C"`/`extern "C"`), `Slice[bf16]`/`MutSlice[bf16]` (`Host`/`DmaShared`), `inout bf16` (`Host`), and `#[repr(C)]` `bf16`/`[bf16; N]` fields map to `uint16_t`; by-value `let`/`copy`/`-> bf16` and `@enclave` `bf16` C params reject with `E0601`.
+- **GPU `@gpu_shared`, barriers & races:** Declare `@gpu_shared` SRAM within the configured budget (`E0238`), call `gpu_barrier()` only under workgroup-uniform control flow (`E0237`), and keep `@gpu`/`@gpu_shared` accesses statically disjoint (`E0219`). Unsupported packed `v8bf16`/`v4i32` ops on SPIR-V reject with `E0604`.
+- **Pure-Silex `std.tls` & `std.crypto.x509`:** Use `tls_server_init_mtls_strict`, `tls_peer_spiffe_id`, `tls_peer_anchor_index`, immediate fail-closed `tls_close`, `x509_verify_crl_issuer` (startup v3 CA + CRL validation requiring `BasicConstraints.cA` + `keyCertSign` & `cRLSign`), `x509_verify_crl_with_meta`, and `x509_crl_number_cmp` (always check `has_crl_number` first; absent is never zero; independently pin/validate `issuer_der`).
+- **Virtual `[workspace]` & `silexc fmt`:** Use `[workspace] members = [...]` with sibling `[dependencies.<name>] workspace = true`, `-p <name>` for `build`/`inspect`/`verify`/`sarif`, and `silexc fmt --check <nested>/silex.toml` for clean non-member/non-vendor staged workspaces.
+- **Freestanding micro-VMs & sandboxed anti-dump:** Use `--freestanding --release --emit=exe --target=x86_64-unknown-none-elf --boot-format=pvh|multiboot2` (`E0609`). Programs with `cap Sandbox` enforce `RLIMIT_CORE=0` (Linux + macOS) and `PR_SET_DUMPABLE=0` (Linux) before confinement.
 - Use `T: Trait[Item = U]` when a generic function needs `T::Item` to equal `U`. Check the implementation for a mismatch on E0234. `T: A[X = U]` does not implicitly synthesize `U: B`; declare `U: B` explicitly.
 - Use `(forall i in lo..hi: P)` in a contract or a while loop invariant. Prove both bounds on one `@host` view. For a checked prefix, use `invariant (forall i in 0..k: buf[i] <= 127)`.
 - Keep the exact root on each linear `WasiFd[Root("/in")]`. Use the matching capability for reads, writes and close. See `benchmarks/wasi_fs_relay/` for separate input and output preopens.

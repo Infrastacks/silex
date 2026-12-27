@@ -31,16 +31,35 @@ fn invalid(d: &mut DiagBag, msg: &str) {
     ));
 }
 
+pub(super) fn macos_system_alias(part: &Path, meta: &fs::Metadata) -> Option<&'static Path> {
+    #[cfg(target_os = "macos")]
+    {
+        if !meta.is_symlink() || meta.uid() != 0 {
+            return None;
+        }
+        let expected = Path::new(match part.to_str()? {
+            "/tmp" => "/private/tmp",
+            "/var" => "/private/var",
+            "/etc" => "/private/etc",
+            _ => return None,
+        });
+        let after = fs::symlink_metadata(expected).ok()?;
+        (fs::canonicalize(part).ok()? == expected && !after.is_symlink() && after.is_dir())
+            .then_some(expected)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (part, meta);
+        None
+    }
+}
+
 pub(super) fn confined(input: &Path) -> io::Result<PathBuf> {
     // A trailing slash or /. makes lstat follow a directory symlink.
     let path: PathBuf = std::path::absolute(input)?.components().collect();
     for part in path.ancestors() {
-        if fs::symlink_metadata(part)?.is_symlink()
-            && !(cfg!(target_os = "macos")
-                && ["/tmp", "/var", "/etc"]
-                    .iter()
-                    .any(|s| part == Path::new(s)))
-        {
+        let meta = fs::symlink_metadata(part)?;
+        if meta.is_symlink() && macos_system_alias(part, &meta).is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "symlinked input",
@@ -52,7 +71,11 @@ pub(super) fn confined(input: &Path) -> io::Result<PathBuf> {
     let before = fs::symlink_metadata(&path)?;
     let real = path.canonicalize()?;
     let after = fs::symlink_metadata(&real)?;
-    if before.is_symlink() || (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+    let matches = match macos_system_alias(&path, &before) {
+        Some(expected) => real == expected && after.is_dir() && !after.is_symlink(),
+        None => !before.is_symlink() && (before.dev(), before.ino()) == (after.dev(), after.ino()),
+    };
+    if !matches {
         return Err(io::Error::other("input changed during discovery"));
     }
     Ok(real)
@@ -393,4 +416,47 @@ pub fn admit(
         package: package.map(Path::to_owned),
         manifest_name,
     })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn system_aliases_resolve_as_leaves_and_ancestors() {
+        for alias in ["/tmp", "/var", "/etc"] {
+            let expected = PathBuf::from(format!("/private{alias}"));
+            for path in [alias.to_owned(), format!("{alias}/")] {
+                assert_eq!(confined(Path::new(&path)).unwrap(), expected);
+            }
+        }
+        for path in ["/var/log", "/etc/hosts"] {
+            assert_eq!(
+                confined(Path::new(path)).unwrap(),
+                PathBuf::from(format!("/private{path}"))
+            );
+        }
+    }
+
+    #[test]
+    fn tmp_descendants_reject_user_symlinks() {
+        let dir = PathBuf::from(format!("/tmp/silex-admission-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let link = dir.join("link");
+        symlink(".", &link).unwrap();
+        let resolved = confined(&dir);
+        let results = [link.clone(), link.join(""), link.join("link")].map(|p| confined(&p));
+        fs::remove_file(link).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        assert_eq!(
+            resolved.unwrap(),
+            Path::new("/private/tmp").join(dir.file_name().unwrap())
+        );
+        for result in results {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), "symlinked input");
+        }
+    }
 }

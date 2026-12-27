@@ -1541,6 +1541,35 @@ pub enum X509RevocationStatus {
     Revoked
 }
 
+pub const X509_MAX_CRL_NUMBER_BYTES: usize = 20usize;
+
+pub struct X509CrlMetadata {
+    pub this_update_utc: i64,
+    pub next_update_utc: i64,
+    pub entry_count: usize,
+    pub has_crl_number: bool,
+    pub crl_number: [u8; 20],
+    pub crl_number_len: usize
+}
+
+pub struct X509CrlCheck {
+    pub status: X509RevocationStatus,
+    pub meta: X509CrlMetadata
+}
+
+// Check has_crl_number on both values first. An absent number is not zero.
+pub fn x509_crl_number_cmp(let a: [u8; 20], let b: [u8; 20]) -> i32 {
+    for i in 0..20 {
+        if a[i] < b[i] {
+            return -1i32;
+        }
+        if a[i] > b[i] {
+            return 1i32;
+        }
+    }
+    0i32
+}
+
 fn crl_oid(let b: Slice[u8], let oid: Tlv) -> u8 {
     if oid.end - oid.off == 3usize && b[oid.off] == 85u8 && b[oid.off + 1] == 29u8 {
         return b[oid.off + 2];
@@ -1569,7 +1598,12 @@ fn crl_leaf_serial(let b: Slice[u8], let leaf: Cert) -> Result[Tlv, X509Error] {
     Result::Ok(serial)
 }
 
-fn crl_extensions(let b: Slice[u8], let seq: Tlv, copy entry: bool) -> Result[bool, X509Error] {
+fn crl_extensions(
+    let b: Slice[u8],
+    let seq: Tlv,
+    copy entry: bool,
+    inout meta: X509CrlMetadata
+) -> Result[bool, X509Error] {
     if seq.off == seq.end {
         return Result::Err(X509Error::Der);
     }
@@ -1605,27 +1639,50 @@ fn crl_extensions(let b: Slice[u8], let seq: Tlv, copy entry: bool) -> Result[bo
                 return Result::Err(X509Error::Der);
             }
         }
-        let _ = exact(b, q, ext.end, 4u8)?;
+        let val = exact(b, q, ext.end, 4u8)?;
         let id = crl_oid(b, oid);
         if critical || (entry && id == 29u8) || (!entry && (id == 27u8 || id == 28u8)) {
             return Result::Err(X509Error::Unsupported);
+        }
+        if !entry && id == 20u8 {
+            // exact enforces a minimal, nonnegative DER INTEGER. Only its
+            // unsigned magnitude counts toward the RFC 5280 limit.
+            let number = exact(b, val.off, val.end, 2u8)?;
+            var start = number.off;
+            if number.end - start > 1usize && b[start] == 0u8 {
+                start = start + 1;
+            }
+            let n = number.end - start;
+            if n == 0usize || n > X509_MAX_CRL_NUMBER_BYTES {
+                return Result::Err(X509Error::Der);
+            }
+            for j in 0..n {
+                meta.crl_number[X509_MAX_CRL_NUMBER_BYTES - n + j] = b[start + j];
+            }
+            meta.crl_number_len = n;
+            meta.has_crl_number = true;
         }
     }
     Result::Ok(true)
 }
 
-fn crl_entries(let b: Slice[u8], let list: Tlv, let target: Slice[u8]) -> Result[bool, X509Error] {
+fn crl_entries(
+    let b: Slice[u8],
+    let list: Tlv,
+    copy check_leaf: bool,
+    let target: Slice[u8],
+    inout meta: X509CrlMetadata
+) -> Result[bool, X509Error] {
     if list.off == list.end {
         return Result::Err(X509Error::Der);
     }
     var p = list.off;
-    var count = 0usize;
     var revoked = false;
     while p < list.end {
-        if count >= X509_MAX_CRL_ENTRIES {
+        if meta.entry_count >= X509_MAX_CRL_ENTRIES {
             return Result::Err(X509Error::Bounds);
         }
-        count = count + 1;
+        meta.entry_count = meta.entry_count + 1;
         let entry = tlv(b, inout p, list.end, 48u8)?;
         var q = entry.off;
         let serial = read_tlv(b, inout q, entry.end, 2u8, false)?;
@@ -1636,10 +1693,10 @@ fn crl_entries(let b: Slice[u8], let list: Tlv, let target: Slice[u8]) -> Result
         let _ = time(b, tlv(b, inout q, entry.end, 0u8)?)?;
         if q < entry.end {
             let seq = exact(b, q, entry.end, 48u8)?;
-            let _ = crl_extensions(b, seq, true)?;
+            let _ = crl_extensions(b, seq, true, inout meta)?;
         }
         // A future date or removeFromCRL cannot undo a match. Keep parsing.
-        if ct_eq(b[serial.off..serial.end], target) {
+        if check_leaf && ct_eq(b[serial.off..serial.end], target) {
             revoked = true;
         }
     }
@@ -1653,18 +1710,52 @@ fn crl_time(let b: Slice[u8], inout i: usize, copy end: usize) -> Result[u64, X5
     time(b, tlv(b, inout i, end, 0u8)?)
 }
 
-// Use only after chain validation, with the exact trusted direct issuer of
-// the authenticated leaf and time from Clock. This checks one complete v2
-// CRL and does not check intermediate CAs. Deny access if the issuer binding
-// is ambiguous or missing, or until a current CRL returns Good. The caller
-// must enforce initial freshness and atomically persist increasing CRL
-// numbers per issuer, rejecting rollback and conflicting equal numbers.
-pub fn x509_verify_crl(
+// Ok proves only a valid signature by the supplied issuer within
+// [thisUpdate, nextUpdate]. Callers MUST independently authorize the issuer CA
+// by pin or validated chain and NEVER trust a peer-supplied issuer alone.
+// Atomically persist accepted (has_crl_number, crl_number) per issuer and
+// scope across restarts; treat has_crl_number == false as absent (never zero),
+// reject present-to-absent downgrades, and reject non-increasing numbers
+// except an explicitly allowed reread of the identical CRL. Startup validation
+// never replaces runtime leaf checks, including rejection of 2.5.29.31.
+// Startup and reload require a v3 CA with both explicit signing usages.
+pub fn x509_verify_crl_issuer(
+    let issuer_der: Slice[u8],
+    let crl_der: Slice[u8],
+    copy now_utc_secs: u64
+) -> Result[X509CrlMetadata, X509Error] {
+    if issuer_der.len == 0usize || issuer_der.len > X509_MAX_CERT_BYTES || crl_der.len == 0usize || crl_der.len > X509_MAX_CRL_BYTES {
+        return Result::Err(X509Error::Bounds);
+    }
+    if now_utc_secs > 253402300799u64 {
+        return Result::Err(X509Error::Time);
+    }
+    let now = now_utc_secs + 62135596800u64;
+    let issuer = parse(issuer_der, issuer_der[..0], false, now, true, true, true)?;
+    let policy = issuer.policy;
+    if !issuer.v3 || !policy.ca || !policy.usage || !policy.cert_sign || !policy.crl_sign {
+        return Result::Err(X509Error::Usage);
+    }
+    let check = verify_crl_parsed(issuer_der, issuer, crl_der, now, false, crl_der[..0])?;
+    Result::Ok(check.meta)
+}
+
+// Ok proves only valid leaf and CRL signatures by the supplied direct issuer
+// within [thisUpdate, nextUpdate]. Callers MUST independently authorize the
+// issuer CA by pin or validated chain, supply time from Clock, and deny access
+// if issuer binding is ambiguous or missing or until a current CRL returns
+// Good. Checks one complete v2 CRL (not intermediate CA revocations).
+// Atomically persist accepted (has_crl_number, crl_number) per issuer and
+// scope across restarts; treat has_crl_number == false as absent (never zero),
+// reject present-to-absent downgrades, and reject non-increasing numbers
+// except an explicitly allowed reread of the identical CRL. For compatibility,
+// runtime checks allow legacy anchors and check KeyUsage when present.
+pub fn x509_verify_crl_with_meta(
     let leaf_der: Slice[u8],
     let issuer_der: Slice[u8],
     let crl_der: Slice[u8],
     copy now_utc_secs: u64
-) -> Result[X509RevocationStatus, X509Error] {
+) -> Result[X509CrlCheck, X509Error] {
     if leaf_der.len == 0usize || leaf_der.len > X509_MAX_CERT_BYTES || issuer_der.len == 0usize || issuer_der.len > X509_MAX_CERT_BYTES || crl_der.len == 0usize || crl_der.len > X509_MAX_CRL_BYTES {
         return Result::Err(X509Error::Bounds);
     }
@@ -1695,6 +1786,41 @@ pub fn x509_verify_crl(
     ) {
         return Result::Err(X509Error::Signature);
     }
+    verify_crl_parsed(
+        issuer_der,
+        issuer,
+        crl_der,
+        now,
+        true,
+        leaf_der[serial.off..serial.end]
+    )
+}
+
+// Ok proves only valid leaf and CRL signatures by the supplied direct issuer
+// within [thisUpdate, nextUpdate]. Use the exact direct issuer after chain
+// validation and time from Clock. Deny access if issuer binding is ambiguous
+// or missing, or until a current CRL returns Good. Checks one complete v2 CRL
+// (not intermediate CA revocations). Callers enforcing cRLNumber rollback
+// protection should call x509_verify_crl_with_meta to inspect authenticated
+// metadata (treating has_crl_number == false as absent, never zero).
+pub fn x509_verify_crl(
+    let leaf_der: Slice[u8],
+    let issuer_der: Slice[u8],
+    let crl_der: Slice[u8],
+    copy now_utc_secs: u64
+) -> Result[X509RevocationStatus, X509Error] {
+    let check = x509_verify_crl_with_meta(leaf_der, issuer_der, crl_der, now_utc_secs)?;
+    Result::Ok(check.status)
+}
+
+fn verify_crl_parsed(
+    let issuer_der: Slice[u8],
+    let issuer: Cert,
+    let crl_der: Slice[u8],
+    copy now: u64,
+    copy check_leaf: bool,
+    let target: Slice[u8]
+) -> Result[X509CrlCheck, X509Error] {
     let outer = exact(crl_der, 0usize, crl_der.len, 48u8)?;
     var p = outer.off;
     let tbs = tlv(crl_der, inout p, outer.end, 48u8)?;
@@ -1732,27 +1858,40 @@ pub fn x509_verify_crl(
     if next < current || now > next {
         return Result::Err(X509Error::Time);
     }
+    var meta = X509CrlMetadata {
+        this_update_utc: (current as i64) - 62135596800i64,
+        next_update_utc: (next as i64) - 62135596800i64,
+        entry_count: 0usize,
+        has_crl_number: false,
+        crl_number: [0u8; 20],
+        crl_number_len: 0usize
+    };
     var revoked = false;
     if i < tbs.end && crl_der[i] == 48u8 {
         let list = tlv(crl_der, inout i, tbs.end, 48u8)?;
-        revoked = crl_entries(crl_der, list, leaf_der[serial.off..serial.end])?;
+        revoked = crl_entries(crl_der, list, check_leaf, target, inout meta)?;
     }
     if i < tbs.end {
         let wrap = exact(crl_der, i, tbs.end, 160u8)?;
         let seq = exact(crl_der, wrap.off, wrap.end, 48u8)?;
-        let _ = crl_extensions(crl_der, seq, false)?;
+        let _ = crl_extensions(crl_der, seq, false, inout meta)?;
     }
     if !signature(
         scheme,
         issuer.kind,
-        key,
+        issuer_der[issuer.key.off..issuer.key.end],
         crl_der[tbs.start..tbs.end],
         crl_der[sig.off + 1..sig.end]
     ) {
         return Result::Err(X509Error::Signature);
     }
-    if revoked {
-        return Result::Ok(X509RevocationStatus::Revoked);
-    }
-    Result::Ok(X509RevocationStatus::Good)
+    let status = if revoked {
+        X509RevocationStatus::Revoked
+    } else {
+        X509RevocationStatus::Good
+    };
+    Result::Ok(X509CrlCheck {
+        status: status,
+        meta: meta
+    })
 }

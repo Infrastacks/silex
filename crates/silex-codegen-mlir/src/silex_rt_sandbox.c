@@ -1,6 +1,7 @@
 #ifndef SILEX_RT_OS_INCLUDED
 #include "silex_rt_os.h"
 #endif
+#include <sys/resource.h>
 // Startup only. No user code runs after an error.
 #ifdef __APPLE__
 #include <libproc.h>
@@ -318,6 +319,11 @@ int __silex_sandbox_init(const uint8_t *p, size_t n) {
     for (int i = streams ? 2 : 0; i < 3; ++i)
         if (dup2(fd, i) < 0) fail_start(diag_fd, "redirect", errno);
     if (fd > 2 && close(fd)) fail_start(diag_fd, "redirect", errno);
+    struct rlimit zero = { 0, 0 };
+    if (setrlimit(RLIMIT_CORE, &zero)) fail_start(diag_fd, "rlimit", errno);
+#ifdef __linux__
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) fail_start(diag_fd, "dumpable", errno);
+#endif
     e = confine(p);
 #ifdef __APPLE__
     if (e) fail_start(diag_fd, "seatbelt", e);

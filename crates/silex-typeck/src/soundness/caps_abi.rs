@@ -2,8 +2,7 @@ use super::{Context, error};
 use crate::hir::{Callee, HirCallArg, HirExprKind, TypedProgram};
 use crate::intrinsics::IntrinsicKind;
 use crate::types::{SpacedTy, Ty, int_bit_width, space_subsumes};
-use silex_ast::PrimType;
-use silex_ast::{CapKind, MemorySpace, ParamMode};
+use silex_ast::{CapKind, FloatPrim, MemorySpace, ParamMode, PrimType};
 use silex_diag::ErrorCode::{
     E0201_SECOND_CLASS_FORBIDDEN, E0307_LINEAR_IN_NON_LINEAR, E0310_LINEAR_ARRAY_UNSUPPORTED,
     E0401_SPACE_MISMATCH, E0501_CAP_FORGE, E0504_UNTRUSTED_FFI, E0505_FFI_SYMBOL_COLLISION,
@@ -500,14 +499,21 @@ fn param(
 ) {
     use MemorySpace::{DmaShared, Enclave, Host};
     use ParamMode::{Inout, Let};
+    let storage = |ty: &Ty| {
+        if layout(p, ty, 0)?.bf16 && param.space == Enclave {
+            return Err(E0601_ABI_FORBIDDEN_TYPE);
+        }
+        Ok(())
+    };
     let allowed = match (&param.ty, mode, param.space) {
         (ty, _, _) if p.type_env().contains_os_handle(ty) => Err(E0601_ABI_FORBIDDEN_TYPE),
+        (Ty::Prim(PrimType::Float(FloatPrim::Bf16)), Let, _) => Err(E0601_ABI_FORBIDDEN_TYPE),
         (Ty::Cap(_), Let, Host) => Ok(()),
         (Ty::Slice(e), Let, Host | Enclave | DmaShared)
-        | (Ty::MutSlice(e), Inout, Host | DmaShared) => layout(p, e, 0).map(|_| ()),
+        | (Ty::MutSlice(e), Inout, Host | DmaShared) => storage(e),
         (ty, ParamMode::Copy, Host | Enclave) if export && scalar(p, ty) => Ok(()),
         (ty, Let, Host | Enclave) | (ty, Inout, Host) if scalar(p, ty) => Ok(()),
-        (ty, Let, Host | Enclave) | (ty, Inout, Host) => layout(p, ty, 0).map(|_| ()),
+        (ty, Let, Host | Enclave) | (ty, Inout, Host) => storage(ty),
         _ => Err(E0601_ABI_FORBIDDEN_TYPE),
     };
     if let Err(c) = allowed {
@@ -523,15 +529,23 @@ fn param(
         );
     }
 }
-fn layout(p: &TypedProgram, t: &Ty, depth: usize) -> Result<(u64, u64), ErrorCode> {
+
+#[derive(Clone, Copy)]
+struct AbiLayout {
+    size: u64,
+    align: u64,
+    bf16: bool,
+    padded: bool,
+}
+fn layout(p: &TypedProgram, t: &Ty, depth: usize) -> Result<AbiLayout, ErrorCode> {
     layout_cached(p, t, depth, &mut std::collections::HashMap::new())
 }
 fn layout_cached(
     p: &TypedProgram,
     t: &Ty,
     depth: usize,
-    cache: &mut std::collections::HashMap<Ty, (u64, u64)>,
-) -> Result<(u64, u64), ErrorCode> {
+    cache: &mut std::collections::HashMap<Ty, AbiLayout>,
+) -> Result<AbiLayout, ErrorCode> {
     if let Some(l) = cache.get(t) {
         return Ok(*l);
     }
@@ -543,16 +557,27 @@ fn layout_inner(
     p: &TypedProgram,
     t: &Ty,
     depth: usize,
-    cache: &mut std::collections::HashMap<Ty, (u64, u64)>,
-) -> Result<(u64, u64), ErrorCode> {
+    cache: &mut std::collections::HashMap<Ty, AbiLayout>,
+) -> Result<AbiLayout, ErrorCode> {
     let invalid = E0601_ABI_FORBIDDEN_TYPE;
     if depth > 64 {
         return Err(invalid);
     }
     match t {
+        Ty::Prim(PrimType::Float(FloatPrim::Bf16)) => Ok(AbiLayout {
+            size: 2,
+            align: 2,
+            bf16: true,
+            padded: false,
+        }),
         Ty::Prim(PrimType::Int(i)) => {
             let n = u64::from(int_bit_width(*i, p.target_layout)) / 8;
-            Ok((n, n))
+            Ok(AbiLayout {
+                size: n,
+                align: n,
+                bf16: false,
+                padded: false,
+            })
         }
         Ty::Struct { id, args } => {
             let def = &p.structs[id.0 as usize];
@@ -564,44 +589,64 @@ fn layout_inner(
             {
                 return Err(invalid);
             }
+            let mut bf16 = false;
+            let mut padded = false;
             let mut size = 0u64;
             let mut align = 1;
             for f in &def.fields {
                 if f.ty.space != MemorySpace::Host {
                     return Err(invalid);
                 }
-                let (n, a) = match &f.ty.ty.substitute(args) {
+                let field = match &f.ty.ty.substitute(args) {
                     Ty::Array { elem, len }
                         if *len > 0
                             && (elem.is_int()
+                                || matches!(
+                                    **elem,
+                                    Ty::Prim(PrimType::Float(FloatPrim::Bf16))
+                                )
                                 || def.alignment.is_some()
                                     && matches!(**elem, Ty::Struct { .. })) =>
                     {
-                        let (n, a) = layout_cached(p, elem, depth + 1, cache)?;
-                        (n.checked_mul(*len).ok_or(invalid)?, a)
+                        let item = layout_cached(p, elem, depth + 1, cache)?;
+                        AbiLayout {
+                            size: item.size.checked_mul(*len).ok_or(invalid)?,
+                            ..item
+                        }
                     }
                     ty => layout_cached(p, ty, depth + 1, cache)?,
                 };
-                if def.alignment.is_none() && !size.is_multiple_of(a) {
+                bf16 |= field.bf16;
+                padded |= field.padded;
+                if def.alignment.is_none() && !size.is_multiple_of(field.align) {
                     return Err(E0602_REPR_C_PADDING);
                 }
                 size = size
-                    .checked_add(n)
+                    .checked_add(field.size)
                     .filter(|n| *n < (1u64 << (p.target_layout.pointer_bits() - 1)))
                     .ok_or(invalid)?;
-                align = align.max(a);
+                align = align.max(field.align);
             }
             if def.fields.iter().any(|f| !f.is_pub) {
                 return Err(invalid);
             }
             if def.alignment.is_some() {
                 let repr = crate::layout::layout(p, t).map_err(|_| invalid)?;
-                return Ok((repr.size, repr.align));
+                // Existing aligned integer layouts can contain padding. Carry
+                // that fact through arrays and structs into any BF16 parent.
+                padded |= repr.size != size;
+                size = repr.size;
+                align = repr.align;
             }
-            if !size.is_multiple_of(align) {
+            if !size.is_multiple_of(align) || (bf16 && padded) {
                 return Err(E0602_REPR_C_PADDING);
             }
-            Ok((size, align))
+            Ok(AbiLayout {
+                size,
+                align,
+                bf16,
+                padded,
+            })
         }
         _ => Err(invalid),
     }

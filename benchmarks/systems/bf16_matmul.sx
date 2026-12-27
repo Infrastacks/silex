@@ -1,74 +1,107 @@
 module systems.bf16_matmul
 
-// Keep the eight partial sums independent until the pairwise reduction.
-fn dot_bf16(
-    let a: Slice[bf16],
-    let b: Slice[bf16],
-    let blocks: usize,
-    let initial: v8f32
-) -> v8f32 requires blocks <= 64usize && blocks * 8 <= a.len && blocks * 8 <= b.len {
-    var acc = initial;
+fn dot_bf16_4col(
+    let a_row: Slice[bf16],
+    let b0: Slice[bf16],
+    let b1: Slice[bf16],
+    let b2: Slice[bf16],
+    let b3: Slice[bf16],
+    let blocks: usize
+) -> [bf16; 4] requires blocks <= 2305843009213693951usize && blocks * 8 <= a_row.len requires blocks * 8 <= b0.len && blocks * 8 <= b1.len requires blocks * 8 <= b2.len && blocks * 8 <= b3.len {
+    var z0 = simd_splat_f32x8(i32_to_f32(0i32));
+    var z1 = simd_splat_f32x8(i32_to_f32(0i32));
+    var z2 = simd_splat_f32x8(i32_to_f32(0i32));
+    var z3 = simd_splat_f32x8(i32_to_f32(0i32));
     for k in 0..blocks {
-        let left = simd_bf16x8_to_f32x8(simd_load_bf16x8(a, k * 8));
-        let right = simd_bf16x8_to_f32x8(simd_load_bf16x8(b, k * 8));
-        acc = simd_add_f32x8(acc, simd_mul_f32x8(left, right));
+        let left = simd_bf16x8_to_f32x8(simd_load_bf16x8(a_row, k * 8));
+        z0 = simd_add_f32x8(
+            z0,
+            simd_mul_f32x8(left, simd_bf16x8_to_f32x8(simd_load_bf16x8(b0, k * 8)))
+        );
+        z1 = simd_add_f32x8(
+            z1,
+            simd_mul_f32x8(left, simd_bf16x8_to_f32x8(simd_load_bf16x8(b1, k * 8)))
+        );
+        z2 = simd_add_f32x8(
+            z2,
+            simd_mul_f32x8(left, simd_bf16x8_to_f32x8(simd_load_bf16x8(b2, k * 8)))
+        );
+        z3 = simd_add_f32x8(
+            z3,
+            simd_mul_f32x8(left, simd_bf16x8_to_f32x8(simd_load_bf16x8(b3, k * 8)))
+        );
     }
-    acc
+    let sums = [
+        f32_to_bf16(simd_hadd_f32x8(z0)),
+        f32_to_bf16(simd_hadd_f32x8(z1)),
+        f32_to_bf16(simd_hadd_f32x8(z2)),
+        f32_to_bf16(simd_hadd_f32x8(z3))
+    ];
+    sums
 }
 
-// Stage bounded tiles so the C interface can carry integer bits for any K.
-fn product(let a: Slice[u16], let b: Slice[u16], let blocks: usize) -> u16 {
-    var acc = simd_splat_f32x8(i32_to_f32(0i32));
-    var x = [bf16_from_bits(0u16); 512];
-    var y = [bf16_from_bits(0u16); 512];
-    var start = 0usize;
-    while start < blocks {
-        let count = if blocks - start < 64 {
-            blocks - start
-        } else {
-            64usize
-        };
-        for lane in 0..count * 8 {
-            x[lane] = bf16_from_bits(a[start * 8 + lane]);
-            y[lane] = bf16_from_bits(b[start * 8 + lane]);
-        }
-        if count > 64 || count * 8 > x.len || count * 8 > y.len {
-            trap();
-        }
-        acc = dot_bf16(x[..], y[..], count, acc);
-        start = start + count;
+fn dot_bf16_1col(let a_row: Slice[bf16], let b_col: Slice[bf16], let blocks: usize) -> bf16 requires blocks <= 2305843009213693951usize && blocks * 8 <= a_row.len && blocks * 8 <= b_col.len {
+    var z = simd_splat_f32x8(i32_to_f32(0i32));
+    for k in 0..blocks {
+        let left = simd_bf16x8_to_f32x8(simd_load_bf16x8(a_row, k * 8));
+        let right = simd_bf16x8_to_f32x8(simd_load_bf16x8(b_col, k * 8));
+        z = simd_add_f32x8(z, simd_mul_f32x8(left, right));
     }
-    let sum = simd_splat_f32x8(simd_hadd_f32x8(acc));
-    simd_store_bf16x8(inout x[..], 0usize, simd_f32x8_to_bf16x8(sum));
-    bf16_to_bits(x[0])
+    f32_to_bf16(simd_hadd_f32x8(z))
 }
 
+// C callers supply 2-byte-aligned uint16_t buffers valid for their element
+// counts throughout the call. Empty buffers are never dereferenced. Keep
+// output disjoint from both inputs and exclude concurrent DMA access.
 export "C" fn bf16_matmul(
-    let a: Slice[u16],
-    let bt: Slice[u16],
-    inout out: MutSlice[u16],
+    let a: Slice[bf16],
+    let bt: Slice[bf16],
+    inout out: MutSlice[bf16],
     let rows: usize,
     let cols: usize,
     let blocks: usize
 ) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
     if blocks > 2305843009213693951usize {
         trap();
-    }
-    let width = blocks * 8;
-    if width != 0 && (rows > a.len / width || cols > bt.len / width) {
-        trap();
-    }
-    if cols == 0 {
-        return;
     }
     if rows > out.len / cols {
         trap();
     }
+    if blocks == 0 {
+        for i in 0..rows * cols {
+            out[i] = bf16_from_bits(0u16);
+        }
+        return;
+    }
+    let width = blocks * 8;
+    if rows > a.len / width || cols > bt.len / width {
+        trap();
+    }
     for i in 0..rows {
         let row = a[i * width..(i + 1) * width];
-        for j in 0..cols {
+        for group in 0..cols / 4 {
+            let j = group * 4;
+            let b0 = bt[j * width..(j + 1) * width];
+            let b1 = bt[(j + 1) * width..(j + 2) * width];
+            let b2 = bt[(j + 2) * width..(j + 3) * width];
+            let b3 = bt[(j + 3) * width..(j + 4) * width];
+            if blocks * 8 > row.len || blocks * 8 > b0.len || blocks * 8 > b1.len || blocks * 8 > b2.len || blocks * 8 > b3.len {
+                trap();
+            }
+            let sums = dot_bf16_4col(row, b0, b1, b2, b3, blocks);
+            for lane in 0..4 {
+                out[i * cols + j + lane] = sums[lane];
+            }
+        }
+        for j in (cols / 4) * 4..cols {
             let col = bt[j * width..(j + 1) * width];
-            out[i * cols + j] = product(row, col, blocks);
+            if blocks * 8 > row.len || blocks * 8 > col.len {
+                trap();
+            }
+            out[i * cols + j] = dot_bf16_1col(row, col, blocks);
         }
     }
 }
