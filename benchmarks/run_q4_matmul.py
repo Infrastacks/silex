@@ -93,19 +93,27 @@ def compare(libs, rows, cols, blocks, iterations):
             print(f"{name:12} {2 * rows * cols * k / statistics.median(samples):.2f} GOPS")
 
 
-def main():
+def build_libraries(td, kernel, c_source, rust_source, cflags=()):
     compiler = os.environ.get("SILEXC", str(SILEXC))
+    (td / "ref.c").write_text(c_source)
+    (td / "ref.rs").write_text(rust_source)
+    run(["clang", "-O3", *cflags, "-shared", "-fPIC", "ref.c", "-o", "clang.so"], cwd=td)
+    run(["rustc", "--edition=2024", "-C", "opt-level=3", "--crate-type=cdylib",
+         "ref.rs", "-o", "rust.so"], cwd=td)
+    for mode in ["dev", "release"]:
+        run([compiler, "build", str(ROOT / f"benchmarks/systems/{kernel}.sx"),
+             "--no-cache", "--emit=obj", f"--{mode}", "--out", str(td / mode)])
+        obj = td / mode / f"{kernel}.o"
+        run(["clang", "-shared", str(obj), "-o", f"{mode}.so"], cwd=td)
+        run(["strip", "-x", str(obj)], cwd=td)
+        print(f"{mode:12} stripped object {obj.stat().st_size} B")
+    return {name: ct.CDLL(str(td / f"{name}.so"))
+            for name in ["clang", "rust", "dev", "release"]}
+
+
+def main():
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
-        td = Path(tmp)
-        (td / "ref.c").write_text(C)
-        (td / "ref.rs").write_text(RUST)
-        run(["clang", "-O3", "-shared", "-fPIC", "ref.c", "-o", "clang.so"], cwd=td)
-        run(["rustc", "--edition=2024", "-C", "opt-level=3", "--crate-type=cdylib", "ref.rs", "-o", "rust.so"], cwd=td)
-        for mode in ["dev", "release"]:
-            run([compiler, "build", str(ROOT / "benchmarks/systems/q4_matmul.sx"),
-                 "--no-cache", "--emit=obj", f"--{mode}", "--out", str(td / mode)])
-            run(["clang", "-shared", f"{mode}/q4_matmul.o", "-o", f"{mode}.so"], cwd=td)
-        libs = {name: ct.CDLL(str(td / f"{name}.so")) for name in ["clang", "rust", "dev", "release"]}
+        libs = build_libraries(Path(tmp), "q4_matmul", C, RUST)
         compare(libs, 3, 11, 3, 0)
         compare(libs, 64, 64, 64, 51)
 

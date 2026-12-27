@@ -314,10 +314,11 @@ fn ptx_body(
                     }
                     format!("selp.u64 {}, 1, 0, %p;", reg(i.outputs[1]))
                 }
-                I::Cast(op, v) => {
+                I::Cast(op @ ("trunc" | "zext" | "sext" | "bitcast"), v) => {
                     extend(text, v, "%a", op == "sext");
                     format!("mov.u64 {dest}, %a;")
                 }
+                I::Cast(op, _) => return Err(format!("unsupported PTX cast {op}")),
                 I::Select(c, x, y) => format!(
                     "setp.ne.u64 %p, {}, 0;\n selp.u64 {dest}, {}, {}, %p;",
                     reg(c),

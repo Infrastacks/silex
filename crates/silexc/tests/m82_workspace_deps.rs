@@ -443,12 +443,16 @@ fn no_symlink_or_special_source() {
         }
         symlink(saved, file).unwrap();
         err(&d, LOCK, WS);
-        err(&d, &["lock", "."], WS);
+        err(
+            &d,
+            &["lock", "."],
+            if path == "silex.toml" { INVALID } else { WS },
+        );
     }
     let d = basic();
     symlink(&d.0, d.0.join("alias")).unwrap();
     err(&d, &["lock", "alias", "-p", "app"], WS);
-    err(&d, &["lock", "alias"], WS);
+    err(&d, &["lock", "alias"], INVALID);
     symlink(d.0.join("lib"), d.0.join("ordinary")).unwrap();
     err(&d, &["check", "ordinary"], INVALID);
     fs::create_dir(d.0.join("lib/bad.sx")).unwrap();
@@ -572,7 +576,8 @@ fn direct_fmt_checks_ancestor_manifest() {
     let d = basic();
     fs::create_dir(d.0.join("app/src")).unwrap();
     fs::write(d.0.join("app/src/m.sx"), MAIN).unwrap();
-    for input in ["app/src", "app/src/m.sx"] {
+    ok(&d, &["fmt", "app/src/m.sx"]);
+    for input in ["app", "app/silex.toml", "app/src"] {
         err(&d, &["fmt", input], WS);
     }
     fs::write(d.0.join("app/silex.toml"), "bad syntax").unwrap();

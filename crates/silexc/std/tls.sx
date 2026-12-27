@@ -180,6 +180,7 @@ pub struct TlsWireBuf {
     updates: usize,
     empty: usize,
     pending_key_update_reply: bool,
+    closing: bool,
     sent_close: bool,
     got_close: bool
 }
@@ -229,6 +230,7 @@ pub fn tls_wire() -> TlsWireBuf {
         updates: 0usize,
         empty: 0usize,
         pending_key_update_reply: false,
+        closing: false,
         sent_close: false,
         got_close: false
     }
@@ -303,6 +305,7 @@ fn clear_handshake(inout w: TlsWireBuf) {
     w.updates = 0usize;
     w.empty = 0usize;
     w.pending_key_update_reply = false;
+    w.closing = false;
     w.sent_close = false;
     w.got_close = false;
 }
@@ -2042,6 +2045,9 @@ fn client_poll(
     copy mutual: bool,
     let d: cap Declassify
 ) -> TlsStep {
+    if w.phase == OPEN && (w.closing || w.sent_close) {
+        return TlsStep::Failed(TlsError::State);
+    }
     if w.server || w.require_client_auth != mutual || w.phase == 0usize || w.phase >= CLOSED || (mutual && !w.pinned) {
         return fail(inout w, inout s, TlsError::State, 80u8, d);
     }
@@ -2140,6 +2146,9 @@ fn server_poll(
     copy mutual: bool,
     let d: cap Declassify
 ) -> TlsStep {
+    if w.phase == OPEN && (w.closing || w.sent_close) {
+        return TlsStep::Failed(TlsError::State);
+    }
     let actual = verification_digest(
         w,
         client_anchors,
@@ -2228,8 +2237,8 @@ fn verify_peer(
         X509Step::Verified(key) => {
             w.leaf = Option::Some(key);
             w.phase = SIGNATURE;
+            w.verified_anchor = x509_verified_anchor(w.verifier);
             if w.server {
-                w.verified_anchor = x509_verified_anchor(w.verifier);
                 w.phase = CLIENT_SIGNATURE;
             }
         },
@@ -2240,7 +2249,29 @@ fn verify_peer(
 
 // CertificateVerify sets client_verified. OPEN also requires a valid Finished.
 fn authenticated_client(let w: TlsWireBuf) -> bool {
-    w.phase == OPEN && !w.sent_close && w.client_verified && w.count > 0usize && w.total <= w.chain.len && w.lengths[0] > 0usize && w.lengths[0] <= w.total
+    w.client_verified && open_peer(w)
+}
+
+fn open_peer(let w: TlsWireBuf) -> bool {
+    w.phase == OPEN && !w.closing && !w.sent_close && w.count > 0usize && w.total <= w.chain.len && w.lengths[0] > 0usize && w.lengths[0] <= w.total
+}
+
+fn authenticated_peer(let w: TlsWireBuf) -> bool {
+    if w.server {
+        return authenticated_client(w);
+    }
+    open_peer(w)
+}
+
+// Positions 1 to 4 correspond to the SPIFFE mask bits. Zero means no
+// authenticated open peer or an anchor in position 5 or later. Keep the
+// same immutable bundle from handshake through authorization. Leaf DER
+// export remains available only on the server for an authenticated client.
+pub fn tls_peer_anchor_index(let w: TlsWireBuf) -> u8 {
+    if authenticated_peer(w) && w.verified_anchor >= 1u8 && w.verified_anchor <= 4u8 {
+        return w.verified_anchor;
+    }
+    0u8
 }
 
 pub fn tls_peer_leaf_sha256(let w: TlsWireBuf, inout out: [u8; 32]) -> bool {
@@ -2324,7 +2355,10 @@ pub fn tls_key_update(
     copy request: bool,
     let d: cap Declassify
 ) -> TlsStep {
-    if w.phase != OPEN || w.sent_close {
+    if w.phase == OPEN && (w.closing || w.sent_close) {
+        return TlsStep::Failed(TlsError::State);
+    }
+    if w.phase != OPEN {
         return fail(inout w, inout s, TlsError::State, 80u8, d);
     }
     if w.tx_end != 0usize {
@@ -2371,7 +2405,10 @@ pub fn tls_write(
     let data: Slice[u8],
     let d: cap Declassify
 ) -> TlsStep {
-    if w.phase != OPEN || w.sent_close {
+    if w.phase == OPEN && (w.closing || w.sent_close) {
+        return TlsStep::Failed(TlsError::State);
+    }
+    if w.phase != OPEN {
         return fail(inout w, inout s, TlsError::State, 80u8, d);
     }
     if w.tx_end != 0usize || w.pending_key_update_reply {
@@ -2420,7 +2457,7 @@ fn post(inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let d: cap Declassify)
         return fail(inout w, inout s, TlsError::Limit, 80u8, d);
     }
     s.recv_seq[0] = 0u64;
-    if w.msg[4] == 1u8 && !w.sent_close {
+    if w.msg[4] == 1u8 && !w.closing && !w.sent_close {
         w.pending_key_update_reply = true;
     }
     tls_flush(inout w, inout s, d)
@@ -2445,7 +2482,9 @@ pub fn tls_close(inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let d: cap De
     if w.phase != OPEN {
         return fail(inout w, inout s, TlsError::State, 80u8, d);
     }
-    if w.tx_end != 0usize || w.pending_key_update_reply {
+    w.closing = true;
+    w.pending_key_update_reply = false;
+    if w.tx_end != 0usize {
         return tls_flush(inout w, inout s, d);
     }
     if w.sent_close {

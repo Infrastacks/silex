@@ -2,7 +2,7 @@
 
 > Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
 
-**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.4.0`)
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.5.0`)
 
 The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
 
@@ -17,10 +17,12 @@ Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use th
 - [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
 - [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
 - [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
-- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.4.0`.
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.5.0`.
 - [Flagship Standalone Proof (`examples/silex-shell/`)](examples/silex-shell/README.md) — End-to-end capability-isolated proxy, kernel-confined worker, and pure-Silex RFC 8032 Ed25519 receipt signer.
 
 ## Highlights
+
+Silex `v2.5.0` adds vectorized native Q4 nibble unpacking (`IrType::V8I8` align-1 loads + `IrInst::SIMD_UNPACK_Q4X16` register-only unpack with checked scalarization and zero unpack stack slots) and a 4-column register-blocked [benchmarks/systems/q4_matmul.sx](benchmarks/systems/q4_matmul.sx) jumping **`6.67×`** over `v2.4.0` to **`104.91 GOPS`** (`64×64×1024`, `1,968 B` stripped `.o` — **14.04×** Clang `-O3` and **3.78×** Rust `-O3`, bit-exact parity) alongside a new bit-exact `v8bf16` matmul benchmark ([benchmarks/systems/bf16_matmul.sx](benchmarks/systems/bf16_matmul.sx)) while sustaining **`216.48 GOPS`** on `q8_matmul.sx` (`128×128×1024`); closes `F-025` so `silexc fmt` formats explicit `.sx` files (single or mixed batches) and strictly non-member directories inside virtual workspaces while hardening trailing-slash symlink confinement (`admission::confined`), `vendor/` refusal, mixed-batch diagnostics, and bounded traversal caps; and adds immediate fail-closed `std.tls` `tls_close()` (non-destructive queued-TX drain + `clear_handshake` reset), `tls_peer_anchor_index`, and pure-Silex bounded offline RFC 5280 DER CRL verification (`x509_verify_crl`, `X509RevocationStatus`, `X509_MAX_CRL_BYTES = 65536`, `X509_MAX_CRL_ENTRIES = 1024`, `X509_MAX_CRL_EXTENSIONS = 16`) with zero `TlsWireBuf` size growth (`108,416 B`).
 
 Silex `v2.4.0` adds named sibling workspace-member dependencies (`workspace = true` in flat closures with per-edge diamond capability checks, single-read `O_NOFOLLOW` capture, `-p`/`--package` on `silexc inspect` & `verify`, and `silexc --version --no-cache` closing `F-023` & `F-024`), register-blocked quantized SIMD & `v8bf16`/`v4i32` inference primitives with strictly non-wrapping `base + k * c + d` bounds/overflow elision (reaching **`213.72 GOPS`** on `128×128×1024` and **`226.72 GOPS`** on `64×64×1024` in [benchmarks/systems/q8_matmul.sx](benchmarks/systems/q8_matmul.sx) — **1.91× faster** than Clang `-O3` and **3.20× faster** than `rustc -C opt-level=3`, with zero inner-loop traps — plus [benchmarks/systems/q4_matmul.sx](benchmarks/systems/q4_matmul.sx)), and standards-compliant SPIFFE X.509-SVID URI SANs (`0x86`), strict EKU mTLS (`tls_server_init_mtls_strict`, `X509EkuPolicy::RequireExplicit`), and multi-CA-safe peer identity getters (`tls_peer_leaf_sha256`, `tls_peer_spiffe_id` with zero `TlsWireBuf` size growth).
 
@@ -74,7 +76,7 @@ Both native backends verify every object and archive before publication.
 The [TLV parser](benchmarks/systems/verified_slice_parser.sx) checks the
 header range at the C boundary. Its internal helper uses `requires` and
 `ensures`. The compiler proves all three header reads are in bounds.
-See the [measurements](docs/BENCHMARKS.md) and [v2.3 specification](docs/SPEC.md).
+See the [measurements](docs/BENCHMARKS.md) and [v2.5 specification](docs/SPEC.md).
 
 ```sh
 silexc check app.sx --target thumbv7em-none-eabihf

@@ -346,7 +346,11 @@ impl Shader<'_> {
             }
             I::Cast(op, x) => {
                 let out = i.outputs[0];
-                let cast = if op == "sext" { "SConvert" } else { "UConvert" };
+                let cast = match op {
+                    "sext" => "SConvert",
+                    "zext" | "trunc" => "UConvert",
+                    _ => return Err(format!("unsupported SPIR-V cast {op}")),
+                };
                 writeln!(
                     text,
                     "    {out} = spirv.{cast} {x} : {} to {}",

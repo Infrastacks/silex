@@ -276,6 +276,9 @@ impl std::fmt::Debug for Value {
 }
 
 impl IrInst {
+    /// Unpack eight biased Q4 bytes, low nibble first.
+    pub const SIMD_UNPACK_Q4X16: &'static str = "SimdUnpackQ4x16";
+
     /// Group four signed byte products per i32 lane. The accumulator is
     /// represented by the following wrapping vector add in binary SSA.
     pub const SIMD_DOT_ACC_I8X16: &'static str = "SimdDotAccI8x16";
@@ -333,39 +336,71 @@ fn scalarize_from<'a>(
             continue;
         };
         let ty = v.ty.element();
+        if let Store(val, ptr, offset) = i.kind {
+            for j in 0..v.ty.bytes() / ty.bytes() {
+                let lane = *lanes.get(&(val.id, j)).ok_or("missing vector lane")?;
+                let off = offset
+                    .checked_add(i32::from(j * ty.bytes()))
+                    .ok_or("vector offset overflow")?;
+                code.push(Instruction {
+                    span: i.span,
+                    kind: Store(lane, ptr, off),
+                    outputs: vec![],
+                });
+            }
+            continue;
+        }
+        let mut emit = |kind| {
+            let result = Value {
+                id: *next,
+                ty,
+                space: v.space,
+            };
+            *next = next.checked_sub(1).ok_or("vector ID overflow")?;
+            code.push(Instruction {
+                span: i.span,
+                kind,
+                outputs: vec![result],
+            });
+            Ok::<_, &'static str>(result)
+        };
+        if let Cast(IrInst::SIMD_UNPACK_Q4X16, raw) = i.kind {
+            if raw.ty != IrType::V8I8 || v.ty != IrType::V16I8 || raw.space != v.space {
+                return Err("invalid Q4 unpack");
+            }
+            // The output element type selects i8 for all intermediates.
+            let mask = emit(IrInst::Const(15))?;
+            let shift = emit(IrInst::Const(4))?;
+            let bias = emit(IrInst::Const(8))?;
+            for j in 0..16 {
+                let byte = *lanes.get(&(raw.id, j / 2)).ok_or("missing Q4 byte")?;
+                let nibble = emit(if j % 2 == 0 {
+                    Binary("and", byte, mask)
+                } else {
+                    Binary("lshr", byte, shift)
+                })?;
+                lanes.insert((v.id, j), emit(Binary("sub", nibble, bias))?);
+            }
+            continue;
+        }
         for j in 0..v.ty.bytes() / ty.bytes() {
             let off = i32::from(j * ty.bytes());
             let lane = |x: Value| lanes.get(&(x.id, j)).copied().ok_or("missing vector lane");
             let kind = match i.kind {
-                Load(ptr, o) => Load(ptr, o + off),
-                Store(val, ptr, o) => Store(lane(val)?, ptr, o + off),
+                Load(ptr, o) => Load(ptr, o.checked_add(off).ok_or("vector offset overflow")?),
                 Binary(IrInst::SIMD_DOT_ACC_I8X16, left, right) => {
-                    let mut emit = |kind| {
-                        let result = Value {
-                            id: *next,
-                            ty: I32,
-                            space: v.space,
-                        };
-                        *next -= 1;
-                        code.push(Instruction {
-                            span: i.span,
-                            kind,
-                            outputs: vec![result],
-                        });
-                        result
-                    };
                     let mut product = |r| {
                         let mut widen = |x: Value| {
                             let byte = *lanes.get(&(x.id, j * 4 + r)).ok_or("missing dot lane")?;
-                            Ok::<_, &'static str>(emit(Cast("sext", byte)))
+                            emit(Cast("sext", byte))
                         };
                         let x = widen(left)?;
                         let y = widen(right)?;
-                        Ok::<_, &'static str>(emit(Binary("mul", x, y)))
+                        emit(Binary("mul", x, y))
                     };
                     let [p0, p1, p2, p3] = [product(0)?, product(1)?, product(2)?, product(3)?];
-                    let lo = emit(Binary("add", p0, p1));
-                    let hi = emit(Binary("add", p2, p3));
+                    let lo = emit(Binary("add", p0, p1))?;
+                    let hi = emit(Binary("add", p2, p3))?;
                     Binary("add", lo, hi)
                 }
                 Binary(op, a, b) => Binary(op, lane(a)?, lane(b)?),
@@ -375,23 +410,7 @@ fn scalarize_from<'a>(
                 }
                 _ => return Err("invalid vector operation"),
             };
-            let outputs = if i.outputs.is_empty() {
-                vec![]
-            } else {
-                let result = Value {
-                    id: *next,
-                    ty,
-                    space: v.space,
-                };
-                *next -= 1;
-                lanes.insert((v.id, j), result);
-                vec![result]
-            };
-            code.push(Instruction {
-                span: i.span,
-                kind,
-                outputs,
-            });
+            lanes.insert((v.id, j), emit(kind)?);
         }
     }
     Ok(code.into())
@@ -413,10 +432,14 @@ impl IrFunction {
             .map(|v| v.id)
             .max()
             .unwrap_or(0);
+        let orig_max = next;
         for b in &self.blocks {
             // Each of four groups needs eight extensions, four products and
             // two partial sums in addition to the usual output lane.
             for i in &b.insts {
+                if matches!(i.kind, IrInst::Cast(IrInst::SIMD_UNPACK_Q4X16, _)) {
+                    next = next.checked_add(19).ok_or("vector ID overflow")?;
+                }
                 if matches!(i.kind, IrInst::Binary(IrInst::SIMD_DOT_ACC_I8X16, ..)) {
                     next = next.checked_add(4 * 14).ok_or("vector ID overflow")?;
                 }
@@ -443,6 +466,10 @@ impl IrFunction {
                     *op = "sub";
                 }
             }
+        }
+        // IDs descend monotonically. The last issued ID is next + 1.
+        if next < orig_max {
+            return Err("vector ID overflow");
         }
         Ok(f)
     }

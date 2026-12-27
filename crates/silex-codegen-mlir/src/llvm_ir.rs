@@ -694,6 +694,15 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         writeln!(text,"  {tmp} = call {pair} @llvm.{op}.with.overflow.{t}({t} {x}, {t} {y})\n  {} = extractvalue {pair} {tmp}, 0\n  {tmp}function = extractvalue {pair} {tmp}, 1\n  {} = zext i1 {tmp}function to i8",inst.outputs[0],inst.outputs[1]).unwrap();
                         continue;
                     }
+                    Op::Cast(Op::SIMD_UNPACK_Q4X16, x) => {
+                        let mask = ["i8 15"; 8].join(", ");
+                        let shift = ["i8 4"; 8].join(", ");
+                        let bias = ["i8 8"; 16].join(", ");
+                        writeln!(text, "  {tmp}lo = and <8 x i8> {x}, <{mask}>").unwrap();
+                        writeln!(text, "  {tmp}hi = lshr <8 x i8> {x}, <{shift}>").unwrap();
+                        writeln!(text, "  {tmp}zip = shufflevector <8 x i8> {tmp}lo, <8 x i8> {tmp}hi, <16 x i32> <i32 0, i32 8, i32 1, i32 9, i32 2, i32 10, i32 3, i32 11, i32 4, i32 12, i32 5, i32 13, i32 6, i32 14, i32 7, i32 15>").unwrap();
+                        format!("sub <16 x i8> {tmp}zip, <{bias}>")
+                    }
                     Op::Cast("splat", x) => {
                         let t = ty();
                         let n = t.bytes() / x.ty.bytes();

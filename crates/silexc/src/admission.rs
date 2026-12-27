@@ -32,7 +32,8 @@ fn invalid(d: &mut DiagBag, msg: &str) {
 }
 
 pub(super) fn confined(input: &Path) -> io::Result<PathBuf> {
-    let path = std::path::absolute(input)?;
+    // A trailing slash or /. makes lstat follow a directory symlink.
+    let path: PathBuf = std::path::absolute(input)?.components().collect();
     for part in path.ancestors() {
         if fs::symlink_metadata(part)?.is_symlink()
             && !(cfg!(target_os = "macos")

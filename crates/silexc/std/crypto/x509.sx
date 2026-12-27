@@ -1529,3 +1529,230 @@ pub fn x509_verify_chain(
         }
     }
 }
+
+pub const X509_MAX_CRL_BYTES: usize = 65536usize;
+
+pub const X509_MAX_CRL_ENTRIES: usize = 1024usize;
+
+pub const X509_MAX_CRL_EXTENSIONS: usize = 16usize;
+
+pub enum X509RevocationStatus {
+    Good,
+    Revoked
+}
+
+fn crl_oid(let b: Slice[u8], let oid: Tlv) -> u8 {
+    if oid.end - oid.off == 3usize && b[oid.off] == 85u8 && b[oid.off + 1] == 29u8 {
+        return b[oid.off + 2];
+    }
+    0u8
+}
+
+// parse has validated this v3 leaf. Keep the serial out of the TLS verifier.
+fn crl_leaf_serial(let b: Slice[u8], let leaf: Cert) -> Result[Tlv, X509Error] {
+    var i = leaf.tbs.off;
+    let _ = tlv(b, inout i, leaf.tbs.end, 160u8)?;
+    let serial = read_tlv(b, inout i, leaf.tbs.end, 2u8, false)?;
+    if leaf.spki.end < leaf.tbs.end {
+        let wrap = exact(b, leaf.spki.end, leaf.tbs.end, 163u8)?;
+        let seq = exact(b, wrap.off, wrap.end, 48u8)?;
+        var p = seq.off;
+        while p < seq.end {
+            let ext = tlv(b, inout p, seq.end, 48u8)?;
+            var q = ext.off;
+            let oid = tlv(b, inout q, ext.end, 6u8)?;
+            if crl_oid(b, oid) == 31u8 {
+                return Result::Err(X509Error::Unsupported);
+            }
+        }
+    }
+    Result::Ok(serial)
+}
+
+fn crl_extensions(let b: Slice[u8], let seq: Tlv, copy entry: bool) -> Result[bool, X509Error] {
+    if seq.off == seq.end {
+        return Result::Err(X509Error::Der);
+    }
+    let empty = ByteRange {
+        offset: 0usize,
+        len: 0usize
+    };
+    var seen = [empty; 16];
+    var count = 0usize;
+    var p = seq.off;
+    while p < seq.end {
+        if count >= X509_MAX_CRL_EXTENSIONS {
+            return Result::Err(X509Error::Bounds);
+        }
+        let ext = tlv(b, inout p, seq.end, 48u8)?;
+        var q = ext.off;
+        let oid = tlv(b, inout q, ext.end, 6u8)?;
+        for j in 0..count {
+            let prev = seen[j];
+            if ct_eq(
+                b[prev.offset..prev.offset + prev.len],
+                b[oid.start..oid.end]
+            ) {
+                return Result::Err(X509Error::Duplicate);
+            }
+        }
+        seen[count] = encoded_range(oid);
+        count = count + 1;
+        let critical = q < ext.end && b[q] == 1u8;
+        if critical {
+            let flag = tlv(b, inout q, ext.end, 1u8)?;
+            if b[flag.off] != 255u8 {
+                return Result::Err(X509Error::Der);
+            }
+        }
+        let _ = exact(b, q, ext.end, 4u8)?;
+        let id = crl_oid(b, oid);
+        if critical || (entry && id == 29u8) || (!entry && (id == 27u8 || id == 28u8)) {
+            return Result::Err(X509Error::Unsupported);
+        }
+    }
+    Result::Ok(true)
+}
+
+fn crl_entries(let b: Slice[u8], let list: Tlv, let target: Slice[u8]) -> Result[bool, X509Error] {
+    if list.off == list.end {
+        return Result::Err(X509Error::Der);
+    }
+    var p = list.off;
+    var count = 0usize;
+    var revoked = false;
+    while p < list.end {
+        if count >= X509_MAX_CRL_ENTRIES {
+            return Result::Err(X509Error::Bounds);
+        }
+        count = count + 1;
+        let entry = tlv(b, inout p, list.end, 48u8)?;
+        var q = entry.off;
+        let serial = read_tlv(b, inout q, entry.end, 2u8, false)?;
+        let n = serial.end - serial.off;
+        if n == 0usize || n > 20usize || (n == 1usize && b[serial.off] == 0u8) {
+            return Result::Err(X509Error::Der);
+        }
+        let _ = time(b, tlv(b, inout q, entry.end, 0u8)?)?;
+        if q < entry.end {
+            let seq = exact(b, q, entry.end, 48u8)?;
+            let _ = crl_extensions(b, seq, true)?;
+        }
+        // A future date or removeFromCRL cannot undo a match. Keep parsing.
+        if ct_eq(b[serial.off..serial.end], target) {
+            revoked = true;
+        }
+    }
+    Result::Ok(revoked)
+}
+
+fn crl_time(let b: Slice[u8], inout i: usize, copy end: usize) -> Result[u64, X509Error] {
+    if i >= end || (b[i] != 23u8 && b[i] != 24u8) {
+        return Result::Err(X509Error::Time);
+    }
+    time(b, tlv(b, inout i, end, 0u8)?)
+}
+
+// Use only after chain validation, with the exact trusted direct issuer of
+// the authenticated leaf and time from Clock. This checks one complete v2
+// CRL and does not check intermediate CAs. Deny access if the issuer binding
+// is ambiguous or missing, or until a current CRL returns Good. The caller
+// must enforce initial freshness and atomically persist increasing CRL
+// numbers per issuer, rejecting rollback and conflicting equal numbers.
+pub fn x509_verify_crl(
+    let leaf_der: Slice[u8],
+    let issuer_der: Slice[u8],
+    let crl_der: Slice[u8],
+    copy now_utc_secs: u64
+) -> Result[X509RevocationStatus, X509Error] {
+    if leaf_der.len == 0usize || leaf_der.len > X509_MAX_CERT_BYTES || issuer_der.len == 0usize || issuer_der.len > X509_MAX_CERT_BYTES || crl_der.len == 0usize || crl_der.len > X509_MAX_CRL_BYTES {
+        return Result::Err(X509Error::Bounds);
+    }
+    if now_utc_secs > 253402300799u64 {
+        return Result::Err(X509Error::Time);
+    }
+    let now = now_utc_secs + 62135596800u64;
+    let leaf = parse(leaf_der, leaf_der[..0], false, now, false, true, true)?;
+    let serial = crl_leaf_serial(leaf_der, leaf)?;
+    let issuer = parse(issuer_der, issuer_der[..0], false, now, true, true, true)?;
+    let policy = issuer.policy;
+    if (issuer.v3 && !policy.ca) || (policy.basic && !policy.ca) || (policy.usage && (!policy.cert_sign || !policy.crl_sign)) {
+        return Result::Err(X509Error::Usage);
+    }
+    if !ct_eq(
+        leaf_der[leaf.issuer.start..leaf.issuer.end],
+        issuer_der[issuer.subject.start..issuer.subject.end]
+    ) {
+        return Result::Err(X509Error::Issuer);
+    }
+    let key = issuer_der[issuer.key.off..issuer.key.end];
+    if !signature(
+        leaf.scheme,
+        issuer.kind,
+        key,
+        leaf_der[leaf.tbs.start..leaf.tbs.end],
+        leaf_der[leaf.sig.off + 1..leaf.sig.end]
+    ) {
+        return Result::Err(X509Error::Signature);
+    }
+    let outer = exact(crl_der, 0usize, crl_der.len, 48u8)?;
+    var p = outer.off;
+    let tbs = tlv(crl_der, inout p, outer.end, 48u8)?;
+    let alg = tlv(crl_der, inout p, outer.end, 48u8)?;
+    let sig = exact(crl_der, p, outer.end, 3u8)?;
+    if sig.end - sig.off < 2usize || crl_der[sig.off] != 0u8 {
+        return Result::Err(X509Error::Der);
+    }
+    var i = tbs.off;
+    if i >= tbs.end || crl_der[i] != 2u8 {
+        return Result::Err(X509Error::Version);
+    }
+    let ver = read_tlv(crl_der, inout i, tbs.end, 2u8, false)?;
+    if ver.end - ver.off != 1usize || crl_der[ver.off] != 1u8 {
+        return Result::Err(X509Error::Version);
+    }
+    let inner = tlv(crl_der, inout i, tbs.end, 48u8)?;
+    if !ct_eq(crl_der[inner.start..inner.end], crl_der[alg.start..alg.end]) {
+        return Result::Err(X509Error::Algorithm);
+    }
+    let scheme = signature_scheme(crl_der[inner.off..inner.end])?;
+    let dn = tlv(crl_der, inout i, tbs.end, 48u8)?;
+    let _ = name(crl_der, dn)?;
+    if dn.off == dn.end || !ct_eq(
+        crl_der[dn.start..dn.end],
+        issuer_der[issuer.subject.start..issuer.subject.end]
+    ) {
+        return Result::Err(X509Error::Issuer);
+    }
+    let current = crl_time(crl_der, inout i, tbs.end)?;
+    if current > now {
+        return Result::Err(X509Error::Time);
+    }
+    let next = crl_time(crl_der, inout i, tbs.end)?;
+    if next < current || now > next {
+        return Result::Err(X509Error::Time);
+    }
+    var revoked = false;
+    if i < tbs.end && crl_der[i] == 48u8 {
+        let list = tlv(crl_der, inout i, tbs.end, 48u8)?;
+        revoked = crl_entries(crl_der, list, leaf_der[serial.off..serial.end])?;
+    }
+    if i < tbs.end {
+        let wrap = exact(crl_der, i, tbs.end, 160u8)?;
+        let seq = exact(crl_der, wrap.off, wrap.end, 48u8)?;
+        let _ = crl_extensions(crl_der, seq, false)?;
+    }
+    if !signature(
+        scheme,
+        issuer.kind,
+        key,
+        crl_der[tbs.start..tbs.end],
+        crl_der[sig.off + 1..sig.end]
+    ) {
+        return Result::Err(X509Error::Signature);
+    }
+    if revoked {
+        return Result::Ok(X509RevocationStatus::Revoked);
+    }
+    Result::Ok(X509RevocationStatus::Good)
+}

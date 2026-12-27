@@ -12,6 +12,7 @@ pub enum IrType {
     V8F32,
     V8Bf16,
     V8F16,
+    V8I8,
     V16I8,
     V4I32,
 }
@@ -41,9 +42,9 @@ impl IrType {
             Self::Int(n) => n / 8,
             Self::F16 | Self::Bf16 => 2,
             Self::F32 => 4,
-            Self::F64 => 8,
+            Self::F64 | Self::V8I8 => 8,
             Self::V8F32 => 32,
-            _ => 16,
+            Self::V4F32 | Self::V8Bf16 | Self::V8F16 | Self::V16I8 | Self::V4I32 => 16,
         }
     }
     #[must_use]
@@ -52,9 +53,9 @@ impl IrType {
             Self::V4F32 | Self::V8F32 => Self::F32,
             Self::V8Bf16 => Self::Bf16,
             Self::V8F16 => Self::F16,
-            Self::V16I8 => I8,
+            Self::V8I8 | Self::V16I8 => I8,
             Self::V4I32 => I32,
-            _ => self,
+            Self::Int(_) | Self::F16 | Self::Bf16 | Self::F32 | Self::F64 => self,
         }
     }
     pub fn float(self) -> bool {

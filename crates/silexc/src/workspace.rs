@@ -8,6 +8,7 @@ use silex_typeck::DepSource;
 use silex_typeck::manifest::workspace_members;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io,
     os::unix::fs::MetadataExt,
     rc::Rc,
 };
@@ -65,7 +66,10 @@ fn validate(
     if root.ancestors().any(|a| {
         a.file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("vendor"))
-            && a.parent().is_some_and(|p| p.join("silex.toml").is_file())
+            && a.parent().is_some_and(|p| {
+                !matches!(fs::symlink_metadata(p.join("silex.toml")),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound)
+            })
     }) {
         return Err("cannot promote a vendored workspace to package authority".into());
     }
@@ -322,18 +326,18 @@ fn validate_member(
         return Err("duplicate member directory".into());
     }
     let file = dir.join("silex.toml");
-    if file
-        .canonicalize()
-        .map_err(|e| format!("cannot resolve silex.toml: {e}"))?
-        != file
-    {
+    if admission::confined(&file).map_err(|e| format!("cannot resolve silex.toml: {e}"))? != file {
         return Err("invalid member manifest path".into());
     }
     admission::validate_root(&dir, true)
         .map_err(|e| format!("invalid lockfile, vendor or manifest: {e}"))?;
     let mut count = 0;
     let mut source_bytes = 0usize;
-    for entry in fs::read_dir(&dir).map_err(|e| format!("cannot list sources: {e}"))? {
+    let entries = fs::read_dir(&dir).map_err(|e| format!("cannot list sources: {e}"))?;
+    for (index, entry) in entries.enumerate() {
+        if index >= format::ENTRY_LIMIT {
+            return Err("workspace member directory entry limit exceeded".into());
+        }
         let entry = entry.map_err(|e| format!("cannot read directory entry: {e}"))?;
         if entry
             .path()
@@ -388,87 +392,186 @@ fn validate_member(
     })
 }
 
+type Failure = (bool, String);
+const SELECT_MEMBER: &str = "select this member through its virtual workspace";
+
+fn manifest(dir: &Path) -> io::Result<Option<(PathBuf, String)>> {
+    let file = match admission::confined(&dir.join("silex.toml")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let text = lockfile::read_input(&file)?;
+    Ok(Some((file, text)))
+}
+
+fn diagnostic(d: &mut DiagBag, code: ErrorCode, message: String) -> Failure {
+    d.push(Diagnostic::error(code, Span::dummy(), message.clone()));
+    (false, message)
+}
+
 pub(super) fn resolve(
     input: &Path,
     selected: Option<&str>,
     cmd: &str,
     d: &mut DiagBag,
-) -> Option<Result<Vec<Member>, (bool, String)>> {
-    let direct = resolve_package_root(input);
-    let root = direct.or_else(|| (cmd == "fmt").then(|| input.parent()).flatten())?;
-    let file = root.join("silex.toml");
-    let file = match admission::confined(&file) {
-        Ok(path) => Some(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            // Classify the rejected input only. Never admit a symlink target.
-            let virtual_root = file
-                .canonicalize()
-                .ok()
-                .and_then(|p| lockfile::read_input(&p).ok())
-                .is_some_and(|text| workspace_members(&text).is_some());
-            if cmd == "fmt" && !virtual_root && selected.is_none() {
-                return None;
-            }
-            if !virtual_root && selected.is_none() {
-                d.push(Diagnostic::error(
-                    ErrorCode::E0506_INVALID_MANIFEST,
-                    Span::dummy(),
-                    e.to_string(),
-                ));
-                return Some(Err((false, e.to_string())));
-            }
-            return Some(Err((true, e.to_string())));
-        }
-    };
-    let paths = file
-        .as_deref()
-        .and_then(|path| lockfile::read_input(path).ok())
-        .and_then(|text| workspace_members(&text));
-    let Some(paths) = paths else {
-        if cmd == "fmt" {
-            let path = admission::confined(input).ok()?;
-            let start = if path.is_dir() {
-                path.as_path()
-            } else {
-                path.parent().unwrap_or(path.as_path())
-            };
-            let manifest = start
-                .ancestors()
-                .map(|dir| dir.join("silex.toml"))
-                .find(|candidate| candidate.exists())?;
-            let text = lockfile::read_input(&manifest).ok()?;
-            let Some(policy) = BuildPolicy::workspace_index(&text, d).filter(|_| !d.has_errors())
-            else {
-                return Some(Err((false, "invalid package manifest".into())));
-            };
-            if policy.uses_workspace() {
-                return Some(Err((
-                    true,
-                    "select this member through its virtual workspace".into(),
-                )));
-            }
-        }
-        return None;
-    };
-    direct?;
-    let file = file?;
-    if selected.is_none() && matches!(cmd, "build" | "verify" | "inspect") {
-        return Some(Err((
-            true,
-            "workspace command requires -p or --package".into(),
-        )));
+) -> Option<Result<Vec<Member>, Failure>> {
+    discover(input, selected, cmd, d, &mut format::Collection::default()).transpose()
+}
+
+fn fmt_root(
+    input: &Path,
+    source: bool,
+    is_manifest: bool,
+    selected: Option<&str>,
+    d: &mut DiagBag,
+) -> Result<PathBuf, Failure> {
+    if is_manifest {
+        let dir = input
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        return admission::confined(dir).map_err(|e| manifest_error(d, selected, &e));
     }
-    let root = file.parent()?;
-    Some(
-        paths
-            .map_err(String::from)
-            .and_then(|paths| {
-                admission::validate_root(root, true).map_err(|e| e.to_string())?;
-                validate(root, paths, selected, cmd, d)
-            })
-            .map_err(|e| (true, e)),
-    )
+    let mut io_error = |e: io::Error| {
+        diagnostic(
+            d,
+            ErrorCode::E0903_FMT_IO_ERROR,
+            format!("{}: {e}", input.display()),
+        )
+    };
+    let meta = fs::symlink_metadata(input).map_err(&mut io_error)?;
+    if source && !meta.is_file() {
+        return Err(io_error(io::Error::other("expected a regular .sx file")));
+    }
+    let mut path = admission::confined(input).map_err(&mut io_error)?;
+    if source {
+        path.pop();
+    } else if !meta.is_dir() {
+        return Err(io_error(io::Error::other("expected a .sx file")));
+    }
+    Ok(path)
+}
+
+fn discover(
+    input: &Path,
+    selected: Option<&str>,
+    cmd: &str,
+    d: &mut DiagBag,
+    collection: &mut format::Collection,
+) -> Result<Option<Vec<Member>>, Failure> {
+    let fmt = cmd == "fmt";
+    let source = fmt && format::source(input);
+    if source && selected.is_some() {
+        return Err((true, "package selection requires a workspace".into()));
+    }
+    let is_manifest = input.file_name().is_some_and(|n| n == "silex.toml");
+    let root = if fmt {
+        fmt_root(input, source, is_manifest, selected, d)?
+    } else if let Some(dir) = resolve_package_root(input) {
+        dir.to_owned()
+    } else {
+        return Ok(None);
+    };
+    let mut non_member = false;
+    let mut package = false;
+    let mut workspace = None;
+    for dir in root.ancestors() {
+        if !fmt && dir != root {
+            break;
+        }
+        let Some((file, text)) = manifest(dir).map_err(|e| manifest_error(d, selected, &e))? else {
+            if fmt && is_manifest && dir == root {
+                return Err(manifest_error(d, selected, &io::ErrorKind::NotFound.into()));
+            }
+            continue;
+        };
+        let Some(paths) = workspace_members(&text) else {
+            if !fmt {
+                return Ok(None);
+            }
+            let policy = BuildPolicy::workspace_index(&text, d)
+                .filter(|_| !d.has_errors())
+                .ok_or_else(|| (false, "invalid package manifest".into()))?;
+            if !source && policy.uses_workspace() {
+                return Err((true, SELECT_MEMBER.into()));
+            }
+            package = true;
+            continue;
+        };
+        let paths = paths.map_err(|e| (true, e.into()))?;
+        if source || dir != root {
+            let relative = root.strip_prefix(dir).unwrap();
+            let vendor = relative.iter().any(|s| s.eq_ignore_ascii_case("vendor"));
+            if source {
+                if vendor {
+                    return Err((
+                        true,
+                        "cannot format vendored source inside a virtual workspace".into(),
+                    ));
+                }
+                continue;
+            }
+            if package
+                || workspace.is_some()
+                || is_manifest
+                || vendor
+                || paths.iter().any(|path| {
+                    let member = Path::new(path);
+                    member.starts_with(relative) || relative.starts_with(member)
+                })
+            {
+                return Err((true, SELECT_MEMBER.into()));
+            }
+            non_member = true;
+            continue;
+        }
+        // Defer dispatch until outer virtual workspaces have had a chance
+        // to reject a nested workspace inside a member or vendor directory.
+        workspace = Some((file, paths));
+    }
+    if non_member {
+        collection
+            .preflight(input, &root, None)
+            .map_err(|e| (true, e.to_string()))?;
+    }
+    let Some((file, paths)) = workspace else {
+        return Ok(None);
+    };
+    if selected.is_none() && matches!(cmd, "build" | "verify" | "inspect") {
+        return Err((true, "workspace command requires -p or --package".into()));
+    }
+    let root = file.parent().unwrap();
+    admission::validate_root(root, true).map_err(|e| (true, e.to_string()))?;
+    let members = validate(root, paths, selected, cmd, d).map_err(|e| (true, e))?;
+    if fmt {
+        for m in &members {
+            collection
+                .preflight(input, &m.dir, Some(m))
+                .map_err(|e| (true, e.to_string()))?;
+        }
+    }
+    Ok(Some(members))
+}
+
+fn manifest_error(d: &mut DiagBag, selected: Option<&str>, e: &io::Error) -> Failure {
+    if selected.is_some() {
+        (true, e.to_string())
+    } else {
+        diagnostic(d, ErrorCode::E0506_INVALID_MANIFEST, e.to_string())
+    }
+}
+
+fn emit_failure(fmt: DiagFormat, d: &DiagBag) -> ExitCode {
+    emit_diagnostics(fmt, d, &SourceMap::new());
+    if d.items()
+        .iter()
+        .any(|item| item.code == ErrorCode::E0903_FMT_IO_ERROR)
+    {
+        ExitCode::from(2)
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 pub fn dispatch(
@@ -477,13 +580,29 @@ pub fn dispatch(
     selected: Option<&str>,
     fmt: DiagFormat,
 ) -> Option<ExitCode> {
+    dispatch_with_inputs(
+        args,
+        input,
+        selected,
+        fmt,
+        &mut format::Collection::default(),
+    )
+}
+
+fn dispatch_with_inputs(
+    args: &[String],
+    input: &Path,
+    selected: Option<&str>,
+    fmt: DiagFormat,
+    collection: &mut format::Collection,
+) -> Option<ExitCode> {
     let mut d = DiagBag::new();
     let cmd = if args[0] == "lock" && args.iter().any(|a| a == "--locked") {
         "check"
     } else {
         &args[0]
     };
-    let Some(result) = resolve(input, selected, cmd, &mut d) else {
+    let Some(result) = discover(input, selected, cmd, &mut d, collection).transpose() else {
         return selected.map(|_| error(fmt, "package selection requires a workspace"));
     };
     let members = match result {
@@ -498,8 +617,7 @@ pub fn dispatch(
                 return Some(error(fmt, "workspace SARIF requires -p or --package"));
             }
             if d.has_errors() {
-                emit_diagnostics(fmt, &d, &SourceMap::new());
-                return Some(ExitCode::FAILURE);
+                return Some(emit_failure(fmt, &d));
             }
             return Some(error(fmt, &e));
         }
@@ -542,25 +660,43 @@ pub fn fmt(args: &[String], member: Option<&Member>) -> ExitCode {
         }
     }
     if let Some(m) = member {
-        return format::command(&flags, Some(m));
+        return format::command(format::Collection::default(), &flags, Some(m));
     }
-    if inputs.len() > 1
-        && inputs.iter().any(|s| {
-            matches!(
-                resolve(Path::new(s), None, "fmt", &mut DiagBag::new()),
-                Some(Ok(_) | Err((true, _)))
-            )
-        })
-    {
-        return error(diag, "a workspace must be the only fmt input");
+    let mut collection = format::Collection::default();
+    if inputs.len() > 1 {
+        if selected.is_some() {
+            return error(diag, "expected one workspace root");
+        }
+        let mut errors = DiagBag::new();
+        for input in &inputs {
+            let mut d = DiagBag::new();
+            let message = match discover(Path::new(input), None, "fmt", &mut d, &mut collection) {
+                Ok(Some(_)) => "a workspace must be the only fmt input".into(),
+                Err((true, message)) => message,
+                Err((false, _)) => {
+                    errors.extend(d);
+                    continue;
+                }
+                Ok(None) => continue,
+            };
+            errors.push(Diagnostic::error(
+                ErrorCode::E0513_INVALID_WORKSPACE,
+                Span::dummy(),
+                message,
+            ));
+        }
+        if errors.has_errors() {
+            return emit_failure(diag, &errors);
+        }
     }
     if let [input] = inputs.as_slice()
-        && let Some(status) = dispatch(args, Path::new(input), selected, diag)
+        && let Some(status) =
+            dispatch_with_inputs(args, Path::new(input), selected, diag, &mut collection)
     {
         return status;
     }
     if selected.is_some() {
         return error(diag, "expected one workspace root");
     }
-    format::command(&args[1..], None)
+    format::command(collection, &args[1..], None)
 }

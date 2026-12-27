@@ -1,5 +1,49 @@
 # Silex benchmarks
 
+## Silex v2.5.0 Vectorized Q4 Unpack, Register-Blocked Quantized SIMD & `v8bf16` Benchmarks
+
+Measured on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.5.0`), `rustc 1.96.1`, and Apple Clang 21.0.0 using [`benchmarks/run_q4_matmul.py`](../benchmarks/run_q4_matmul.py), [`benchmarks/run_bf16_matmul.py`](../benchmarks/run_bf16_matmul.py), and [`benchmarks/run_v2_2_benchmarks.py`](../benchmarks/run_v2_2_benchmarks.py) (`SILEX_CACHE_DIR=""`, `--no-cache`, bit-exact output parity verified against C/Rust reference implementations):
+
+### 1. Vectorized Register-Blocked `Q4_0` Matrix Multiply (`benchmarks/systems/q4_matmul.sx`, M86)
+
+| Implementation | Matrix (`M×N×K`) | Stripped `.o` | Throughput |
+|---|---|---:|---:|
+| Silex `v2.5.0` `--dev` (Cranelift) | `64×64×1024` | 9,200 B | 3.84 GOPS |
+| Silex `v2.5.0` `--release` (LLVM `-O3`) | `64×64×1024` | **1,968 B** | **104.91 GOPS** |
+| Clang C (`-O3`) | `64×64×1024` | — | 7.47 GOPS |
+| Rust (`-C opt-level=3`) | `64×64×1024` | — | 27.76 GOPS |
+
+**Measured M86 impact vs. `v2.4.0`:** Replacing the scalar byte-unpack stack slot in `SimdDotAccQ4x16` with `IrType::V8I8` (`load <8 x i8>, align 1`) + register-only `IrInst::SIMD_UNPACK_Q4X16` (`and 15`, `lshr 4`, `shufflevector <8 x i8>`, `sub 8` feeding `sdot.4s`) and upgrading `q4_matmul.sx` to 4-column register blocking lifts `64×64×1024` throughput **`6.67×`** over `v2.4.0` (`15.73` → **`104.91 GOPS`**) — **`14.04×`** faster than Clang `-O3` (`7.47 GOPS`) and **`3.78×`** faster than `rustc -C opt-level=3` (`27.76 GOPS`), with bit-exact output parity across both backends.
+
+### 2. Register-Blocked `Q8_0` Matrix Multiply (`benchmarks/systems/q8_matmul.sx`, Zero-Regression Check)
+
+| Implementation | Matrix (`M×N×K`) | Compile (`--no-cache`) | Stripped `.o` | Latency (p50 / p99) | Throughput |
+|---|---|---:|---:|---:|---:|
+| Silex `v2.5.0` `--dev` (Cranelift) | `64×64×1024` | 15.65 ms | 9,416 B | 2,818.00 / 4,157.00 µs | 2.98 GOPS |
+| Silex `v2.5.0` `--release` (LLVM `-O3`) | `64×64×1024` | 52.97 ms | **1,376 B** | **78.00 / 88.00 µs** | **107.55 GOPS** |
+| Silex `v2.5.0` `--release` (LLVM `-O3`) | `128×128×1024` | 52.97 ms | **1,376 B** | **155.00 / 258.00 µs** | **216.48 GOPS** |
+| Rust (`-C opt-level=3`) | `128×128×1024` | — | — | 694.00 / 842.00 µs | 48.35 GOPS |
+| Clang C (`-O3`) | `128×128×1024` | — | — | 353.00 / 397.00 µs | 95.06 GOPS |
+
+### 3. Deterministic `v8bf16` Matrix Multiply (`benchmarks/systems/bf16_matmul.sx`, M86)
+
+| Implementation | Matrix (`M×N×K`) | Stripped `.o` | Throughput | Notes |
+|---|---|---:|---:|---|
+| Silex `v2.5.0` `--dev` (Cranelift) | `128×128×512` | 4,720 B | 0.45 GFLOPS | Bit-exact RNE `bf16` parity (`5×13×24`, `2×3×520`, ties/overflow/subnormals/NaN) |
+| Silex `v2.5.0` `--release` (LLVM `-O3`) | `128×128×512` | **1,112 B** | **4.13 GFLOPS** | Stages `u16` → `[bf16; 8]` per output cell at the C ABI (`Slice[u16]`); zero bounds checks in verified SIMD inner loop |
+| Clang C (`-O3 -ffp-contract=off`) | `128×128×512` | — | 8.43 GFLOPS | Reads `u16` directly without per-cell staging copy |
+| Rust (`-C opt-level=3`) | `128×128×512` | — | 5.25 GFLOPS | Reads `u16` directly without per-cell staging copy |
+
+*Note:* Because Silex's C ABI currently passes `Slice[u16]` rather than `Slice[bf16]`, `bf16_matmul.sx` copies `u16` inputs into `[bf16; 8]` tiles per output cell inside the timed call, so the `4.13 GFLOPS` figure includes that staging copy overhead (unlike the C and Rust references).
+
+### 4. Freestanding x86-64 PVH Micro-VM Image (`examples/freestanding_vm/main.sx`)
+
+| Target & Format | Compile (`--no-cache`) | Final Bootable Image Size | Notes |
+|---|---:|---:|---|
+| `x86_64-unknown-none-elf` `--freestanding --release --emit=exe --boot-format=pvh` | 43.72 ms | **12,288 B (12 KiB)** | Pure-Rust ELF64 builder, zero external linker, 4 KiB hardware `W^X` paging + unmapped stack guard page |
+
+---
+
 ## Silex v2.4.0 Register-Blocked Quantized SIMD (`Q8_0` & `Q4_0`) & Micro-VM Benchmarks
 
 Measured on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.4.0`), `rustc 1.96.1`, and Apple Clang 21.0.0 using [`benchmarks/run_v2_2_benchmarks.py`](../benchmarks/run_v2_2_benchmarks.py) and [`benchmarks/run_q4_matmul.py`](../benchmarks/run_q4_matmul.py) (`SILEX_CACHE_DIR=""`, `--no-cache`, bit-exact output parity verified against C/Rust reference implementations):

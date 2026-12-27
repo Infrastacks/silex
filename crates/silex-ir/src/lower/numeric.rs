@@ -229,29 +229,19 @@ impl Cx<'_, '_> {
                 sum
             }
             SimdDotAccI8x16 | SimdDotAccQ4x16 => {
-                let (a, y) = if op == SimdDotAccQ4x16 {
-                    let w = b.window(args, 8, 1, proven, self.f.is_kernel);
-                    // Match the i8 vector operand so SPIR-V sees only byte accesses.
-                    let unpacked = self.slot(&super::layout(self.p, &source[2].expr.ty.ty)?)?;
-                    let b = &mut self.b;
-                    for j in 0..8 {
-                        let byte = b.load(I8, w, j);
-                        let lo = b.imm("and", byte, 15);
-                        let hi = b.imm("lshr", byte, 4);
-                        for (offset, nibble) in [(0, lo), (1, hi)] {
-                            let value = b.imm("sub", nibble, 8);
-                            b.store(value, unpacked, 2 * j + offset);
-                        }
+                let (a, y, acc) = match (op, args) {
+                    (SimdDotAccQ4x16, [_, _, _, y, acc]) => {
+                        let w = b.window(args, 8, 1, proven, self.f.is_kernel);
+                        // The window guard can split the block for enclave cleanup.
+                        let raw = b.load(Type::V8I8, w, 0);
+                        let a = b.one(V16I8, IrInst::Cast(IrInst::SIMD_UNPACK_Q4X16, raw));
+                        (a, *y, *acc)
                     }
-                    (unpacked, args[3])
-                } else {
-                    (x, args[1])
+                    (SimdDotAccI8x16, [x, y, acc]) => (b.load(V16I8, *x, 0), *y, *acc),
+                    _ => return Err("invalid SIMD dot operand count".into()),
                 };
-                // Enclave cleanup can split the block at the window guard.
-                let b = &mut self.b;
-                let acc = b.load(V4I32, *args.last().unwrap(), 0);
-                let a = b.load(V16I8, a, 0);
                 let y = b.load(V16I8, y, 0);
+                let acc = b.load(V4I32, acc, 0);
                 let dot = b.one(V4I32, IrInst::Binary(IrInst::SIMD_DOT_ACC_I8X16, a, y));
                 let result = b.binary("add", dot, acc);
                 b.store(result, out, 0);

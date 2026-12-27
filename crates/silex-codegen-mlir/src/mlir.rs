@@ -72,11 +72,13 @@ pub fn emit_mlir(ir: &IrProgram) -> String {
     emit_mlir_with_mode(ir, false)
 }
 pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
+    // Preserve the text API's empty result for invalid or unsupported IR.
+    try_emit_mlir(ir).unwrap_or_default()
+}
+
+fn try_emit_mlir(ir: &IrProgram) -> Result<String, String> {
     let target = ir.target_layout.triple;
-    // The public text API has no error channel. Never emit an invalid kernel.
-    if silex_ir::verify_ir(ir).is_err() {
-        return String::new();
-    }
+    silex_ir::verify_ir(ir).map_err(|errors| errors.join("\n"))?;
     let gpu = ir.functions.iter().any(|f| f.linkage == Linkage::GpuKernel);
     let mut text = String::from(if gpu {
         "module attributes {gpu.container_module} {\n  gpu.module @silex_kernels {\n"
@@ -402,7 +404,9 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                     | Op::WasiPathOpenCreate(..)
                     | Op::WasiFdReadHandle(..)
                     | Op::WasiFdWriteHandle(..)
-                    | Op::WasiFdClose(..) => return String::new(),
+                    | Op::WasiFdClose(..) => {
+                        return Err("unsupported WASI instruction in MLIR".into());
+                    }
                     Op::MmioRead(a) => format!(
                         "llvm.load volatile {} {{alignment = {} : i64}} : !llvm.ptr -> {}",
                         address(&mut text, &key, *a, 0, "!llvm.ptr"),
@@ -490,6 +494,28 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                         writeln!(text,"    {tmp}a = arith.{ext} {x} : {width} to {wide}\n    {tmp}b = arith.{ext} {y} : {width} to {wide}\n    {tmp} = arith.{operation} {tmp}a, {tmp}b : {wide}\n    {value} = arith.trunci {tmp} : {wide} to {width}\n    {tmp}c = arith.{ext} {value} : {width} to {wide}\n    {tmp}d = arith.cmpi ne, {tmp}, {tmp}c : {wide}\n    {flag} = arith.extui {tmp}d : i1 to i8").unwrap();
                         continue;
                     }
+                    Op::Cast(Op::SIMD_UNPACK_Q4X16, x) => {
+                        for (name, n, lanes) in [("mask", 15, 8), ("shift", 4, 8), ("bias", 8, 16)]
+                        {
+                            writeln!(
+                                text,
+                                "    {tmp}{name} = arith.constant dense<{n}> : vector<{lanes}xi8>"
+                            )
+                            .unwrap();
+                        }
+                        writeln!(
+                            text,
+                            "    {tmp}lo = arith.andi {x}, {tmp}mask : vector<8xi8>"
+                        )
+                        .unwrap();
+                        writeln!(
+                            text,
+                            "    {tmp}hi = arith.shrui {x}, {tmp}shift : vector<8xi8>"
+                        )
+                        .unwrap();
+                        writeln!(text, "    {tmp}zip = vector.shuffle {tmp}lo, {tmp}hi [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15] : vector<8xi8>, vector<8xi8>").unwrap();
+                        format!("arith.subi {tmp}zip, {tmp}bias : vector<16xi8>")
+                    }
                     Op::Cast("splat", x) => {
                         format!("vector.broadcast {x} : {} to {}", mlty(x.ty), mlty(ty()))
                     }
@@ -506,7 +532,8 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
                             "uitofp" => "uitofp",
                             "trunc" => "trunci",
                             "zext" => "extui",
-                            _ => "extsi",
+                            "sext" => "extsi",
+                            _ => return Err(format!("unsupported MLIR cast {op}")),
                         },
                         mlty(x.ty),
                         mlty(ty())
@@ -718,7 +745,7 @@ pub fn emit_mlir_with_mode(ir: &IrProgram, _freestanding: bool) -> String {
     }
     text.push_str(&globals);
     text.push_str("}\n");
-    text
+    Ok(text)
 }
 
 // Invalid shapes must exit uniformly before even the cooperative tile clear.

@@ -484,6 +484,9 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
             }
             let t = results[0];
             match *op {
+                IrInst::SIMD_UNPACK_Q4X16 => {
+                    a.ty == IrType::V8I8 && t == IrType::V16I8 && a.space == i.outputs[0].space
+                }
                 "splat" => t.vector() && t.element() == a.ty,
                 "fneg" => t.float() && t == a.ty,
                 "sqrt" => t == F32 && a.ty == F32,
@@ -739,6 +742,15 @@ fn check(
         && function.params.iter().any(|v| v.space == MemorySpace::Gpu)
     {
         return Err("GPU value at C boundary");
+    }
+    if function.ret == Some(IrType::V8I8)
+        || function
+            .params
+            .iter()
+            .chain(function.blocks.iter().flat_map(|b| &b.params))
+            .any(|v| v.ty == IrType::V8I8)
+    {
+        return Err("packed Q4 cannot be a parameter or return type");
     }
     if function.params.len() != function.pointers.len()
         || function.params.len() != function.param_signed.len()
@@ -1005,6 +1017,13 @@ fn check(
             }
             // Scalar targets expand lanes independently in each block.
             let inputs = i.kind.inputs();
+            if (i.outputs.iter().any(|v| v.ty == IrType::V8I8)
+                && !matches!(i.kind, IrInst::Load(..)))
+                || (inputs.iter().any(|v| v.ty == IrType::V8I8)
+                    && !matches!(i.kind, IrInst::Cast(IrInst::SIMD_UNPACK_Q4X16, _)))
+            {
+                return Err("packed Q4 requires a load and unpack");
+            }
             if inputs
                 .iter()
                 .any(|v| v.ty.vector() && !vectors.contains(&v.id))

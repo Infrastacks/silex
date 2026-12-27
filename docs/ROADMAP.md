@@ -1,4 +1,4 @@
-# Silex Roadmap (`v1.1.0` – `v2.4.0`)
+# Silex Roadmap (`v1.1.0` – `v2.5.0`)
 
 Silex `v1.0.0` delivered the core language, proof engine, dual compiler backends (Cranelift + LLVM/MLIR), zero-unsafe compiler workspace (`#![forbid(unsafe_code)]`), binary verification (`native_verify` / `wasm_verify`), and embedded high-assurance core workflow.
 
@@ -10,6 +10,7 @@ This roadmap charts four releases:
 - **`v2.2.0` (M74–M77):** Deterministic floating-point & portable SIMD/quantized math, GPU `@gpu_shared` tiling with barrier/race checking, freestanding PVH/Multiboot2 micro-VM boot harness, and empirical `silex-infer v0.2.0` friction fixes (`F-017`–`F-020`).
 - **`v2.3.0` (M78–M81):** Vector-accumulating quantized SIMD & sound non-wrapping bounds-check elision, constant-time RFC 6979 ECDSA P-256 signing & TLS 1.3 mTLS, X.509 `F-021`/`F-022` + `sha384_wipe`/`tls_wire_wipe`, virtual `[workspace]` manifests (`E0513`), and bounded hosted `cap Args`.
 - **`v2.4.0` (M82–M85):** Named sibling workspace-member dependencies (`F-023`) & `--version --no-cache` (`F-024`), register-blocked quantized SIMD (`213.72 GOPS` `q8_matmul`, `q4_matmul`), `v8bf16`/`v4i32` primitives with strictly non-wrapping multi-offset bounds/overflow elision, and SPIFFE X.509-SVID URI SANs, strict EKU mTLS (`tls_server_init_mtls_strict`) & multi-CA peer identity binding (`tls_peer_spiffe_id`, `tls_peer_leaf_sha256`).
+- **`v2.5.0` (M86–M89):** Vectorized native Q4 nibble unpack (`V8I8` + `SIMD_UNPACK_Q4X16`, `104.91 GOPS` 4-column `q4_matmul`, `bf16_matmul` benchmark), `F-025` workspace `silexc fmt` explicit `.sx` files & trailing-slash symlink confinement hardening, immediate fail-closed `std.tls` `tls_close()` + `tls_peer_anchor_index`, and pure-Silex bounded offline RFC 5280 DER CRL verification (`x509_verify_crl`).
 
 ---
 
@@ -90,3 +91,12 @@ This roadmap charts four releases:
 - **M83 — Register-Blocked Quantized SIMD & `v8bf16`/`v4i32` Inference Primitives:** Portable `v8bf16` (align `2`) and 7 new `bf16x8`/`i32x4` intrinsics, exhaustive `Numeric::store()`/`window_width()`, strictly non-wrapping multi-offset `base + k * c + d` bounds/overflow elision (with evaluation-order guard before RHS exits), 4-column register-blocked `q8_matmul.sx` (`213.72 GOPS` on `128×128×1024`, **1.91×** Clang `-O3`), and `q4_matmul.sx`.
 - **M84 — SPIFFE X.509-SVID URI SANs, Strict X.509 EKU Policy & TLS 1.3 Peer Identity Binding:** Primitive URI SAN (`0x86`) under the unified 128-SAN cap, `cRLSign`, `x509_valid_spiffe_id`/`x509_extract_spiffe_id`, `X509EkuPolicy::RequireExplicit` (`x509_verify_step_policy`), `x509_verified_anchor`, `tls_server_init_mtls_strict`, `tls_peer_leaf_sha256`, and multi-CA-safe `tls_peer_spiffe_id` (`0 B` `TlsWireBuf` growth at `108,416 B`).
 - **M85 — `v2.4.0` General Availability:** Version bump to `2.4.0`, CI registration (`m82_workspace_deps`, `m83_simd_bf16_blocked`, `m84_spiffe_eku_mtls`), verified `v2.4.0` Q8/Q4/PVH benchmarks in `docs/BENCHMARKS.md`, zero external `Cargo.lock` drift (`44` external crates), `#![forbid(unsafe_code)]`, and full dual-backend + cross-family `Claude Opus 5.6` audits.
+
+---
+
+## Release 7: `v2.5.0` — Vectorized Q4 SIMD, Workspace `fmt` Confinement, Fail-Closed TLS Close & Offline DER CRL (M86–M89)
+
+- **M86 — Vectorized Native Q4 Nibble Unpack, 4-Col `q4_matmul` & `v8bf16` Benchmark:** Exhaustive `IrType::V8I8` (`align 1`), `IrInst::SIMD_UNPACK_Q4X16`, strict same-block verifier & checked 35-ID scalarization, explicit unknown-cast rejection across MLIR/PTX/Cranelift, 4-column register-blocked `q4_matmul.sx` (`104.91 GOPS` on `64×64×1024`, **`6.67×`** over `v2.4.0` and **`14.04×`** Clang `-O3`), and `bf16_matmul.sx` (`4.13 GFLOPS`, bit-exact RNE parity).
+- **M87 — `F-025` Workspace `silexc fmt` Explicit `.sx` Files & Confinement Hardening:** Direct formatting for explicit regular `.sx` files (single & mixed batches) and strictly non-member directories inside virtual workspaces, `vendor/` and nested-workspace refusal, trailing-slash symlink normalization in `admission::confined`, removal of post-refusal `canonicalize()` reads, mixed-batch diagnostic preservation, and bounded enumeration caps (`64` depth, `16,384` entries, `4,096` files, `64 MiB` bytes).
+- **M88 — Immediate Fail-Closed `std.tls` Close, `tls_peer_anchor_index` & Bounded Offline RFC 5280 DER CRL (`x509_verify_crl`):** Non-destructive `closing` state with immediate peer-accessor fail-closed & `clear_handshake` reset (`0 B` `TlsWireBuf` growth at `108,416 B`), `tls_peer_anchor_index` on both roles, and pure-Silex `x509_verify_crl` (`<= 64 KiB`, `<= 1,024` entries, `<= 16` extensions, mandatory v2 & `nextUpdate`, fail-closed rejection of `2.5.29.27`/`2.5.29.28`/`2.5.29.29`/`2.5.29.31` regardless of critical flag).
+- **M89 — `v2.5.0` General Availability:** Version bump to `2.5.0`, CI & release workflow registration (`m86_q4_bf16_simd`, `m87_fmt_workspace`, `m88_crl_tls_close`), verified `v2.5.0` Q4/Q8/BF16/PVH benchmarks in `docs/BENCHMARKS.md`, zero external `Cargo.lock` drift (`44` external crates), `#![forbid(unsafe_code)]`, `1,097` workspace + `24` release dual-backend tests passing, and cross-family `Claude Opus 5.6` pre-teardown audits (`0C / 0H / 0M`).

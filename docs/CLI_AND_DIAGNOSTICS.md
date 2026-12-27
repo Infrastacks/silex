@@ -60,7 +60,7 @@ List 1 to 64 clean relative directories. Each needs its own package manifest and
 
 `check`, `test`, `lock` and `fmt` process members in ascending package-name order. Use `-p reader` or `--package reader` to select one exact name (required for `build`, `inspect`, `verify --manifest`, and `--diag=sarif`). For example, run `silexc build . -p reader --locked --emit=exe --no-cache` and `silexc verify out/reader --manifest silex.toml -p reader --json`. The compiler validates all members and per-edge capability grants before selection. A validation failure leaves every lock unchanged. Invalid workspaces, unknown names, direct invocation of a member with `workspace = true` dependencies outside its workspace, and builds/`inspect`/`verify` on a virtual manifest without `-p` give `E0513`.
 
-For workspace `fmt`, give only the workspace directory or its manifest. Additional inputs give `E0513`. The formatter skips member `vendor/` directories.
+For workspace `fmt` (expanded across members), give only the workspace directory or its manifest (or add `-p <name>` for one member). Mixing a workspace root/manifest or member directory with other inputs gives `E0513` (and preserves any `E0506` manifest diagnostics in mixed batches without writing any file). Without `-p`, explicit regular `.sx` source files (single or mixed member/non-member batches) and strictly non-member directories (containing no manifest, member, or `vendor/` tree) inside a virtual workspace format directly with bounded traversal limits (`64` depth, `16,384` entries, `4,096` files, `64 MiB` total bytes). Explicit `.sx` files under `vendor/` inside a virtual workspace, directories containing workspace members or nested virtual workspaces, symlinked inputs (including trailing-slash directory symlinks such as `link/`), and directories named `*.sx` are rejected fail-closed. The formatter skips member `vendor/` directories.
 
 For `--diag=sarif`, select one member with `-p` or `--package`, even if the workspace has only one member. For example, `silexc check . -p reader --diag=sarif` writes one SARIF document. Without a selection, the compiler reports `E0513` in one SARIF document.
 
@@ -78,8 +78,8 @@ On failure, `--json` returns `verified: false`, a short `error_code` and a `mess
 
 | Code | Cause |
 |---|---|
-| `E0506_INVALID_MANIFEST` | Missing or invalid manifest, vendor graph, lock or dependency grant. The `lock` command retains `E0503` for root-only grants. |
-| `E0513_INVALID_WORKSPACE` | Invalid virtual workspace manifest, missing `-p`, unknown member, cycle, symlink, or closure cap violation. |
+| `E0506_INVALID_MANIFEST` | Missing, symlinked (without `-p`), or invalid manifest, vendor graph, lock or dependency grant. The `lock` command retains `E0503` for root-only grants. |
+| `E0513_INVALID_WORKSPACE` | Invalid virtual workspace manifest, missing `-p`, unknown member, cycle, symlink (with `-p` or workspace member/root), vendored `.sx` inside virtual workspace, or closure/traversal cap violation. |
 | `E0604_UNSUPPORTED_TARGET` | Unsupported target or incompatible grants, including Stdio without Sandbox, unsupported SPIR-V packed `v8bf16`/`v4i32` ops, and SPIR-V floating-point addition or multiplication when the serializer cannot enforce separate rounding. |
 | `E0607_BINARY_VERIFY_FAILED` | Invalid image, wrong architecture, unauthorized import or shim, missing or changed policy bytes, or digest mismatch. |
 

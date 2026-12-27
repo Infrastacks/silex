@@ -4,7 +4,7 @@
 use silex_diag::{DiagBag, Diagnostic, ErrorCode, SourceMap, Span};
 use silex_fmt::FmtError;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -59,49 +59,129 @@ pub(super) fn enter(dir: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-fn collect(
-    path: &Path,
-    paths: &mut BTreeMap<PathBuf, fs::Metadata>,
-    explicit: bool,
-    member: Option<&super::workspace::Member>,
-) -> io::Result<()> {
-    let Some(name) = path.file_name() else {
-        return Err(io::Error::other("expected a source path"));
-    };
-    enter(path.parent().unwrap())?;
-    let meta = fs::symlink_metadata(name)?;
-    if meta.is_dir() {
-        enter(path)?;
-        ensure(identity(&meta) == identity(&fs::metadata(".")?))?;
-        let mut children = fs::read_dir(".")?
-            .map(|e| e.map(|e| path.join(e.file_name())))
-            .collect::<io::Result<Vec<_>>>()?;
-        children.sort();
-        for child in children {
-            if member.is_some_and(|m| {
-                m.nested.contains(&child)
-                    || child
-                        .file_name()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("vendor"))
-            }) {
-                continue;
-            }
-            collect(&child, paths, false, member)
-                .map_err(|e| io::Error::other(format!("{}: {e}", child.display())))?;
-        }
-    } else {
-        ensure(meta.is_file())?;
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("sx"))
-        {
-            paths.insert(path.to_owned(), meta);
-        } else if explicit {
-            return Err(io::Error::other("expected a .sx file"));
-        }
-    }
-    Ok(())
+pub(super) fn source(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("sx"))
 }
+
+pub(super) const ENTRY_LIMIT: usize = 16_384;
+
+#[derive(Default)]
+struct Budget {
+    entries: usize,
+    files: usize,
+    bytes: u64,
+}
+
+fn limit(ok: bool) -> io::Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::other("fmt traversal limit exceeded"))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Direct,
+    NonMember,
+    Member(&'a super::workspace::Member),
+}
+
+#[derive(Default)]
+pub(super) struct Collection {
+    scanned: BTreeSet<PathBuf>,
+    paths: BTreeMap<PathBuf, fs::Metadata>,
+    budget: Budget,
+}
+
+impl Collection {
+    fn collect(
+        &mut self,
+        path: &Path,
+        depth: usize,
+        require_regular_file: bool,
+        scope: Scope<'_>,
+    ) -> io::Result<()> {
+        let Some(name) = path.file_name() else {
+            return Err(io::Error::other("expected a source path"));
+        };
+        enter(path.parent().unwrap())?;
+        let meta = fs::symlink_metadata(name)?;
+        if require_regular_file {
+            ensure(meta.is_file())?;
+        }
+        if meta.is_dir() {
+            limit(depth <= 64)?;
+            enter(path)?;
+            ensure(identity(&meta) == identity(&fs::metadata(".")?))?;
+            let mut children = Vec::new();
+            for entry in fs::read_dir(".")? {
+                self.budget.entries += 1;
+                limit(self.budget.entries <= ENTRY_LIMIT)?;
+                let name = entry?.file_name();
+                let vendor = name.eq_ignore_ascii_case("vendor");
+                let child = path.join(&name);
+                match scope {
+                    Scope::Direct if depth > 0 && name.eq_ignore_ascii_case("silex.toml") => {
+                        let file = super::admission::confined(&child)?;
+                        let text = super::lockfile::read_input(&file)?;
+                        if silex_typeck::manifest::workspace_members(&text).is_some() {
+                            return Err(io::Error::other(
+                                "cannot descend into a nested virtual workspace",
+                            ));
+                        }
+                    }
+                    Scope::Member(m) if vendor || m.nested.contains(&child) => {}
+                    Scope::NonMember if vendor || name.eq_ignore_ascii_case("silex.toml") => {
+                        return Err(io::Error::other(
+                            "select this member through its virtual workspace",
+                        ));
+                    }
+                    _ => children.push(child),
+                }
+            }
+            children.sort();
+            for child in children {
+                self.collect(&child, depth + 1, false, scope)
+                    .map_err(|e| io::Error::other(format!("{}: {e}", child.display())))?;
+            }
+        } else {
+            ensure(meta.is_file())?;
+            if source(path) {
+                self.budget.files += 1;
+                self.budget.bytes = self.budget.bytes.saturating_add(meta.len());
+                limit(self.budget.files <= 4096 && self.budget.bytes <= 64 * 1024 * 1024)?;
+                self.paths.insert(path.to_owned(), meta);
+            } else if depth == 0 {
+                return Err(io::Error::other("expected a .sx file"));
+            }
+        }
+        Ok(())
+    }
+
+    // Direct non-member inputs reuse these paths. Each workspace member
+    // gets a separate scan when its formatter runs.
+    pub(super) fn preflight(
+        &mut self,
+        input: &Path,
+        dir: &Path,
+        member: Option<&super::workspace::Member>,
+    ) -> io::Result<()> {
+        let cwd = env::current_dir()?;
+        let result = self.collect(
+            dir,
+            0,
+            false,
+            member.map_or(Scope::NonMember, Scope::Member),
+        );
+        env::set_current_dir(cwd)?;
+        result?;
+        self.scanned.insert(input.to_owned());
+        Ok(())
+    }
+}
+
 fn unchanged(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     identity(a) == identity(b)
         && a.ctime() == b.ctime()
@@ -207,6 +287,7 @@ fn mismatch() {
     );
 }
 fn run(
+    mut collection: Collection,
     args: &[String],
     member: Option<&super::workspace::Member>,
     failure: &mut ErrorCode,
@@ -216,7 +297,6 @@ fn run(
 ) -> io::Result<bool> {
     let cwd = fs::canonicalize(env::current_dir()?)?;
     let mut check = false;
-    let mut paths = BTreeMap::new();
     let mut supplied = member.is_some();
     for arg in args {
         if matches!(arg.as_str(), "--diag=json" | "--diag=human" | "--no-cache") {
@@ -235,6 +315,9 @@ fn run(
             return Err(io::Error::other(format!("invalid argument: {arg}")));
         }
         supplied = true;
+        if collection.scanned.contains(Path::new(arg)) {
+            continue;
+        }
         let path = cwd.join(arg);
         #[cfg(target_os = "macos")]
         let path = {
@@ -252,17 +335,18 @@ fn run(
             }
             resolved
         };
-        collect(&path, &mut paths, true, None)
+        collection
+            .collect(&path, 0, source(Path::new(arg)), Scope::Direct)
             .map_err(|e| io::Error::other(format!("{arg}: {e}")))?;
     }
     if let Some(m) = member {
-        collect(&m.dir, &mut paths, true, Some(m))?;
+        collection.collect(&m.dir, 0, false, Scope::Member(m))?;
     }
     if !supplied {
         return Err(io::Error::other("expected fmt [--check] <path...>"));
     }
     let mut changes = Vec::new();
-    for (path, meta) in paths {
+    for (path, meta) in collection.paths {
         enter(path.parent().unwrap())?;
         let mut file = fs::OpenOptions::new()
             .read(true)
@@ -270,7 +354,10 @@ fn run(
             .open(path.file_name().unwrap())?;
         ensure(unchanged(&meta, &file.metadata()?))?;
         let mut input = String::new();
-        file.read_to_string(&mut input)?;
+        Read::by_ref(&mut file)
+            .take(meta.len() + 1)
+            .read_to_string(&mut input)?;
+        ensure(input.len() as u64 == meta.len() && unchanged(&meta, &file.metadata()?))?;
         let output = silex_fmt::format_source(&input, silex_diag::FileId(0)).map_err(|e| {
             *failure = code(&e);
             io::Error::other(format!("{}: {e:?}", path.display()))
@@ -297,7 +384,11 @@ fn run(
     }
     Ok(!check || changes.is_empty())
 }
-pub fn command(args: &[String], member: Option<&super::workspace::Member>) -> ExitCode {
+pub fn command(
+    collection: Collection,
+    args: &[String],
+    member: Option<&super::workspace::Member>,
+) -> ExitCode {
     let json = args
         .iter()
         .rev()
@@ -306,7 +397,15 @@ pub fn command(args: &[String], member: Option<&super::workspace::Member>) -> Ex
     let mut failure = ErrorCode::E0903_FMT_IO_ERROR;
     let mut d = DiagBag::new();
     let mut sources = SourceMap::default();
-    let result = run(args, member, &mut failure, json, &mut d, &mut sources);
+    let result = run(
+        collection,
+        args,
+        member,
+        &mut failure,
+        json,
+        &mut d,
+        &mut sources,
+    );
     if json {
         if let Err(e) = &result {
             d.push(Diagnostic::error(failure, Span::dummy(), e.to_string()));
@@ -329,6 +428,33 @@ pub fn command(args: &[String], member: Option<&super::workspace::Member>) -> Ex
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn regular_operand_rejects_directory_swap() {
+        // enter() changes process cwd. Isolate the collection step from parallel tests.
+        if env::var_os("SILEX_TEST_FMT_SWAP").is_none() {
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "format::tests::regular_operand_rejects_directory_swap",
+                ])
+                .env("SILEX_TEST_FMT_SWAP", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let guard = super::super::TempDirGuard::create("fmt-swap").unwrap();
+        let path = guard.0.canonicalize().unwrap().join("probe.sx");
+        fs::write(&path, "module m").unwrap();
+        let regular = source(&path);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inner.sx"), "module m").unwrap();
+        let mut files = Collection::default();
+        assert!(files.collect(&path, 0, regular, Scope::Direct).is_err());
+        assert!(files.paths.is_empty());
+    }
 
     #[test]
     fn nofollow_open_rejects_symlink() {

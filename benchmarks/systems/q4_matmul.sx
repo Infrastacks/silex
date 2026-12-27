@@ -10,6 +10,34 @@ fn dot_q4(let a: Slice[i8], let w: Slice[u8], let blocks: usize) -> f32 requires
     i32_to_f32(simd_hadd_i32x4(acc))
 }
 
+fn dot_q4_4col(
+    let a_row: Slice[i8],
+    let b0: Slice[u8],
+    let b1: Slice[u8],
+    let b2: Slice[u8],
+    let b3: Slice[u8],
+    let blocks: usize
+) -> v4i32 requires blocks <= 1152921504606846975usize && blocks * 16 <= a_row.len requires blocks * 8 <= b0.len && blocks * 8 <= b1.len requires blocks * 8 <= b2.len && blocks * 8 <= b3.len {
+    var acc0 = simd_splat_i32x4(0i32);
+    var acc1 = simd_splat_i32x4(0i32);
+    var acc2 = simd_splat_i32x4(0i32);
+    var acc3 = simd_splat_i32x4(0i32);
+    for k in 0..blocks {
+        let a_vec = simd_load_i8x16(a_row, k * 16);
+        acc0 = simd_dot_acc_q4x16(b0, k * 8, a_vec, acc0);
+        acc1 = simd_dot_acc_q4x16(b1, k * 8, a_vec, acc1);
+        acc2 = simd_dot_acc_q4x16(b2, k * 8, a_vec, acc2);
+        acc3 = simd_dot_acc_q4x16(b3, k * 8, a_vec, acc3);
+    }
+    let sums = [
+        simd_hadd_i32x4(acc0),
+        simd_hadd_i32x4(acc1),
+        simd_hadd_i32x4(acc2),
+        simd_hadd_i32x4(acc3)
+    ];
+    simd_load_i32x4(sums[..], 0usize)
+}
+
 // The integer C ABI carries bf16 scale bits per column and f32 result bits.
 export "C" fn q4_matmul(
     let a: Slice[i8],
@@ -36,26 +64,24 @@ export "C" fn q4_matmul(
     }
     for i in 0..rows {
         let row = a[i * m..(i + 1) * m];
-        for group in 0..cols / 8 {
-            var h = [bf16_from_bits(0u16); 8];
-            var sums = [i32_to_f32(0i32); 8];
-            for lane in 0..8 {
-                let j = group * 8 + lane;
-                let w = bt[j * n..(j + 1) * n];
-                if blocks * 16 > row.len || blocks * 8 > w.len {
-                    trap();
-                }
-                sums[lane] = dot_q4(row, w, blocks);
-                h[lane] = bf16_from_bits(scales[j]);
+        for group in 0..cols / 4 {
+            let j = group * 4;
+            let b0 = bt[j * n..(j + 1) * n];
+            let b1 = bt[(j + 1) * n..(j + 2) * n];
+            let b2 = bt[(j + 2) * n..(j + 3) * n];
+            let b3 = bt[(j + 3) * n..(j + 4) * n];
+            if blocks * 16 > row.len || blocks * 8 > b0.len || blocks * 8 > b1.len || blocks * 8 > b2.len || blocks * 8 > b3.len {
+                trap();
             }
-            let v = simd_bf16x8_to_f32x8(simd_load_bf16x8(h[..], 0usize));
-            let values = simd_mul_f32x8(simd_load_f32x8(sums[..], 0usize), v);
-            simd_store_f32x8(inout sums[..], 0usize, values);
-            for lane in 0..8 {
-                out[i * cols + group * 8 + lane] = f32_to_bits(sums[lane]);
+            let totals = dot_q4_4col(row, b0, b1, b2, b3, blocks);
+            var sums = [0i32; 4];
+            simd_store_i32x4(inout sums[..], 0usize, totals);
+            for lane in 0..4 {
+                let scale = bf16_to_f32(bf16_from_bits(scales[j + lane]));
+                out[i * cols + j + lane] = f32_to_bits(i32_to_f32(sums[lane]) * scale);
             }
         }
-        for j in (cols / 8) * 8..cols {
+        for j in (cols / 4) * 4..cols {
             let w = bt[j * n..(j + 1) * n];
             if blocks * 16 > row.len || blocks * 8 > w.len {
                 trap();
