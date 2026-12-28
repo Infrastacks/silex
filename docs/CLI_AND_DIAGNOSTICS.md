@@ -13,8 +13,8 @@ silexc lock [-p <name>|--package <name>] <dir|silex.toml> [--locked] [--diag=hum
 silexc fmt [-p <name>|--package <name>] [--check] [--diag=human|json] <path...>
 silexc parse <file.sx> [--ast=json|--emit=ast-json] [--diag=human|json]
 silexc check [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]
-silexc build [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=<name>] [--freestanding] [--boot-format=pvh|multiboot2|igvm] [--boot-tee=sev-snp] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared=<size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--require-gpu-tools] [--diag=human|json|sarif]
-silexc test [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--emit=mlir,ptx,spv] [--require-gpu-tools] [--diag=human|json]
+silexc build [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=<name>] [--freestanding] [--boot-format=pvh|multiboot2|igvm] [--boot-tee=sev-snp|tdx] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared=<size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,spv-bin,wasm] [--require-wasm-tools] [--require-gpu-tools] [--diag=human|json|sarif]
+silexc test [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--emit=mlir,ptx,spv,spv-bin] [--require-gpu-tools] [--diag=human|json]
 ```
 
 ### Flag Summary
@@ -31,8 +31,8 @@ silexc test [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--no-cache] [
 | `--target <triple>` | `check`, `build`, `inspect`, `verify` | Target triple (default: host) |
 | `--cpu-profile=<name>` | `check`, `build`, `inspect`, `test`, `verify` | Select target ISA profile (`baseline`, `x86-64-v3`, `armv8-dotprod`; default `baseline` or `[build] cpu_profile` in `silex.toml`). Non-baseline profiles require hosted `--release` output on a matching architecture (else `E0604`). Hosted executables embed a baseline startup CPU guard; `--emit=obj` and `--emit=lib` carry no guard and require a compatible host CPU at link/runtime. |
 | `--freestanding` | `check`, `build`, `inspect` | Freestanding mode (required for bare-metal; requires `--release` for `build`) |
-| `--boot-format=pvh\|multiboot2\|igvm` | `build` | Emit a bootable 64-bit `x86_64-unknown-none-elf` PVH/Multiboot2 ELF image or IGVM v1 SEV-SNP guest image (`--boot-format=igvm` requires `--boot-tee=sev-snp` and rejects boot MMIO/DMA windows with `E0604`) |
-| `--boot-tee=sev-snp` | `build` | Select confidential TEE guest boot profile for `--boot-format=igvm` (required iff `--boot-format=igvm`; forbidden with `pvh`/`multiboot2`/omitted; `--boot-tee=tdx` is parsed and rejected with `E0604`) |
+| `--boot-format=pvh\|multiboot2\|igvm` | `build` | Emit a bootable 64-bit `x86_64-unknown-none-elf` PVH/Multiboot2 ELF image or IGVM v1 SEV-SNP / Intel TDX private-RAM guest image (`--boot-format=igvm` requires `--boot-tee=sev-snp\|tdx` and rejects boot MMIO/DMA windows and `pio_*` with `E0604`) |
+| `--boot-tee=sev-snp\|tdx` | `build` | Select confidential TEE guest boot profile for `--boot-format=igvm` (required iff `--boot-format=igvm`; forbidden with `pvh`/`multiboot2`/omitted with `E0604`) |
 | `--boot-mmio <hex_base>:<size>` | `build` | Repeatable (up to 8 disjoint 4 KiB-aligned windows, `<= 512` pages total, no 2 MiB straddle, `[0x0100_0000, 0xFFFF_F000]`) mapping uncached `PCD\|PWT\|NX` MMIO pages for PVH/Multiboot2 builds (`E0604` otherwise, `E0609` on invalid windows) |
 | `--boot-dma-shared=<size>` | `build` | Reserve a 4 KiB-aligned (`4096..=2_097_152`), guard-paged zero-initialized `RW\|NX` DMA window for PVH/Multiboot2 builds; requires exact non-refined `fn main(sink root: RootCap, inout dma: MutSlice[u8]@dma_shared, copy dma_phys: u64)` |
 | `--max-stack-bytes <N>` | `check`, `build`, `inspect` | Positive static stack limit (default: 4096 on 32-bit, 16384 on 64-bit bare metal) |
@@ -40,7 +40,7 @@ silexc test [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--no-cache] [
 | `-g` / `--debug-info` | `build` | Emit DWARF 4 lines, types, parameters and locals under `/silex` for native `obj,lib` builds. Add `--release` for `llvm-ir`. |
 | `--out <dir>` | `build` | Output directory for generated artifacts |
 | `--name <pkg>` / `--pkg-name <pkg>` | `build` | Override package artifact stem |
-| `--emit=<list>` | `build`, `test` | Comma-separated outputs (`exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm`; `h` aliases `header`) |
+| `--emit=<list>` | `build`, `test` | Comma-separated outputs (`exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,spv-bin,wasm`; `h` aliases `header`; `spv-bin` always requires `mlir-translate` and `spirv-val --target-env vulkan1.2`, verifies SPIR-V 1.5 binary headers, and emits `<stem>.spv` + `<stem>.spv.bin.gpu.json` or fails closed with `E0605` publishing zero new files) |
 | `--allow-caps=Thread,Clock,Rng` | `test` | Enable only listed manifest grants. The default grant is empty. A test can take one `let root: RootCap` parameter with this option. |
 | `--gpu=sim` | `test` | Simulate workgroup phases on the CPU. Detect divergent barriers and conflicting byte accesses. |
 | `--require-wasm-tools` | `build` | Fail if `clang` or `wasm-ld` is missing |
@@ -85,7 +85,7 @@ On failure, `--json` returns `verified: false`, a short `error_code` and a `mess
 |---|---|
 | `E0506_INVALID_MANIFEST` | Missing, symlinked (without `-p`), or invalid manifest, vendor graph, lock or dependency grant. The `lock` command retains `E0503` for root-only grants. |
 | `E0513_INVALID_WORKSPACE` | Invalid virtual workspace manifest, missing `-p`, unknown member, cycle, symlink (with `-p` or workspace member/root), vendored `.sx` inside virtual workspace, or closure/traversal cap violation. |
-| `E0604_UNSUPPORTED_TARGET` | Unsupported target or incompatible grants, including Stdio without Sandbox, WASM `--emit=mlir` failures, unsupported SPIR-V packed `v8bf16`/`v4i32` ops, invalid `--boot-format=igvm` / `--boot-tee` combinations (including `--boot-tee=tdx` or IGVM with MMIO/DMA windows), non-freestanding or non-`x86_64-unknown-none-elf` `tee_*` intrinsics (including `tee_tdcall_rtmr_extend`), and SPIR-V floating-point addition or multiplication when the serializer cannot enforce separate rounding. |
+| `E0604_UNSUPPORTED_TARGET` | Unsupported target or incompatible grants, including Stdio without Sandbox, WASM `--emit=mlir` failures, unsupported SPIR-V packed `v8bf16`/`v4i32` ops, invalid `--boot-format=igvm` / `--boot-tee` combinations (including IGVM with MMIO/DMA windows or final-op `pio_*`), non-freestanding or non-`x86_64-unknown-none-elf` `tee_*` intrinsics (including `tee_tdcall_rtmr_extend`), CPU/TEE intrinsics under GPU targets (`ptx`/`spv`/`spv-bin`), and SPIR-V floating-point addition or multiplication when the serializer cannot enforce separate rounding. |
 | `E0607_BINARY_VERIFY_FAILED` | Invalid image, wrong architecture, unauthorized import or shim, missing or changed policy bytes, or digest mismatch. |
 
 ## Native executables

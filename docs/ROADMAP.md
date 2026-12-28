@@ -156,14 +156,23 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 
 ---
 
-## Release 13: `v2.11.0` (Planned) — Hardware Validation, Confidential GPU Compute & Wider TEE Coverage
+## Release 13: `v2.11.0` — NVIDIA Blackwell `DiceTcbInfo`, IGVM v1 Intel TDX Boot, AMD SEV-SNP v5, Offline Signed Intel PCS & `--emit=spv-bin` (M115–M119)
 
-These items are explicitly deferred from `v2.10.0`:
+- **M115 — NVIDIA Blackwell 5-Cert `DiceTcbInfo` (`2.23.133.5.4.1.1`) GPU Verifier & `F-028` Delegated `inout` Diagnostic:** `std.tee::verify_blackwell_gpu_evidence_v1 -> Option[VerifiedBlackwellGpuIdentity]` enforces exact 5-cert P-384 chains (`Leaf <- BROM <- Device Identity CA <- Intermediate CA <- Root CA`), full time/path validation including pinned Root CA, mandatory complete direct Root + Intermediate CRLs covering `chain[3]` and `chain[2]` (explicitly documenting BROM/leaf CRL absence), leaf `DiceTcbInfo` `[6]` 1–2 SHA-384 FWIDs (all-zero `fwids[1]`) and `[7]` DICE operational flags, rejecting `.5.4.1`/`.5.4.5`/SPDM 1.2/`NVDAOD` (`55,520 B` stack). `F-028` names offending `inout` parameter(s) on delegated `RootCap` `E0503` diagnostics with local-buffer + return guidance.
+- **M116 — Pure-Rust IGVM v1 Intel TDX Private-RAM Guest Boot Emitter:** `--boot-format=igvm --boot-tee=tdx` emits single-vCPU IGVM v1 TDX images (`platform_type = 3`, `shared_gpa_boundary = 1 << 47`, `TdxPolicy = 0x2` `sept_ve_disable`, zero `VP_CONTEXT`/`TD_HOB`/`MEMORY_MAP`, measured BFV reset page `0xFFFF_F000`, low-RAM 32→64 startup checking `TDG.VP.INFO` `VCPU_INDEX == 0`/`GPAW == 48`/`DEBUG == 0`/`SEPT_VE_DISABLE == 1` before touching `RSP`, stack-free AP park + `ReportFatalError` `RCX = 0x1C00`/`R11 = 0x10003` + `cli; jmp $`, zero `hlt`), unified overflow-checked physical intervals, final-op `pio_*` rejection, and byte-identical `12,288 B` PVH and `65,536 B` private SEV-SNP IGVM baselines.
+- **M117 — AMD SEV-SNP v5 & Pure-Silex Offline Signed Intel PCS Verifier:** Extends `core.tee::parse_sev_snp_report` and `VerifiedSevSnpIdentity` for SEV-SNP v5 (`0x1F8`/`0x200` mit vectors, v5-only `0x208..0x2A0` zero check, `REPORT_ID_MA` untouched, `43,648 B` stack), adds single-pass `std.json::json_object_get_range`, and ships sealed `VerifiedTdxPcsIdentity` + `verify_tdx_quote_v4_with_pcs` (`81,472 B` stack, single Root CRL covering PCK Intermediate CA + single-attribute CN `Intel SGX TCB Signing`, PCK `1.2.840.113741.1.13.1`, ordered first-match `tcbLevels` across `svn[1] == 0` and `svn[1] > 0`, raw `REPORTBODY` masking, and `tcbEvaluationDataNumber` anti-rollback).
+- **M118 — Validated Binary SPIR-V (`--emit=spv-bin`) & ABI v2 CUDA Hardening:** Adds fail-closed `--emit=spv-bin` (`mlir-translate --serialize-spirv` + `spirv-val --target-env vulkan1.2` + SPIR-V 1.5 header check + `<stem>.spv.bin.gpu.json`, mandatory in Linux CI/release workflows) while preserving `SILEX_GPU_RT_ABI_VERSION 2u` and `REAL + CONFIDENTIAL` `ATTESTATION_REQUIRED` compute blocks with full post-attestation, wipe-quarantine, and protection-label regression coverage.
+- **M119 — 3-Lane `SILEX_SIM_SEED` Dual-Backend Fuzz Gate & `v2.11.0` General Availability:** `m119_v211_fuzz_gate` (500 Lane 1 mutations + Lane 2 signed policy-violation matrix across Blackwell/SNP v5/Intel PCS + 8 Lane 3 seeded IGVM TDX/SEV-SNP images + pinned baselines), version bump to `2.11.0`, zero external `Cargo.lock` drift (`44` external crates), CI/release registration of `m115`–`m119`, documentation and `skills/silex/SKILL.md` parity, and pre-teardown cross-family audits (`0C / 0H`).
 
-- **Physical GPU Hardware CI & Confidential Compute:** Hardware-backed GPU tests and `REAL + CONFIDENTIAL` CUDA compute launches after successful attestation.
-- **NVIDIA Blackwell Attestation:** `TcbInfo` evidence with multiple FWIDs.
-- **TDX Boot & IGVM Device Windows:** `--boot-tee=tdx`, plus MMIO and shared DMA windows in IGVM images.
-- **Live TEE Execution:** KVM boot and attestation tests on SEV-SNP and TDX silicon.
-- **Newer AMD Evidence:** SEV-SNP report v5 and later, and the Venice generation.
-- **Intel PCS Collateral:** Online TCB Info and QE Identity JSON.
-- **`x86_64` VNNI & SPIR-V Runtime:** AVX-VNNI and AVX-512 VNNI dot products once the LLVM intrinsic signatures stabilize, and SPIR-V runtime loading.
+---
+
+## Release 14: `v2.12.0` (Planned) — Physical Hardware CI, Vulkan Host Runtime & IGVM Paravirt I/O
+
+These items are explicitly deferred from `v2.11.0`:
+
+- **Physical GPU & TEE Silicon CI:** Self-hosted KVM AMD SEV-SNP / Intel TDX boot tests and physical NVIDIA H100/B200 CUDA/NVML/Vulkan tests.
+- **Verifier-In-Runtime Confidential GPU Compute:** Unlocking `REAL + CONFIDENTIAL` CUDA compute launches behind a verifier-enforced trust boundary.
+- **Vulkan SPIR-V Host-C Runtime (`runtime/silex_gpu_rt_vk.c`):** Loading and executing `--emit=spv-bin` Vulkan 1.2 / SPIR-V 1.5 binaries.
+- **IGVM Shared Device Windows:** `--boot-mmio` and `--boot-dma-shared` under IGVM once paravirt GHCB/TDVMCALL MMIO and `PVALIDATE`/`MapGPA` transitions have verified guest/loader contracts.
+- **Blackwell Multi-FWID & SPDM 1.2:** `MultiTcbInfo` (`2.23.133.5.4.5`), SPDM 1.2, and `NVDAOD` opaque v2 once verified against real hardware captures.
+- **Newer Silicon ISA:** AMD SEV-SNP v4/v6, AMD Venice, and `x86_64` AVX-VNNI-INT8 (`vpdpbssd`).

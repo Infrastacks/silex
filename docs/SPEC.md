@@ -1,8 +1,8 @@
-# Silex language specification v2.10.0
+# Silex language specification v2.11.0
 
-## v2.10 Implementation Parity Matrix
+## v2.11 Implementation Parity Matrix
 
-The compiler and all ten Cargo workspace packages share version `2.10.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
+The compiler and all ten Cargo workspace packages share version `2.11.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
 
 | Area | Implemented in silexc | Deferred or limited |
 |---|---|---|
@@ -13,7 +13,7 @@ The compiler and all ten Cargo workspace packages share version `2.10.0`. The CL
 | Embedded core (M18) | Capability-free `FixedVec`, `SpscRing`, endian codecs, `core.codec`, `core.ring`, `core.dma_ring`, `Hasher` and SHA-256 with NIST test vectors | Cross-context endpoint transfer |
 | Packages and tools (M19) | Offline flat vendor graph, explicit `silexc lock`, required `--locked` for dependencies, transitive capability checks, standalone `silex-fmt` crate and JSON formatter errors | Remote registries and downloads |
 | Memory and devices (M20) | Host, enclave, DMA and GPU flow checks, ordered host atomics, MMIO, explicit DMA copies, checked volatile DMA words and fences | No hardware isolation or board support |
-| GPU (M20, M100, M101) | Kernel checks, PTX (`// silex.abi.v2` + `.gpu.json`) and SPIR-V emission, optional strict validation, workgroup simulation, synchronous PTX-only [host ABI v2](../include/silex_gpu_rt.h), and opt-in mock-verified host-C CUDA Driver API backend (`runtime/silex_gpu_rt_cuda.c`) | No physical-GPU CI testing, SPIR-V module load, or confidential GPU HBM attestation (`REAL+CONFIDENTIAL` returns `ATTESTATION_REQUIRED`) |
+| GPU (M20, M100, M101, M118) | Kernel checks, PTX (`// silex.abi.v2` + `.gpu.json`), SPIR-V-MLIR (`--emit=spv` + `.spv.gpu.json`), validated binary SPIR-V (`--emit=spv-bin` requiring `mlir-translate` + `spirv-val --target-env vulkan1.2` + SPIR-V 1.5 header check + `.spv.bin.gpu.json`), workgroup simulation, synchronous PTX-only [host ABI v2](../include/silex_gpu_rt.h), and opt-in mock-verified host-C CUDA/NVML backend (`runtime/silex_gpu_rt_cuda.c`) | No physical-GPU CI testing, Vulkan SPIR-V host runtime (`runtime/silex_gpu_rt_vk.c`), or confidential GPU compute launches (`REAL+CONFIDENTIAL` stays strictly `ATTESTATION_REQUIRED` even after `silex_gpu_attest`) |
 | Static traits (M21) | Struct and enum bounds, associated constants such as `H::DIGEST_LEN` and default trait methods | No vtables or implicit receivers |
 | Scoped storage (M22) | `@scoped` structs, typed `arena_alloc_slice` and arena-backed `SliceVec` | Views cannot outlive their storage |
 | WebAssembly (M23, M28) | Release builds for `wasm32-unknown-unknown` and `wasm32-wasip1`, final module import and export checks, 4,096-byte default stack budget | Zero imports on wasm32-unknown-unknown. Only authorized Clock, Rng and Fs calls on wasm32-wasip1 |

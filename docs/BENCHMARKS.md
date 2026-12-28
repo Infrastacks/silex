@@ -1,5 +1,15 @@
 # Silex benchmarks
 
+## Silex v2.11.0 Zero-Regression Verification (`silexc 2.11.0`)
+
+Verified on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.11.0`, `SILEX_CACHE_DIR=""`, `--no-cache`):
+- **Default PVH & IGVM v1 Micro-VMs (`examples/freestanding_vm/main.sx`):**
+  - Default PVH (`--boot-format=pvh`): byte-identical **`12,288 B` (12 KiB)** (`sha256: 304194708754f6ae23dba166382c177b8c0cfb1eee309933be50468ac46c3b6c`, zero regression vs. `v2.7.0`–`v2.10.0`).
+  - Private SEV-SNP IGVM (`--boot-format=igvm --boot-tee=sev-snp`): byte-identical **`65,536 B`** (`sha256: b5c7a46efa72458e1d978671403c1f61f679f87c956127f46824140613d7f6b4`, zero regression vs. `v2.10.0`).
+  - Private Intel TDX IGVM (`--boot-format=igvm --boot-tee=tdx`): deterministic **`65,536 B`** (`sha256: 65d25bd318d74f17e3241e346dd97c52fde919eb40c5c57f43c4efa40cfb8aea`, structural + `llvm-objdump` verified in `m116_igvm_tdx_boot`).
+- **Multi-Core Sandboxed `MmapRo` + `par_for_chunks` `Q4_0` Matmul (`benchmarks/par_q4_matmul/par_q4_matmul.sx`):** exact **`70,168 B`** binary hitting **`709.05 GOPS`** @ 8T (**6.51×** scaling, **3.48×** Clang `-O3 -pthread` at `203.92 GOPS`, **3.76×** Rust `-O3` at `188.46 GOPS`, bit-exact parity across `--dev` and `--release`).
+- **Pure-Silex `std.tee` Verifier Stacks & Fuzz Gate (`m115`–`m119`):** NVIDIA Blackwell 5-cert `DiceTcbInfo` `verify_blackwell_gpu_evidence_v1` max call-chain stack **`55,520 B`** (`<= 73,728 B` ceiling); AMD SEV-SNP v5 `verify_sev_snp_report_with_chain_ex` **`43,648 B`** (`<= 65,536 B` ceiling); Intel TDX dual-CRL `verify_tdx_quote_v4_with_crls` unchanged at **`70,928 B`** (`<= 73,728 B` ceiling); Intel TDX offline signed PCS `verify_tdx_quote_v4_with_pcs` **`81,472 B`** (`<= 98,304 B` ceiling); `TlsWireBuf` unchanged at **`108,416 B`**.
+
 ## Silex v2.10.0 Zero-Regression Verification (`silexc 2.10.0`)
 
 Verified on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.10.0`, `SILEX_CACHE_DIR=""`, `--no-cache`):
