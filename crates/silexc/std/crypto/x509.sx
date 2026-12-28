@@ -5,6 +5,7 @@ import std.io {
 };
 
 import std.crypto.hash {
+    sha256,
     ct_eq
 };
 
@@ -16,6 +17,7 @@ import std.crypto.ed25519 {
 import std.crypto.ecdsa {
     ecdsa_p256_verify_der,
     ecdsa_p384_verify_der,
+    ecdsa_p384_sha256_verify_der,
     ecdsa_key_valid
 };
 
@@ -282,6 +284,9 @@ pub enum X509EkuPolicy {
 
 // Temporary offsets into the DER, never retained by the chain verifier.
 struct UriScan {
+    gpu_leaf: bool,
+    fwid_start: usize,
+    fwid_end: usize,
     count: usize,
     start: usize,
     end: usize
@@ -289,6 +294,9 @@ struct UriScan {
 
 fn uri_scan() -> UriScan {
     UriScan {
+        gpu_leaf: false,
+        fwid_start: 0usize,
+        fwid_end: 0usize,
         count: 0usize,
         start: 0usize,
         end: 0usize
@@ -403,6 +411,13 @@ fn extensions(
         if oid.end - oid.off == 3usize && b[oid.off] == 85u8 && b[oid.off + 1] == 29u8 {
             kind = b[oid.off + 2];
         }
+        if uris.gpu_leaf {
+            let fwid_oid = [103u8, 129u8, 5u8, 5u8, 4u8, 1u8];
+            if ct_eq(b[oid.off..oid.end], fwid_oid[..]) {
+                uris.fwid_start = value.off;
+                uris.fwid_end = value.end;
+            }
+        }
         if kind == 30u8 || (attest && critical && kind != 19u8 && kind != 15u8) {
             return Result::Err(X509Error::Unsupported);
         }
@@ -473,7 +488,11 @@ fn extensions(
         } else if kind == 17u8 {
             policy.san_critical = critical;
             let san = exact(b, value.off, value.end, 48u8)?;
-            let _ = names(b, san, host, ip, client, inout uris, inout policy)?;
+            if uris.gpu_leaf {
+                let _ = gpu_names(b, san, inout uris, inout policy)?;
+            } else {
+                let _ = names(b, san, host, ip, client, inout uris, inout policy)?;
+            }
         } else if critical {
             return Result::Err(X509Error::Unsupported);
         }
@@ -1840,6 +1859,19 @@ fn verify_profile_crl(
     let target: Slice[u8],
     copy attest: bool
 ) -> Result[X509CrlCheck, X509Error] {
+    check_direct_crl(issuer_der, issuer, crl_der, now, check_leaf, target, attest, false)
+}
+
+fn check_direct_crl(
+    let issuer_der: Slice[u8],
+    let issuer: Cert,
+    let crl_der: Slice[u8],
+    copy now: u64,
+    copy check_leaf: bool,
+    let target: Slice[u8],
+    copy attest: bool,
+    copy gpu: bool
+) -> Result[X509CrlCheck, X509Error] {
     let outer = exact(crl_der, 0usize, crl_der.len, 48u8)?;
     var p = outer.off;
     let tbs = tlv(crl_der, inout p, outer.end, 48u8)?;
@@ -1861,7 +1893,7 @@ fn verify_profile_crl(
         return Result::Err(X509Error::Algorithm);
     }
     let scheme = profile_scheme(crl_der[inner.off..inner.end], attest)?;
-    if attest && scheme != issuer.scheme {
+    if attest && !gpu && scheme != issuer.scheme {
         return Result::Err(X509Error::Algorithm);
     }
     let dn = tlv(crl_der, inout i, tbs.end, 48u8)?;
@@ -1877,7 +1909,7 @@ fn verify_profile_crl(
         return Result::Err(X509Error::Time);
     }
     let next = crl_time(crl_der, inout i, tbs.end)?;
-    if next < current || now > next {
+    if next < current || now > next || (gpu && now == next) {
         return Result::Err(X509Error::Time);
     }
     var meta = X509CrlMetadata {
@@ -1898,13 +1930,14 @@ fn verify_profile_crl(
         let seq = exact(crl_der, wrap.off, wrap.end, 48u8)?;
         let _ = crl_extensions(crl_der, seq, attest, false, inout meta)?;
     }
-    if !signature(
-        scheme,
-        issuer.kind,
-        issuer_der[issuer.key.off..issuer.key.end],
-        crl_der[tbs.start..tbs.end],
-        crl_der[sig.off + 1..sig.end]
-    ) {
+    let key = issuer_der[issuer.key.off..issuer.key.end];
+    let msg = crl_der[tbs.start..tbs.end];
+    let proof = crl_der[sig.off + 1..sig.end];
+    if gpu {
+        if issuer.kind != 3usize || !gpu_crl_signature(scheme, key, msg, proof) {
+            return Result::Err(X509Error::Signature);
+        }
+    } else if !signature(scheme, issuer.kind, key, msg, proof) {
         return Result::Err(X509Error::Signature);
     }
     let status = if revoked {
@@ -2190,4 +2223,351 @@ pub fn x509_attest_chain(
         offset: c.key.off,
         len: c.key.end - c.key.off
     })
+}
+
+// Hopper permits SHA-256 only for CRLs. Other profiles still use signature().
+fn gpu_crl_signature(
+    copy scheme: usize,
+    let key: Slice[u8],
+    let msg: Slice[u8],
+    let proof: Slice[u8]
+) -> bool {
+    if scheme == 2usize {
+        return ecdsa_p384_sha256_verify_der(key, msg, proof);
+    }
+    scheme == 3usize && ecdsa_p384_verify_der(key, msg, proof)
+}
+
+fn gpu_crl(
+    let parent: Slice[u8],
+    let ca: Cert,
+    let child: Slice[u8],
+    let cert: Cert,
+    let crl: Slice[u8],
+    copy now: u64
+) -> Result[bool, X509Error] {
+    if !ca.policy.crl_sign {
+        return Result::Err(X509Error::Usage);
+    }
+    var p = cert.tbs.off;
+    let _ = tlv(child, inout p, cert.tbs.end, 160u8)?;
+    let serial = tlv(child, inout p, cert.tbs.end, 2u8)?;
+    let check = check_direct_crl(
+        parent,
+        ca,
+        crl,
+        now,
+        true,
+        child[serial.off..serial.end],
+        true,
+        true
+    )?;
+    match check.status {
+        X509RevocationStatus::Good => Result::Ok(true),
+        X509RevocationStatus::Revoked => Result::Err(X509Error::Untrusted)
+    }
+}
+
+// otherName is IMPLICIT OtherName with one EXPLICIT value. It grants no identity.
+fn gpu_names(
+    let b: Slice[u8],
+    let san: Tlv,
+    inout uris: UriScan,
+    inout policy: Policy
+) -> Result[bool, X509Error] {
+    var p = san.off;
+    var count = 0usize;
+    if p == san.end {
+        return Result::Err(X509Error::Extension);
+    }
+    while p < san.end {
+        if count >= X509_MAX_SANS {
+            return Result::Err(X509Error::Bounds);
+        }
+        count = count + 1;
+        let n = tlv(b, inout p, san.end, 0u8)?;
+        if n.tag == 160u8 {
+            var i = n.off;
+            let _ = tlv(b, inout i, n.end, 6u8)?;
+            let wrap = exact(b, i, n.end, 160u8)?;
+            let _ = exact(b, wrap.off, wrap.end, 0u8)?;
+        } else {
+            var one = san;
+            one.off = n.start;
+            one.end = n.end;
+            let _ = names(b, one, b[..0], false, true, inout uris, inout policy)?;
+        }
+    }
+    Result::Ok(true)
+}
+
+fn gpu_fwid(let b: Slice[u8], let scan: UriScan, let issuer_spki: Slice[u8]) -> Result[[u8; 48], X509Error] {
+    // The common extension walk rejects duplicate OIDs. An absent value has empty bounds.
+    let seq = exact(b, scan.fwid_start, scan.fwid_end, 48u8)?;
+    var p = seq.off;
+    let v = tlv(b, inout p, seq.end, 2u8)?;
+    let key = tlv(b, inout p, seq.end, 48u8)?;
+    let digest = exact(b, p, seq.end, 48u8)?;
+    if v.end - v.off != 1usize || b[v.off] != 1u8 || !ct_eq(b[key.start..key.end], issuer_spki) {
+        return Result::Err(X509Error::Identity);
+    }
+    var q = digest.off;
+    let alg = tlv(b, inout q, digest.end, 6u8)?;
+    let value = exact(b, q, digest.end, 4u8)?;
+    let sha384_oid = [96u8, 134u8, 72u8, 1u8, 101u8, 3u8, 4u8, 2u8, 2u8];
+    if !ct_eq(b[alg.off..alg.end], sha384_oid[..]) || value.end - value.off != 48usize {
+        return Result::Err(X509Error::Identity);
+    }
+    var fw = [0u8; 48];
+    for i in 0..48 {
+        fw[i] = b[value.off + i];
+    }
+    Result::Ok(fw)
+}
+
+fn gpu_cert(
+    let b: Slice[u8],
+    copy now: u64,
+    copy leaf: bool,
+    copy below: usize,
+    inout scan: UriScan
+) -> Result[Cert, X509Error] {
+    scan.gpu_leaf = leaf;
+    let c = parse_with_uris(b, b[..0], false, now, false, true, true, inout scan, true)?;
+    if c.kind != 3usize || c.scheme != 3usize || b[c.key.off] != 4u8 {
+        return Result::Err(X509Error::Algorithm);
+    }
+    var p = c.tbs.off;
+    let _ = tlv(b, inout p, c.tbs.end, 160u8)?;
+    let serial = tlv(b, inout p, c.tbs.end, 2u8)?;
+    if serial.end - serial.off == 1usize && b[serial.off] == 0u8 {
+        return Result::Err(X509Error::Der);
+    }
+    let policy = c.policy;
+    if leaf {
+        if policy.ca || (policy.usage && (!policy.sign || policy.cert_sign)) {
+            return Result::Err(X509Error::Usage);
+        }
+    } else if !policy.basic || !policy.ca || policy.path < below || (policy.usage && !policy.cert_sign) {
+        return Result::Err(X509Error::Usage);
+    }
+    Result::Ok(c)
+}
+
+fn gpu_sextet(copy c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        return c - 65u8;
+    }
+    if c >= 97u8 && c <= 122u8 {
+        return c - 97u8 + 26u8;
+    }
+    if c >= 48u8 && c <= 57u8 {
+        return c - 48u8 + 52u8;
+    }
+    if c == 43u8 {
+        return 62u8;
+    }
+    if c == 47u8 {
+        return 63u8;
+    }
+    255u8
+}
+
+fn gpu_space(copy c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+fn gpu_newline(let pem: Slice[u8], inout p: usize) -> bool {
+    if p < pem.len && pem[p] == 13u8 {
+        p = p + 1;
+    }
+    if p >= pem.len || pem[p] != 10u8 {
+        return false;
+    }
+    p = p + 1;
+    true
+}
+
+// Index only the BEGIN markers. The decoder consumes each bounded region
+// completely, including its END marker and any inter-certificate whitespace.
+fn gpu_offsets(let pem: Slice[u8], inout offsets: [usize; 6]) -> usize {
+    let begin = b"-----BEGIN CERTIFICATE-----";
+    var p = 0usize;
+    while p < pem.len && gpu_space(pem[p]) {
+        p = p + 1;
+    }
+    var count = 0usize;
+    while pem.len - p >= begin.len {
+        if pem[p] == 45u8 && ct_eq(pem[p..p + begin.len], begin[..]) {
+            if count == 5usize {
+                return 0usize;
+            }
+            offsets[count] = p;
+            count = count + 1;
+            p = p + begin.len;
+        } else {
+            if count == 0usize {
+                return 0usize;
+            }
+            p = p + 1;
+        }
+    }
+    offsets[count] = pem.len;
+    count
+}
+
+fn gpu_decode(let pem: Slice[u8], copy last: bool, inout out: [u8; 4096]) -> usize {
+    let begin = b"-----BEGIN CERTIFICATE-----";
+    let end = b"-----END CERTIFICATE-----";
+    var p = begin.len;
+    if p > pem.len || !gpu_newline(pem, inout p) {
+        return 0usize;
+    }
+    var n = 0usize;
+    var bits = 0usize;
+    var acc = 0usize;
+    var pads = 0usize;
+    var line = 0usize;
+    while p < pem.len {
+        let c = pem[p];
+        if c == 10u8 || c == 13u8 {
+            if line == 0usize || !gpu_newline(pem, inout p) {
+                return 0usize;
+            }
+            if pem.len - p >= end.len && ct_eq(pem[p..p + end.len], end[..]) {
+                if acc != 0usize || bits != pads * 2 || bits == 6usize {
+                    return 0usize;
+                }
+                p = p + end.len;
+                // Only the final END marker may omit its line terminator.
+                if !last && !gpu_newline(pem, inout p) {
+                    return 0usize;
+                }
+                while p < pem.len {
+                    if !gpu_space(pem[p]) {
+                        return 0usize;
+                    }
+                    p = p + 1;
+                }
+                return n;
+            }
+            line = 0usize;
+        } else {
+            line = line + 1;
+            p = p + 1;
+            if c == 61u8 {
+                pads = pads + 1;
+                if pads > 2usize {
+                    return 0usize;
+                }
+            } else {
+                let v = gpu_sextet(c);
+                if pads != 0usize || v > 63u8 {
+                    return 0usize;
+                }
+                acc = acc * 64 + (v as usize);
+                bits = bits + 6;
+                if bits >= 8usize {
+                    if n >= 4096usize {
+                        return 0usize;
+                    }
+                    bits = bits - 8;
+                    out[n] = (acc >> bits) as u8;
+                    n = n + 1;
+                    acc = acc & ((1usize << bits) - 1);
+                }
+            }
+        }
+    }
+    0usize
+}
+
+pub struct X509GpuLeaf {
+    pub pubkey: [u8; 97],
+    pub cert_sha256: [u8; 32],
+    pub fwid: [u8; 48]
+}
+
+pub fn x509_attest_gpu_pem_chain(
+    let pem: Slice[u8],
+    let root: Slice[u8],
+    let root_crl: Slice[u8],
+    let identity_crl: Slice[u8],
+    copy now_utc_secs: u64
+) -> Result[X509GpuLeaf, X509Error] {
+    if pem.len > 5120usize || root.len == 0usize || root.len > 4096usize || root_crl.len > X509_MAX_CRL_BYTES || identity_crl.len > X509_MAX_CRL_BYTES || now_utc_secs > 253402300799u64 {
+        return Result::Err(X509Error::Bounds);
+    }
+    if root_crl.len != 0usize && ct_eq(root_crl, identity_crl) {
+        return Result::Err(X509Error::Duplicate);
+    }
+    let now = now_utc_secs + 62135596800u64;
+    var offsets = [0usize; 6];
+    var count = gpu_offsets(pem, inout offsets);
+    if count == 0usize {
+        return Result::Err(X509Error::Bounds);
+    }
+    var child = [0u8; 4096];
+    var parent = [0u8; 4096];
+    var n = gpu_decode(pem[offsets[count - 1]..offsets[count]], true, inout child);
+    if ct_eq(child[..n], root) {
+        count = count - 1;
+        if count == 0usize {
+            return Result::Err(X509Error::Bounds);
+        }
+        n = gpu_decode(pem[offsets[count - 1]..offsets[count]], false, inout child);
+    }
+    if (root_crl.len != 0usize && count < 2usize) || (identity_crl.len != 0usize && count < 3usize) {
+        return Result::Err(X509Error::Issuer);
+    }
+    var scan = uri_scan();
+    var issuer = gpu_cert(root, now, false, count - 1, inout scan)?;
+    let _ = x509_attest_verify_sig(root, issuer, root, issuer)?;
+    var len = root.len;
+    for i in 0..len {
+        parent[i] = root[i];
+    }
+    // The first edge below the anchor covers L1, the second covers L2.
+    var depth = 0usize;
+    while count > 0usize {
+        count = count - 1;
+        var below = 0usize;
+        if count > 0usize {
+            below = count - 1;
+        }
+        let cert = gpu_cert(child[..n], now, count == 0usize, below, inout scan)?;
+        if ct_eq(
+            child[cert.issuer.start..cert.issuer.end],
+            child[cert.subject.start..cert.subject.end]
+        ) {
+            return Result::Err(X509Error::Untrusted);
+        }
+        let _ = x509_attest_verify_sig(child[..n], cert, parent[..len], issuer)?;
+        if count == 0usize {
+            let fw = gpu_fwid(child[..n], scan, parent[issuer.spki.start..issuer.spki.end])?;
+            var key = [0u8; 97];
+            for i in 0..97 {
+                key[i] = child[cert.key.off + i];
+            }
+            return Result::Ok(X509GpuLeaf {
+                pubkey: key,
+                cert_sha256: sha256(child[..n]),
+                fwid: fw
+            });
+        }
+        if depth == 0usize && root_crl.len != 0usize {
+            let _ = gpu_crl(parent[..len], issuer, child[..n], cert, root_crl, now)?;
+        }
+        if depth == 1usize && identity_crl.len != 0usize {
+            let _ = gpu_crl(parent[..len], issuer, child[..n], cert, identity_crl, now)?;
+        }
+        depth = depth + 1;
+        issuer = cert;
+        len = n;
+        for i in 0..len {
+            parent[i] = child[i];
+        }
+        n = gpu_decode(pem[offsets[count - 1]..offsets[count]], false, inout child);
+    }
+    Result::Err(X509Error::Untrusted)
 }

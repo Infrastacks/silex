@@ -234,3 +234,94 @@ pub fn parse_gpu_evidence_v1(let raw: Slice[u8]) -> Option[UnverifiedGpuEvidence
         cert_chain_len: chain as usize
     })
 }
+
+// Offsets are relative to the complete GET_MEASUREMENTS request and response.
+pub struct UnverifiedSpdmMeasurementReport {
+    pub request_nonce: [u8; 32],
+    pub responder_nonce: [u8; 32],
+    pub slot_id: u8,
+    pub measurement_block_count: u8,
+    pub measurement_record_offset: usize,
+    pub measurement_record_len: usize,
+    pub opaque_data_offset: usize,
+    pub opaque_data_len: usize,
+    pub fwid: [u8; 48],
+    pub signature_offset: usize
+}
+
+pub fn parse_spdm_measurement_report_v1(let raw: Slice[u8]) -> Option[UnverifiedSpdmMeasurementReport] {
+    if raw.len < 234usize || raw.len > 8192usize {
+        return Option::None;
+    }
+    let slot = raw[36];
+    if raw[0] != 17u8 || raw[1] != 224u8 || raw[2] != 1u8 || raw[3] != 255u8 || slot > 7u8 {
+        return Option::None;
+    }
+    let count = raw[41];
+    if raw[37] != 17u8 || raw[38] != 96u8 || raw[39] != 0u8 || raw[40] != slot || count == 0u8 || count > 64u8 {
+        return Option::None;
+    }
+    let sig = raw.len - 96;
+    let size = from_le_bytes_u32([raw[42], raw[43], raw[44], 0u8]);
+    if size > ((sig - 45 - 34) as u32) {
+        return Option::None;
+    }
+    let end = 45usize + (size as usize);
+    var p = 45usize;
+    for i in 0..(count as usize) {
+        if end - p < 7usize || raw[p] == 0u8 || raw[p] == 255u8 || raw[p + 1] != 1u8 {
+            return Option::None;
+        }
+        let n = from_le_bytes_u16(block[2](raw, p + 2)) as usize;
+        let value = from_le_bytes_u16(block[2](raw, p + 5)) as usize;
+        if n < 3usize || n > end - p - 4 || value != n - 3 {
+            return Option::None;
+        }
+        p = p + 4 + n;
+    }
+    if p != end {
+        return Option::None;
+    }
+    let opaque = end + 34;
+    let len = from_le_bytes_u16(block[2](raw, end + 32)) as usize;
+    if len > 1024usize || len != sig - opaque {
+        return Option::None;
+    }
+    p = opaque;
+    var entries = 0usize;
+    var fw = 0usize;
+    while p < sig {
+        if entries >= 64usize || sig - p < 4usize {
+            return Option::None;
+        }
+        entries = entries + 1;
+        let kind = from_le_bytes_u16(block[2](raw, p));
+        let n = from_le_bytes_u16(block[2](raw, p + 2)) as usize;
+        p = p + 4;
+        if n > sig - p {
+            return Option::None;
+        }
+        if kind == 20u16 {
+            if fw != 0usize || n != 48usize {
+                return Option::None;
+            }
+            fw = p;
+        }
+        p = p + n;
+    }
+    if fw == 0usize {
+        return Option::None;
+    }
+    Option::Some(UnverifiedSpdmMeasurementReport {
+        request_nonce: block[32](raw, 4),
+        responder_nonce: block[32](raw, end),
+        slot_id: slot,
+        measurement_block_count: count,
+        measurement_record_offset: 45usize,
+        measurement_record_len: size as usize,
+        opaque_data_offset: opaque,
+        opaque_data_len: len,
+        fwid: block[48](raw, fw),
+        signature_offset: sig
+    })
+}

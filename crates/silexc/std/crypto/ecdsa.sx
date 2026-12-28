@@ -893,3 +893,18 @@ pub fn ecdsa_p256_sign_rfc6979(
     secure_zero(inout z[..]);
     out_len != 0usize
 }
+
+// Hopper CRLs can use SHA-256 with a P-384 issuer. Preserve the
+// integer value of the shorter digest in the 48-byte scalar input.
+pub fn ecdsa_p384_sha256_verify_der(
+    let pubkey_sec1: Slice[u8],
+    let msg: Slice[u8],
+    let sig_der: Slice[u8]
+) -> bool {
+    let h = sha256(msg);
+    var padded = [0u8; 48];
+    for i in 0..32 {
+        padded[16 + i] = h[i];
+    }
+    verify(pubkey_sec1, padded[..], sig_der, curve384())
+}

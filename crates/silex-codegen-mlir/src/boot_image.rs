@@ -6,6 +6,8 @@
 //! PCD | PWT selects UC with the standard x86 reset PAT. The VMM must retain it.
 use std::collections::BTreeMap;
 
+mod igvm;
+
 type Result<T> = std::result::Result<T, String>;
 const PAGE: u64 = 4096;
 const ENTRY: u32 = 0x0010_0000;
@@ -48,6 +50,7 @@ const HELPERS: [(&str, &[u8]); 4] = [
 pub enum Format {
     Pvh,
     Multiboot2,
+    IgvmSevSnp,
 }
 
 fn add(a: u64, b: u64) -> Result<u64> {
@@ -287,11 +290,11 @@ impl<'a> Object<'a> {
                         && (info != 18
                             || s.group != Some(0)
                             || size == 0
-                            || entry.replace(s.addr + offset).is_some())
+                            || entry.replace(add(s.addr, offset)?).is_some())
                     {
                         return Err(format!("{name}: invalid or duplicate entry"));
                     }
-                    s.group.map(|_| s.addr + offset)
+                    s.group.map(|_| add(s.addr, offset)).transpose()?
                 }
             };
             values.push((name, value));
@@ -316,16 +319,15 @@ impl<'a> Object<'a> {
                 if off.checked_add(width).is_none_or(|end| end > target.size) {
                     return Err(context("relocation outside section"));
                 }
-                let place = target.addr + off;
+                let place = add(target.addr, off)?;
                 let v = relocate(kind, value, a, place).map_err(|e| context(&e))?;
                 if target.group.is_none() {
                     continue;
                 }
                 writes.reserve(place, width).map_err(|e| context(&e))?;
-                let start = index(layout.file_offset(place))?;
-                out.get_mut(start..start + index(width)?)
-                    .ok_or_else(|| context("invalid relocation destination"))?
-                    .copy_from_slice(&v[..index(width)?]);
+                layout
+                    .write(out, place, &v[..index(width)?])
+                    .map_err(|e| context(&e))?;
             }
         }
         Ok(())
@@ -436,13 +438,30 @@ fn imm(code: &mut Vec<u8>, op: &[u8], v: u64) {
 
 impl Layout {
     // The guard and stack have no file backing.
-    fn file_offset(&self, addr: u64) -> u64 {
+    fn file_offset(&self, addr: u64) -> Result<u64> {
         let gap = if addr >= self.data {
-            self.data - self.guard
+            self.data
+                .checked_sub(self.guard)
+                .ok_or("invalid stack gap")?
         } else {
             0
         };
-        PAGE + addr - BASE - gap
+        add(
+            PAGE,
+            addr.checked_sub(add(BASE, gap)?)
+                .ok_or("invalid segment address")?,
+        )
+    }
+
+    fn write(&self, out: &mut [u8], addr: u64, data: &[u8]) -> Result<()> {
+        let start = index(self.file_offset(addr)?)?;
+        let end = start
+            .checked_add(data.len())
+            .ok_or("file offset overflow")?;
+        out.get_mut(start..end)
+            .ok_or("invalid file range")?
+            .copy_from_slice(data);
+        Ok(())
     }
 
     fn stub(&self, main: u64) -> Result<Vec<u8>> {
@@ -562,7 +581,7 @@ impl Layout {
         c.extend([0; 10]); // zero IDT limit and base
         Ok(c)
     }
-    fn headers(&self, b: &mut [u8], format: Format) {
+    fn headers(&self, b: &mut [u8], format: Format) -> Result<()> {
         b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         for (o, v, n) in [
             (16, 2, 2),
@@ -609,13 +628,14 @@ impl Layout {
             3,
             1,
             6,
-            self.file_offset(self.data),
+            self.file_offset(self.data)?,
             self.data,
             self.bss - self.data,
             self.end - self.data,
             PAGE,
         );
         match format {
+            Format::IgvmSevSnp => return Err("IGVM has no ELF headers".into()),
             Format::Pvh => {
                 ph(4, 4, 4, 512, 0, 20, 20, 4);
                 for (i, v) in [4, 4, 18, 0x006e_6558, BASE].into_iter().enumerate() {
@@ -643,6 +663,7 @@ impl Layout {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -657,15 +678,19 @@ pub fn build_with_windows(
     stack_bytes: u64,
     windows: Windows,
 ) -> Result<Vec<u8>> {
+    let snp = matches!(format, Format::IgvmSevSnp);
+    if snp && (!windows.regions().is_empty() || windows.dma_bytes().is_some()) {
+        return Err("IGVM requires private RAM only".into());
+    }
     let mut objects = inputs
         .iter()
         .map(|(name, b)| Object::parse(b).map_err(|e| format!("{name}: {e}")))
         .collect::<Result<Vec<_>>>()?;
-    let mut cursor = BASE + STUB;
+    let mut cursor = add(BASE, STUB)?;
     let mut helpers = BTreeMap::new();
     for (name, body) in HELPERS {
         helpers.insert(name, cursor);
-        cursor += body.len() as u64;
+        cursor = add(cursor, body.len() as u64)?;
     }
     let mut place = |group, start| -> Result<u64> {
         let mut pos = start;
@@ -682,19 +707,24 @@ pub fn build_with_windows(
         Ok(pos)
     };
     let ro = align(place(0, cursor)?, PAGE)?;
-    let guard = align(place(1, ro)?.max(ro + 1), PAGE)?;
-    let stack = guard + PAGE;
+    let guard = align(place(1, ro)?.max(add(ro, 1)?), PAGE)?;
+    let stack = add(guard, PAGE)?;
     // Allow a page for return addresses outside measured frame sizes.
     let data = add(stack, add(align(stack_bytes, PAGE)?, PAGE)?)?;
     if data > LIMIT || stack_bytes == 0 {
         return Err("invalid boot stack size".into());
     }
-    let bss = align(place(2, data)?, 4)?;
+    let bss = align(place(2, data)?, if snp { PAGE } else { 4 })?;
     let tail = align(place(3, bss)?, PAGE)?;
     let dma = windows.dma.map(|len| (tail + PAGE, len));
     let tables = dma.map_or(tail, |(start, len)| start + len + PAGE);
-    let (end, runs) = windows.tables(tables);
-    if end >= LIMIT {
+    let (end, runs) = if snp {
+        // Eleven table pages, descriptor page, secrets and CPUID.
+        (add(tables, 14 * PAGE)?, Vec::new())
+    } else {
+        windows.tables(tables)
+    };
+    if end > LIMIT || (!snp && end == LIMIT) {
         return Err("boot memory limit exceeded".into());
     }
     let layout = Layout {
@@ -708,24 +738,28 @@ pub fn build_with_windows(
         tables,
         end,
     };
-    let mut out = vec![0; index(layout.file_offset(bss))?];
-    layout.headers(&mut out, format);
+    let mut out = vec![0; index(layout.file_offset(bss)?)?];
+    if !snp {
+        layout.headers(&mut out, format)?;
+    }
     for (name, body) in HELPERS {
-        let i = index(PAGE + helpers[name] - BASE)?;
-        out[i..i + body.len()].copy_from_slice(body);
+        layout.write(&mut out, helpers[name], body)?;
     }
     let mut entry = None;
     for ((name, _), obj) in inputs.iter().zip(objects) {
         for s in &obj.sections {
             if s.group.is_some() && !s.data.is_empty() {
-                let i = index(layout.file_offset(s.addr))?;
-                out[i..i + s.data.len()].copy_from_slice(s.data);
+                layout.write(&mut out, s.addr, s.data)?;
             }
         }
         obj.link(&mut out, &layout, &helpers, &mut entry)
             .map_err(|e| format!("{name}: {e}"))?;
     }
-    let stub = layout.stub(entry.ok_or("missing silex_main")?)?;
+    let main = entry.ok_or("missing silex_main")?;
+    if snp {
+        return igvm::emit(&layout, &out, main);
+    }
+    let stub = layout.stub(main)?;
     out[index(PAGE)?..index(PAGE)? + stub.len()].copy_from_slice(&stub);
     Ok(out)
 }
