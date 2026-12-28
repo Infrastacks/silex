@@ -81,6 +81,51 @@ exit:
   ret void
 }
 ";
+// Tied inputs supply the initial contents of each fixed output register.
+pub(super) const VMGEXIT: &str = "movq %rax, %rdx; shrq $$32, %rdx; movl $$0xc0010130, %ecx; wrmsr; .byte 0xf3, 0x0f, 0x01, 0xd9; movl $$0xc0010130, %ecx; rdmsr; shlq $$32, %rdx; orq %rdx, %rax";
+pub(super) const VM_REGS: &str = "={rax},0,~{rcx},~{rdx},~{dirflag},~{fpsr},~{flags},~{memory}";
+pub(super) const PVALIDATE: &str = "movzbl $2, %ecx; movzbl $3, %edx; .byte 0xf2, 0x0f, 0x01, 0xff; setc %cl; shll $$31, %ecx; andl $$0x7fffffff, %eax; orl %ecx, %eax";
+pub(super) const PV_REGS: &str = "={rax},0,r,r,~{rcx},~{rdx},~{dirflag},~{fpsr},~{flags},~{memory}";
+pub(super) const TDCALL: &str = ".byte 0x66, 0x0f, 0x01, 0xcc";
+pub(super) const TD_REGS: &str = "={rax},={rcx},={rdx},={r8},={r9},={r10},={r11},0,1,2,3,4,5,6,~{dirflag},~{fpsr},~{flags},~{memory}";
+
+fn tdcall(text: &mut String, key: &str, [leaf, c, d, r8, r9, addr, len]: [Value; 7]) -> String {
+    let key = format!("td{key}");
+    let t = format!("%{key}");
+    let regs = "{ i64, i64, i64, i64, i64, i64, i64 }";
+    writeln!(text,r#"  {t}enough = icmp uge i64 {len}, 6
+  br i1 {t}enough, label %{key}check, label %{key}short
+{key}short:
+  br label %{key}done
+{key}check:
+  switch i64 {leaf}, label %{key}reject [
+    i64 1, label %{key}call
+    i64 3, label %{key}call
+    i64 4, label %{key}call
+    i64 6, label %{key}call
+  ]
+{key}reject:
+  br label %{key}write
+{key}call:
+  {t}regs = call {regs} asm sideeffect "{TDCALL}", "{TD_REGS}"(i64 {leaf}, i64 {c}, i64 {d}, i64 {r8}, i64 {r9}, i64 0, i64 0)
+  {t}rax = extractvalue {regs} {t}regs, 0
+  br label %{key}write
+{key}write:
+  {t}status = phi i64 [ -1, %{key}reject ], [ {t}rax, %{key}call ]
+  {t}values = phi {regs} [ zeroinitializer, %{key}reject ], [ {t}regs, %{key}call ]
+  {t}ok = icmp eq i64 {t}status, 0
+  {t}base = inttoptr i64 {addr} to ptr"#).unwrap();
+    for n in 0..6 {
+        writeln!(text,"  {t}reg{n} = extractvalue {regs} {t}values, {}\n  {t}val{n} = select i1 {t}ok, i64 {t}reg{n}, i64 0\n  {t}ptr{n} = getelementptr i64, ptr {t}base, i64 {n}\n  store i64 {t}val{n}, ptr {t}ptr{n}, align 8",n+1).unwrap();
+    }
+    writeln!(
+        text,
+        "  br label %{key}done
+{key}done:"
+    )
+    .unwrap();
+    format!("phi i64 [ -1, %{key}short ], [ {t}status, %{key}write ]")
+}
 pub(super) fn port_template(
     bits: u16,
     write: bool,
@@ -660,6 +705,23 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     Op::WasiRandomGet(ptr, len) => {
                         format!("call i32 @__silex_random_get(i32 {ptr}, i32 {len})")
                     }
+                    Op::TeeVmgexit(..) | Op::TeePvalidate(..) | Op::TeeTdcall(..)
+                        if !freestanding
+                            || target.is_none()
+                            || sim.is_some()
+                            || triple != "x86_64-unknown-none-elf" =>
+                    {
+                        return Err("E0604_UNSUPPORTED_TARGET: TEE operations require freestanding x86_64-unknown-none-elf LLVM".into());
+                    }
+                    Op::TeeVmgexit(a) => {
+                        format!(r#"call i64 asm sideeffect "{VMGEXIT}", "{VM_REGS}"(i64 {a})"#)
+                    }
+                    Op::TeePvalidate(a, b, c) => {
+                        // The tied RAX operand must retain all 64 address bits.
+                        writeln!(text,r#"  {tmp} = call i64 asm sideeffect "{PVALIDATE}", "{PV_REGS}"(i64 {a}, i8 {b}, i8 {c})"#).unwrap();
+                        format!("trunc i64 {tmp} to i32")
+                    }
+                    Op::TeeTdcall(args) => tdcall(&mut text, &key, *args),
                     Op::PioIn(..) | Op::PioOut(..)
                         if !freestanding || !triple.starts_with("x86_64-") =>
                     {

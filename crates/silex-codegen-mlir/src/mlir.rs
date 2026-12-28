@@ -1,6 +1,66 @@
 //! Textual SSA projection. Addresses remain words until an LLVM memory operation.
+use super::llvm_ir::{PV_REGS, PVALIDATE, TD_REGS, TDCALL, VM_REGS, VMGEXIT};
 use silex_ir::{Edge, IrInst as Op, IrProgram, IrTerminator as Term, Linkage, Value};
 use std::fmt::Write;
+
+fn tdcall(
+    text: &mut String,
+    key: &str,
+    result: Value,
+    [leaf, c, d, r8, r9, addr, len]: [Value; 7],
+) {
+    let t = format!("%td{key}");
+    let regs = "!llvm.struct<(i64, i64, i64, i64, i64, i64, i64)>";
+    writeln!(
+        text,
+        "    {t}err = arith.constant -1 : i64
+    {t}zero = arith.constant 0 : i64
+    {t}six = arith.constant 6 : i64
+    {t}short = arith.cmpi ult, {len}, {t}six : i64
+    {result} = scf.if {t}short -> (i64) {{
+      scf.yield {t}err : i64
+    }} else {{"
+    )
+    .unwrap();
+    for n in [1, 3, 4, 6] {
+        writeln!(
+            text,
+            "      {t}n{n} = arith.constant {n} : i64
+      {t}is{n} = arith.cmpi eq, {leaf}, {t}n{n} : i64"
+        )
+        .unwrap();
+    }
+    writeln!(text,r#"      {t}a = arith.ori {t}is1, {t}is3 : i1
+      {t}b = arith.ori {t}is4, {t}is6 : i1
+      {t}allowed = arith.ori {t}a, {t}b : i1
+      {t}status, {t}values = scf.if {t}allowed -> (i64, {regs}) {{
+        {t}regs = llvm.inline_asm has_side_effects "{TDCALL}", "{TD_REGS}" {leaf}, {c}, {d}, {r8}, {r9}, {t}zero, {t}zero : (i64, i64, i64, i64, i64, i64, i64) -> {regs}
+        {t}rax = llvm.extractvalue {t}regs[0] : {regs}
+        scf.yield {t}rax, {t}regs : i64, {regs}
+      }} else {{
+        {t}empty = llvm.mlir.zero : {regs}
+        scf.yield {t}err, {t}empty : i64, {regs}
+      }}
+      {t}ok = arith.cmpi eq, {t}status, {t}zero : i64
+      {t}base = llvm.inttoptr {addr} : i64 to !llvm.ptr"#).unwrap();
+    for n in 0..6 {
+        writeln!(
+            text,
+            "      {t}reg{n} = llvm.extractvalue {t}values[{}] : {regs}
+      {t}val{n} = arith.select {t}ok, {t}reg{n}, {t}zero : i64
+      {t}ptr{n} = llvm.getelementptr {t}base[{n}] : (!llvm.ptr) -> !llvm.ptr, i64
+      llvm.store {t}val{n}, {t}ptr{n} : i64, !llvm.ptr",
+            n + 1
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        "      scf.yield {t}status : i64
+    }}"
+    )
+    .unwrap();
+}
 
 fn mlty(t: silex_ir::IrType) -> String {
     use silex_ir::IrType::{F32, F64};
@@ -410,6 +470,22 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                     | Op::WasiFdWriteHandle(..)
                     | Op::WasiFdClose(..) => {
                         return Err("unsupported WASI instruction in MLIR".into());
+                    }
+                    Op::TeeVmgexit(..) | Op::TeePvalidate(..) | Op::TeeTdcall(..)
+                        if gpu || !freestanding || target != "x86_64-unknown-none-elf" =>
+                    {
+                        return Err("E0604_UNSUPPORTED_TARGET: TEE operations require freestanding x86_64-unknown-none-elf LLVM".into());
+                    }
+                    Op::TeeVmgexit(a) => format!(
+                        r#"llvm.inline_asm has_side_effects "{VMGEXIT}", "{VM_REGS}" {a} : (i64) -> i64"#
+                    ),
+                    Op::TeePvalidate(a, b, c) => {
+                        writeln!(text,r#"    {tmp} = llvm.inline_asm has_side_effects "{PVALIDATE}", "{PV_REGS}" {a}, {b}, {c} : (i64, i8, i8) -> i64"#).unwrap();
+                        format!("arith.trunci {tmp} : i64 to i32")
+                    }
+                    Op::TeeTdcall(args) => {
+                        tdcall(&mut text, &key, inst.outputs[0], *args);
+                        continue;
                     }
                     Op::PioIn(..) | Op::PioOut(..)
                         if !freestanding || !target.starts_with("x86_64-") =>

@@ -504,6 +504,9 @@ impl Graph<'_, '_> {
                 | K::WasiFdClose
                 | K::MmioRead(..)
                 | K::MmioWrite(..)
+                | K::TeeVmgexit
+                | K::TeePvalidate
+                | K::TeeTdcall
                 | K::PioIn(..)
                 | K::PioOut(..)
                 | K::MmioFence

@@ -191,3 +191,46 @@ pub fn parse_tdx_quote_v4(let raw: Slice[u8]) -> Option[UnverifiedTdxQuote] {
         report_data: block[64](raw, 568)
     })
 }
+
+// SXGA framing only. The ordinal, nonce and opaque payloads are untrusted.
+pub struct UnverifiedGpuEvidence {
+    pub version: u32,
+    pub unverified_device_ordinal: u32,
+    pub nonce: [u8; 32],
+    pub report_offset: usize,
+    pub report_len: usize,
+    pub cert_chain_offset: usize,
+    pub cert_chain_len: usize
+}
+
+pub fn parse_gpu_evidence_v1(let raw: Slice[u8]) -> Option[UnverifiedGpuEvidence] {
+    if raw.len < 54usize || raw.len > 13364usize {
+        return Option::None;
+    }
+    if raw[0] != 0x53u8 || raw[1] != 0x58u8 || raw[2] != 0x47u8 || raw[3] != 0x41u8 {
+        return Option::None;
+    }
+    let version = from_le_bytes_u32(block[4](raw, 4));
+    if version != 1u32 {
+        return Option::None;
+    }
+    let report = from_le_bytes_u32(block[4](raw, 44));
+    let chain = from_le_bytes_u32(block[4](raw, 48));
+    if report == 0u32 || report > 8192u32 || chain == 0u32 || chain > 5120u32 {
+        return Option::None;
+    }
+    // Both lengths are bounded before conversion and addition.
+    let chain_offset = 52usize + (report as usize);
+    if chain_offset + (chain as usize) != raw.len {
+        return Option::None;
+    }
+    Option::Some(UnverifiedGpuEvidence {
+        version: version,
+        unverified_device_ordinal: from_le_bytes_u32(block[4](raw, 8)),
+        nonce: block[32](raw, 12),
+        report_offset: 52usize,
+        report_len: report as usize,
+        cert_chain_offset: chain_offset,
+        cert_chain_len: chain as usize
+    })
+}

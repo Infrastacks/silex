@@ -164,21 +164,31 @@ pub fn admit(
             );
         }
         for f in &p.mono_fns {
-            if !cpu_io || !p.target_layout.triple.starts_with("x86_64-") {
+            let triple = p.target_layout.triple;
+            if !cpu_io || triple != "x86_64-unknown-none-elf" {
                 f.body.visit(&mut |e| {
-                    if matches!(
-                        e.kind,
-                        HirExprKind::Call {
-                            callee: Callee::Intrinsic(
-                                IntrinsicKind::PioIn(_) | IntrinsicKind::PioOut(_)
+                    if let HirExprKind::Call {
+                        callee: Callee::Intrinsic(kind),
+                        ..
+                    } = &e.kind
+                    {
+                        match kind {
+                            IntrinsicKind::TeeVmgexit
+                            | IntrinsicKind::TeePvalidate
+                            | IntrinsicKind::TeeTdcall => error(
+                                ErrorCode::E0604_UNSUPPORTED_TARGET,
+                                "TEE operations require freestanding x86_64-unknown-none-elf",
                             ),
-                            ..
+                            IntrinsicKind::PioIn(_) | IntrinsicKind::PioOut(_)
+                                if !cpu_io || !triple.starts_with("x86_64-") =>
+                            {
+                                error(
+                                    ErrorCode::E0604_UNSUPPORTED_TARGET,
+                                    "port I/O requires freestanding x86_64",
+                                );
+                            }
+                            _ => {}
                         }
-                    ) {
-                        error(
-                            ErrorCode::E0604_UNSUPPORTED_TARGET,
-                            "port I/O requires freestanding x86_64",
-                        );
                     }
                 });
             }

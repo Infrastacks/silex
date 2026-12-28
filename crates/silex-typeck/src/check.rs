@@ -4455,13 +4455,19 @@ impl FnChecker<'_, '_> {
         use crate::types::CapPolicyId;
         use silex_ast::CapPolicy;
         let triple = self.type_env().target_layout.triple;
-        if matches!(kind, IntrinsicKind::PioIn(_) | IntrinsicKind::PioOut(_))
-            && (self.is_kernel || !triple.starts_with("x86_64-"))
+        if matches!(
+            kind,
+            IntrinsicKind::TeeVmgexit
+                | IntrinsicKind::TeePvalidate
+                | IntrinsicKind::TeeTdcall
+                | IntrinsicKind::PioIn(_)
+                | IntrinsicKind::PioOut(_)
+        ) && (self.is_kernel || !triple.starts_with("x86_64-"))
         {
             diags.push(Diagnostic::error(
                 ErrorCode::E0604_UNSUPPORTED_TARGET,
                 span,
-                "port I/O requires freestanding x86_64",
+                "port I/O or TEE operations require freestanding x86_64",
             ));
         }
         if let IntrinsicKind::Numeric(op) = kind

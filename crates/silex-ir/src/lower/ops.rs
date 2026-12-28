@@ -671,6 +671,11 @@ impl Cx<'_, '_> {
                 }
                 out
             }
+            K::TeeVmgexit => self.b.one(I64, IrInst::TeeVmgexit(input[0])),
+            K::TeePvalidate => self
+                .b
+                .one(I32, IrInst::TeePvalidate(input[0], input[1], input[2])),
+            K::TeeTdcall => self.b.one(I64, IrInst::TeeTdcall(input.try_into()?)),
             K::PioIn(i) => {
                 let ty = match i {
                     IntPrim::U8 => I8,

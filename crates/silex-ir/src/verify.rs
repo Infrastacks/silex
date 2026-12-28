@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 impl IrInst {
     pub fn inputs(&self) -> Vec<Value> {
         match self {
+            Self::TeeTdcall(args) => args.to_vec(),
             Self::ParForChunks { args, .. } => args.to_vec(),
             Self::ThreadSpawn { arg_ptr, .. } => vec![*arg_ptr],
             Self::ThreadJoin {
@@ -20,6 +21,7 @@ impl IrInst {
             Self::WasiClockTimeGet(a, b) | Self::WasiRandomGet(a, b) => vec![*a, *b],
             Self::DmaAtomicLoad(a, _)
             | Self::AtomicLoad(a, _)
+            | Self::TeeVmgexit(a)
             | Self::PioIn(a)
             | Self::MmioRead(a)
             | Self::WasiFdClose(a, _) => vec![*a],
@@ -31,7 +33,8 @@ impl IrInst {
             | Self::MmioWrite(a, b) => {
                 vec![*a, *b]
             }
-            Self::GpuMmaStep(a, b, c)
+            Self::TeePvalidate(a, b, c)
+            | Self::GpuMmaStep(a, b, c)
             | Self::DmaAtomicCas(a, b, c, _, _)
             | Self::AtomicCas(a, b, c, _, _) => vec![*a, *b, *c],
             Self::GpuBarrier
@@ -299,6 +302,9 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
         | I::MmioRead(..)
         | I::MmioWrite(..)
         | I::MmioWidths(_)
+        | I::TeeVmgexit(..)
+        | I::TeePvalidate(..)
+        | I::TeeTdcall(..)
         | I::PioIn(..)
         | I::PioOut(..)
         | I::MmioFence => {
@@ -695,6 +701,11 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::DmaAtomicStore(a, v, _) | IrInst::AtomicStore(a, v, _) => {
             a.ty == program.word() && matches!(v.ty, IrType::Int(32 | 64)) && results.is_empty()
         }
+        IrInst::TeeVmgexit(a) => a.ty == I64 && results == [I64],
+        IrInst::TeePvalidate(a, b, c) => {
+            a.ty == I64 && b.ty == I8 && c.ty == I8 && results == [crate::I32]
+        }
+        IrInst::TeeTdcall(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::PioIn(port) => {
             program.target_layout.triple.starts_with("x86_64-")
                 && port.ty == IrType::Int(16)
@@ -1290,6 +1301,9 @@ fn check(
                 | IrInst::WasiFdClose(..)
                 | IrInst::MmioRead(..)
                 | IrInst::MmioWrite(..)
+                | IrInst::TeeVmgexit(..)
+                | IrInst::TeePvalidate(..)
+                | IrInst::TeeTdcall(..)
                 | IrInst::PioIn(..)
                 | IrInst::PioOut(..)
                 | IrInst::MmioFence
@@ -1344,6 +1358,20 @@ pub fn verify_ir(program: &IrProgram) -> Result<(), Vec<String>> {
 pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), Vec<String>> {
     if !program.target_layout.valid() || program.source_triple != program.target_layout.triple {
         return Err(vec!["E0604_UNSUPPORTED_TARGET: invalid IR layout".into()]);
+    }
+    for f in &program.functions {
+        if (f.linkage == Linkage::GpuKernel || !program.target_layout.triple.starts_with("x86_64-"))
+            && f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                matches!(
+                    i.kind,
+                    IrInst::TeeVmgexit(..) | IrInst::TeePvalidate(..) | IrInst::TeeTdcall(..)
+                )
+            })
+        {
+            return Err(vec![
+                "E0604_UNSUPPORTED_TARGET: TEE operations require an x86_64 CPU".into(),
+            ]);
+        }
     }
     let mut parallel = false;
     for f in &program.functions {
@@ -1428,6 +1456,9 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     | IrInst::WasiFdReadHandle(..)
                     | IrInst::WasiFdWriteHandle(..)
                     | IrInst::WasiFdClose(..)
+                    | IrInst::TeeVmgexit(..)
+                    | IrInst::TeePvalidate(..)
+                    | IrInst::TeeTdcall(..)
                     | IrInst::PioIn(..)
                     | IrInst::PioOut(..)
                     | IrInst::MmioFence
@@ -1518,6 +1549,9 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::MmioRead(..)
             | Op::MmioWrite(..)
             | Op::MmioWidths(..)
+            | Op::TeeVmgexit(..)
+            | Op::TeePvalidate(..)
+            | Op::TeeTdcall(..)
             | Op::PioIn(..)
             | Op::PioOut(..)
             | Op::MmioFence

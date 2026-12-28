@@ -312,9 +312,13 @@ pub fn compile(
                     | Op::WasiFdClose(..) => {
                         return Err("WASI requires LLVM wasm32-wasip1".into());
                     }
-                    Op::PioIn(..) | Op::PioOut(..) => {
+                    Op::TeeVmgexit(..)
+                    | Op::TeePvalidate(..)
+                    | Op::TeeTdcall(..)
+                    | Op::PioIn(..)
+                    | Op::PioOut(..) => {
                         return Err(
-                            "E0604_UNSUPPORTED_TARGET: port I/O requires freestanding x86_64"
+                            "E0604_UNSUPPORTED_TARGET: port I/O or TEE operations require freestanding x86_64"
                                 .into(),
                         );
                     }

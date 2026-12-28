@@ -371,6 +371,9 @@ pub enum IntrinsicKind {
     WasiFdClose,
     MmioRead(IntPrim),
     MmioWrite(IntPrim),
+    TeeVmgexit,
+    TeePvalidate,
+    TeeTdcall,
     PioIn(IntPrim),
     PioOut(IntPrim),
     MmioFence,
@@ -489,6 +492,9 @@ impl IntrinsicKind {
             Self::MmioRegion
                 | Self::MmioRead(_)
                 | Self::MmioWrite(_)
+                | Self::TeeVmgexit
+                | Self::TeePvalidate
+                | Self::TeeTdcall
                 | Self::PioIn(_)
                 | Self::PioOut(_)
                 | Self::MmioFence
@@ -720,6 +726,9 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "mmio_read_u16" => return Some(IntrinsicKind::MmioRead(IntPrim::U16)),
         "mmio_write_u8" => return Some(IntrinsicKind::MmioWrite(IntPrim::U8)),
         "mmio_write_u16" => return Some(IntrinsicKind::MmioWrite(IntPrim::U16)),
+        "tee_vmgexit" => return Some(IntrinsicKind::TeeVmgexit),
+        "tee_pvalidate" => return Some(IntrinsicKind::TeePvalidate),
+        "tee_tdcall" => return Some(IntrinsicKind::TeeTdcall),
         "pio_in_u8" => return Some(IntrinsicKind::PioIn(IntPrim::U8)),
         "pio_in_u16" => return Some(IntrinsicKind::PioIn(IntPrim::U16)),
         "pio_in_u32" => return Some(IntrinsicKind::PioIn(IntPrim::U32)),
@@ -1246,6 +1255,23 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
             vec![shared(Ty::Atomic(i)), p_copy(int_ty(i)), p_copy(int_ty(i))],
             int_ty(i),
         ),
+        K::TeeVmgexit => sig(vec![word()], int_ty(IntPrim::U64)),
+        K::TeePvalidate => sig(
+            vec![
+                word(),
+                p_copy(Ty::Prim(PrimType::Bool)),
+                p_copy(Ty::Prim(PrimType::Bool)),
+            ],
+            int_ty(IntPrim::U32),
+        ),
+        K::TeeTdcall => {
+            let mut params = vec![word(); 5];
+            params.push(IntrinsicParam {
+                mode: ParamMode::Inout,
+                ty: SpacedTy::host(Ty::MutSlice(Box::new(int_ty(IntPrim::U64)))),
+            });
+            sig(params, int_ty(IntPrim::U64))
+        }
         K::PioIn(i) => sig(vec![p_copy(int_ty(IntPrim::U16))], int_ty(i)),
         K::PioOut(i) => sig(
             vec![p_copy(int_ty(IntPrim::U16)), p_copy(int_ty(i))],

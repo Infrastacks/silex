@@ -164,6 +164,10 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
             | IrInst::MmioRead(..)
             | IrInst::MmioWrite(..)
             | IrInst::PioIn(..) | IrInst::PioOut(..) | IrInst::MmioFence
+            // Reserve spill space for the fixed x86 register constraints.
+            | IrInst::TeeVmgexit(..)
+            | IrInst::TeePvalidate(..)
+            | IrInst::TeeTdcall(..)
             | IrInst::DmaCopyFrom { .. }
             | IrInst::DmaCopyTo { .. } => true,
             IrInst::Binary("udiv" | "sdiv" | "urem" | "srem", a, _) => {

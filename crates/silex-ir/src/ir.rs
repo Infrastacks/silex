@@ -157,6 +157,10 @@ pub enum IrInst {
     /// Volatile device operations shared by checked DMA slices and MMIO regions.
     MmioRead(Value),
     MmioWrite(Value, Value),
+    TeeVmgexit(Value),
+    TeePvalidate(Value, Value, Value),
+    /// Leaf, RCX, RDX, R8, R9, output address and element count.
+    TeeTdcall([Value; 7]),
     PioIn(Value),
     PioOut(Value, Value),
     MmioFence,
