@@ -85,13 +85,14 @@ pub enum FsOp {
     Sync,
     Close,
     MmapRo,
+    MmapRoStrict,
     MmapClose,
 }
 impl FsOp {
     pub fn allows_mode(self, mode: silex_ast::FsMode) -> bool {
         use silex_ast::FsMode::{ReadOnly, ReadWrite};
         match self {
-            Self::MmapRo | Self::MmapClose => mode == ReadOnly,
+            Self::MmapRo | Self::MmapRoStrict | Self::MmapClose => mode == ReadOnly,
             Self::Write | Self::Pwrite | Self::Sync => mode == ReadWrite,
             Self::Open | Self::Close | Self::Read | Self::Pread | Self::ReadEnclave => true,
         }
@@ -110,6 +111,7 @@ impl FsOp {
             Self::Sync => "__silex_fs_sync",
             Self::Close => "__silex_fs_close",
             Self::MmapRo => "__silex_fs_mmap_ro",
+            Self::MmapRoStrict => "__silex_fs_mmap_ro_strict",
             Self::MmapClose => "__silex_fs_mmap_close",
         }
     }
@@ -705,6 +707,7 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "clock_utc_secs" => return Some(IntrinsicKind::Host(HostOp::ClockUtcSecs)),
         "rng_fill" => return Some(IntrinsicKind::Host(HostOp::RngFill)),
         "rng_fill_enclave" => return Some(IntrinsicKind::Host(HostOp::RngFillEnclave)),
+        "fs_mmap_ro_strict" => return Some(IntrinsicKind::Fs(FsOp::MmapRoStrict)),
         "fs_mmap_ro" => return Some(IntrinsicKind::Fs(FsOp::MmapRo)),
         "mmap_close" => return Some(IntrinsicKind::Fs(FsOp::MmapClose)),
         "mmap_as_slice" => return Some(IntrinsicKind::MmapAsSlice),
@@ -1121,7 +1124,7 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
                     mode: ParamMode::Sink,
                     ty: SpacedTy::host(Ty::MmapRo(CapPolicyId::FS_READ)),
                 },
-                Close | FsOp::MmapRo => IntrinsicParam {
+                Close | FsOp::MmapRo | FsOp::MmapRoStrict => IntrinsicParam {
                     mode: ParamMode::Sink,
                     ty: SpacedTy::host(handle.clone()),
                 },
@@ -1137,7 +1140,7 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
                     ty: SpacedTy::new(Ty::MutSlice(Box::new(u8_ty)), MemorySpace::Enclave),
                 }),
                 Read | Pread => params.push(exclusive(Ty::MutSlice(Box::new(u8_ty)))),
-                FsOp::MmapRo => params.push(p_copy(int_ty(IntPrim::Usize))),
+                FsOp::MmapRo | FsOp::MmapRoStrict => params.push(p_copy(int_ty(IntPrim::Usize))),
                 Sync | Close | FsOp::MmapClose => {}
             }
             if op == Open {
@@ -1145,7 +1148,7 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
             }
             let ok = match op {
                 Open => handle,
-                FsOp::MmapRo => Ty::MmapRo(CapPolicyId::FS_READ),
+                FsOp::MmapRo | FsOp::MmapRoStrict => Ty::MmapRo(CapPolicyId::FS_READ),
                 Sync | Close | FsOp::MmapClose => Ty::Unit,
                 _ => int_ty(IntPrim::Usize),
             };

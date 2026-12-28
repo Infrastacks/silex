@@ -70,6 +70,20 @@ fn header() -> Vec<u8> {
         .flat_map(u32::to_le_bytes)
         .collect()
 }
+fn signed(mut bytes: Vec<u8>) -> Vec<u8> {
+    for record in [
+        "silex.spv.abi.v2 mixed local_size_x=64 shared_bytes=0 args=ro2@gpu,u64@host,rw4@gpu",
+        "silex.spv.abi.v2 fixed local_size_x=128 shared_bytes=16 args=none",
+    ] {
+        let words = 1 + (record.len() + 1).div_ceil(4);
+        bytes.extend(330_u16.to_le_bytes());
+        bytes.extend(u16::try_from(words).unwrap().to_le_bytes());
+        bytes.extend(record.as_bytes());
+        bytes.push(0);
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+    }
+    bytes
+}
 fn mock(dir: &Path) -> Command {
     let path = dir.join("fixture");
     fs::write(&path, header()).unwrap();
@@ -98,6 +112,7 @@ fn run(c: &mut Command) {
 }
 
 fn verify(dir: &Path) {
+    fs::write(dir.join("expected"), signed(header())).unwrap();
     run(Command::new("python3").current_dir(dir.join("out")).args([
         "-c",
         r"
@@ -107,6 +122,15 @@ assert sorted(x.name for x in p('.').iterdir()) == ['m.spv','m.spv.bin.gpu.json'
 data = p('m.spv').read_bytes()
 assert len(data) >= 20 and len(data)%4 == 0
 assert struct.unpack_from('<II',data) == (0x07230203,0x00010500)
+pos = 20
+records = []
+while pos < len(data):
+    op, wc = struct.unpack_from('<HH',data,pos)
+    assert wc and pos+4*wc <= len(data)
+    if op == 330:
+        records.append(data[pos:pos+4*wc])
+    pos += 4*wc
+assert b''.join(records) == p('../expected').read_bytes()[20:]
 doc = json.loads(p('m.spv.bin.gpu.json').read_bytes())
 args = [('slice_ro','gpu',2),('slice_len','host',8),('scalar_u64','host',0),
         ('slice_rw','gpu',4),('slice_len','host',8)]
@@ -129,7 +153,7 @@ fn binary_metadata_and_cache() {
     verify(&d.0);
     let bin = d.0.join("out/m.spv");
     let meta = d.0.join("out/m.spv.bin.gpu.json");
-    assert_eq!(fs::read(&bin).unwrap(), header());
+    assert_eq!(fs::read(&bin).unwrap(), signed(header()));
     let first = fs::read(&meta).unwrap();
     let mut cached = mock(&d.0);
     cached.args(["--cache-dir", "cache"]);
@@ -139,13 +163,13 @@ fn binary_metadata_and_cache() {
     changed[8] = 42;
     fs::write(d.0.join("fixture"), &changed).unwrap();
     run(&mut cached);
-    assert_eq!(fs::read(&bin).unwrap(), changed);
+    assert_eq!(fs::read(&bin).unwrap(), signed(changed.clone()));
     verify(&d.0);
     let validated = fs::read(&meta).unwrap();
     fs::write(d.0.join("fixture"), header()).unwrap();
     tool(&d.0, "spirv-val", "exit 1");
     fails_with(&mut cached, ERROR);
-    assert_eq!(fs::read(&bin).unwrap(), changed);
+    assert_eq!(fs::read(&bin).unwrap(), signed(changed.clone()));
     assert_eq!(fs::read(&meta).unwrap(), validated);
     fs::remove_file(bin).unwrap();
     fs::remove_file(meta).unwrap();
@@ -205,6 +229,8 @@ fn corrupt_or_unvalidated_binary() {
         magic,
         version,
         [header(), vec![0; 2]].concat(),
+        [header(), vec![0; 4]].concat(),
+        [header(), vec![71, 0, 4, 0]].concat(),
         header()[..16].to_vec(),
     ] {
         fs::write(d.0.join("fixture"), bytes).unwrap();

@@ -12,6 +12,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, Linkage, Module};
 use cranelift_object::ObjectModule;
 use silex_ir::{IrInst as Op, IrProgram, IrTerminator as Term, IrType, Linkage as Abi};
+use silex_typeck::intrinsics::FsOp;
 use std::collections::HashMap;
 const TRAP: TrapCode = TrapCode::unwrap_user(1);
 fn ty(t: IrType) -> Type {
@@ -290,7 +291,23 @@ pub fn compile(
                         }
                         b.inst_results(call)[0]
                     }
-                    op @ (Op::Host(..) | Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
+                    op @ (Op::Host(..)
+                    | Op::Fs(
+                        FsOp::MmapRo
+                        | FsOp::MmapRoStrict
+                        | FsOp::MmapClose
+                        | FsOp::Open
+                        | FsOp::Read
+                        | FsOp::ReadEnclave
+                        | FsOp::Write
+                        | FsOp::Pread
+                        | FsOp::Pwrite
+                        | FsOp::Sync
+                        | FsOp::Close,
+                        ..,
+                    )
+                    | Op::Proc(..)
+                    | Op::Net(..)) => {
                         let (symbol, values) = op.native_call().unwrap();
                         let mut sig = module.make_signature();
                         sig.params

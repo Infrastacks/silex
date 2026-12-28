@@ -4580,7 +4580,9 @@ impl FnChecker<'_, '_> {
                 kind,
                 IntrinsicKind::MmapAsSlice
                     | IntrinsicKind::Fs(
-                        crate::intrinsics::FsOp::MmapRo | crate::intrinsics::FsOp::MmapClose
+                        crate::intrinsics::FsOp::MmapRo
+                            | crate::intrinsics::FsOp::MmapRoStrict
+                            | crate::intrinsics::FsOp::MmapClose
                     )
             )
         {
@@ -4977,7 +4979,7 @@ impl FnChecker<'_, '_> {
                             },
                         ));
                     }
-                    if op == FsOp::MmapRo
+                    if matches!(op, FsOp::MmapRo | FsOp::MmapRoStrict)
                         && let Ty::Result { ok, .. } = &mut sig.ret.ty
                     {
                         **ok = Ty::MmapRo(id);

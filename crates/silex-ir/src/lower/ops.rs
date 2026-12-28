@@ -538,10 +538,10 @@ impl Cx<'_, '_> {
                         } else if op == FsOp::MmapClose {
                             values =
                                 vec![self.b.load(I64, input[0], 0), self.b.load(I64, input[0], 8)];
-                        } else if !matches!(op, FsOp::Close | FsOp::MmapRo) {
+                        } else if !matches!(op, FsOp::Close | FsOp::MmapRo | FsOp::MmapRoStrict) {
                             values[0] = self.b.load(I32, values[0], 0);
                         }
-                        if op == FsOp::MmapRo {
+                        if matches!(op, FsOp::MmapRo | FsOp::MmapRoStrict) {
                             let dst = self.offset(out, repr.variants[0][0]);
                             values.extend([dst, self.offset(dst, 8)]);
                         } else if !matches!(op, FsOp::Close | FsOp::Sync | FsOp::MmapClose) {

@@ -453,7 +453,8 @@ fn policy_granted(
 pub fn fs_import(name: &str) -> bool {
     matches!(
         name,
-        "mmap"
+        "geteuid"
+            | "mmap"
             | "munmap"
             | "mprotect"
             | "_exit"
@@ -761,7 +762,7 @@ pub fn authorized_expected(
                 {
                     *id
                 }
-                (FsOp::MmapRo, Some(Ty::FileHandle(id)))
+                (FsOp::MmapRo | FsOp::MmapRoStrict, Some(Ty::FileHandle(id)))
                     if matches!(&e.ty.ty, Ty::Result { ok, .. } if **ok == Ty::MmapRo(*id)) => *id,
                 (FsOp::MmapClose, Some(Ty::MmapRo(id))) |
                 (FsOp::Read | FsOp::ReadEnclave | FsOp::Write | FsOp::Pread

@@ -340,3 +340,95 @@ done:
     }
     return error;
 }
+
+static int silex_fs_strict_meta_ok(const struct stat *st, uid_t euid) {
+    return (st->st_uid == 0 || st->st_uid == euid) && st->st_nlink == 1 &&
+           !(st->st_mode & 0022) && !(st->st_mode & (S_ISUID | S_ISGID));
+}
+
+static int same_timestamp(struct timespec a, struct timespec b) {
+    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+}
+
+// Compare two observations of the open file. They do not authenticate its bytes.
+int32_t __silex_fs_mmap_ro_strict(int32_t fd, size_t max_bytes, uint64_t *out_ptr, size_t *out_len) {
+    if (out_ptr) *out_ptr = 0;
+    if (out_len) *out_len = 0;
+    if (fd < 3) return SX_EBADF;
+
+    int error = SX_EINVAL;
+    void *buf = MAP_FAILED;
+    size_t len = 0;
+    struct stat pre, post;
+    if (!out_ptr || !out_len || !max_bytes || (uint64_t)max_bytes > MMAP_RO_MAX_BYTES)
+        goto done;
+    if (fstat(fd, &pre)) {
+        error = portable(errno);
+        goto done;
+    }
+    if (!S_ISREG(pre.st_mode) || pre.st_size <= 0) goto done;
+    if ((uint64_t)pre.st_size > (uint64_t)max_bytes || (uint64_t)pre.st_size > (uint64_t)SIZE_MAX) {
+        error = SX_EFBIG;
+        goto done;
+    }
+    if (!silex_fs_strict_meta_ok(&pre, geteuid())) {
+        error = SX_EPERM;
+        goto done;
+    }
+    len = (size_t)pre.st_size;
+    buf = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) {
+        error = portable(errno);
+        goto done;
+    }
+    if (!buf) {
+        error = SX_ENOMEM;
+        goto done;
+    }
+    for (size_t off = 0; off < len;) {
+        size_t step = len - off;
+        if (step > 0x7ffff000ULL) step = (size_t)0x7ffff000ULL;
+        ssize_t n = pread(fd, (uint8_t *)buf + off, step, (off_t)off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            error = n ? portable(errno) : SX_EIO;
+            goto done;
+        }
+        off += (size_t)n;
+    }
+    uint8_t probe;
+    ssize_t r;
+    do {
+        r = pread(fd, &probe, 1, (off_t)len);
+    } while (r < 0 && errno == EINTR);
+    if (r != 0) {
+        error = SX_EIO;
+        goto done;
+    }
+    if (fstat(fd, &post) || post.st_dev != pre.st_dev || post.st_ino != pre.st_ino ||
+        post.st_uid != pre.st_uid || post.st_gid != pre.st_gid || post.st_mode != pre.st_mode ||
+        post.st_nlink != 1 || post.st_size != pre.st_size ||
+#ifdef __APPLE__
+        !same_timestamp(post.st_mtimespec, pre.st_mtimespec) ||
+        !same_timestamp(post.st_ctimespec, pre.st_ctimespec)
+#else
+        !same_timestamp(post.st_mtim, pre.st_mtim) ||
+        !same_timestamp(post.st_ctim, pre.st_ctim)
+#endif
+    ) {
+        error = SX_EPERM;
+        goto done;
+    }
+    error = mprotect(buf, len, PROT_READ) ? portable(errno) : 0;
+done:
+    if (error && buf != MAP_FAILED) release_snapshot(buf, len);
+    if (close(fd) && !error) {
+        error = portable(errno);
+        release_snapshot(buf, len);
+    }
+    if (!error) {
+        *out_ptr = (uint64_t)(uintptr_t)buf;
+        *out_len = len;
+    }
+    return error;
+}

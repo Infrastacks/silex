@@ -10,10 +10,22 @@ use std::{
 
 const BUFFER: &str =
     "!spirv.ptr<!spirv.struct<(!spirv.rtarray<i64, stride=8> [0])>, StorageBuffer>";
+const READ_ONLY: &str =
+    "!spirv.ptr<!spirv.struct<(!spirv.rtarray<i64, stride=8> [0, NonWritable])>, StorageBuffer>";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpirvKernelAbiRecord {
+    pub name: String,
+    pub local_size_x: u64,
+    pub shared_bytes: u64,
+    pub args: Vec<String>,
+}
+
 const BUILTINS: [&str; 3] = ["LocalInvocationId", "WorkgroupId", "NumWorkgroups"];
 
 struct Shader<'a> {
     f: &'a IrFunction,
+    buffers: BTreeMap<usize, &'static str>,
     text: String,
     // Keep the logical buffer identity separate from its byte offset.
     bases: BTreeMap<usize, usize>,
@@ -111,9 +123,10 @@ impl Shader<'_> {
         // WorkgroupSize is constant for this entry point, not an Input variable.
         writeln!(text, "    %WorkgroupSize = spirv.Constant dense<[{size}, 1, 1]> : vector<3xi32>\n    %xWorkgroupSize = spirv.CompositeExtract %WorkgroupSize[0 : i32] : vector<3xi32>\n    %zero = spirv.Constant 0 : i32\n    %one_i8 = spirv.Constant 1 : i8\n    %zero_i8 = spirv.Constant 0 : i8").unwrap();
         for (v, pointer) in self.f.params.iter().zip(&self.f.pointers) {
+            let buffer = self.buffers[&v.id];
             writeln!(
                 text,
-                "    {v}buf = spirv.mlir.addressof @{}_arg{} : {BUFFER}",
+                "    {v}buf = spirv.mlir.addressof @{}_arg{} : {buffer}",
                 self.f.name, v.id
             )
             .unwrap();
@@ -123,7 +136,7 @@ impl Shader<'_> {
             } else {
                 writeln!(
                     text,
-                    "    {v}ptr = spirv.AccessChain {v}buf[%zero, %zero] : {BUFFER}, i32, i32"
+                    "    {v}ptr = spirv.AccessChain {v}buf[%zero, %zero] : {buffer}, i32, i32"
                 )
                 .unwrap();
                 if v.ty.bits() == 64 {
@@ -161,7 +174,8 @@ impl Shader<'_> {
                 .unwrap();
                 ("Workgroup", format!("%addr{k}"), bits)
             } else {
-                writeln!(text,"    %addr{k} = spirv.AccessChain %v{base}buf[%zero, %idx{k}] : {BUFFER}, i32, i64").unwrap();
+                let buffer = self.buffers[base];
+                writeln!(text,"    %addr{k} = spirv.AccessChain %v{base}buf[%zero, %idx{k}] : {buffer}, i32, i64").unwrap();
                 ("StorageBuffer", format!("%addr{k}"), 64)
             }
         } else if self.f.locals.iter().any(|l| {
@@ -549,12 +563,15 @@ fn predicate(text: &mut String, v: Value, key: usize) -> String {
     format!("%pred{key}")
 }
 pub fn emit_spirv_mlir(ir: &IrProgram) -> Result<String, String> {
-    emit_spirv_mlir_with_metadata(ir).map(|(text, _)| text)
+    emit_spirv_mlir_with_metadata(ir).map(|(text, _, _)| text)
 }
 
 /// Return SPIR-V MLIR and the kernel array in descriptor binding order.
-pub fn emit_spirv_mlir_with_metadata(ir: &IrProgram) -> Result<(String, String), String> {
+pub fn emit_spirv_mlir_with_metadata(
+    ir: &IrProgram,
+) -> Result<(String, String, Vec<SpirvKernelAbiRecord>), String> {
     use silex_ir::GpuParamKind;
+    let mut records = Vec::new();
     let mut json = silex_diag::json::JsonWriter::new();
     json.begin_array();
     if ir.target_layout.is_32bit() {
@@ -661,6 +678,8 @@ pub fn emit_spirv_mlir_with_metadata(ir: &IrProgram) -> Result<(String, String),
         json.field_u64("storage_stride_bytes", 8);
         json.key("bindings");
         json.begin_array();
+        let mut buffers = BTreeMap::new();
+        let mut args = Vec::new();
         let words = f.gpu_args()?.iter().flat_map(|arg| {
             let kind = match arg.kind {
                 GpuParamKind::SliceRo => "slice_ro",
@@ -671,6 +690,19 @@ pub fn emit_spirv_mlir_with_metadata(ir: &IrProgram) -> Result<(String, String),
             std::iter::once((kind, arg.elem_bytes)).chain(length)
         });
         for (v, (kind, width)) in f.params.iter().zip(words) {
+            let buffer = if kind == "slice_rw" {
+                BUFFER
+            } else {
+                READ_ONLY
+            };
+            buffers.insert(v.id, buffer);
+            let space = v.space.name();
+            match kind {
+                "slice_ro" => args.push(format!("ro{width}@{space}")),
+                "slice_rw" => args.push(format!("rw{width}@{space}")),
+                "scalar_u64" => args.push("u64@host".into()),
+                _ => {}
+            }
             json.begin_object();
             json.field_usize("binding", v.id);
             json.field_str("kind", kind);
@@ -679,7 +711,7 @@ pub fn emit_spirv_mlir_with_metadata(ir: &IrProgram) -> Result<(String, String),
             json.end_object();
             writeln!(
                 text,
-                "  spirv.GlobalVariable @{}_arg{} bind(0, {}) : {BUFFER}",
+                "  spirv.GlobalVariable @{}_arg{} bind(0, {}) : {buffer}",
                 f.name, v.id, v.id
             )
             .unwrap();
@@ -688,7 +720,14 @@ pub fn emit_spirv_mlir_with_metadata(ir: &IrProgram) -> Result<(String, String),
         writeln!(text, "  spirv.func @{}() \"None\" {{", f.name).unwrap();
         json.end_array();
         json.end_object();
+        records.push(SpirvKernelAbiRecord {
+            name: f.name.clone(),
+            local_size_x: size,
+            shared_bytes: f.locals.iter().filter(|l| l.shared).map(|l| l.size).sum(),
+            args,
+        });
         let mut shader = Shader {
+            buffers,
             f,
             text: String::new(),
             bases: BTreeMap::new(),
@@ -705,5 +744,5 @@ pub fn emit_spirv_mlir_with_metadata(ir: &IrProgram) -> Result<(String, String),
     }
     text.push_str("}\n");
     json.end_array();
-    Ok((text, json.finish()))
+    Ok((text, json.finish(), records))
 }

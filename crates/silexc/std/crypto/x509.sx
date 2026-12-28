@@ -2701,6 +2701,121 @@ pub fn x509_attest_gpu_pem_chain(
     Result::Err(X509Error::Untrusted)
 }
 
+pub struct X509GpuLeafV2 {
+    pub pubkey: [u8; 97],
+    pub fwid: [u8; 48],
+    pub cert_sha256: [u8; 32],
+    pub chain_len: u8,
+    pub covered_edge_mask: u8
+}
+
+pub fn x509_attest_gpu_pem_chain_v2(
+    let pem_chain: Slice[u8],
+    let trusted_root_der: Slice[u8],
+    let edge_crls_der: Slice[u8],
+    copy required_edge_mask: u8,
+    copy now_utc_secs: u64
+) -> Result[X509GpuLeafV2, X509Error] {
+    if pem_chain.len > 5120usize || trusted_root_der.len == 0usize || trusted_root_der.len > 4096usize || edge_crls_der.len == 0usize || edge_crls_der.len > 262144usize || now_utc_secs > 253402300799u64 {
+        return Result::Err(X509Error::Bounds);
+    }
+    var offsets = [0usize; 6];
+    let count = gpu_offsets(pem_chain, inout offsets);
+    if count < 2usize || count > 5usize {
+        return Result::Err(X509Error::Bounds);
+    }
+    let root_bit = 1u8 << ((count - 2) as u8);
+    if required_edge_mask == 0u8 || required_edge_mask >= (root_bit << 1u8) || (required_edge_mask & root_bit) == 0u8 {
+        return Result::Err(X509Error::Usage);
+    }
+    // Retain only boundaries. Each signed CRL stays in the caller's slice.
+    var ends = [0usize; 5];
+    var crl_count = 0usize;
+    var p = 0usize;
+    while p < edge_crls_der.len {
+        if crl_count == 4usize {
+            return Result::Err(X509Error::Bounds);
+        }
+        let item = tlv(edge_crls_der, inout p, edge_crls_der.len, 48u8)?;
+        if item.off == item.end || p - ends[crl_count] > X509_MAX_CRL_BYTES {
+            return Result::Err(X509Error::Bounds);
+        }
+        crl_count = crl_count + 1;
+        ends[crl_count] = p;
+    }
+    let now = now_utc_secs + 62135596800u64;
+    var parent = [0u8; 4096];
+    var child = [0u8; 4096];
+    var i = count - 1;
+    var len = gpu_decode(pem_chain[offsets[i]..offsets[count]], true, inout parent);
+    if !ct_eq(parent[..len], trusted_root_der) {
+        return Result::Err(X509Error::Untrusted);
+    }
+    var scan = uri_scan();
+    var issuer = gpu_cert(parent[..len], now, false, count - 2, inout scan)?;
+    if !issuer.policy.usage {
+        return Result::Err(X509Error::Usage);
+    }
+    let _ = x509_attest_verify_sig(parent[..len], issuer, parent[..len], issuer)?;
+    var crl_cursor = 0usize;
+    var covered_edge_mask = 0u8;
+    while i > 0usize {
+        i = i - 1;
+        let n = gpu_decode(pem_chain[offsets[i]..offsets[i + 1]], false, inout child);
+        var below = 0usize;
+        if i > 0usize {
+            below = i - 1;
+        }
+        let cert = gpu_cert(child[..n], now, i == 0usize, below, inout scan)?;
+        if !cert.policy.usage || ct_eq(
+            child[cert.issuer.start..cert.issuer.end],
+            child[cert.subject.start..cert.subject.end]
+        ) {
+            return Result::Err(X509Error::Usage);
+        }
+        let _ = x509_attest_verify_sig(child[..n], cert, parent[..len], issuer)?;
+        let bit = 1u8 << (i as u8);
+        if (required_edge_mask & bit) != 0u8 {
+            if crl_cursor >= crl_count || !issuer.policy.crl_sign {
+                return Result::Err(X509Error::Usage);
+            }
+            let _ = gpu_crl(
+                parent[..len],
+                issuer,
+                child[..n],
+                cert,
+                edge_crls_der[ends[crl_cursor]..ends[crl_cursor + 1]],
+                now
+            )?;
+            crl_cursor = crl_cursor + 1;
+            covered_edge_mask = covered_edge_mask | bit;
+        }
+        if i == 0usize {
+            if crl_cursor != crl_count || covered_edge_mask != required_edge_mask {
+                return Result::Err(X509Error::Untrusted);
+            }
+            let fw = gpu_fwid(child[..n], scan, parent[issuer.spki.start..issuer.spki.end])?;
+            var key = [0u8; 97];
+            for j in 0..97 {
+                key[j] = child[cert.key.off + j];
+            }
+            return Result::Ok(X509GpuLeafV2 {
+                pubkey: key,
+                fwid: fw,
+                cert_sha256: sha256(child[..n]),
+                chain_len: count as u8,
+                covered_edge_mask: covered_edge_mask
+            });
+        }
+        issuer = cert;
+        len = n;
+        for j in 0..len {
+            parent[j] = child[j];
+        }
+    }
+    Result::Err(X509Error::Untrusted)
+}
+
 // IMPLICIT [6] contains the FWID sequences directly. GB100 may append
 // a second SHA-384 slot, but it must contain only zero bytes.
 fn blackwell_fwids(let b: Slice[u8], let list: Tlv) -> Result[[u8; 48], X509Error] {

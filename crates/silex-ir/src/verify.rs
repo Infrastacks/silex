@@ -660,11 +660,11 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::Fs(op, policy, args) => {
             use crate::I32;
             use silex_typeck::intrinsics::FsOp::{
-                Close, MmapClose, MmapRo, Open, Pread, Pwrite, Read, Sync, Write,
+                Close, MmapClose, MmapRo, MmapRoStrict, Open, Pread, Pwrite, Read, Sync, Write,
             };
             let abi: &[_] = match op {
                 Open => &[I32, I64, I64, I64, I64, I64, I64, I32, I64],
-                Read | silex_typeck::intrinsics::FsOp::ReadEnclave | Write | MmapRo => {
+                Read | silex_typeck::intrinsics::FsOp::ReadEnclave | Write | MmapRo | MmapRoStrict => {
                     &[I32, I64, I64, I64]
                 }
                 Pread | Pwrite => &[I32, I64, I64, I64, I64],

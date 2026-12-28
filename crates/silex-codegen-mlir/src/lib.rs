@@ -24,7 +24,10 @@ pub const RNG_RUNTIME: &str = include_str!("silex_rt_rng.c");
 pub const FS_RUNTIME: &str = include_str!("silex_rt_fs.c");
 pub mod sim;
 pub mod wasm_verify;
-pub use gpu::{emit_ptx, emit_ptx_with_metadata, emit_spirv_mlir, emit_spirv_mlir_with_metadata};
+pub use gpu::{
+    SpirvKernelAbiRecord, emit_ptx, emit_ptx_with_metadata, emit_spirv_mlir,
+    emit_spirv_mlir_with_metadata,
+};
 mod debug;
 mod llvm_ir;
 mod mlir;

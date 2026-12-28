@@ -23,6 +23,7 @@ import std.crypto.x509 {
     x509_attest_intel_pck,
     x509_attest_intel_tcb_signer_pem,
     x509_attest_gpu_pem_chain,
+    x509_attest_gpu_pem_chain_v2,
     x509_attest_blackwell_gpu_pem_chain,
     x509_attest_chain,
     x509_attest_chain_ex
@@ -763,6 +764,124 @@ pub fn verify_gpu_evidence_v1(
         fwid: spdm.fwid,
         leaf_cert_sha256: leaf.cert_sha256,
         measurement_block_count: spdm.measurement_block_count
+    })
+}
+
+pub struct VerifiedGpuIdentityV2 {
+    seal: Seal,
+    unverified_device_ordinal: u32,
+    nonce: [u8; 32],
+    responder_nonce: [u8; 32],
+    measurement_record_sha384: [u8; 48],
+    opaque_data_sha384: [u8; 48],
+    fwid: [u8; 48],
+    leaf_cert_sha256: [u8; 32],
+    envelope_sha256: [u8; 32],
+    measurement_block_count: u8,
+    chain_len: u8,
+    covered_edge_mask: u8
+}
+
+impl VerifiedGpuIdentityV2 {
+    pub fn unverified_device_ordinal(let self) -> u32 {
+        self.unverified_device_ordinal
+    }
+    pub fn nonce(let self) -> [u8; 32] {
+        self.nonce
+    }
+    pub fn responder_nonce(let self) -> [u8; 32] {
+        self.responder_nonce
+    }
+    pub fn measurement_record_sha384(let self) -> [u8; 48] {
+        self.measurement_record_sha384
+    }
+    pub fn opaque_data_sha384(let self) -> [u8; 48] {
+        self.opaque_data_sha384
+    }
+    pub fn fwid(let self) -> [u8; 48] {
+        self.fwid
+    }
+    pub fn leaf_cert_sha256(let self) -> [u8; 32] {
+        self.leaf_cert_sha256
+    }
+    pub fn envelope_sha256(let self) -> [u8; 32] {
+        self.envelope_sha256
+    }
+    pub fn chain_len(let self) -> u8 {
+        self.chain_len
+    }
+    pub fn covered_edge_mask(let self) -> u8 {
+        self.covered_edge_mask
+    }
+    pub fn all_edges_covered(let self) -> bool {
+        self.covered_edge_mask == ((1u8 << (self.chain_len - 1u8)) - 1u8)
+    }
+    pub fn measurement_block_count(let self) -> u8 {
+        self.measurement_block_count
+    }
+}
+
+pub fn verify_gpu_evidence_v2(
+    let raw_sxga: Slice[u8],
+    let trusted_nvidia_root_der: Slice[u8],
+    let edge_crls_der: Slice[u8],
+    copy required_edge_mask: u8,
+    copy now_utc_secs: u64,
+    let expected_nonce: Slice[u8],
+    let expected_measurement_record_sha384: Slice[u8]
+) -> Option[VerifiedGpuIdentityV2] {
+    if raw_sxga.len < 54usize || raw_sxga.len > 13364usize || trusted_nvidia_root_der.len == 0usize || trusted_nvidia_root_der.len > 4096usize || edge_crls_der.len > 262144usize || expected_nonce.len != 32usize || expected_measurement_record_sha384.len != 48usize {
+        return Option::None;
+    }
+    let ev = match parse_gpu_evidence_v1(raw_sxga) {
+        Option::None => {
+            return Option::None;
+        },
+        Option::Some(v) => v
+    };
+    let report = raw_sxga[ev.report_offset..ev.cert_chain_offset];
+    let spdm = match parse_spdm_measurement_report_v1(report) {
+        Option::None => {
+            return Option::None;
+        },
+        Option::Some(v) => v
+    };
+    if !ct_eq(ev.nonce[..], expected_nonce) || !ct_eq(spdm.request_nonce[..], expected_nonce) {
+        return Option::None;
+    }
+    let leaf = match x509_attest_gpu_pem_chain_v2(
+        raw_sxga[ev.cert_chain_offset..],
+        trusted_nvidia_root_der,
+        edge_crls_der,
+        required_edge_mask,
+        now_utc_secs
+    ) {
+        Result::Err(e) => {
+            return Option::None;
+        },
+        Result::Ok(v) => v
+    };
+    if !ct_eq(leaf.fwid[..], spdm.fwid[..]) || !gpu_signature(leaf.pubkey[..], report, spdm.signature_offset) {
+        return Option::None;
+    }
+    let record = sha384(report[spdm.measurement_record_offset..spdm.measurement_record_offset + spdm.measurement_record_len]);
+    let opaque = sha384(report[spdm.opaque_data_offset..spdm.opaque_data_offset + spdm.opaque_data_len]);
+    if !ct_eq(record[..], expected_measurement_record_sha384) {
+        return Option::None;
+    }
+    Option::Some(VerifiedGpuIdentityV2 {
+        seal: Seal::Verified,
+        unverified_device_ordinal: ev.unverified_device_ordinal,
+        nonce: spdm.request_nonce,
+        responder_nonce: spdm.responder_nonce,
+        measurement_record_sha384: record,
+        opaque_data_sha384: opaque,
+        fwid: spdm.fwid,
+        leaf_cert_sha256: leaf.cert_sha256,
+        envelope_sha256: sha256(raw_sxga),
+        measurement_block_count: spdm.measurement_block_count,
+        chain_len: leaf.chain_len,
+        covered_edge_mask: leaf.covered_edge_mask
     })
 }
 

@@ -100,16 +100,16 @@ STUB(install_filter, 317)
 enum { Map = 9, Protect = 10 };
 // read write pread64 pwrite64 close fstat newfstatat fcntl fsync ftruncate openat2
 // brk munmap rt_sigaction rt_sigprocmask rt_sigreturn clock_gettime
-// exit exit_group getpid gettid futex sched_yield rseq restart_syscall
+// exit exit_group getpid gettid futex sched_yield rseq restart_syscall geteuid
 static const unsigned core[] = {0,1,17,18,3,5,262,72,74,77,437,
-    12,11,13,14,15,228,60,231,39,186,202,24,334,219};
+    12,11,13,14,15,228,60,231,39,186,202,24,334,219,107};
 #else
 STUB(install_filter, 277)
 #define ARCH AUDIT_ARCH_AARCH64
 enum { Map = 222, Protect = 226 };
 // Same order as the x86_64 table.
 static const unsigned core[] = {63,64,67,68,57,80,79,25,82,46,437,
-    214,215,134,135,139,113,93,94,172,178,98,124,293,128};
+    214,215,134,135,139,113,93,94,172,178,98,124,293,128,175};
 #endif
 
 static int filter(int allow_thread, int allow_rng) {

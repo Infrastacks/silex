@@ -1,4 +1,5 @@
 use super::{Command, DiagBag, Diagnostic, ErrorCode, ReleaseArtifacts, Span, TempDirGuard, fs};
+use silex_codegen_mlir::SpirvKernelAbiRecord;
 
 pub(super) fn validate(a: &ReleaseArtifacts, emit: &str, strict: bool, d: &mut DiagBag) -> bool {
     for kind in emit.split(',') {
@@ -87,7 +88,10 @@ fn run_tool(dir: &std::path::Path, tool: &str, args: &[&str]) -> Result<(), Stri
     Ok(())
 }
 
-pub(super) fn serialize_spirv(mlir: &str) -> Result<Vec<u8>, String> {
+pub(super) fn serialize_spirv(
+    mlir: &str,
+    records: &[SpirvKernelAbiRecord],
+) -> Result<Vec<u8>, String> {
     let guard = TempDirGuard::create("sxvalidate").map_err(|e| e.to_string())?;
     let dir = &guard.0;
     fs::write(dir.join("input.spv.mlir"), mlir).map_err(|e| e.to_string())?;
@@ -102,12 +106,18 @@ pub(super) fn serialize_spirv(mlir: &str) -> Result<Vec<u8>, String> {
             "binary.spv",
         ],
     )?;
+    let path = dir.join("binary.spv");
+    let bytes = inject_abi(fs::read(&path).map_err(|e| e.to_string())?, records)?;
+    fs::write(path, &bytes).map_err(|e| e.to_string())?;
     run_tool(
         dir,
         "spirv-val",
         &["--target-env", "vulkan1.2", "binary.spv"],
     )?;
-    let bytes = fs::read(dir.join("binary.spv")).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+fn inject_abi(mut bytes: Vec<u8>, records: &[SpirvKernelAbiRecord]) -> Result<Vec<u8>, String> {
     if bytes.len() < 20
         || !bytes.len().is_multiple_of(4)
         || bytes[..4] != 0x0723_0203_u32.to_le_bytes()
@@ -115,5 +125,41 @@ pub(super) fn serialize_spirv(mlir: &str) -> Result<Vec<u8>, String> {
     {
         return Err("invalid SPIR-V 1.5 binary header or word count".into());
     }
+    // SPIR-V 1.5 §2.4. Skip the module preamble and debug instructions.
+    // Keep scanning after the insertion point to reject truncated instructions.
+    let mut at = 20;
+    let mut insert = None;
+    while at < bytes.len() {
+        let op = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        let len = usize::from(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]])) * 4;
+        if len == 0 || len > bytes.len() - at {
+            return Err("invalid SPIR-V instruction length".into());
+        }
+        if !matches!(op, 0 | 2..=7 | 10 | 11 | 14..=17 | 330 | 331) {
+            insert.get_or_insert(at);
+        }
+        at += len;
+    }
+    let mut debug = Vec::new();
+    for record in records {
+        let args = if record.args.is_empty() {
+            "none".into()
+        } else {
+            record.args.join(",")
+        };
+        let line = format!(
+            "silex.spv.abi.v2 {} local_size_x={} shared_bytes={} args={args}",
+            record.name, record.local_size_x, record.shared_bytes
+        );
+        let words = u16::try_from(1 + (line.len() + 1).div_ceil(4))
+            .map_err(|_| "SPIR-V ABI record too long")?;
+        let end = debug.len() + usize::from(words) * 4;
+        debug.extend(330_u16.to_le_bytes());
+        debug.extend(words.to_le_bytes());
+        debug.extend(line.as_bytes());
+        debug.resize(end, 0);
+    }
+    let pos = insert.unwrap_or(at);
+    bytes.splice(pos..pos, debug);
     Ok(bytes)
 }

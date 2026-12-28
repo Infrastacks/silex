@@ -547,4 +547,4 @@ pub fn emit_ptx_with_metadata(ir: &IrProgram) -> Result<(String, String), String
 }
 
 mod spirv;
-pub use spirv::{emit_spirv_mlir, emit_spirv_mlir_with_metadata};
+pub use spirv::{SpirvKernelAbiRecord, emit_spirv_mlir, emit_spirv_mlir_with_metadata};

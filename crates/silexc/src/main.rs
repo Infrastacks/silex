@@ -1942,11 +1942,13 @@ fn generate(
     };
     let mut spv_binary = None;
     let (spv, spv_gpu_json) = if wants("spv") || wants("spv-bin") {
-        let (spv, kernels) = silex_codegen_mlir::emit_spirv_mlir_with_metadata(&ir)
+        let (spv, kernels, records) = silex_codegen_mlir::emit_spirv_mlir_with_metadata(&ir)
             .map_err(&mut fail)
             .ok()?;
         if wants("spv-bin") {
-            let bytes = validators::serialize_spirv(&spv).map_err(&mut fail).ok()?;
+            let bytes = validators::serialize_spirv(&spv, &records)
+                .map_err(&mut fail)
+                .ok()?;
             let hash = sha256::stream(bytes.as_slice()).expect("memory read");
             let json = format!(
                 r#"{{"schema_version":2,"format":"spirv-binary","spirv_version":"1.5","spirv_sha256":"{hash}","required_vulkan_version":"1.2","required_features":["shaderInt8","shaderInt16","shaderInt64","shaderFloat64"],"kernels":{kernels}}}"#
