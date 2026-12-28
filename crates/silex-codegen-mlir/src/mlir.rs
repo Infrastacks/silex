@@ -278,6 +278,13 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                 .any(|i| matches!(i.kind, Op::GpuWarpShuffleXor(..)));
             launch_guard(&mut text, cmp, limit, shuffle);
         }
+        for (bid, b) in fun.blocks.iter().enumerate() {
+            for (n, i) in b.insts.iter().enumerate() {
+                if matches!(i.kind, Op::TeeTdcallRtmrExtend(..)) {
+                    writeln!(text,"    %rt{bid}_{n}size = arith.constant 112 : i64\n    %rt{bid}_{n}slot = llvm.alloca %rt{bid}_{n}size x i8 {{alignment = 16 : i64}} : (i64) -> !llvm.ptr\n    %rt{bid}_{n}init = arith.constant 0 : i8\n    llvm.store volatile %rt{bid}_{n}init, %rt{bid}_{n}slot : i8, !llvm.ptr").unwrap();
+                }
+            }
+        }
         for slot in &fun.locals {
             let v = slot.ptr;
             if slot.shared {
@@ -471,7 +478,10 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                     | Op::WasiFdClose(..) => {
                         return Err("unsupported WASI instruction in MLIR".into());
                     }
-                    Op::TeeVmgexit(..) | Op::TeePvalidate(..) | Op::TeeTdcall(..)
+                    Op::TeeVmgexit(..)
+                    | Op::TeePvalidate(..)
+                    | Op::TeeTdcall(..)
+                    | Op::TeeTdcallRtmrExtend(..)
                         if gpu || !freestanding || target != "x86_64-unknown-none-elf" =>
                     {
                         return Err("E0604_UNSUPPORTED_TARGET: TEE operations require freestanding x86_64-unknown-none-elf LLVM".into());
@@ -482,6 +492,10 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                     Op::TeePvalidate(a, b, c) => {
                         writeln!(text,r#"    {tmp} = llvm.inline_asm has_side_effects "{PVALIDATE}", "{PV_REGS}" {a}, {b}, {c} : (i64, i8, i8) -> i64"#).unwrap();
                         format!("arith.trunci {tmp} : i64 to i32")
+                    }
+                    Op::TeeTdcallRtmrExtend(args) => {
+                        rtmr_extend(&mut text, &key, inst.outputs[0], *args);
+                        continue;
                     }
                     Op::TeeTdcall(args) => {
                         tdcall(&mut text, &key, inst.outputs[0], *args);
@@ -934,6 +948,66 @@ fn launch_guard(text: &mut String, cmp: &str, limit: u32, shuffle: bool) {
     "llvm.intr.trap"() : () -> ()
     llvm.unreachable
   ^launch:"#
+    )
+    .unwrap();
+}
+
+fn rtmr_extend(text: &mut String, key: &str, result: Value, [idx, addr, len]: [Value; 3]) {
+    let t = format!("%rt{key}");
+    let regs = "!llvm.struct<(i64, i64, i64, i64, i64, i64, i64)>";
+    writeln!(
+        text,
+        "    {t}max = arith.constant 3 : i64
+    {t}len = arith.constant 48 : i64
+    {t}badidx = arith.cmpi ugt, {idx}, {t}max : i64
+    {t}badlen = arith.cmpi ne, {len}, {t}len : i64
+    {t}bad = arith.ori {t}badidx, {t}badlen : i1
+    {result} = scf.if {t}bad -> (i64) {{
+      {t}err = arith.constant -1 : i64
+      scf.yield {t}err : i64
+    }} else {{
+      {t}zero = arith.constant 0 : i64
+      {t}leaf = arith.constant 2 : i64
+      {t}pad = arith.constant 63 : i64
+      {t}mask = arith.constant -64 : i64
+      {t}base = llvm.ptrtoint {t}slot : !llvm.ptr to i64
+      {t}round = arith.addi {t}base, {t}pad : i64
+      {t}aligned = arith.andi {t}round, {t}mask : i64
+      {t}buf = llvm.inttoptr {t}aligned : i64 to !llvm.ptr
+      {t}src = llvm.inttoptr {addr} : i64 to !llvm.ptr"
+    )
+    .unwrap();
+    for n in 0..8 {
+        writeln!(
+            text,
+            "      {t}dst{n} = llvm.getelementptr {t}buf[{n}] : (!llvm.ptr) -> !llvm.ptr, i64"
+        )
+        .unwrap();
+        if n < 6 {
+            writeln!(
+                text,
+                "      {t}p{n} = llvm.getelementptr {t}src[{n}] : (!llvm.ptr) -> !llvm.ptr, i64
+      {t}v{n} = llvm.load {t}p{n} {{alignment = 1 : i64}} : !llvm.ptr -> i64
+      llvm.store {t}v{n}, {t}dst{n} : i64, !llvm.ptr"
+            )
+            .unwrap();
+        } else {
+            writeln!(text, "      llvm.store {t}zero, {t}dst{n} : i64, !llvm.ptr").unwrap();
+        }
+    }
+    writeln!(text,r#"      {t}regs = llvm.inline_asm has_side_effects "{TDCALL}", "{TD_REGS}" {t}leaf, {t}aligned, {idx}, {t}zero, {t}zero, {t}zero, {t}zero : (i64, i64, i64, i64, i64, i64, i64) -> {regs}"#).unwrap();
+    for n in 0..8 {
+        writeln!(
+            text,
+            "      llvm.store volatile {t}zero, {t}dst{n} : i64, !llvm.ptr"
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        "      {t}rax = llvm.extractvalue {t}regs[0] : {regs}
+      scf.yield {t}rax : i64
+    }}"
     )
     .unwrap();
 }

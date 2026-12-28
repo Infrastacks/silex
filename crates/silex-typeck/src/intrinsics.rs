@@ -373,6 +373,7 @@ pub enum IntrinsicKind {
     MmioWrite(IntPrim),
     TeeVmgexit,
     TeePvalidate,
+    TeeTdcallRtmrExtend,
     TeeTdcall,
     PioIn(IntPrim),
     PioOut(IntPrim),
@@ -495,6 +496,7 @@ impl IntrinsicKind {
                 | Self::TeeVmgexit
                 | Self::TeePvalidate
                 | Self::TeeTdcall
+                | Self::TeeTdcallRtmrExtend
                 | Self::PioIn(_)
                 | Self::PioOut(_)
                 | Self::MmioFence
@@ -728,6 +730,7 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "mmio_write_u16" => return Some(IntrinsicKind::MmioWrite(IntPrim::U16)),
         "tee_vmgexit" => return Some(IntrinsicKind::TeeVmgexit),
         "tee_pvalidate" => return Some(IntrinsicKind::TeePvalidate),
+        "tee_tdcall_rtmr_extend" => return Some(IntrinsicKind::TeeTdcallRtmrExtend),
         "tee_tdcall" => return Some(IntrinsicKind::TeeTdcall),
         "pio_in_u8" => return Some(IntrinsicKind::PioIn(IntPrim::U8)),
         "pio_in_u16" => return Some(IntrinsicKind::PioIn(IntPrim::U16)),
@@ -1263,6 +1266,10 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
                 p_copy(Ty::Prim(PrimType::Bool)),
             ],
             int_ty(IntPrim::U32),
+        ),
+        K::TeeTdcallRtmrExtend => sig(
+            vec![word(), shared(Ty::Slice(Box::new(int_ty(IntPrim::U8))))],
+            int_ty(IntPrim::U64),
         ),
         K::TeeTdcall => {
             let mut params = vec![word(); 5];

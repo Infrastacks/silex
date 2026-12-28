@@ -14,7 +14,8 @@ import std.crypto.ecdsa {
 
 import std.crypto.x509 {
     x509_attest_gpu_pem_chain,
-    x509_attest_chain
+    x509_attest_chain,
+    x509_attest_chain_ex
 };
 
 import std.crypto.hash {
@@ -178,6 +179,78 @@ pub fn verify_sev_snp_report_with_chain(
                 true,
                 p.chip_id[..],
                 p.reported_tcb
+            ) {
+                Result::Err(e) => Option::None,
+                Result::Ok(k) => verify_sev_snp_report_with_vcek(
+                    raw_report,
+                    vcek_der[k.offset..k.offset + k.len],
+                    expected_report_data,
+                    expected_measurement
+                )
+            }
+        }
+    }
+}
+
+pub const SEV_SNP_GEN_MILAN_GENOA: u8 = 0u8;
+
+pub const SEV_SNP_GEN_TURIN: u8 = 1u8;
+
+pub fn verify_sev_snp_report_with_chain_ex(
+    let raw_report: Slice[u8],
+    let vcek_der: Slice[u8],
+    let ask_der: Slice[u8],
+    let trusted_ark_der: Slice[u8],
+    let optional_ask_crl_der: Slice[u8],
+    copy now_utc_secs: u64,
+    copy expected_generation: u8,
+    let expected_report_data: Slice[u8],
+    let expected_measurement: Slice[u8],
+    copy min_tcb: u64
+) -> Option[VerifiedSevSnpIdentity] {
+    if vcek_der.len == 0usize || vcek_der.len > 8192usize || ask_der.len == 0usize || ask_der.len > 8192usize || trusted_ark_der.len == 0usize || trusted_ark_der.len > 8192usize || optional_ask_crl_der.len > 65536usize || expected_report_data.len != 64usize || expected_measurement.len != 48usize {
+        return Option::None;
+    }
+    match parse_sev_snp_report(raw_report) {
+        Option::None => Option::None,
+        Option::Some(p) => {
+            let turin = expected_generation == SEV_SNP_GEN_TURIN;
+            let family = raw_report[392];
+            let model = raw_report[393];
+            var reserved = 0x0000ffffffff0000u64;
+            if turin {
+                let tail = [0u8; 56];
+                if p.version != 3u32 || family != 26u8 || model > 31u8 || ct_eq_bytes(p.chip_id[8..], tail[..]) != 1u8 {
+                    return Option::None;
+                }
+                reserved = 0x00ffffff00000000u64;
+            } else if expected_generation != SEV_SNP_GEN_MILAN_GENOA || (p.version != 2u32 && (p.version != 3u32 || family != 25u8 || (model > 31u8 && (model < 160u8 || model > 175u8)))) {
+                return Option::None;
+            }
+            if (raw_report[72] & 28u8) != 0u8 || ((p.reported_tcb | min_tcb) & reserved) != 0u64 {
+                return Option::None;
+            }
+            let minimum = to_le_bytes_u64(min_tcb);
+            // Reserved bytes were checked separately. Compare only actual SPLs.
+            for i in 0..8 {
+                if (turin && i >= 4usize && i <= 6usize) || (!turin && i >= 2usize && i <= 5usize) {
+                    continue;
+                }
+                if raw_report[384 + i] < minimum[i] {
+                    return Option::None;
+                }
+            }
+            match x509_attest_chain_ex(
+                vcek_der,
+                ask_der,
+                trusted_ark_der,
+                optional_ask_crl_der,
+                raw_report[..0],
+                now_utc_secs,
+                true,
+                p.chip_id[..],
+                p.reported_tcb,
+                turin
             ) {
                 Result::Err(e) => Option::None,
                 Result::Ok(k) => verify_sev_snp_report_with_vcek(
@@ -374,6 +447,7 @@ fn verify_qe(
     let pem: Slice[u8],
     let root: Slice[u8],
     let crl: Slice[u8],
+    let intermediate_crl: Slice[u8],
     copy now: u64,
     let body: Slice[u8],
     let sig: Slice[u8]
@@ -389,7 +463,23 @@ fn verify_qe(
     if m == 0usize || (pos != pem.len && !pinned_root(pem[pos..], root)) {
         return false;
     }
-    match x509_attest_chain(leaf[..n], ca[..m], root, crl, now, false, pem[..0], 0u64) {
+    let chain = if intermediate_crl.len == 0usize {
+        x509_attest_chain(leaf[..n], ca[..m], root, crl, now, false, pem[..0], 0u64)
+    } else {
+        x509_attest_chain_ex(
+            leaf[..n],
+            ca[..m],
+            root,
+            crl,
+            intermediate_crl,
+            now,
+            false,
+            pem[..0],
+            0u64,
+            false
+        )
+    };
+    match chain {
         Result::Err(e) => false,
         Result::Ok(k) => verify_p256(leaf[k.offset..k.offset + k.len], body, sig)
     }
@@ -405,6 +495,62 @@ pub fn verify_tdx_quote_v4(
     let expected_qe_mrsigner: Slice[u8],
     copy min_qe_svn: u16,
     let expected_tee_tcb_svn: Slice[u8]
+) -> Option[VerifiedTdxIdentity] {
+    verify_tdx_policy(
+        raw_quote,
+        trusted_intel_root_ca_der,
+        optional_pck_crl_der,
+        now_utc_secs,
+        expected_report_data,
+        expected_mrtd,
+        expected_qe_mrsigner,
+        min_qe_svn,
+        expected_tee_tcb_svn,
+        raw_quote[..0]
+    )
+}
+
+// Apply the same quote policy and require both PCK and intermediate CRLs.
+pub fn verify_tdx_quote_v4_with_crls(
+    let raw_quote: Slice[u8],
+    let trusted_intel_root_ca_der: Slice[u8],
+    let pck_crl_der: Slice[u8],
+    let intermediate_crl_der: Slice[u8],
+    copy now_utc_secs: u64,
+    let expected_report_data: Slice[u8],
+    let expected_mrtd: Slice[u8],
+    let expected_qe_mrsigner: Slice[u8],
+    copy min_qe_svn: u16,
+    let expected_tee_tcb_svn: Slice[u8]
+) -> Option[VerifiedTdxIdentity] {
+    if pck_crl_der.len == 0usize || pck_crl_der.len > 65536usize || intermediate_crl_der.len == 0usize || intermediate_crl_der.len > 65536usize {
+        return Option::None;
+    }
+    verify_tdx_policy(
+        raw_quote,
+        trusted_intel_root_ca_der,
+        pck_crl_der,
+        now_utc_secs,
+        expected_report_data,
+        expected_mrtd,
+        expected_qe_mrsigner,
+        min_qe_svn,
+        expected_tee_tcb_svn,
+        intermediate_crl_der
+    )
+}
+
+fn verify_tdx_policy(
+    let raw_quote: Slice[u8],
+    let trusted_intel_root_ca_der: Slice[u8],
+    let optional_pck_crl_der: Slice[u8],
+    copy now_utc_secs: u64,
+    let expected_report_data: Slice[u8],
+    let expected_mrtd: Slice[u8],
+    let expected_qe_mrsigner: Slice[u8],
+    copy min_qe_svn: u16,
+    let expected_tee_tcb_svn: Slice[u8],
+    let intermediate_crl: Slice[u8]
 ) -> Option[VerifiedTdxIdentity] {
     if raw_quote.len > 24576usize || trusted_intel_root_ca_der.len == 0usize || trusted_intel_root_ca_der.len > 8192usize || optional_pck_crl_der.len > 65536usize || expected_report_data.len != 64usize || expected_mrtd.len != 48usize || expected_qe_mrsigner.len != 32usize || expected_tee_tcb_svn.len != 16usize {
         return Option::None;
@@ -454,6 +600,7 @@ pub fn verify_tdx_quote_v4(
                 raw_quote[pos + 6..end],
                 trusted_intel_root_ca_der,
                 optional_pck_crl_der,
+                intermediate_crl,
                 now_utc_secs,
                 qe,
                 raw_quote[1154..1218]

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 impl IrInst {
     pub fn inputs(&self) -> Vec<Value> {
         match self {
+            Self::TeeTdcallRtmrExtend(args) => args.to_vec(),
             Self::TeeTdcall(args) => args.to_vec(),
             Self::ParForChunks { args, .. } => args.to_vec(),
             Self::ThreadSpawn { arg_ptr, .. } => vec![*arg_ptr],
@@ -305,6 +306,7 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
         | I::TeeVmgexit(..)
         | I::TeePvalidate(..)
         | I::TeeTdcall(..)
+        | I::TeeTdcallRtmrExtend(..)
         | I::PioIn(..)
         | I::PioOut(..)
         | I::MmioFence => {
@@ -705,6 +707,7 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::TeePvalidate(a, b, c) => {
             a.ty == I64 && b.ty == I8 && c.ty == I8 && results == [crate::I32]
         }
+        IrInst::TeeTdcallRtmrExtend(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::TeeTdcall(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::PioIn(port) => {
             program.target_layout.triple.starts_with("x86_64-")
@@ -1304,6 +1307,7 @@ fn check(
                 | IrInst::TeeVmgexit(..)
                 | IrInst::TeePvalidate(..)
                 | IrInst::TeeTdcall(..)
+                | IrInst::TeeTdcallRtmrExtend(..)
                 | IrInst::PioIn(..)
                 | IrInst::PioOut(..)
                 | IrInst::MmioFence
@@ -1364,7 +1368,10 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
             && f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
                 matches!(
                     i.kind,
-                    IrInst::TeeVmgexit(..) | IrInst::TeePvalidate(..) | IrInst::TeeTdcall(..)
+                    IrInst::TeeVmgexit(..)
+                        | IrInst::TeePvalidate(..)
+                        | IrInst::TeeTdcall(..)
+                        | IrInst::TeeTdcallRtmrExtend(..)
                 )
             })
         {
@@ -1459,6 +1466,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     | IrInst::TeeVmgexit(..)
                     | IrInst::TeePvalidate(..)
                     | IrInst::TeeTdcall(..)
+                    | IrInst::TeeTdcallRtmrExtend(..)
                     | IrInst::PioIn(..)
                     | IrInst::PioOut(..)
                     | IrInst::MmioFence
@@ -1552,6 +1560,7 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::TeeVmgexit(..)
             | Op::TeePvalidate(..)
             | Op::TeeTdcall(..)
+            | Op::TeeTdcallRtmrExtend(..)
             | Op::PioIn(..)
             | Op::PioOut(..)
             | Op::MmioFence

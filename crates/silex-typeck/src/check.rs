@@ -4460,6 +4460,7 @@ impl FnChecker<'_, '_> {
             IntrinsicKind::TeeVmgexit
                 | IntrinsicKind::TeePvalidate
                 | IntrinsicKind::TeeTdcall
+                | IntrinsicKind::TeeTdcallRtmrExtend
                 | IntrinsicKind::PioIn(_)
                 | IntrinsicKind::PioOut(_)
         ) && (self.is_kernel || !triple.starts_with("x86_64-"))

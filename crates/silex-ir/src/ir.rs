@@ -159,6 +159,8 @@ pub enum IrInst {
     MmioWrite(Value, Value),
     TeeVmgexit(Value),
     TeePvalidate(Value, Value, Value),
+    /// RTMR index, host digest address and byte length (x86-64 words).
+    TeeTdcallRtmrExtend([Value; 3]),
     /// Leaf, RCX, RDX, R8, R9, output address and element count.
     TeeTdcall([Value; 7]),
     PioIn(Value),

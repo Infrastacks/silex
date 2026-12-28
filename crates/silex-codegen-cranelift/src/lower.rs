@@ -315,6 +315,7 @@ pub fn compile(
                     Op::TeeVmgexit(..)
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
+                    | Op::TeeTdcallRtmrExtend(..)
                     | Op::PioIn(..)
                     | Op::PioOut(..) => {
                         return Err(

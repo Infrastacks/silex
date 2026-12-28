@@ -115,6 +115,10 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
         // Sequential checks share the largest frame. The name follows the
         // eight-byte, four-aligned prestat in a single aligned allocation.
         for inst in &block.insts {
+            // One entry-block scratch allocation per RTMR call site.
+            if matches!(inst.kind, IrInst::TeeTdcallRtmrExtend(..)) {
+                base = base.checked_add(112)?;
+            }
             if let IrInst::WasiPathOpenRo(.., root) | IrInst::WasiPathOpenCreate(.., root) =
                 &inst.kind
                 && root != "/"
@@ -167,7 +171,7 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
             // Reserve spill space for the fixed x86 register constraints.
             | IrInst::TeeVmgexit(..)
             | IrInst::TeePvalidate(..)
-            | IrInst::TeeTdcall(..)
+            | IrInst::TeeTdcall(..) | IrInst::TeeTdcallRtmrExtend(..)
             | IrInst::DmaCopyFrom { .. }
             | IrInst::DmaCopyTo { .. } => true,
             IrInst::Binary("udiv" | "sdiv" | "urem" | "srem", a, _) => {

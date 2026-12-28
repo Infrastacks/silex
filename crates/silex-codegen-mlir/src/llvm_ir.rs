@@ -472,6 +472,15 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
             }
             writeln!(text, "b{id}:").unwrap();
             if id == 0 {
+                for (bid, b) in function.blocks.iter().enumerate() {
+                    for (n, i) in b.insts.iter().enumerate() {
+                        if matches!(i.kind, Op::TeeTdcallRtmrExtend(..)) {
+                            // Keep LLVM from shrink-wrapping the stack adjustment into
+                            // the valid branch. This touches only the private slot.
+                            writeln!(text,"  %rt{bid}_{n}slot = alloca [112 x i8], align 16\n  store volatile i8 0, ptr %rt{bid}_{n}slot, align 16").unwrap();
+                        }
+                    }
+                }
                 for (n, v) in function.params.iter().enumerate() {
                     if function.pointers[n] {
                         writeln!(text, "  {v} = ptrtoint ptr %arg{n} to {word}").unwrap();
@@ -705,7 +714,10 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     Op::WasiRandomGet(ptr, len) => {
                         format!("call i32 @__silex_random_get(i32 {ptr}, i32 {len})")
                     }
-                    Op::TeeVmgexit(..) | Op::TeePvalidate(..) | Op::TeeTdcall(..)
+                    Op::TeeVmgexit(..)
+                    | Op::TeePvalidate(..)
+                    | Op::TeeTdcall(..)
+                    | Op::TeeTdcallRtmrExtend(..)
                         if !freestanding
                             || target.is_none()
                             || sim.is_some()
@@ -721,6 +733,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         writeln!(text,r#"  {tmp} = call i64 asm sideeffect "{PVALIDATE}", "{PV_REGS}"(i64 {a}, i8 {b}, i8 {c})"#).unwrap();
                         format!("trunc i64 {tmp} to i32")
                     }
+                    Op::TeeTdcallRtmrExtend(args) => rtmr_extend(&mut text, &key, *args),
                     Op::TeeTdcall(args) => tdcall(&mut text, &key, *args),
                     Op::PioIn(..) | Op::PioOut(..)
                         if !freestanding || !triple.starts_with("x86_64-") =>
@@ -1311,4 +1324,54 @@ open:
 }}"
     )
     .unwrap();
+}
+
+// Unsafe requires a private, identity-mapped stack: RCX is a guest physical
+// address. Rounding a 16-aligned slot up to 64 consumes at most 48 bytes.
+fn rtmr_extend(text: &mut String, key: &str, [idx, addr, len]: [Value; 3]) -> String {
+    let key = format!("rt{key}");
+    let t = format!("%{key}");
+    let regs = "{ i64, i64, i64, i64, i64, i64, i64 }";
+    writeln!(
+        text,
+        "  {t}badidx = icmp ugt i64 {idx}, 3
+  {t}badlen = icmp ne i64 {len}, 48
+  {t}bad = or i1 {t}badidx, {t}badlen
+  br i1 {t}bad, label {t}reject, label {t}call
+{key}reject:
+  br label {t}done
+{key}call:
+  {t}base = ptrtoint ptr {t}slot to i64
+  {t}round = add i64 {t}base, 63
+  {t}aligned = and i64 {t}round, -64
+  {t}buf = inttoptr i64 {t}aligned to ptr
+  {t}src = inttoptr i64 {addr} to ptr"
+    )
+    .unwrap();
+    for n in 0..8 {
+        writeln!(text, "  {t}dst{n} = getelementptr i64, ptr {t}buf, i64 {n}").unwrap();
+        if n < 6 {
+            writeln!(
+                text,
+                "  {t}p{n} = getelementptr i64, ptr {t}src, i64 {n}
+  {t}v{n} = load i64, ptr {t}p{n}, align 1
+  store i64 {t}v{n}, ptr {t}dst{n}, align 8"
+            )
+            .unwrap();
+        } else {
+            writeln!(text, "  store i64 0, ptr {t}dst{n}, align 8").unwrap();
+        }
+    }
+    writeln!(text,r#"  {t}regs = call {regs} asm sideeffect "{TDCALL}", "{TD_REGS}"(i64 2, i64 {t}aligned, i64 {idx}, i64 0, i64 0, i64 0, i64 0)"#).unwrap();
+    for n in 0..8 {
+        writeln!(text, "  store volatile i64 0, ptr {t}dst{n}, align 8").unwrap();
+    }
+    writeln!(
+        text,
+        "  {t}rax = extractvalue {regs} {t}regs, 0
+  br label {t}done
+{key}done:"
+    )
+    .unwrap();
+    format!("phi i64 [ -1, {t}reject ], [ {t}rax, {t}call ]")
 }

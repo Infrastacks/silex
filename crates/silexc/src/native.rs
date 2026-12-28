@@ -175,7 +175,8 @@ pub fn admit(
                         match kind {
                             IntrinsicKind::TeeVmgexit
                             | IntrinsicKind::TeePvalidate
-                            | IntrinsicKind::TeeTdcall => error(
+                            | IntrinsicKind::TeeTdcall
+                            | IntrinsicKind::TeeTdcallRtmrExtend => error(
                                 ErrorCode::E0604_UNSUPPORTED_TARGET,
                                 "TEE operations require freestanding x86_64-unknown-none-elf",
                             ),

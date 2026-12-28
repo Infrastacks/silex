@@ -43,7 +43,7 @@ jobs:
         run: cargo test --offline --locked --all-targets
 
       - name: Verify embedded std, native executables, FIFO workers, and silex-shell in release mode
-        run: cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71 --test m72 --test m74_simd --test m75_gpu_shared --test m76_freestanding_vm --test m78_simd_perf --test m79_mtls_p256 --test m80_workspace_args --test m82_workspace_deps --test m83_simd_bf16_blocked --test m84_spiffe_eku_mtls --test m86_q4_bf16_simd --test m87_fmt_workspace --test m88_crl_tls_close --test m90_bf16_abi_simd --test m91_workspace_admission --test m92_x509_crl_meta --test m93_ct_antidump_refine --test m95_mmap_ro --test m96_par_for_chunks --test m97_simd_isa_parity --test m98_fuzz_refine_sim --test m100_gpu_rt_abi_v2 --test m101_gpu_cuda_backend --test m102_pvh_mmio_virtio --test m103_tee_attest --test m105_tee_chains_dma --test m106_gpu_cc_spirv --test m107_tee_intrinsics --test m108_tee_evidence_fuzz --test m110_gpu_spdm_verify --test m111_igvm_boot
+        run: cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71 --test m72 --test m74_simd --test m75_gpu_shared --test m76_freestanding_vm --test m78_simd_perf --test m79_mtls_p256 --test m80_workspace_args --test m82_workspace_deps --test m83_simd_bf16_blocked --test m84_spiffe_eku_mtls --test m86_q4_bf16_simd --test m87_fmt_workspace --test m88_crl_tls_close --test m90_bf16_abi_simd --test m91_workspace_admission --test m92_x509_crl_meta --test m93_ct_antidump_refine --test m95_mmap_ro --test m96_par_for_chunks --test m97_simd_isa_parity --test m98_fuzz_refine_sim --test m100_gpu_rt_abi_v2 --test m101_gpu_cuda_backend --test m102_pvh_mmio_virtio --test m103_tee_attest --test m105_tee_chains_dma --test m106_gpu_cc_spirv --test m107_tee_intrinsics --test m108_tee_evidence_fuzz --test m110_gpu_spdm_verify --test m111_igvm_boot --test m112a_tee_turin_crl --test m112b_tdcall_rtmr
 
       - name: Build release silexc (offline, locked)
         run: cargo build --offline --locked --release -p silexc
@@ -213,8 +213,8 @@ jobs:
             export PATH="/opt/homebrew/opt/openssl@3/bin:$PATH"
           fi
           cargo fetch --locked
-          cargo test --offline --locked -p silexc --bin silexc --test m26 --test m29 --test m30 --test m31 --test m33 --test m37 --test m38 --test m39 --test m40 --test m41 --test m42 --test m43 --test m44 --test m45 --test m46 --test m47 --test m48 --test m49 --test m50 --test m51 --test m52 --test m56 --test m57 --test m58 --test m60 --test m61 --test m62 --test m63 --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71 --test m72 --test m74_simd --test m75_gpu_shared --test m76_freestanding_vm --test m78_simd_perf --test m79_mtls_p256 --test m80_workspace_args --test m82_workspace_deps --test m83_simd_bf16_blocked --test m84_spiffe_eku_mtls --test m86_q4_bf16_simd --test m87_fmt_workspace --test m88_crl_tls_close --test m90_bf16_abi_simd --test m91_workspace_admission --test m92_x509_crl_meta --test m93_ct_antidump_refine --test m95_mmap_ro --test m96_par_for_chunks --test m97_simd_isa_parity --test m98_fuzz_refine_sim --test m100_gpu_rt_abi_v2 --test m101_gpu_cuda_backend --test m102_pvh_mmio_virtio --test m103_tee_attest --test m105_tee_chains_dma --test m106_gpu_cc_spirv --test m107_tee_intrinsics --test m108_tee_evidence_fuzz --test m110_gpu_spdm_verify --test m111_igvm_boot
-          cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71 --test m72 --test m74_simd --test m75_gpu_shared --test m76_freestanding_vm --test m78_simd_perf --test m79_mtls_p256 --test m80_workspace_args --test m82_workspace_deps --test m83_simd_bf16_blocked --test m84_spiffe_eku_mtls --test m86_q4_bf16_simd --test m87_fmt_workspace --test m88_crl_tls_close --test m90_bf16_abi_simd --test m91_workspace_admission --test m92_x509_crl_meta --test m93_ct_antidump_refine --test m95_mmap_ro --test m96_par_for_chunks --test m97_simd_isa_parity --test m98_fuzz_refine_sim --test m100_gpu_rt_abi_v2 --test m101_gpu_cuda_backend --test m102_pvh_mmio_virtio --test m103_tee_attest --test m105_tee_chains_dma --test m106_gpu_cc_spirv --test m107_tee_intrinsics --test m108_tee_evidence_fuzz --test m110_gpu_spdm_verify --test m111_igvm_boot
+          cargo test --offline --locked -p silexc --bin silexc --test m26 --test m29 --test m30 --test m31 --test m33 --test m37 --test m38 --test m39 --test m40 --test m41 --test m42 --test m43 --test m44 --test m45 --test m46 --test m47 --test m48 --test m49 --test m50 --test m51 --test m52 --test m56 --test m57 --test m58 --test m60 --test m61 --test m62 --test m63 --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71 --test m72 --test m74_simd --test m75_gpu_shared --test m76_freestanding_vm --test m78_simd_perf --test m79_mtls_p256 --test m80_workspace_args --test m82_workspace_deps --test m83_simd_bf16_blocked --test m84_spiffe_eku_mtls --test m86_q4_bf16_simd --test m87_fmt_workspace --test m88_crl_tls_close --test m90_bf16_abi_simd --test m91_workspace_admission --test m92_x509_crl_meta --test m93_ct_antidump_refine --test m95_mmap_ro --test m96_par_for_chunks --test m97_simd_isa_parity --test m98_fuzz_refine_sim --test m100_gpu_rt_abi_v2 --test m101_gpu_cuda_backend --test m102_pvh_mmio_virtio --test m103_tee_attest --test m105_tee_chains_dma --test m106_gpu_cc_spirv --test m107_tee_intrinsics --test m108_tee_evidence_fuzz --test m110_gpu_spdm_verify --test m111_igvm_boot --test m112a_tee_turin_crl --test m112b_tdcall_rtmr
+          cargo test --offline --locked --release -p silexc --test m64 --test m65 --test m66 --test m68 --test m69 --test m70 --test m71 --test m72 --test m74_simd --test m75_gpu_shared --test m76_freestanding_vm --test m78_simd_perf --test m79_mtls_p256 --test m80_workspace_args --test m82_workspace_deps --test m83_simd_bf16_blocked --test m84_spiffe_eku_mtls --test m86_q4_bf16_simd --test m87_fmt_workspace --test m88_crl_tls_close --test m90_bf16_abi_simd --test m91_workspace_admission --test m92_x509_crl_meta --test m93_ct_antidump_refine --test m95_mmap_ro --test m96_par_for_chunks --test m97_simd_isa_parity --test m98_fuzz_refine_sim --test m100_gpu_rt_abi_v2 --test m101_gpu_cuda_backend --test m102_pvh_mmio_virtio --test m103_tee_attest --test m105_tee_chains_dma --test m106_gpu_cc_spirv --test m107_tee_intrinsics --test m108_tee_evidence_fuzz --test m110_gpu_spdm_verify --test m111_igvm_boot --test m112a_tee_turin_crl --test m112b_tdcall_rtmr
           cargo build --offline --locked --release -p silexc
           python3 benchmarks/run_benchmarks.py aarch64-apple-darwin
           for profile in dev release; do
@@ -296,6 +296,21 @@ jobs:
           grep -F 'llvm.align = 4' "$tmp/out_ok/gpu_smoke.mlir"
           grep -F 'spirv.ControlBarrier' "$tmp/out_ok/gpu_smoke.spv.mlir"
           grep -F 'spirv.GL.Fma' "$tmp/out_ok/gpu_smoke.spv.mlir"
+
+          # Positive: strict MLIR validation for freestanding tee_tdcall_rtmr_extend lowering
+          cat > "$tmp/rtmr_smoke.sx" <<'EOF'
+          module ci.rtmr_smoke
+
+          export "C" fn extend(copy idx: u64, let digest: Slice[u8]) -> u64
+              requires cap Unsafe
+          {
+              return tee_tdcall_rtmr_extend(idx, digest);
+          }
+          EOF
+          ./target/release/silexc build --no-cache "$tmp/rtmr_smoke.sx" \
+            --release --freestanding --target x86_64-unknown-none-elf \
+            --emit=mlir --out "$tmp/out_rtmr" --name rtmr_smoke
+          mlir-opt --verify-diagnostics "$tmp/out_rtmr/rtmr_smoke.mlir" >/dev/null
 
           # Negative control 1: failing spirv-val must fail closed with no usable .spv.mlir output
           mkdir -p "$tmp/fake_bin"
