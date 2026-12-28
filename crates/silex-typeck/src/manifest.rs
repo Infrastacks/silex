@@ -51,6 +51,7 @@ pub enum CpuProfile {
     #[default]
     Baseline,
     X86_64V3,
+    X86_64VnniInt8,
     Armv8Dotprod,
 }
 impl CpuProfile {
@@ -58,13 +59,14 @@ impl CpuProfile {
         match self {
             Self::Baseline => "baseline",
             Self::X86_64V3 => "x86-64-v3",
+            Self::X86_64VnniInt8 => "x86-64-vnni-int8",
             Self::Armv8Dotprod => "armv8-dotprod",
         }
     }
     pub fn supports(self, target: &str) -> bool {
         match self {
             Self::Baseline => true,
-            Self::X86_64V3 => target == "x86_64-unknown-linux-gnu",
+            Self::X86_64V3 | Self::X86_64VnniInt8 => target == "x86_64-unknown-linux-gnu",
             Self::Armv8Dotprod => {
                 matches!(target, "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin")
             }
@@ -79,10 +81,15 @@ impl std::fmt::Display for CpuProfile {
 impl std::str::FromStr for CpuProfile {
     type Err = &'static str;
     fn from_str(name: &str) -> Result<Self, Self::Err> {
-        [Self::Baseline, Self::X86_64V3, Self::Armv8Dotprod]
-            .into_iter()
-            .find(|p| p.name() == name)
-            .ok_or("unknown CPU profile")
+        [
+            Self::Baseline,
+            Self::X86_64V3,
+            Self::X86_64VnniInt8,
+            Self::Armv8Dotprod,
+        ]
+        .into_iter()
+        .find(|p| p.name() == name)
+        .ok_or("unknown CPU profile")
     }
 }
 

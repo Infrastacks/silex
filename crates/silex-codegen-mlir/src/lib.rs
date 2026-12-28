@@ -43,8 +43,21 @@ pub fn entry_startup(profile: CpuProfile, target: &str, copy_args: &str, init: &
 pub fn startup_flags(profile: CpuProfile) -> &'static [&'static str] {
     match profile {
         CpuProfile::Baseline => &[],
-        CpuProfile::X86_64V3 => &["-march=x86-64", "-mno-avx", "-mno-avx2", "-mno-avx512f"],
-        CpuProfile::Armv8Dotprod => &["-march=armv8-a"],
+        CpuProfile::X86_64V3 => &[
+            "-march=x86-64",
+            "-mno-avx",
+            "-mno-avx2",
+            "-mno-avx512f",
+            "-DSILEX_CPU_GUARD_X86_64_V3",
+        ],
+        CpuProfile::X86_64VnniInt8 => &[
+            "-march=x86-64",
+            "-mno-avx",
+            "-mno-avx2",
+            "-mno-avx512f",
+            "-DSILEX_CPU_GUARD_X86_64_VNNI_INT8",
+        ],
+        CpuProfile::Armv8Dotprod => &["-march=armv8-a", "-DSILEX_CPU_GUARD_ARMV8_DOTPROD"],
     }
 }
 pub fn emit_profile_llvm_ir(
@@ -145,7 +158,7 @@ fn driver() -> Command {
     cmd
 }
 
-fn check_version(version: &str, arch: &str) -> std::io::Result<u32> {
+fn check_version(version: &str, arch: &str, profile: CpuProfile) -> std::io::Result<u32> {
     let (vendor, number) = version
         .lines()
         .next()
@@ -156,6 +169,11 @@ fn check_version(version: &str, arch: &str) -> std::io::Result<u32> {
         .next()
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| std::io::Error::other("invalid clang version"))?;
+    if profile == CpuProfile::X86_64VnniInt8 && major < 16 {
+        return Err(std::io::Error::other(format!(
+            "E0603_CODEGEN_ERROR: {profile} requires clang 16 or later, found {major}"
+        )));
+    }
     let required = if vendor.trim() == "Apple" {
         16
     } else if arch == "x86_64" {
@@ -173,7 +191,7 @@ fn check_version(version: &str, arch: &str) -> std::io::Result<u32> {
 
 /// Use the same driver configuration for LLVM objects and the C test runner.
 pub fn clang_driver(target: Option<&str>) -> std::io::Result<Command> {
-    let mut cmd = versioned_driver(target)?.0;
+    let mut cmd = versioned_driver(target, CpuProfile::Baseline)?.0;
     if cfg!(target_os = "macos") {
         let sdk = Command::new("/usr/bin/xcrun")
             .env_clear()
@@ -189,7 +207,10 @@ pub fn clang_driver(target: Option<&str>) -> std::io::Result<Command> {
     Ok(cmd)
 }
 
-fn versioned_driver(target: Option<&str>) -> std::io::Result<(Command, Vec<u8>)> {
+fn versioned_driver(
+    target: Option<&str>,
+    profile: CpuProfile,
+) -> std::io::Result<(Command, Vec<u8>)> {
     let layout = silex_ast::TargetLayout::from_triple(target).map_err(std::io::Error::other)?;
     let arch = target
         .and_then(|t| t.split('-').next())
@@ -215,7 +236,7 @@ fn versioned_driver(target: Option<&str>) -> std::io::Result<(Command, Vec<u8>)>
     let major = if layout.is_32bit() {
         0
     } else {
-        check_version(&String::from_utf8_lossy(&version.stdout), arch)?
+        check_version(&String::from_utf8_lossy(&version.stdout), arch, profile)?
     };
     // Only legacy x86 drivers may lack the default-config switch.
     if !config_disabled && major >= 16 {
@@ -274,7 +295,7 @@ fn clang_with_cache(
     let free = o.freestanding
         || silex_ast::TargetLayout::from_triple(o.target_triple.as_deref())
             .is_ok_and(silex_ast::TargetLayout::is_32bit);
-    let (mut cmd, version) = versioned_driver(o.target_triple.as_deref())?;
+    let (mut cmd, version) = versioned_driver(o.target_triple.as_deref(), o.cpu_profile)?;
     if matches!(
         o.target_triple
             .as_deref()
@@ -287,6 +308,9 @@ fn clang_with_cache(
         CpuProfile::Baseline => (),
         CpuProfile::X86_64V3 => {
             cmd.arg("-march=x86-64-v3");
+        }
+        CpuProfile::X86_64VnniInt8 => {
+            cmd.args(["-march=x86-64-v3", "-mavxvnniint8"]);
         }
         CpuProfile::Armv8Dotprod => {
             cmd.arg("-march=armv8-a+dotprod");
@@ -547,11 +571,17 @@ fn stack_probe_versions() {
         ("", "aarch64", 18),
         ("", "x86_64", 11),
     ] {
-        let check = |n| check_version(&format!("{vendor}clang version {n}.0.0"), arch);
+        let check = |n| {
+            check_version(
+                &format!("{vendor}clang version {n}.0.0"),
+                arch,
+                CpuProfile::Baseline,
+            )
+        };
         assert!(check(min - 1).is_err());
         assert!(check(min).is_ok());
     }
-    assert!(check_version("unknown", "x86_64").is_err());
+    assert!(check_version("unknown", "x86_64", CpuProfile::Baseline).is_err());
 }
 
 fn llvm_triple(target: &str) -> &str {
@@ -570,5 +600,25 @@ fn data_layout(triple: &str) -> Option<&'static str> {
         "thumbv7em-none-eabihf" => Some("e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"),
         "riscv32imac-unknown-none-elf" => Some("e-m:e-p:32:32-i64:64-n32-S128"),
         _ => None,
+    }
+}
+
+#[test]
+fn vnni_clang_versions() {
+    let check = |n| {
+        check_version(
+            &format!("clang version {n}.0.0"),
+            "x86_64",
+            CpuProfile::X86_64VnniInt8,
+        )
+    };
+    assert!(
+        check(15)
+            .unwrap_err()
+            .to_string()
+            .starts_with("E0603_CODEGEN_ERROR")
+    );
+    for n in [16, 21] {
+        assert_eq!(check(n).unwrap(), n);
     }
 }

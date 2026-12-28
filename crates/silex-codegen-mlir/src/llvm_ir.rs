@@ -4,6 +4,20 @@ use silex_ir::{
 use silex_typeck::intrinsics::FsOp;
 use std::fmt::Write;
 
+const VPDPBSSD: &str = "llvm.x86.avx2.vpdpbssd.128";
+
+fn vnni_dot(text: &mut String, tmp: &str, x: Value, y: Value, acc: Option<Value>) -> String {
+    for (suffix, value) in [("x", x), ("y", y)] {
+        writeln!(
+            text,
+            "  {tmp}{suffix} = bitcast <16 x i8> {value} to <4 x i32>"
+        )
+        .unwrap();
+    }
+    let acc = acc.map_or_else(|| "zeroinitializer".to_owned(), |v| v.to_string());
+    format!("call <4 x i32> @{VPDPBSSD}(<4 x i32> {acc}, <4 x i32> {tmp}x, <4 x i32> {tmp}y)")
+}
+
 fn result(function: &IrFunction, extend: bool) -> String {
     let cc = if function.linkage == Linkage::InternalFast {
         "fastcc"
@@ -330,6 +344,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
     }
     let arm_dot = triple == "aarch64-apple-darwin" || profile == crate::CpuProfile::Armv8Dotprod;
     let x86 = triple.starts_with("x86_64-");
+    let vnni = profile == crate::CpuProfile::X86_64VnniInt8;
     let avx = profile == crate::CpuProfile::X86_64V3;
     let madd = if avx {
         "llvm.x86.avx2.pmadd.wd"
@@ -344,7 +359,18 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.insts)
     {
+        if vnni
+            && matches!(inst.kind, Op::Binary(Op::SIMD_DOT_ACC_I8X16, ..))
+            && declared.insert(VPDPBSSD)
+        {
+            writeln!(
+                text,
+                "declare <4 x i32> @{VPDPBSSD}(<4 x i32>, <4 x i32>, <4 x i32>)"
+            )
+            .unwrap();
+        }
         if x86
+            && !vnni
             && matches!(inst.kind, Op::Binary(Op::SIMD_DOT_ACC_I8X16, ..))
             && declared.insert(madd)
         {
@@ -814,15 +840,28 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     }
                     // Verification pairs the dot with exactly one adjacent add.
                     Op::Binary(Op::SIMD_DOT_ACC_I8X16, ..) if arm_dot => continue,
-                    Op::Binary("add", _, acc)
-                        if arm_dot
+                    Op::Binary(Op::SIMD_DOT_ACC_I8X16, x, y) if vnni => {
+                        if matches!(block.insts.get(ordinal + 1).map(|i| &i.kind),
+                            Some(Op::Binary("add", dot, _)) if *dot == inst.outputs[0])
+                        {
+                            continue;
+                        }
+                        vnni_dot(&mut text, &tmp, *x, *y, None)
+                    }
+                    Op::Binary("add", dot, acc)
+                        if (arm_dot || vnni)
                             && ordinal > 0
                             && let Op::Binary(Op::SIMD_DOT_ACC_I8X16, x, y) =
-                                block.insts[ordinal - 1].kind =>
+                                block.insts[ordinal - 1].kind
+                            && block.insts[ordinal - 1].outputs[0] == *dot =>
                     {
-                        format!(
-                            "call <4 x i32> @{sdot}(<4 x i32> {acc}, <16 x i8> {x}, <16 x i8> {y})"
-                        )
+                        if vnni {
+                            vnni_dot(&mut text, &tmp, x, y, Some(*acc))
+                        } else {
+                            format!(
+                                "call <4 x i32> @{sdot}(<4 x i32> {acc}, <16 x i8> {x}, <16 x i8> {y})"
+                            )
+                        }
                     }
                     Op::Binary(Op::SIMD_DOT_ACC_I8X16, x, y) if x86 => {
                         // Each pmaddwd lane covers two consecutive signed bytes.
@@ -1391,4 +1430,21 @@ fn rtmr_extend(text: &mut String, key: &str, [idx, addr, len]: [Value; 3]) -> St
     )
     .unwrap();
     format!("phi i64 [ -1, {t}reject ], [ {t}rax, {t}call ]")
+}
+
+#[test]
+fn unfused_vnni_dot_has_zero_accumulator() {
+    let input = |id| Value {
+        id,
+        ty: IrType::V16I8,
+        space: silex_ir::MemorySpace::Host,
+    };
+    let mut ir = String::new();
+    let call = vnni_dot(&mut ir, "%t", input(1), input(2), None);
+    assert_eq!(
+        call,
+        "call <4 x i32> @llvm.x86.avx2.vpdpbssd.128(<4 x i32> zeroinitializer, <4 x i32> %tx, <4 x i32> %ty)"
+    );
+    assert!(ir.contains("%tx = bitcast <16 x i8> %v1 to <4 x i32>"));
+    assert!(ir.contains("%ty = bitcast <16 x i8> %v2 to <4 x i32>"));
 }

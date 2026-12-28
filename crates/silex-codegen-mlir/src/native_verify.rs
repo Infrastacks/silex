@@ -83,6 +83,9 @@ pub fn cpu_guard(profile: crate::CpuProfile, target: &str) -> Option<&'static st
         (crate::CpuProfile::X86_64V3, "x86_64-unknown-linux-gnu") => {
             Some("__silex_cpu_guard_x86_64_v3")
         }
+        (crate::CpuProfile::X86_64VnniInt8, "x86_64-unknown-linux-gnu") => {
+            Some("__silex_cpu_guard_x86_64_vnni_int8")
+        }
         (crate::CpuProfile::Armv8Dotprod, "aarch64-unknown-linux-gnu") => {
             Some("__silex_cpu_guard_armv8_dotprod")
         }
@@ -100,6 +103,7 @@ pub fn profile_flags(profile: crate::CpuProfile) -> u64 {
         crate::CpuProfile::Baseline => 0,
         crate::CpuProfile::X86_64V3 => 1 << 10,
         crate::CpuProfile::Armv8Dotprod => 1 << 11,
+        crate::CpuProfile::X86_64VnniInt8 => 1 << 12,
     }
 }
 fn check_import(name: &str) -> Check<()> {

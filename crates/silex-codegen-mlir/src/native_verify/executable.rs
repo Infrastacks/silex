@@ -267,10 +267,10 @@ fn verify_image(
         }
         let flags = data.word(0, true)?;
         require(
-            (flags & (3 << 10)) as u64 == super::profile_flags(profile),
+            (flags & (7 << 10)) as u64 == super::profile_flags(profile),
             "incorrect CPU profile",
         )?;
-        Some(RuntimeUnits::from_flags(flags & !(3 << 10))?)
+        Some(RuntimeUnits::from_flags(flags & !(7 << 10))?)
     } else {
         None
     };
