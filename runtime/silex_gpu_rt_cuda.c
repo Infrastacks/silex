@@ -27,12 +27,16 @@ typedef unsigned long long CUdeviceptr;
 enum {
     CUDA_ERROR_OUT_OF_MEMORY = 2,
     CUDA_ERROR_ILLEGAL_ADDRESS = 700,
+    CUDA_ERROR_LAUNCH_TIMEOUT = 702,
+    CUDA_ERROR_ASSERT = 710,
     CUDA_ERROR_HARDWARE_STACK_ERROR = 714,
     CUDA_ERROR_LAUNCH_FAILED = 719
 };
 
 static bool context_fatal(CUresult result) {
     return result == CUDA_ERROR_ILLEGAL_ADDRESS ||
+           result == CUDA_ERROR_LAUNCH_TIMEOUT ||
+           result == CUDA_ERROR_ASSERT ||
            (result >= CUDA_ERROR_HARDWARE_STACK_ERROR && result <= CUDA_ERROR_LAUNCH_FAILED);
 }
 

@@ -195,6 +195,37 @@ int main(void) {
 }
 
 #[test]
+fn close_pop_quarantine() {
+    let dir = scratch("close-pop");
+    let path = mock(&dir, None);
+    compile(
+        &dir,
+        &path,
+        "close-pop",
+        r#"
+#include "silex_gpu_rt.h"
+#include "state.h"
+int main(void) {
+    void *lib = dlopen(SILEX_CUDA_DRIVER_PATH, RTLD_NOW | RTLD_LOCAL);
+    assert(lib);
+    State *(*setup)(void) = (State *(*)(void))dlsym(lib,"setup");
+    assert(setup);
+    State *m = setup();
+    assert(!silex_gpu_rt_init(2));
+    silex_gpu_session_t s = {0};
+    assert(!silex_gpu_session_open(0,0,0,&s));
+    m->fail = 'P';
+    m->fail_at = m->fail_code = 1;
+    assert(silex_gpu_session_close(s) == SILEX_GPU_ERR_DEVICE_FAULT);
+    silex_gpu_rt_shutdown();
+    assert(!m->destroys && refs == 1);
+    dlclose(lib);
+}
+"#,
+    );
+}
+
+#[test]
 fn slot_exhaustion_and_ownership() {
     let dir = scratch("slots");
     let path = mock(&dir, None);
@@ -655,6 +686,14 @@ static void modules(void) {
         ERR_ZERO(fn, silex_gpu_kernel_get(s,tmp,"k",1,&fn), MODULE_INVALID);
         OK(silex_gpu_module_unload(s,tmp));
     }
+    const char k2_only[] = HEADER "// silex.abi.v2 k2 block=0:64:0 none\n.visible .entry k2(){}\n";
+    OK(silex_gpu_module_load(s,1,(const uint8_t *)k2_only,sizeof k2_only-1,&tmp));
+    ERR_ZERO(fn, silex_gpu_kernel_get(s,tmp,"k",1,&fn), KERNEL_NOT_FOUND);
+    OK(silex_gpu_module_unload(s,tmp));
+    const char k2_and_k[] = HEADER "// silex.abi.v2 k2 block=0:64:0 none\n.visible .entry k2(){}\n" SIG ENTRY;
+    OK(silex_gpu_module_load(s,1,(const uint8_t *)k2_and_k,sizeof k2_and_k-1,&tmp));
+    OK(silex_gpu_kernel_get(s,tmp,"k",1,&fn));
+    OK(silex_gpu_module_unload(s,tmp));
     const char text[] = HEADER SIG ENTRY;
     OK(silex_gpu_module_load(s,1,(const uint8_t *)text,sizeof text-1,&tmp));
     OK(silex_gpu_kernel_get(s,tmp,"k",1,&fn));

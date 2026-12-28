@@ -105,18 +105,27 @@ fn arena_field_visibility() {
         f.0.join("other.sx"),
         r"module other
 pub struct Sealed { n:u64, bytes:[u8;8] }
+struct Hidden { pub x:u64 }
+pub struct Token { pub seal:Hidden }
 pub struct Open { pub n:u64 }
-pub fn local(){var a:Arena[64]=Arena::new();arena_alloc_slice[Sealed](inout a,1);}",
+pub fn local(){var a:Arena[64]=Arena::new();arena_alloc_slice[Sealed](inout a,1);arena_alloc_slice[Token](inout a,1);}",
     )
     .unwrap();
     for mode in MODES {
-        for ty in ["Open", "Sealed", "Wrapper", "[Sealed;2]", "Holder[Sealed]"] {
-            f.build(&format!("module m import other {{Sealed,Open,local}};
+        for ty in ["Open", "Sealed", "Token", "Wrapper", "[Sealed;2]", "Holder[Sealed]"] {
+            f.build(&format!("module m import other {{Sealed,Token,Open,local}};
                 struct Wrapper {{ pub inner:Sealed }}
                 struct Holder[T] {{ pub inner:T }}
                 fn test(){{local();var a:Arena[64]=Arena::new();arena_alloc_slice[{ty}](inout a,1);}}"),
                 &[mode], (ty != "Open").then_some("E0225"));
         }
+        f.build(
+            "module m import other {Sealed};
+             fn mk[T](){var a:Arena[64]=Arena::new();arena_alloc_slice[T](inout a,1);}
+             fn test(){mk[Sealed]();}",
+            &[mode],
+            Some("E0225"),
+        );
     }
 }
 

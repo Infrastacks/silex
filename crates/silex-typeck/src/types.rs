@@ -904,6 +904,7 @@ impl<'a> TypeEnv<'a> {
                     let def = &env.structs[id.0 as usize];
                     !def.is_scoped
                         && !def.is_linear
+                        && (def.is_pub || def.module_path == module)
                         && (!seen.insert(ty.clone())
                             || def.fields.iter().all(|f| {
                                 (f.is_pub || def.module_path == module)
