@@ -192,6 +192,185 @@ enum Document<'a> {
     WorkspaceDependency,
 }
 
+pub(crate) fn inout_denial(mut denial: Diagnostic, names: &str) -> Diagnostic {
+    denial.message = format!(
+        "{}; cannot delegate through a RootCap service with inout parameters {names}",
+        denial.message
+    );
+    denial.with_suggested_fix("Avoid inout parameters on delegated RootCap services. Use local buffers and return a minimal value.")
+}
+
+// The graph gate runs before name resolution. Only offer a signature fix
+// when the root calls this import and its data types are unambiguous.
+fn blocked_service(
+    modules: &[&silex_ast::Module],
+    policy: &BuildPolicy,
+    key: &str,
+    cap: &CapKind,
+) -> Option<String> {
+    use silex_ast::{BaseTypeKind as T, MemorySpace, ParamMode, TopItem};
+    let data = |ty: &silex_ast::SpacedType| {
+        let mut base = &ty.base.kind;
+        while let T::Slice(elem) | T::MutSlice(elem) | T::Array { elem, .. } = base {
+            base = &elem.kind;
+        }
+        matches!(base, T::Prim(_) | T::Unit | T::Never)
+    };
+    for m in modules
+        .iter()
+        .filter(|m| m.path.len() > 1 && m.path[0].name == key)
+    {
+        for item in &m.items {
+            let (owner, functions) = match item {
+                TopItem::Fn(f) => (None, std::slice::from_ref(f)),
+                TopItem::Impl(i) if i.trait_ref.is_none() && i.type_params.is_empty() => {
+                    let T::Named { name, .. } = &i.target.kind else {
+                        continue;
+                    };
+                    (Some(name.name.as_str()), i.methods.as_slice())
+                }
+                _ => continue,
+            };
+            for f in functions {
+                if !root_entry(f)
+                    || !f.params.iter().skip(1).all(|p| data(&p.ty))
+                    || !f.ret.as_ref().is_none_or(data)
+                    || (*cap == CapKind::Declassify
+                        && f.params
+                            .iter()
+                            .any(|p| p.ty.space.is_some_and(|s| s != MemorySpace::Host)))
+                {
+                    continue;
+                }
+                let names: Vec<_> = f
+                    .params
+                    .iter()
+                    .filter(|p| p.mode == ParamMode::Inout)
+                    .map(|p| format!("'{}'", p.name.name))
+                    .collect();
+                let matches_call = |callee: &silex_ast::Expr, args: &[silex_ast::CallArg]| {
+                    use silex_ast::ExprKind as E;
+                    let target = match &callee.kind {
+                        E::Ident(id) => owner.is_none() && id.name == f.name.name,
+                        E::EnumVariantPath {
+                            enum_name, variant, ..
+                        } => owner == Some(enum_name.name.as_str()) && variant.name == f.name.name,
+                        _ => false,
+                    };
+                    target
+                        && args.len() == f.params.len()
+                        && args
+                            .iter()
+                            .zip(&f.params)
+                            .all(|(a, p)| a.is_inout == (p.mode == ParamMode::Inout))
+                };
+                if !names.is_empty()
+                    && modules.iter().any(|root| {
+                        !root.path.first().is_some_and(|id| {
+                            policy.dependencies.contains_key(&id.name)
+                                || silex_ast::is_embedded_root(&id.name)
+                        }) && root.imports.iter().any(|import| {
+                            import
+                                .path
+                                .iter()
+                                .map(|i| &i.name)
+                                .eq(m.path.iter().map(|i| &i.name))
+                                && import
+                                    .names
+                                    .iter()
+                                    .any(|i| i.name == owner.unwrap_or(&f.name.name))
+                        }) && root.items.iter().any(|item| match item {
+                            TopItem::Fn(caller) => has_call(&caller.body, &matches_call),
+                            TopItem::ExportFn(caller) => has_call(&caller.body, &matches_call),
+                            TopItem::Test(test) => has_call(&test.body, &matches_call),
+                            TopItem::Impl(i) if i.trait_ref.is_none() => i
+                                .methods
+                                .iter()
+                                .any(|method| has_call(&method.body, &matches_call)),
+                            _ => false,
+                        })
+                    })
+                {
+                    return Some(names.join(", "));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn root_entry(f: &silex_ast::FnDecl) -> bool {
+    f.is_pub
+        && f.type_params.is_empty()
+        && f.params.first().is_some_and(|p| {
+            p.mode == silex_ast::ParamMode::Let
+                && matches!(p.ty.base.kind, silex_ast::BaseTypeKind::RootCap)
+        })
+}
+
+type CallPredicate<'a> = dyn Fn(&silex_ast::Expr, &[silex_ast::CallArg]) -> bool + 'a;
+
+fn has_call(block: &silex_ast::Block, matches: &CallPredicate<'_>) -> bool {
+    use silex_ast::{ExprKind as E, StmtKind as S};
+    fn calls(e: &silex_ast::Expr, matches: &CallPredicate<'_>) -> bool {
+        let visit = |x: &silex_ast::Expr| calls(x, matches);
+        let nested = |b: &silex_ast::Block| has_call(b, matches);
+        match &e.kind {
+            E::Call { callee, args, .. } => {
+                matches(callee, args) || visit(callee) || args.iter().any(|a| visit(&a.expr))
+            }
+            E::Try(x)
+            | E::Cast { expr: x, .. }
+            | E::Unary { operand: x, .. }
+            | E::Field { base: x, .. }
+            | E::Sink(x)
+            | E::Old(x)
+            | E::ArrayRepeat { value: x, .. } => visit(x),
+            E::Binary { lhs, rhs, .. }
+            | E::Index {
+                base: lhs,
+                index: rhs,
+            } => visit(lhs) || visit(rhs),
+            E::ArrayLit(values) => values.iter().any(visit),
+            E::StructLit { fields, .. } => fields.iter().any(|field| visit(&field.value)),
+            E::Slice { base, start, end } => {
+                visit(base)
+                    || start.as_deref().is_some_and(visit)
+                    || end.as_deref().is_some_and(visit)
+            }
+            E::Block(b) | E::Loop { body: b } => nested(b),
+            E::ForRange {
+                start, end, body, ..
+            } => visit(start) || visit(end) || nested(body),
+            E::Forall {
+                start, end, body, ..
+            } => visit(start) || visit(end) || visit(body),
+            E::While { cond, body, .. } => visit(cond) || nested(body),
+            E::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                visit(cond)
+                    || nested(then_block)
+                    || else_branch.as_ref().is_some_and(|branch| match branch {
+                        silex_ast::ElseBranch::If(e) => visit(e),
+                        silex_ast::ElseBranch::Block(b) => nested(b),
+                    })
+            }
+            E::Match { scrutinee, arms } => visit(scrutinee) || arms.iter().any(|a| visit(&a.body)),
+            E::Literal(_) | E::Unit | E::Ident(_) | E::EnumVariantPath { .. } => false,
+        }
+    }
+    block.stmts.iter().any(|s| match &s.kind {
+        S::Let { init, .. } | S::Var { init, .. } | S::Expr(init) | S::Return(Some(init)) => {
+            calls(init, matches)
+        }
+        S::Assign { target, value } => calls(target, matches) || calls(value, matches),
+        _ => false,
+    }) || block.tail.as_deref().is_some_and(|e| calls(e, matches))
+}
+
 impl BuildPolicy {
     pub fn source_owner(&self, file: &str) -> Option<&str> {
         self.checked_source_owner(file).ok().flatten()
@@ -226,24 +405,31 @@ impl BuildPolicy {
     }
 
     pub(crate) fn grant(&self, k: &CapKind, s: Span, d: &mut DiagBag) {
-        if !self
+        if let Some(denial) = self.grant_denial(k, s) {
+            d.push(denial);
+        }
+    }
+
+    pub(crate) fn grant_denial(&self, k: &CapKind, s: Span) -> Option<Diagnostic> {
+        if self
             .capabilities
             .iter()
             .any(|g| silex_ast::policy_subsumes(k, g))
         {
-            d.push(
-                Diagnostic::error(
-                    if *k == CapKind::Alloc {
-                        ErrorCode::E0508_CAP_UNAUTHORIZED
-                    } else {
-                        ErrorCode::E0503_MANIFEST_CAP_DENIED
-                    },
-                    s,
-                    format!("policy does not grant {}", k.as_str()),
-                )
-                .with_required_capability(k.as_str()),
-            );
+            return None;
         }
+        let code = if *k == CapKind::Alloc {
+            ErrorCode::E0508_CAP_UNAUTHORIZED
+        } else {
+            ErrorCode::E0503_MANIFEST_CAP_DENIED
+        };
+        let mut denial =
+            Diagnostic::error(code, s, format!("policy does not grant {}", k.as_str()))
+                .with_required_capability(k.as_str());
+        if code == ErrorCode::E0503_MANIFEST_CAP_DENIED {
+            denial = denial.with_suggested_fix(code.explanation());
+        }
+        Some(denial)
     }
 
     pub(crate) fn check_import_grants(&self, span: Span, diags: &mut DiagBag) {
@@ -274,7 +460,8 @@ impl BuildPolicy {
                     span,
                     format!("parent does not grant {} to {key}", cap.as_str()),
                 )
-                .with_required_capability(cap.as_str()),
+                .with_required_capability(cap.as_str())
+                .with_suggested_fix(ErrorCode::E0503_MANIFEST_CAP_DENIED.explanation()),
             );
         }
     }
@@ -291,18 +478,15 @@ impl BuildPolicy {
         // Only the root can delegate to locked services. The concrete call checker
         // also rejects authority-bearing arguments/results and disallowed effects.
         let entry = |f: &silex_ast::FnDecl| {
-            f.is_pub
-                && f.type_params.is_empty()
-                && f.params.first().is_some_and(|p| {
-                    p.mode == silex_ast::ParamMode::Let
-                        && matches!(p.ty.base.kind, silex_ast::BaseTypeKind::RootCap)
-                })
+            root_entry(f)
                 && !f
                     .params
                     .iter()
                     .any(|p| p.mode == silex_ast::ParamMode::Inout)
         };
+        let modules: Vec<_> = modules.collect();
         let services = modules
+            .iter()
             .filter(|m| {
                 m.path.len() > 1
                     && m.items.iter().any(|item| match item {
@@ -341,9 +525,8 @@ impl BuildPolicy {
             }
             for cap in &self.dependencies[key].capabilities {
                 // Only an explicit root service grant can exceed the caller's authority.
-                if !services.contains(key)
-                    || !dep.capabilities.contains(cap)
-                    || !matches!(
+                let delegatable = dep.capabilities.contains(cap)
+                    && matches!(
                         cap,
                         CapKind::ProcExec(_)
                             | CapKind::Declassify
@@ -351,9 +534,15 @@ impl BuildPolicy {
                                 mode: silex_ast::FsMode::ReadOnly,
                                 ..
                             }
-                    )
-                {
-                    self.grant(cap, span, d);
+                    );
+                if delegatable && services.contains(key) {
+                    continue;
+                }
+                if let Some(mut denial) = self.grant_denial(cap, span) {
+                    if delegatable && let Some(names) = blocked_service(&modules, self, key, cap) {
+                        denial = inout_denial(denial, &names);
+                    }
+                    d.push(denial);
                 }
             }
             for cap in &dep.capabilities {

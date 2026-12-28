@@ -74,6 +74,35 @@ pub fn units<'a>(programs: impl IntoIterator<Item = &'a TypedProgram>) -> Runtim
     units
 }
 
+// Check each module after lowering, before object generation or cache lookup.
+pub(super) fn check_boot_ops(
+    mode: BuildMode,
+    ir: &silex_ir::IrProgram,
+    d: &mut DiagBag,
+) -> Option<()> {
+    if mode.is_igvm()
+        && let Some(op) = ir
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .find(|i| {
+                matches!(
+                    i.kind,
+                    silex_ir::IrInst::PioIn(..) | silex_ir::IrInst::PioOut(..)
+                )
+            })
+    {
+        d.push(Diagnostic::error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            op.span,
+            "IGVM does not support port I/O",
+        ));
+        return None;
+    }
+    Some(())
+}
+
 pub fn admit(
     programs: &mut [TypedProgram],
     exe: bool,

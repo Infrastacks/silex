@@ -808,6 +808,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn e0503_has_no_implicit_manifest_hint() {
+        let mut sm = SourceMap::new();
+        let span = Span::new(sm.add_file("m.sx", "test"), 0, 4);
+        let denial = Diagnostic::error(
+            ErrorCode::E0503_MANIFEST_CAP_DENIED,
+            span,
+            "test capability denied",
+        );
+        assert_eq!(denial.suggested_fix, None);
+    }
+
+    #[test]
     fn vacuity_warning_across_consumers() {
         let mut sm = SourceMap::new();
         let span = Span::new(sm.add_file("m.sx", "false"), 0, 5);

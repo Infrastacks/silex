@@ -434,6 +434,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
             (Some("pvh"), None) => Some(Format::Pvh),
             (Some("multiboot2"), None) => Some(Format::Multiboot2),
             (Some("igvm"), Some("sev-snp")) => Some(Format::IgvmSevSnp),
+            (Some("igvm"), Some("tdx")) => Some(Format::IgvmTdx),
             _ => None,
         };
         if mode.boot.is_none()
@@ -446,11 +447,8 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
             || layout.triple != "x86_64-unknown-none-elf"
         {
             let message = match (boot, tee) {
-                (_, Some("tdx")) => {
-                    "TDX IGVM is deferred because TDX cannot use IGVM_VHT_VP_CONTEXT"
-                }
-                (Some("igvm"), v) if v != Some("sev-snp") => {
-                    "--boot-format=igvm requires --boot-tee=sev-snp"
+                (Some("igvm"), v) if !matches!(v, Some("sev-snp" | "tdx")) => {
+                    "--boot-format=igvm requires --boot-tee=sev-snp or --boot-tee=tdx"
                 }
                 (v, Some(_)) if v != Some("igvm") => {
                     "--boot-tee is only valid with --boot-format=igvm"
@@ -642,10 +640,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
     }
 
     let input_path = Path::new(&input_str);
-    let igvm = matches!(
-        mode.boot,
-        Some(silex_codegen_mlir::boot_image::Format::IgvmSevSnp)
-    );
+    let igvm = mode.is_igvm();
     if member.is_none()
         && matches!(cmd, "check" | "build" | "test" | "lock" | "inspect")
         && let Some(status) = workspace::dispatch(args, input_path, selected, diag_fmt, igvm)
@@ -1017,6 +1012,12 @@ struct BuildMode<'a> {
     windows: silex_codegen_mlir::boot_image::Windows,
     boot: Option<silex_codegen_mlir::boot_image::Format>,
     limit: Option<u64>,
+}
+impl BuildMode<'_> {
+    fn is_igvm(self) -> bool {
+        use silex_codegen_mlir::boot_image::Format;
+        matches!(self.boot, Some(Format::IgvmSevSnp | Format::IgvmTdx))
+    }
 }
 struct StagedOutputs<'a> {
     dir: &'a Path,
@@ -1764,9 +1765,11 @@ fn print_usage() {
         "  silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2|igvm] [--boot-tee=sev-snp] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared <size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
+        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2|igvm] [--boot-tee=sev-snp|tdx] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared <size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
-    println!("  IGVM requires --boot-tee=sev-snp. Support for --boot-tee=tdx is deferred (E0604).");
+    println!(
+        "  IGVM requires --boot-tee=sev-snp or --boot-tee=tdx and private RAM only (no MMIO, shared DMA or port I/O)."
+    );
     println!(
         "  silexc test <file.sx|dir|silex.toml> [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--diag=human|json]"
     );
@@ -1875,28 +1878,7 @@ fn generate(
     }
     let cpu = wants("obj") || wants("lib") || wants("exe");
     let ir = silex_ir::lower_with_budget(p, Some(proofs), d, budget)?;
-    if matches!(
-        mode.boot,
-        Some(silex_codegen_mlir::boot_image::Format::IgvmSevSnp)
-    ) && let Some(op) = ir
-        .functions
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
-        .find(|i| {
-            matches!(
-                i.kind,
-                silex_ir::IrInst::PioIn(..) | silex_ir::IrInst::PioOut(..)
-            )
-        })
-    {
-        d.push(Diagnostic::error(
-            ErrorCode::E0604_UNSUPPORTED_TARGET,
-            op.span,
-            "SEV-SNP IGVM does not support port I/O",
-        ));
-        return None;
-    }
+    native::check_boot_ops(mode, &ir, d)?;
     if p.executable {
         silex_ir::report_host_stack(&ir, d);
     }

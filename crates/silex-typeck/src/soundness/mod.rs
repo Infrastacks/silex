@@ -31,7 +31,12 @@ struct Effects {
 }
 // A locked service can use its own edge grant behind a public RootCap
 // entry point. Never treat a capability or handle transfer as a service.
-fn delegated(p: &TypedProgram, caller: &MonoFn, f: &MonoFn, k: crate::types::CapPolicyId) -> bool {
+fn eligible_service(
+    p: &TypedProgram,
+    caller: &MonoFn,
+    f: &MonoFn,
+    k: crate::types::CapPolicyId,
+) -> bool {
     use crate::PackageId;
     use silex_ast::{CapKind, FsMode, MemorySpace};
     let env = p.type_env();
@@ -62,7 +67,7 @@ fn delegated(p: &TypedProgram, caller: &MonoFn, f: &MonoFn, k: crate::types::Cap
         && !env.contains_authority(&f.ret.ty)
         && f.params.iter().skip(1).all(|id| {
             let l = &f.locals[id.0 as usize];
-            l.param_mode != Some(ParamMode::Inout) && !env.contains_authority(&l.ty.ty)
+            !env.contains_authority(&l.ty.ty)
         })
 }
 
@@ -85,14 +90,25 @@ impl Effects {
         work.extend(self.grants.iter().copied());
         while let Some((callee, k)) = work.pop() {
             for &(caller, span) in self.callers.get(&callee).into_iter().flatten() {
-                if !delegated(
-                    p,
-                    &p.mono_fns[caller.0 as usize],
-                    &p.mono_fns[callee.0 as usize],
-                    k,
-                ) && self.grants.insert((caller, k))
-                {
-                    grant_packages(p, &p.mono_fns[caller.0 as usize], k, span, d);
+                let service = &p.mono_fns[callee.0 as usize];
+                let calling = &p.mono_fns[caller.0 as usize];
+                let mut blocked = None;
+                if eligible_service(p, calling, service, k) {
+                    let names: Vec<_> = service
+                        .params
+                        .iter()
+                        .skip(1)
+                        .map(|id| &service.locals[id.0 as usize])
+                        .filter(|l| l.param_mode == Some(ParamMode::Inout))
+                        .map(|l| format!("'{}'", l.name))
+                        .collect();
+                    if names.is_empty() {
+                        continue;
+                    }
+                    blocked = Some(names.join(", "));
+                }
+                if self.grants.insert((caller, k)) {
+                    grant_packages(p, calling, k, span, d, blocked.as_deref());
                     work.push((caller, k));
                 }
             }
@@ -262,7 +278,7 @@ impl Context<'_> {
     }
     fn grant(&mut self, k: crate::types::CapPolicyId, span: Span) {
         self.effects.grants.insert((self.f.id, k));
-        grant_packages(self.p, self.f, k, span, self.d);
+        grant_packages(self.p, self.f, k, span, self.d, None);
     }
     fn signature(&mut self) {
         for l in &self.f.locals {
@@ -330,8 +346,13 @@ fn grant_packages(
     k: crate::types::CapPolicyId,
     span: Span,
     d: &mut DiagBag,
+    blocked: Option<&str>,
 ) {
     let cap = p.policies.resolve(k);
+    let explain = |denial| match blocked {
+        Some(names) => crate::manifest::inout_denial(denial, names),
+        None => denial,
+    };
     for owner in std::iter::once(&f.defining_package).chain(
         f.impl_package
             .iter()
@@ -351,14 +372,14 @@ fn grant_packages(
                 _ => true,
             };
             if !granted || !edge {
-                d.push(
+                d.push(explain(
                     silex_diag::Diagnostic::error(
                         silex_diag::ErrorCode::E0503_MANIFEST_CAP_DENIED,
                         span,
                         format!("WASI policy does not grant {cap}"),
                     )
                     .with_required_capability(cap.as_str()),
-                );
+                ));
             }
             continue;
         }
@@ -374,7 +395,9 @@ fn grant_packages(
         {
             continue;
         }
-        p.package_policies[owner].grant(cap, span, d);
+        if let Some(denial) = p.package_policies[owner].grant_denial(cap, span) {
+            d.push(explain(denial));
+        }
         if let crate::PackageId::Dep { key, .. } = owner {
             p.package_policies[&crate::PackageId::Root].check_dependency_grant(key, cap, span, d);
         }

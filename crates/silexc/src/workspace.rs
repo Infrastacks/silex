@@ -786,14 +786,10 @@ pub fn boot_windows(
             "boot windows require a freestanding x86_64 PVH or Multiboot2 image",
         )));
     }
-    let igvm = matches!(
-        mode.boot,
-        Some(silex_codegen_mlir::boot_image::Format::IgvmSevSnp)
-    );
+    if mode.is_igvm() {
+        return Err(Box::new(igvm_windows_error(Span::dummy())));
+    }
     let invalid = |msg: String| {
-        if igvm {
-            return Box::new(igvm_windows_error(Span::dummy()));
-        }
         Box::new(Diagnostic::error(
             ErrorCode::E0609_BOOT_IMAGE_LINK_FAILED,
             Span::dummy(),
@@ -824,9 +820,6 @@ pub fn boot_windows(
                 .map_err(invalid)?;
         }
     }
-    if igvm && (!mode.windows.regions().is_empty() || mode.windows.dma_bytes().is_some()) {
-        return Err(Box::new(igvm_windows_error(Span::dummy())));
-    }
     Ok(())
 }
 
@@ -834,7 +827,7 @@ fn igvm_windows_error(span: Span) -> Diagnostic {
     Diagnostic::error(
         ErrorCode::E0604_UNSUPPORTED_TARGET,
         span,
-        "SEV-SNP IGVM does not support MMIO or shared DMA windows",
+        "TDX or SEV-SNP IGVM does not support MMIO or shared DMA windows",
     )
 }
 
@@ -847,11 +840,19 @@ pub(super) fn diagnose_igvm_windows<'a>(
     let mut result = DiagBag::new();
     for item in d.items() {
         let span = item.span;
-        if item.message == "unknown build setting"
-            && let Some(file) = source(span.file)
+        if matches!(
+            item.message.as_str(),
+            "unknown build setting"
+                | "unknown boot setting"
+                | "expected DMA byte count"
+                | "expected an array of { base, size } tables"
+        ) && let Some(file) = source(span.file)
             && let Some(line) = file.get(span.start as usize..span.end as usize)
             && let Some((key, _)) = line.split_once('=')
-            && matches!(key.trim(), "boot_mmio" | "dma_shared_bytes")
+            && matches!(
+                key.trim(),
+                "boot_mmio" | "mmio" | "dma_shared" | "dma_shared_bytes"
+            )
         {
             result.push(igvm_windows_error(span));
         } else {

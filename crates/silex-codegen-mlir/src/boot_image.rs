@@ -51,6 +51,7 @@ pub enum Format {
     Pvh,
     Multiboot2,
     IgvmSevSnp,
+    IgvmTdx,
 }
 
 fn add(a: u64, b: u64) -> Result<u64> {
@@ -635,7 +636,7 @@ impl Layout {
             PAGE,
         );
         match format {
-            Format::IgvmSevSnp => return Err("IGVM has no ELF headers".into()),
+            Format::IgvmSevSnp | Format::IgvmTdx => return Err("IGVM has no ELF headers".into()),
             Format::Pvh => {
                 ph(4, 4, 4, 512, 0, 20, 20, 4);
                 for (i, v) in [4, 4, 18, 0x006e_6558, BASE].into_iter().enumerate() {
@@ -678,8 +679,8 @@ pub fn build_with_windows(
     stack_bytes: u64,
     windows: Windows,
 ) -> Result<Vec<u8>> {
-    let snp = matches!(format, Format::IgvmSevSnp);
-    if snp && (!windows.regions().is_empty() || windows.dma_bytes().is_some()) {
+    let is_igvm = matches!(format, Format::IgvmSevSnp | Format::IgvmTdx);
+    if is_igvm && (!windows.regions().is_empty() || windows.dma_bytes().is_some()) {
         return Err("IGVM requires private RAM only".into());
     }
     let mut objects = inputs
@@ -714,17 +715,22 @@ pub fn build_with_windows(
     if data > LIMIT || stack_bytes == 0 {
         return Err("invalid boot stack size".into());
     }
-    let bss = align(place(2, data)?, if snp { PAGE } else { 4 })?;
+    let bss = align(place(2, data)?, if is_igvm { PAGE } else { 4 })?;
     let tail = align(place(3, bss)?, PAGE)?;
     let dma = windows.dma.map(|len| (tail + PAGE, len));
     let tables = dma.map_or(tail, |(start, len)| start + len + PAGE);
-    let (end, runs) = if snp {
-        // Eleven table pages, descriptor page, secrets and CPUID.
-        (add(tables, 14 * PAGE)?, Vec::new())
+    let (end, runs) = if is_igvm {
+        // Only SNP requires two additional low pages for secrets and CPUID.
+        let pages = if matches!(format, Format::IgvmTdx) {
+            12
+        } else {
+            14
+        };
+        (add(tables, pages * PAGE)?, Vec::new())
     } else {
         windows.tables(tables)
     };
-    if end > LIMIT || (!snp && end == LIMIT) {
+    if end > LIMIT || (!is_igvm && end == LIMIT) {
         return Err("boot memory limit exceeded".into());
     }
     let layout = Layout {
@@ -739,7 +745,7 @@ pub fn build_with_windows(
         end,
     };
     let mut out = vec![0; index(layout.file_offset(bss)?)?];
-    if !snp {
+    if !is_igvm {
         layout.headers(&mut out, format)?;
     }
     for (name, body) in HELPERS {
@@ -756,8 +762,8 @@ pub fn build_with_windows(
             .map_err(|e| format!("{name}: {e}"))?;
     }
     let main = entry.ok_or("missing silex_main")?;
-    if snp {
-        return igvm::emit(&layout, &out, main);
+    if is_igvm {
+        return igvm::emit(&layout, &out, main, matches!(format, Format::IgvmTdx));
     }
     let stub = layout.stub(main)?;
     out[index(PAGE)?..index(PAGE)? + stub.len()].copy_from_slice(&stub);

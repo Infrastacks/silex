@@ -285,6 +285,7 @@ pub enum X509EkuPolicy {
 // Temporary offsets into the DER, never retained by the chain verifier.
 struct UriScan {
     gpu_leaf: bool,
+    blackwell: bool,
     fwid_start: usize,
     fwid_end: usize,
     count: usize,
@@ -295,6 +296,7 @@ struct UriScan {
 fn uri_scan() -> UriScan {
     UriScan {
         gpu_leaf: false,
+        blackwell: false,
         fwid_start: 0usize,
         fwid_end: 0usize,
         count: 0usize,
@@ -411,7 +413,23 @@ fn extensions(
         if oid.end - oid.off == 3usize && b[oid.off] == 85u8 && b[oid.off + 1] == 29u8 {
             kind = b[oid.off + 2];
         }
-        if uris.gpu_leaf {
+        if uris.blackwell {
+            let dice = [103u8, 129u8, 5u8, 5u8, 4u8, 1u8, 1u8];
+            let multi = [103u8, 129u8, 5u8, 5u8, 4u8, 5u8];
+            let id = b[oid.off..oid.end];
+            if ct_eq(id, dice[..]) {
+                if !uris.gpu_leaf {
+                    return Result::Err(X509Error::Extension);
+                }
+                // Only this leaf profile understands critical DiceTcbInfo.
+                uris.fwid_start = value.off;
+                uris.fwid_end = value.end;
+                continue;
+            }
+            if ct_eq(id, dice[..6]) || ct_eq(id, multi[..]) {
+                return Result::Err(X509Error::Extension);
+            }
+        } else if uris.gpu_leaf {
             let fwid_oid = [103u8, 129u8, 5u8, 5u8, 4u8, 1u8];
             if ct_eq(b[oid.off..oid.end], fwid_oid[..]) {
                 uris.fwid_start = value.off;
@@ -2675,6 +2693,156 @@ pub fn x509_attest_gpu_pem_chain(
             parent[i] = child[i];
         }
         n = gpu_decode(pem[offsets[count - 1]..offsets[count]], false, inout child);
+    }
+    Result::Err(X509Error::Untrusted)
+}
+
+// IMPLICIT [6] contains the FWID sequences directly. GB100 may append
+// a second SHA-384 slot, but it must contain only zero bytes.
+fn blackwell_fwids(let b: Slice[u8], let list: Tlv) -> Result[[u8; 48], X509Error] {
+    let sha384_oid = [96u8, 134u8, 72u8, 1u8, 101u8, 3u8, 4u8, 2u8, 2u8];
+    var fw = [0u8; 48];
+    let zero = [0u8; 48];
+    var p = list.off;
+    for slot in 0..2 {
+        let item = tlv(b, inout p, list.end, 48u8)?;
+        var q = item.off;
+        let alg = tlv(b, inout q, item.end, 6u8)?;
+        let digest = exact(b, q, item.end, 4u8)?;
+        if !ct_eq(b[alg.off..alg.end], sha384_oid[..]) || digest.end - digest.off != 48usize {
+            return Result::Err(X509Error::Identity);
+        }
+        if slot == 0usize {
+            for i in 0..48 {
+                fw[i] = b[digest.off + i];
+            }
+        } else if !ct_eq(b[digest.off..digest.end], zero[..]) {
+            return Result::Err(X509Error::Identity);
+        }
+        if p == list.end {
+            return Result::Ok(fw);
+        }
+    }
+    Result::Err(X509Error::Identity)
+}
+
+fn blackwell_dice(let b: Slice[u8], let scan: UriScan) -> Result[[u8; 48], X509Error] {
+    let seq = exact(b, scan.fwid_start, scan.fwid_end, 48u8)?;
+    var p = seq.off;
+    var next = 0u8;
+    var fw = [0u8; 48];
+    var found = false;
+    while p < seq.end {
+        let field = tlv(b, inout p, seq.end, 0u8)?;
+        let id = field.tag & 31u8;
+        if id < next || id > 10u8 || (id == 6u8 && field.tag != 166u8) || (id != 6u8 && field.tag != (128u8 | id)) {
+            return Result::Err(X509Error::Der);
+        }
+        next = id + 1u8;
+        let n = field.end - field.off;
+        if id < 3u8 {
+            if !valid_utf8(b[field.off..field.end]) {
+                return Result::Err(X509Error::Der);
+            }
+        } else if id < 6u8 {
+            // Minimal nonnegative IMPLICIT INTEGER.
+            if n == 0usize || b[field.off] >= 128u8 || (n > 1usize && b[field.off] == 0u8 && b[field.off + 1] < 128u8) {
+                return Result::Err(X509Error::Der);
+            }
+        } else if id == 6u8 {
+            fw = blackwell_fwids(b, field)?;
+            found = true;
+        } else if id == 7u8 || id == 10u8 {
+            // TCG DICE OperationalFlags [7] may be absent. DER 87 01 00
+            // is the empty BIT STRING (all flags clear). Reject 87 00,
+            // invalid unused bits and any set bit 1, 2 or 3 below.
+            if n == 0usize || b[field.off] > 7u8 {
+                return Result::Err(X509Error::Der);
+            }
+            let unused = b[field.off];
+            if (n == 1usize && unused != 0u8) || (b[field.end - 1] & ((1u8 << unused) - 1u8)) != 0u8 {
+                return Result::Err(X509Error::Der);
+            }
+            // Reject notSecure, recovery and debug. Bit zero is notConfigured.
+            if id == 7u8 && n > 1usize && (b[field.off + 1] & 112u8) != 0u8 {
+                return Result::Err(X509Error::Identity);
+            }
+        }
+        // [8] vendorInfo and [9] type are opaque OCTET STRINGs.
+    }
+    if !found {
+        return Result::Err(X509Error::Identity);
+    }
+    Result::Ok(fw)
+}
+
+pub fn x509_attest_blackwell_gpu_pem_chain(
+    let pem: Slice[u8],
+    let root: Slice[u8],
+    let root_crl: Slice[u8],
+    let intermediate_crl: Slice[u8],
+    copy now_utc_secs: u64
+) -> Result[X509GpuLeaf, X509Error] {
+    if pem.len > 10240usize || root.len == 0usize || root.len > 4096usize || root_crl.len == 0usize || root_crl.len > X509_MAX_CRL_BYTES || intermediate_crl.len == 0usize || intermediate_crl.len > X509_MAX_CRL_BYTES || now_utc_secs > 253402300799u64 {
+        return Result::Err(X509Error::Bounds);
+    }
+    if ct_eq(root_crl, intermediate_crl) {
+        return Result::Err(X509Error::Duplicate);
+    }
+    let now = now_utc_secs + 62135596800u64;
+    var offsets = [0usize; 6];
+    if gpu_offsets(pem, inout offsets) != 5usize {
+        return Result::Err(X509Error::Bounds);
+    }
+    var parent = [0u8; 4096];
+    var child = [0u8; 4096];
+    var len = gpu_decode(pem[offsets[4]..offsets[5]], true, inout parent);
+    if !ct_eq(parent[..len], root) {
+        return Result::Err(X509Error::Untrusted);
+    }
+    var scan = uri_scan();
+    scan.blackwell = true;
+    var issuer = gpu_cert(root, now, false, 3usize, inout scan)?;
+    if !issuer.policy.usage {
+        return Result::Err(X509Error::Usage);
+    }
+    let _ = x509_attest_verify_sig(root, issuer, root, issuer)?;
+    for depth in 0..4 {
+        let index = 3usize - depth;
+        let n = gpu_decode(pem[offsets[index]..offsets[index + 1]], false, inout child);
+        var below = 0usize;
+        if index > 0usize {
+            below = index - 1;
+        }
+        let cert = gpu_cert(child[..n], now, index == 0usize, below, inout scan)?;
+        if !cert.policy.usage || ct_eq(
+            child[cert.issuer.start..cert.issuer.end],
+            child[cert.subject.start..cert.subject.end]
+        ) {
+            return Result::Err(X509Error::Usage);
+        }
+        let _ = x509_attest_verify_sig(child[..n], cert, parent[..len], issuer)?;
+        if index == 3usize {
+            let _ = gpu_crl(parent[..len], issuer, child[..n], cert, root_crl, now)?;
+        } else if index == 2usize {
+            let _ = gpu_crl(parent[..len], issuer, child[..n], cert, intermediate_crl, now)?;
+        } else if index == 0usize {
+            let fw = blackwell_dice(child[..n], scan)?;
+            var key = [0u8; 97];
+            for i in 0..97 {
+                key[i] = child[cert.key.off + i];
+            }
+            return Result::Ok(X509GpuLeaf {
+                pubkey: key,
+                cert_sha256: sha256(child[..n]),
+                fwid: fw
+            });
+        }
+        issuer = cert;
+        len = n;
+        for i in 0..len {
+            parent[i] = child[i];
+        }
     }
     Result::Err(X509Error::Untrusted)
 }

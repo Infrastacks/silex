@@ -1,6 +1,7 @@
 module std.tee
 import core.tee {
     parse_gpu_evidence_v1,
+    UnverifiedGpuEvidence,
     parse_spdm_measurement_report_v1,
     parse_sev_snp_report,
     parse_tdx_quote_v4,
@@ -14,12 +15,14 @@ import std.crypto.ecdsa {
 
 import std.crypto.x509 {
     x509_attest_gpu_pem_chain,
+    x509_attest_blackwell_gpu_pem_chain,
     x509_attest_chain,
     x509_attest_chain_ex
 };
 
 import std.crypto.hash {
     sha384,
+    sha256,
     ct_eq,
     sha256_init,
     sha256_update,
@@ -739,6 +742,150 @@ pub fn verify_gpu_evidence_v1(
         opaque_data_sha384: opaque,
         fwid: spdm.fwid,
         leaf_cert_sha256: leaf.cert_sha256,
+        measurement_block_count: spdm.measurement_block_count
+    })
+}
+
+pub struct VerifiedBlackwellGpuIdentity {
+    seal: Seal,
+    unverified_device_ordinal: u32,
+    nonce: [u8; 32],
+    responder_nonce: [u8; 32],
+    measurement_record_sha384: [u8; 48],
+    opaque_data_sha384: [u8; 48],
+    fwid: [u8; 48],
+    leaf_cert_sha256: [u8; 32],
+    envelope_sha256: [u8; 32],
+    measurement_block_count: u8
+}
+
+impl VerifiedBlackwellGpuIdentity {
+    pub fn unverified_device_ordinal(let self) -> u32 {
+        self.unverified_device_ordinal
+    }
+    pub fn nonce(let self) -> [u8; 32] {
+        self.nonce
+    }
+    pub fn responder_nonce(let self) -> [u8; 32] {
+        self.responder_nonce
+    }
+    pub fn measurement_record_sha384(let self) -> [u8; 48] {
+        self.measurement_record_sha384
+    }
+    pub fn opaque_data_sha384(let self) -> [u8; 48] {
+        self.opaque_data_sha384
+    }
+    pub fn fwid(let self) -> [u8; 48] {
+        self.fwid
+    }
+    pub fn leaf_cert_sha256(let self) -> [u8; 32] {
+        self.leaf_cert_sha256
+    }
+    pub fn envelope_sha256(let self) -> [u8; 32] {
+        self.envelope_sha256
+    }
+    pub fn measurement_block_count(let self) -> u8 {
+        self.measurement_block_count
+    }
+}
+
+// Keep core.tee's 5120-byte PEM limit for Hopper. Only Blackwell may
+// use more of the same SXGA envelope for its five certificates.
+fn blackwell_envelope(let raw: Slice[u8]) -> Option[UnverifiedGpuEvidence] {
+    if raw.len < 54usize || raw.len > 13364usize {
+        return Option::None;
+    }
+    let chain = from_le_bytes_u32([raw[48], raw[49], raw[50], raw[51]]);
+    if chain <= 5120u32 {
+        return parse_gpu_evidence_v1(raw);
+    }
+    let header = [83u8, 88u8, 71u8, 65u8, 1u8, 0u8, 0u8, 0u8];
+    let report = from_le_bytes_u32([raw[44], raw[45], raw[46], raw[47]]);
+    if !ct_eq(raw[..8], header[..]) || chain > 10240u32 || report == 0u32 || report > 8192u32 {
+        return Option::None;
+    }
+    let offset = 52usize + (report as usize);
+    if offset + (chain as usize) != raw.len {
+        return Option::None;
+    }
+    var nonce = [0u8; 32];
+    for i in 0..32 {
+        nonce[i] = raw[12 + i];
+    }
+    Option::Some(UnverifiedGpuEvidence {
+        version: 1u32,
+        unverified_device_ordinal: from_le_bytes_u32([raw[8], raw[9], raw[10], raw[11]]),
+        nonce: nonce,
+        report_offset: 52usize,
+        report_len: report as usize,
+        cert_chain_offset: offset,
+        cert_chain_len: chain as usize
+    })
+}
+
+// The root and intermediate CRLs cover chain[3] and chain[2] only.
+// NVIDIA's offline PKI issues no per-chip BROM CRL, and the on-die BROM
+// lacks cRLSign. Revocation of chain[1] (BROM) and chain[0] (leaf) is
+// therefore outside the coverage of this verifier.
+pub fn verify_blackwell_gpu_evidence_v1(
+    let raw_sxga: Slice[u8],
+    let trusted_nvidia_root_der: Slice[u8],
+    let root_crl_der: Slice[u8],
+    let intermediate_crl_der: Slice[u8],
+    copy now_utc_secs: u64,
+    let expected_nonce: Slice[u8],
+    let expected_fwid: Slice[u8],
+    let expected_measurement_record_sha384: Slice[u8]
+) -> Option[VerifiedBlackwellGpuIdentity] {
+    if trusted_nvidia_root_der.len == 0usize || trusted_nvidia_root_der.len > 4096usize || root_crl_der.len == 0usize || root_crl_der.len > 65536usize || intermediate_crl_der.len == 0usize || intermediate_crl_der.len > 65536usize || expected_fwid.len != 48usize || expected_nonce.len != 32usize || expected_measurement_record_sha384.len != 48usize {
+        return Option::None;
+    }
+    let ev = match blackwell_envelope(raw_sxga) {
+        Option::None => {
+            return Option::None;
+        },
+        Option::Some(v) => v
+    };
+    let report = raw_sxga[ev.report_offset..ev.cert_chain_offset];
+    let spdm = match parse_spdm_measurement_report_v1(report) {
+        Option::None => {
+            return Option::None;
+        },
+        Option::Some(v) => v
+    };
+    if !ct_eq(ev.nonce[..], expected_nonce) || !ct_eq(spdm.request_nonce[..], expected_nonce) {
+        return Option::None;
+    }
+    let leaf = match x509_attest_blackwell_gpu_pem_chain(
+        raw_sxga[ev.cert_chain_offset..],
+        trusted_nvidia_root_der,
+        root_crl_der,
+        intermediate_crl_der,
+        now_utc_secs
+    ) {
+        Result::Err(e) => {
+            return Option::None;
+        },
+        Result::Ok(v) => v
+    };
+    if !ct_eq(leaf.fwid[..], expected_fwid) || !ct_eq(spdm.fwid[..], expected_fwid) || !gpu_signature(leaf.pubkey[..], report, spdm.signature_offset) {
+        return Option::None;
+    }
+    let record = sha384(report[spdm.measurement_record_offset..spdm.measurement_record_offset + spdm.measurement_record_len]);
+    let opaque = sha384(report[spdm.opaque_data_offset..spdm.opaque_data_offset + spdm.opaque_data_len]);
+    if !ct_eq(record[..], expected_measurement_record_sha384) {
+        return Option::None;
+    }
+    Option::Some(VerifiedBlackwellGpuIdentity {
+        seal: Seal::Verified,
+        unverified_device_ordinal: ev.unverified_device_ordinal,
+        nonce: spdm.request_nonce,
+        responder_nonce: spdm.responder_nonce,
+        measurement_record_sha384: record,
+        opaque_data_sha384: opaque,
+        fwid: spdm.fwid,
+        leaf_cert_sha256: leaf.cert_sha256,
+        envelope_sha256: sha256(raw_sxga),
         measurement_block_count: spdm.measurement_block_count
     })
 }

@@ -70,10 +70,7 @@ fn rejected() {
         (&[IGVM][..], TEE),
         (&[SNP], FORMAT),
         (&[IGVM, "--boot-tee=bad"], TEE),
-        (
-            &[IGVM, "--boot-tee=tdx"],
-            "TDX IGVM is deferred because TDX cannot use IGVM_VHT_VP_CONTEXT",
-        ),
+        (&["--boot-format=pvh", "--boot-tee=tdx"], FORMAT),
         (&["--boot-format=pvh", SNP], FORMAT),
         (&["--boot-format=multiboot2", SNP], FORMAT),
         (&[IGVM, SNP, "--boot-mmio=0xfe000000:4096"], WINDOWS),
