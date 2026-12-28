@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-We provide security fixes for the active `v2.x` release line (`v2.9.x` and `v2.8.x`).
+We provide security fixes for the active `v2.x` release line (`v2.10.x` and `v2.9.x`).
 Use the latest patch for your release line. Earlier versions (including `v1.1.x` and `v1.0.x`) are unsupported. See the [security architecture](docs/SECURITY_ARCHITECTURE.md)
 for compiler guarantees and host responsibilities.
 
@@ -20,7 +20,7 @@ and publish an advisory with affected versions and upgrade instructions.
 
 ## Verify a signed release (`v1.0.0` reference example)
 
-The example below verifies the signed `v1.0.0` release assets. For newer `v2.x` tags published by `.github/workflows/release.yml`, substitute the target tag (e.g., `v2.9.0`) and verify the corresponding `SHA256SUMS`, `SHA256SUMS.sig`, and release archive.
+The example below verifies the signed `v1.0.0` release assets. For newer `v2.x` tags published by `.github/workflows/release.yml`, substitute the target tag (e.g., `v2.10.0`) and verify the corresponding `SHA256SUMS`, `SHA256SUMS.sig`, and release archive.
 
 The release author is `Murali Raju <murali.raju@appliv.com>`.
 The Ed25519 signing key fingerprint is

@@ -1,5 +1,12 @@
 # Silex benchmarks
 
+## Silex v2.10.0 Zero-Regression Verification (`silexc 2.10.0`)
+
+Verified on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.10.0`, `SILEX_CACHE_DIR=""`, `--no-cache`):
+- **Default PVH Micro-VM (`examples/freestanding_vm/main.sx`):** exact **`12,288 B` (12 KiB)** (`sha256: 304194708754f6ae23dba166382c177b8c0cfb1eee309933be50468ac46c3b6c`, zero size regression vs. `v2.7.0`–`v2.9.0`, with `EFER.NXE` preserved; pure-Rust IGVM v1 SEV-SNP guest emitter produces deterministic `65,536 B` images verified in `m111_igvm_boot`).
+- **Multi-Core Sandboxed `MmapRo` + `par_for_chunks` `Q4_0` Matmul (`benchmarks/par_q4_matmul/par_q4_matmul.sx`):** exact **`70,168 B`** binary hitting **`699.38 GOPS`** @ 8T (**3.38×** Clang `-O3 -pthread` at `207.04 GOPS`, **3.74×** Rust `-O3` at `186.90 GOPS`, bit-exact parity across `--dev` and `--release`).
+- **Pure-Silex `std.tee` Verifier Stacks & Fuzz Gate (`m110_gpu_spdm_verify`, `m112a_tee_turin_crl`, `m112b_tdcall_rtmr`, `m113_v210_fuzz_gate`):** NVIDIA Hopper SPDM 1.1 `verify_gpu_evidence_v1` max call-chain stack **`55,168 B`** (`<= 73,728 B` ceiling); generation-tagged AMD Turin `verify_sev_snp_report_with_chain_ex` max call-chain stack **`43,296 B`** (`<= 65,536 B` ceiling); Intel TDX mandatory dual-CRL `verify_tdx_quote_v4_with_crls` max call-chain stack **`70,928 B`** (`<= 73,728 B` ceiling); `tee_tdcall_rtmr_extend` measured ELF `.stack_sizes` **`120 B`** (`>= 112 B` entry-block local); 3-lane `m113_v210_fuzz_gate` (500 mutations + 154 signed policy cases + 8 seeded IGVM images) runs in `~10 s` with 100% bit-exact parity between `--dev` and `--release`.
+
 ## Silex v2.9.0 Zero-Regression Verification (`silexc 2.9.0`)
 
 Verified on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.9.0`, `SILEX_CACHE_DIR=""`, `--no-cache`):
