@@ -135,8 +135,35 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 
 ---
 
-## Release 11: `v2.9.0` (Planned) — Hardware TEE Boot & DCAP Verification, Confidential GPU Attestation & VNNI
+## Release 11: `v2.9.0` — Offline TEE Chain Verification, `dma_*_pod` Privacy, SPIR-V Metadata, Attest-Only NVML Bridge & Freestanding TEE Intrinsics (M105–M109)
 
-- **Hardware TEE Guest Boot & Full Chain Verification:** `--boot-tee=sev-snp|tdx` IGVM/OVMF boot stubs (`#VC`/`#VE`, `SEV_STATUS` / GHCB / `MapGPA`), register-safe `pvalidate`/`vmgexit`/`tdcall` intrinsics, AMD ARK/ASK RSA-4096-PSS VCEK chain verification, and Intel DCAP QE/PCK X.509 Quote v4 cryptographic verification.
-- **Physical GPU Hardware CI & Confidential GPU Attestation:** Hardware-backed CUDA/Metal/Vulkan testing, NVML Confidential Computing attestation for `REAL + CONFIDENTIAL` sessions, and SPIR-V runtime loading.
-- **x86-64 AVX-VNNI / AVX-512 VNNI & POD Privacy Hardening:** Target-gated VNNI quantized dot products once LLVM 22+ stabilizes intrinsic signatures, plus foreign private-field rejection for `dma_read_pod` on `@repr(C)` structs.
+- **M105 — AMD & Intel Offline Chain Verification and DMA POD Privacy:** `verify_sev_snp_report_with_chain` verifies the AMD Milan/Genoa ARK→ASK→VCEK chain (RSA-4096-PSS-SHA384) against a caller-pinned ARK with an optional ASK CRL. `verify_tdx_quote_v4` verifies Intel DCAP TDX Quote v4 through the PCK chain to a caller-pinned Intel root, with QE policy checks and an optional PCK CRL, and returns a sealed `VerifiedTdxIdentity`. `dma_read_pod` and `dma_write_pod` reject foreign private types and fields (`E0308_PRIVATE_FIELD`), extending the `E0225` arena rule from M103.
+- **M106 — SPIR-V Kernel Metadata & Attest-Only NVML Bridge:** `--emit=spv` writes a deterministic `<stem>.spv.gpu.json` (`schema_version: 2`, `format: "spirv-mlir"`, `mlir_sha256`). The opt-in `SILEX_NVML_PATH` build of `runtime/silex_gpu_rt_cuda.c` serializes NVML Confidential Computing evidence as an `"SXGA"` v1 envelope. It is verified against mock libraries only and permits no operation except attestation.
+- **M107 — Freestanding `x86_64` TEE Intrinsics:** `tee_vmgexit`, `tee_pvalidate` and leaf-allowlisted `tee_tdcall` under `cap Unsafe`, restricted to `x86_64-unknown-none-elf --release` and checked by disassembly, not on TEE hardware.
+- **M108 — `SXGA` v1 Parser & Labeled TEE Fuzz Gate:** Freestanding-safe `core.tee::parse_gpu_evidence_v1` with strict framing, plus the seeded `m108_tee_evidence_fuzz` gate (350 labeled cases) with field-digest parity between Cranelift and LLVM.
+- **M109 — `v2.9.0` General Availability:** Version bump to `2.9.0`, zero external `Cargo.lock` drift (`44` external crates), CI/release registration of `m105`–`m108`, and documentation and `skills/silex/SKILL.md` parity.
+
+---
+
+## Release 12: `v2.10.0` — Hopper SPDM Verification, IGVM SEV-SNP Boot, AMD Turin, Intel Dual-CRL & Signed-Policy Fuzzing (M110–M114)
+
+- **M110 — NVIDIA Hopper SPDM 1.1 GPU Verifier:** `core.tee::parse_spdm_measurement_report_v1` checks framing only and returns an `UnverifiedSpdmMeasurementReport`. `std.tee::verify_gpu_evidence_v1` returns a sealed `VerifiedGpuIdentity`. The verifier checks a P-384 certificate chain of up to five certificates against a caller-pinned root, optional root and identity-CA CRLs, both nonces, the FWID and issuer-key binding in leaf extension `2.23.133.5.4.1`, the SPDM signature and the expected measurement-record digest. The device ordinal remains unverified metadata.
+- **M111 — Pure-Rust IGVM v1 SEV-SNP Boot Emitter:** `--boot-format=igvm --boot-tee=sev-snp` writes a deterministic single-VP image with a VMSA, C-bit page tables, strict W^X, a stack guard page, secrets and CPUID pages, and a GHCB MSR termination handler. It rejects MMIO windows, shared DMA and port I/O. Tests inspect the image structure and do not boot it on SEV-SNP hardware.
+- **M112a — AMD Turin & Mandatory Intel Dual-CRL:** `verify_sev_snp_report_with_chain_ex` takes an explicit processor generation and supports the Turin VCEK profile (`structVersion=1`, 8-byte `hwID`, FMC SPL and Turin TCB layout). `verify_tdx_quote_v4_with_crls` requires distinct PCK and intermediate CRLs.
+- **M112b — `tee_tdcall_rtmr_extend`:** Freestanding `x86_64` intrinsic for `TDG.MR.RTMR.EXTEND` that rejects an index above 3 or a digest length other than 48 bytes before it issues `tdcall`.
+- **M113 — Seeded Dual-Backend Fuzz & Signed-Policy Gate:** `SILEX_SIM_SEED` deterministically replays the evidence mutations (Lane 1), the IGVM programs (Lane 3) and the policy choices in Lane 2. OpenSSL randomness makes the Lane 2 signatures and AMD RSA keys differ between runs, so a failing case saves its exact input frame for replay. `m113_v210_fuzz_gate` checks 500 evidence mutations for crashes and identical field hashes on Cranelift and LLVM, a matrix of validly signed single-field policy violations with positive controls, and the structure of eight IGVM programs with seeded section sizes.
+- **M114 — `v2.10.0` General Availability:** The release gate covers the version bump, CI/release registration of `m110`–`m113`, zero external `Cargo.lock` drift, documentation and skills parity, and the independent soundness review.
+
+---
+
+## Release 13: `v2.11.0` (Planned) — Hardware Validation, Confidential GPU Compute & Wider TEE Coverage
+
+These items are explicitly deferred from `v2.10.0`:
+
+- **Physical GPU Hardware CI & Confidential Compute:** Hardware-backed GPU tests and `REAL + CONFIDENTIAL` CUDA compute launches after successful attestation.
+- **NVIDIA Blackwell Attestation:** `TcbInfo` evidence with multiple FWIDs.
+- **TDX Boot & IGVM Device Windows:** `--boot-tee=tdx`, plus MMIO and shared DMA windows in IGVM images.
+- **Live TEE Execution:** KVM boot and attestation tests on SEV-SNP and TDX silicon.
+- **Newer AMD Evidence:** SEV-SNP report v5 and later, and the Venice generation.
+- **Intel PCS Collateral:** Online TCB Info and QE Identity JSON.
+- **`x86_64` VNNI & SPIR-V Runtime:** AVX-VNNI and AVX-512 VNNI dot products once the LLVM intrinsic signatures stabilize, and SPIR-V runtime loading.
