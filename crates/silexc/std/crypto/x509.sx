@@ -2542,6 +2542,10 @@ fn gpu_offsets(let pem: Slice[u8], inout offsets: [usize; 6]) -> usize {
 }
 
 fn gpu_decode(let pem: Slice[u8], copy last: bool, inout out: [u8; 4096]) -> usize {
+    decode_cert[4096](pem, last, inout out)
+}
+
+fn decode_cert[const N: usize](let pem: Slice[u8], copy last: bool, inout out: [u8; N]) -> usize {
     let begin = b"-----BEGIN CERTIFICATE-----";
     let end = b"-----END CERTIFICATE-----";
     var p = begin.len;
@@ -2593,7 +2597,7 @@ fn gpu_decode(let pem: Slice[u8], copy last: bool, inout out: [u8; 4096]) -> usi
                 acc = acc * 64 + (v as usize);
                 bits = bits + 6;
                 if bits >= 8usize {
-                    if n >= 4096usize {
+                    if n >= N {
                         return 0usize;
                     }
                     bits = bits - 8;
@@ -2845,4 +2849,222 @@ pub fn x509_attest_blackwell_gpu_pem_chain(
         }
     }
     Result::Err(X509Error::Untrusted)
+}
+
+// Require one signing CN, alone in its relative distinguished name.
+fn intel_signing_name(let b: Slice[u8], let subject: Tlv) -> Result[bool, X509Error] {
+    let cn = [85u8, 4u8, 3u8];
+    let expected = b"Intel SGX TCB Signing";
+    var found = false;
+    var i = subject.off;
+    while i < subject.end {
+        let set = tlv(b, inout i, subject.end, 49u8)?;
+        var j = set.off;
+        while j < set.end {
+            let pair = tlv(b, inout j, set.end, 48u8)?;
+            var k = pair.off;
+            let oid = tlv(b, inout k, pair.end, 6u8)?;
+            if ct_eq(b[oid.off..oid.end], cn[..]) {
+                let v = exact(b, k, pair.end, 0u8)?;
+                if found || pair.start != set.off || pair.end != set.end || !ct_eq(b[v.off..v.end], expected[..]) {
+                    return Result::Err(X509Error::Identity);
+                }
+                found = true;
+            }
+        }
+    }
+    Result::Ok(found)
+}
+
+pub fn x509_attest_intel_tcb_signer_pem(
+    let pem: Slice[u8],
+    let root: Slice[u8],
+    let crl: Slice[u8],
+    copy now: u64
+) -> Result[[u8; 65], X509Error] {
+    var offsets = [0usize; 6];
+    if pem.len > 8192usize || gpu_offsets(pem, inout offsets) != 2usize || offsets[0] != 0usize {
+        return Result::Err(X509Error::Bounds);
+    }
+    var buf = [0u8; 8192];
+    let m = decode_cert[8192](pem[offsets[1]..], true, inout buf);
+    if m == 0usize || !ct_eq(buf[..m], root) {
+        return Result::Err(X509Error::Untrusted);
+    }
+    let n = decode_cert[8192](pem[..offsets[1]], false, inout buf);
+    let leaf = buf[..n];
+    let issuer = x509_attest_parse_cert(root, now, false, true, true)?;
+    let c = x509_attest_parse_cert(leaf, now, false, false, false)?;
+    let named = intel_signing_name(leaf, c.subject)?;
+    if !named || !c.policy.basic || leaf[c.key.off] != 4u8 {
+        return Result::Err(X509Error::Identity);
+    }
+    let _ = x509_attest_verify_sig(root, issuer, root, issuer)?;
+    let _ = x509_attest_verify_sig(leaf, c, root, issuer)?;
+    let _ = x509_attest_verify_crl(root, issuer, leaf, c, crl, now)?;
+    var key = [0u8; 65];
+    for i in 0..65 {
+        key[i] = leaf[c.key.off + i];
+    }
+    Result::Ok(key)
+}
+
+pub struct IntelPck {
+    pub key: [u8; 65],
+    pub components: [u8; 16],
+    pub pcesvn: u16,
+    pub pceid: [u8; 2],
+    pub fmspc: [u8; 6]
+}
+
+// The common attestation chain check already validated the SGX tree and
+// rejected duplicate sibling OIDs. Require the exact Intel pair grammar too.
+fn intel_pair(
+    let b: Slice[u8],
+    inout p: usize,
+    copy end: usize,
+    let prefix: Slice[u8],
+    inout id: u8
+) -> Result[Tlv, X509Error] {
+    let pair = tlv(b, inout p, end, 48u8)?;
+    var q = pair.off;
+    let oid = tlv(b, inout q, pair.end, 6u8)?;
+    if oid.end - oid.off != prefix.len + 1 || !ct_eq(b[oid.off..oid.end - 1], prefix) {
+        return Result::Err(X509Error::Extension);
+    }
+    id = b[oid.end - 1];
+    exact(b, q, pair.end, 0u8)
+}
+
+fn intel_tcb(let b: Slice[u8], let seq: Tlv, inout out: IntelPck) -> Result[bool, X509Error] {
+    let prefix = [42u8, 134u8, 72u8, 134u8, 248u8, 77u8, 1u8, 13u8, 1u8, 2u8];
+    var p = seq.off;
+    var count = 0usize;
+    while p < seq.end {
+        var id = 0u8;
+        let v = intel_pair(b, inout p, seq.end, prefix[..], inout id)?;
+        if id == 18u8 && v.tag == 4u8 && v.end - v.off == 16usize {
+            continue;
+        }
+        if id == 0u8 || id > 17u8 || v.tag != 2u8 || v.end - v.off > 3usize {
+            return Result::Err(X509Error::Extension);
+        }
+        var n = 0usize;
+        for i in v.off..v.end {
+            n = n * 256 + (b[i] as usize);
+        }
+        if n > 65535usize || (id < 17u8 && n > 255usize) {
+            return Result::Err(X509Error::Bounds);
+        }
+        if id == 17u8 {
+            out.pcesvn = n as u16;
+        } else {
+            out.components[(id as usize) - 1] = n as u8;
+        }
+        count = count + 1;
+    }
+    Result::Ok(count == 17usize)
+}
+
+fn intel_sgx(
+    let b: Slice[u8],
+    let seq: Tlv,
+    let prefix: Slice[u8],
+    inout out: IntelPck
+) -> Result[bool, X509Error] {
+    var p = seq.off;
+    var count = 0usize;
+    while p < seq.end {
+        var id = 0u8;
+        let v = intel_pair(b, inout p, seq.end, prefix, inout id)?;
+        let n = v.end - v.off;
+        if id == 2u8 && v.tag == 48u8 {
+            let complete = intel_tcb(b, v, inout out)?;
+            if !complete {
+                return Result::Err(X509Error::Extension);
+            }
+        } else if id == 3u8 && v.tag == 4u8 && n == 2usize {
+            for i in 0..2 {
+                out.pceid[i] = b[v.off + i];
+            }
+        } else if id == 4u8 && v.tag == 4u8 && n == 6usize {
+            for i in 0..6 {
+                out.fmspc[i] = b[v.off + i];
+            }
+        } else if id == 7u8 && v.tag == 48u8 && n > 0usize {
+            let config = [42u8, 134u8, 72u8, 134u8, 248u8, 77u8, 1u8, 13u8, 1u8, 7u8];
+            var j = v.off;
+            while j < v.end {
+                var kind = 0u8;
+                let flag = intel_pair(b, inout j, v.end, config[..], inout kind)?;
+                if kind == 0u8 || kind > 3u8 || flag.tag != 1u8 {
+                    return Result::Err(X509Error::Extension);
+                }
+            }
+            continue;
+        } else if ((id == 1u8 || id == 6u8) && v.tag == 4u8 && n == 16usize) || (id == 5u8 && v.tag == 10u8 && n == 1usize && b[v.off] <= 2u8) {
+            continue;
+        } else {
+            return Result::Err(X509Error::Extension);
+        }
+        count = count + 1;
+    }
+    Result::Ok(count == 3usize)
+}
+
+pub fn x509_attest_intel_pck(
+    let leaf: Slice[u8],
+    let ca: Slice[u8],
+    let root: Slice[u8],
+    let pck_crl: Slice[u8],
+    let root_crl: Slice[u8],
+    copy now: u64
+) -> Result[IntelPck, X509Error] {
+    if pck_crl.len == 0usize || root_crl.len == 0usize {
+        return Result::Err(X509Error::Bounds);
+    }
+    let k = x509_attest_chain_ex(
+        leaf,
+        ca,
+        root,
+        pck_crl,
+        root_crl,
+        now,
+        false,
+        leaf[..0],
+        0u64,
+        false
+    )?;
+    var out = IntelPck {
+        key: [0u8; 65],
+        components: [0u8; 16],
+        pcesvn: 0u16,
+        pceid: [0u8; 2],
+        fmspc: [0u8; 6]
+    };
+    for i in 0..65 {
+        out.key[i] = leaf[k.offset + i];
+    }
+    let c = x509_attest_parse_cert(leaf, now, false, false, false)?;
+    let wrap = exact(leaf, c.spki.end, c.tbs.end, 163u8)?;
+    let seq = exact(leaf, wrap.off, wrap.end, 48u8)?;
+    let intel = [42u8, 134u8, 72u8, 134u8, 248u8, 77u8, 1u8, 13u8, 1u8];
+    var p = seq.off;
+    while p < seq.end {
+        let ext = tlv(leaf, inout p, seq.end, 48u8)?;
+        var q = ext.off;
+        let oid = tlv(leaf, inout q, ext.end, 6u8)?;
+        if ct_eq(leaf[oid.off..oid.end], intel[..]) {
+            if q < ext.end && leaf[q] == 1u8 {
+                let _ = tlv(leaf, inout q, ext.end, 1u8)?;
+            }
+            let val = exact(leaf, q, ext.end, 4u8)?;
+            let sgx = exact(leaf, val.off, val.end, 48u8)?;
+            let complete = intel_sgx(leaf, sgx, intel[..], inout out)?;
+            if complete {
+                return Result::Ok(out);
+            }
+        }
+    }
+    Result::Err(X509Error::Extension)
 }

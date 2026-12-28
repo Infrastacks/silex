@@ -128,6 +128,8 @@ pub struct ReleaseArtifacts {
     pub gpu_json: String,
     pub spv: String,
     pub spv_gpu_json: String,
+    /// Validated SPIR-V binary and its matching GPU metadata.
+    pub spv_binary: Option<(Vec<u8>, String)>,
 }
 fn driver() -> Command {
     let mut cmd = Command::new("clang");

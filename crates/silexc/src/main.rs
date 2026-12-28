@@ -350,6 +350,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
                                 | "mlir"
                                 | "ptx"
                                 | "spv"
+                                | "spv-bin"
                         )
                     }) {
                         return usage_error(&format!("invalid emission list: {value}"));
@@ -357,9 +358,9 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
                     if cmd == "test"
                         && value
                             .split(',')
-                            .any(|v| !matches!(v, "mlir" | "ptx" | "spv"))
+                            .any(|v| !matches!(v, "mlir" | "ptx" | "spv" | "spv-bin"))
                     {
-                        gpu_error = Some("test validation supports only mlir,ptx,spv");
+                        gpu_error = Some("test validation supports only mlir,ptx,spv,spv-bin");
                     }
                     emit = Some(value);
                 }
@@ -471,8 +472,12 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
         emit_diagnostics(diag_fmt, &diags, &sources);
         return ExitCode::FAILURE;
     }
-    if strict && !emit.split(',').any(|v| matches!(v, "mlir" | "ptx" | "spv")) {
-        gpu_error = Some("--require-gpu-tools requires mlir, ptx or spv output");
+    if strict
+        && !emit
+            .split(',')
+            .any(|v| matches!(v, "mlir" | "ptx" | "spv" | "spv-bin"))
+    {
+        gpu_error = Some("--require-gpu-tools requires mlir, ptx, spv or spv-bin output");
     }
     let Some(input_str) = path else {
         return usage_error("missing input file path");
@@ -1158,10 +1163,13 @@ fn build_package(
     let mut wasm_exports = silex_codegen_mlir::wasm_verify::Exports::new();
     let mut objects = Vec::with_capacity(proofs.len());
     let mut texts = vec![];
+    let mut binaries = vec![];
     let mut headers = Vec::with_capacity(proofs.len());
     let mut caps = Vec::with_capacity(proofs.len());
 
-    let device = emit.split(',').any(|k| matches!(k, "ptx" | "spv"));
+    let device = emit
+        .split(',')
+        .any(|k| matches!(k, "ptx" | "spv" | "spv-bin"));
     if device
         && !proofs
             .iter()
@@ -1176,7 +1184,7 @@ fn build_package(
     }
     let host_emit = emit
         .split(',')
-        .filter(|k| !matches!(*k, "ptx" | "spv"))
+        .filter(|k| !matches!(*k, "ptx" | "spv" | "spv-bin"))
         .collect::<Vec<_>>()
         .join(",");
     let mut budget = silex_ir::DataBudget::default();
@@ -1205,6 +1213,9 @@ fn build_package(
         wasm_imports.extend(artifacts.wasm_imports);
         wasm_exports.extend(artifacts.wasm_exports);
         objects.push((format!("{stem}.o"), artifacts.object));
+        if let Some(binary) = artifacts.spv_binary {
+            binaries.push((stem.clone(), binary));
+        }
         texts.push((
             stem.clone(),
             [
@@ -1313,6 +1324,9 @@ fn build_package(
     }
     let staged = emit.split(',').try_for_each(|kind| match kind {
         "exe" | "wasm" => Ok(()),
+        "spv-bin" => binaries
+            .iter()
+            .try_for_each(|(stem, binary)| stage_spirv_binary(&mut outputs, stem, binary)),
         "ir" | "llvm-ir" | "mlir" | "ptx" | "spv" => texts.iter().try_for_each(|(stem, t)| {
             let (i, ext) = match kind {
                 "ir" => (0, "sx.ir"),
@@ -1399,7 +1413,7 @@ fn run_tests(
     }
     let formats = emit
         .split(',')
-        .filter(|k| matches!(*k, "mlir" | "ptx" | "spv"))
+        .filter(|k| matches!(*k, "mlir" | "ptx" | "spv" | "spv-bin"))
         .collect::<Vec<_>>()
         .join(",");
     let formats = formats.as_str();
@@ -1421,7 +1435,9 @@ fn run_tests(
     } else {
         ""
     };
-    if formats.split(',').any(|k| matches!(k, "ptx" | "spv"))
+    if formats
+        .split(',')
+        .any(|k| matches!(k, "ptx" | "spv" | "spv-bin"))
         && !programs
             .iter()
             .any(|p| p.mono_fns.iter().any(|f| f.is_kernel))
@@ -1765,7 +1781,7 @@ fn print_usage() {
         "  silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2|igvm] [--boot-tee=sev-snp|tdx] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared <size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
+        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2|igvm] [--boot-tee=sev-snp|tdx] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared <size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,spv-bin,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
     println!(
         "  IGVM requires --boot-tee=sev-snp or --boot-tee=tdx and private RAM only (no MMIO, shared DMA or port I/O)."
@@ -1774,11 +1790,20 @@ fn print_usage() {
         "  silexc test <file.sx|dir|silex.toml> [--cpu-profile=baseline|x86-64-v3|armv8-dotprod] [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--diag=human|json]"
     );
     println!(
-        "  build/test: --require-gpu-tools validates selected GPU outputs (default mlir,ptx,spv)"
+        "  build/test: --require-gpu-tools validates selected GPU outputs (default mlir,ptx,spv). spv-bin always requires mlir-translate and spirv-val"
     );
     println!(
         "  Simulation checks workgroup synchronization, byte-level races, bounds and confidentiality."
     );
+}
+
+fn stage_spirv_binary(
+    outputs: &mut StagedOutputs<'_>,
+    stem: &str,
+    (bytes, json): &(Vec<u8>, String),
+) -> std::io::Result<()> {
+    outputs.stage(&format!("{stem}.spv.bin.gpu.json"), json)?;
+    outputs.stage(&format!("{stem}.spv"), bytes)
 }
 
 fn write_artifacts(
@@ -1798,6 +1823,14 @@ fn write_artifacts(
             "ptx" => {
                 outputs.stage(&format!("{stem}.gpu.json"), &a.gpu_json)?;
                 (format!("{stem}.ptx"), a.ptx.as_bytes())
+            }
+            "spv-bin" => {
+                stage_spirv_binary(
+                    &mut outputs,
+                    stem,
+                    a.spv_binary.as_ref().expect("validated binary"),
+                )?;
+                continue;
             }
             "spv" => {
                 outputs.stage(&format!("{stem}.spv.gpu.json"), &a.spv_gpu_json)?;
@@ -1868,7 +1901,7 @@ fn generate(
     budget: &mut silex_ir::DataBudget,
 ) -> Option<ReleaseArtifacts> {
     let wants = |k| emit.split(',').any(|x| x == k);
-    if p.target_layout.is_32bit() && (wants("ptx") || wants("spv")) {
+    if p.target_layout.is_32bit() && (wants("ptx") || wants("spv") || wants("spv-bin")) {
         d.push(Diagnostic::error(
             ErrorCode::E0604_UNSUPPORTED_TARGET,
             Span::dummy(),
@@ -1907,10 +1940,19 @@ fn generate(
     } else {
         Default::default()
     };
-    let (spv, spv_gpu_json) = if wants("spv") {
+    let mut spv_binary = None;
+    let (spv, spv_gpu_json) = if wants("spv") || wants("spv-bin") {
         let (spv, kernels) = silex_codegen_mlir::emit_spirv_mlir_with_metadata(&ir)
             .map_err(&mut fail)
             .ok()?;
+        if wants("spv-bin") {
+            let bytes = validators::serialize_spirv(&spv).map_err(&mut fail).ok()?;
+            let hash = sha256::stream(bytes.as_slice()).expect("memory read");
+            let json = format!(
+                r#"{{"schema_version":2,"format":"spirv-binary","spirv_version":"1.5","spirv_sha256":"{hash}","required_vulkan_version":"1.2","required_features":["shaderInt8","shaderInt16","shaderInt64","shaderFloat64"],"kernels":{kernels}}}"#
+            );
+            spv_binary = Some((bytes, json));
+        }
         let hash = sha256::stream(spv.as_bytes()).expect("memory read");
         let json = format!(
             r#"{{"schema_version":2,"format":"spirv-mlir","mlir_sha256":"{hash}","kernels":{kernels}}}"#
@@ -1996,6 +2038,7 @@ fn generate(
     }
     result.ptx = ptx;
     result.gpu_json = gpu_json;
+    result.spv_binary = spv_binary;
     result.spv = spv;
     result.spv_gpu_json = spv_gpu_json;
     if wants("ir") {

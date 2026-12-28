@@ -6,6 +6,8 @@ pub struct UnverifiedSevSnpReport {
     pub guest_svn: u32,
     pub policy: u64,
     pub reported_tcb: u64,
+    pub launch_mit_vector: Option[u64],
+    pub current_mit_vector: Option[u64],
     pub family_id: [u8; 16],
     pub image_id: [u8; 16],
     pub measurement: [u8; 48],
@@ -75,11 +77,22 @@ pub fn parse_sev_snp_report(let raw: Slice[u8]) -> Option[UnverifiedSevSnpReport
     }
     let version = from_le_bytes_u32(block[4](raw, 0));
     let policy = from_le_bytes_u64(block[8](raw, 8));
-    if (version != 2u32 && version != 3u32) || (policy & 0xc0000u64) != 0u64 {
+    if (version != 2u32 && version != 3u32 && version != 5u32) || (policy & 0xc0000u64) != 0u64 {
         return Option::None;
     }
     if from_le_bytes_u32(block[4](raw, 0x30)) != 0u32 || from_le_bytes_u32(block[4](raw, 0x34)) != 1u32 {
         return Option::None;
+    }
+    var launch: Option[u64] = Option::None;
+    var current: Option[u64] = Option::None;
+    if version == 5u32 {
+        launch = Option::Some(from_le_bytes_u64(block[8](raw, 0x1f8)));
+        current = Option::Some(from_le_bytes_u64(block[8](raw, 0x200)));
+        for i in 0x208..0x2a0 {
+            if raw[i] != 0u8 {
+                return Option::None;
+            }
+        }
     }
     for i in 0..24 {
         if raw[0x2d0 + i] != 0u8 || raw[0x318 + i] != 0u8 {
@@ -91,6 +104,8 @@ pub fn parse_sev_snp_report(let raw: Slice[u8]) -> Option[UnverifiedSevSnpReport
         guest_svn: from_le_bytes_u32(block[4](raw, 4)),
         policy: policy,
         reported_tcb: from_le_bytes_u64(block[8](raw, 0x180)),
+        launch_mit_vector: launch,
+        current_mit_vector: current,
         family_id: block[16](raw, 0x10),
         image_id: block[16](raw, 0x20),
         measurement: block[48](raw, 0x90),

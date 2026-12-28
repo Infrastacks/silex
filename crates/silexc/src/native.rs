@@ -182,7 +182,10 @@ pub fn admit(
             "cannot bound external native I/O frames",
         );
     }
-    let cpu_io = mode.freestanding && !emit.split(',').any(|kind| matches!(kind, "ptx" | "spv"));
+    let cpu_io = mode.freestanding
+        && !emit
+            .split(',')
+            .any(|kind| matches!(kind, "ptx" | "spv" | "spv-bin"));
     let mut entries = 0;
     for p in programs {
         p.executable = exe;

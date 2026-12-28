@@ -622,7 +622,8 @@ fn amd(f: &Fixture) {
             );
         };
         change(0, 2, !turin);
-        change(0, 5, false);
+        change(0, 4, false);
+        change(0, 6, false);
         change(392, if turin { 25 } else { 26 }, false);
         change(393, 32, false);
         change(72, 4, false);

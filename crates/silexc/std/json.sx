@@ -258,23 +258,60 @@ fn token_end(let b: Slice[u8], copy p: usize) -> usize {
 }
 
 // Record a candidate value, but expose it only after consuming the complete document.
-fn parse_json(
+pub struct JsonByteRange {
+    pub start: usize,
+    pub len: usize
+}
+
+// A scalar is one event. Containers emit their opening and closing
+// delimiters at the same depth. Events are provisional until parse succeeds.
+pub trait JsonVisitor {
+    fn visit(
+        inout self,
+        copy depth: usize,
+        let key: Slice[u8],
+        let token: Slice[u8]
+    ) -> bool;
+}
+
+struct IgnoreValues {
+    unused: bool
+}
+
+impl JsonVisitor for IgnoreValues {
+    fn visit(
+        inout self,
+        copy depth: usize,
+        let key: Slice[u8],
+        let token: Slice[u8]
+    ) -> bool {
+        true
+    }
+}
+
+fn parse_json[V: JsonVisitor](
+    inout visitor: V,
+    copy strict: bool,
+    copy raw: bool,
     let b: Slice[u8],
     let key: Slice[u8],
     copy search: bool,
     copy max_bytes: usize,
     copy max_members: usize
-) -> Result[usize, JsonError] {
+) -> Result[JsonByteRange, JsonError] {
     if max_members > JSON_DEFAULT_MAX_MEMBERS {
         return Result::Err(JsonError::Invalid);
     }
     if b.len > max_bytes {
         return Result::Err(JsonError::TooLong);
     }
-    if !valid_utf8(b) {
+    // Raw ranges require an object with no bytes after its closing brace.
+    // Existing validation and decoded lookups retain JSON whitespace rules.
+    if (raw && (b.len == 0usize || b[b.len - 1] != 125u8)) || !valid_utf8(b) {
         return Result::Err(JsonError::Invalid);
     }
     var found = b.len;
+    var size = 0usize;
     var p = space(b, 0usize);
     var depth = 0usize;
     var closing = [0u8; 33];
@@ -284,6 +321,8 @@ fn parse_json(
     var key_top = 0usize;
     var dup_budget = JSON_MAX_DUP_SCAN_BYTES;
     while p < b.len {
+        var first = 0usize;
+        var last = 0usize;
         if closing[depth] == 125u8 {
             if b[p] != 34u8 {
                 return Result::Err(JsonError::Invalid);
@@ -291,6 +330,15 @@ fn parse_json(
             let end = string_end(b, p);
             if end == 0 {
                 return Result::Err(JsonError::Invalid);
+            }
+            first = p + 1;
+            last = end - 1;
+            if strict {
+                for j in first..last {
+                    if b[j] == 92u8 {
+                        return Result::Err(JsonError::Invalid);
+                    }
+                }
             }
             let colon = space(b, end);
             if colon >= b.len || b[colon] != 58u8 {
@@ -309,7 +357,7 @@ fn parse_json(
             keys[key_top] = p;
             key_top = key_top + 1;
             let value = space(b, colon + 1);
-            if search && depth == 1 && equal_key(b, p, key, 0usize, false) {
+            if search && depth == 1 && ((raw && ct_eq_bytes(b[first..last], key) == 1u8) || (!raw && equal_key(b, p, key, 0usize, false))) {
                 found = value;
             }
             p = value;
@@ -319,6 +367,9 @@ fn parse_json(
         }
         let c = b[p];
         if c == 91u8 || c == 123u8 {
+            if strict && !V::visit(inout visitor, depth, b[first..last], b[p..p + 1]) {
+                return Result::Err(JsonError::Invalid);
+            }
             if depth >= JSON_MAX_DEPTH {
                 return Result::Err(JsonError::TooDeep);
             }
@@ -329,13 +380,20 @@ fn parse_json(
             if p >= b.len || b[p] != closing[depth] {
                 continue;
             }
-            p = p + 1;
             depth = depth - 1;
-        } else {
-            p = token_end(b, p);
-            if p == 0 {
+            if strict && !V::visit(inout visitor, depth, b[..0], b[p..p + 1]) {
                 return Result::Err(JsonError::Invalid);
             }
+            p = p + 1;
+        } else {
+            let start = p;
+            p = token_end(b, p);
+            if p == 0 || (strict && !V::visit(inout visitor, depth, b[first..last], b[start..p])) {
+                return Result::Err(JsonError::Invalid);
+            }
+        }
+        if depth == 1usize && found < b.len && size == 0usize {
+            size = p - found;
         }
         p = space(b, p);
         while depth > 0 && p < b.len && b[p] == closing[depth] {
@@ -343,13 +401,22 @@ fn parse_json(
                 key_top = bases[depth] as usize;
             }
             depth = depth - 1;
+            if strict && !V::visit(inout visitor, depth, b[..0], b[p..p + 1]) {
+                return Result::Err(JsonError::Invalid);
+            }
+            if depth == 1usize && found < b.len && size == 0usize {
+                size = p + 1 - found;
+            }
             p = space(b, p + 1);
         }
         if depth == 0 {
             if p != b.len {
                 return Result::Err(JsonError::Invalid);
             }
-            return Result::Ok(found);
+            return Result::Ok(JsonByteRange {
+                start: found,
+                len: size
+            });
         }
         if p >= b.len || b[p] != 44u8 {
             return Result::Err(JsonError::Invalid);
@@ -359,18 +426,74 @@ fn parse_json(
     Result::Err(JsonError::Invalid)
 }
 
+// Strict signed documents use raw member names throughout.
+pub fn json_visit_range[V: JsonVisitor](let b: Slice[u8], let key: Slice[u8], inout visitor: V) -> Result[JsonByteRange, JsonError] {
+    let r = parse_json(
+        inout visitor,
+        true,
+        true,
+        b,
+        key,
+        true,
+        JSON_MAX_INPUT,
+        JSON_DEFAULT_MAX_MEMBERS
+    )?;
+    if r.len == 0usize {
+        return Result::Err(JsonError::Invalid);
+    }
+    Result::Ok(r)
+}
+
+pub fn json_object_get_range(let b: Slice[u8], let key: Slice[u8]) -> Option[JsonByteRange] {
+    var ignore = IgnoreValues {
+        unused: false
+    };
+    match parse_json(
+        inout ignore,
+        false,
+        true,
+        b,
+        key,
+        true,
+        JSON_MAX_INPUT,
+        JSON_DEFAULT_MAX_MEMBERS
+    ) {
+        Result::Err(e) => Option::None,
+        Result::Ok(r) => if r.len == 0usize {
+            Option::None
+        } else {
+            Option::Some(r)
+        }
+    }
+}
+
 pub fn json_validate(let b: Slice[u8]) -> Result[(), JsonError] {
     json_validate_with_limit(b, JSON_MAX_INPUT, JSON_DEFAULT_MAX_MEMBERS)
 }
 
 pub fn json_validate_with_limit(let b: Slice[u8], copy max_bytes: usize, copy max_members: usize) -> Result[(), JsonError] {
-    let n = parse_json(b, b, false, max_bytes, max_members)?;
+    var ignore = IgnoreValues {
+        unused: false
+    };
+    let n = parse_json(inout ignore, false, false, b, b, false, max_bytes, max_members)?;
     Result::Ok(())
 }
 
 pub fn json_object_get_u64(let b: Slice[u8], let key: Slice[u8]) -> Option[u64] {
-    var p = match parse_json(b, key, true, JSON_MAX_INPUT, JSON_DEFAULT_MAX_MEMBERS) {
-        Result::Ok(i) => i,
+    var ignore = IgnoreValues {
+        unused: false
+    };
+    var p = match parse_json(
+        inout ignore,
+        false,
+        false,
+        b,
+        key,
+        true,
+        JSON_MAX_INPUT,
+        JSON_DEFAULT_MAX_MEMBERS
+    ) {
+        Result::Ok(i) => i.start,
         Result::Err(e) => return Option::None
     };
     if p >= b.len || !digit(b[p]) {
@@ -392,8 +515,20 @@ pub fn json_object_get_u64(let b: Slice[u8], let key: Slice[u8]) -> Option[u64] 
 }
 
 pub fn json_object_get_string(let b: Slice[u8], let key: Slice[u8], inout dst: MutSlice[u8]) -> Option[usize] {
-    var p = match parse_json(b, key, true, JSON_MAX_INPUT, JSON_DEFAULT_MAX_MEMBERS) {
-        Result::Ok(i) => i,
+    var ignore = IgnoreValues {
+        unused: false
+    };
+    var p = match parse_json(
+        inout ignore,
+        false,
+        false,
+        b,
+        key,
+        true,
+        JSON_MAX_INPUT,
+        JSON_DEFAULT_MAX_MEMBERS
+    ) {
+        Result::Ok(i) => i.start,
         Result::Err(e) => return Option::None
     };
     if p >= b.len || b[p] != 34u8 {

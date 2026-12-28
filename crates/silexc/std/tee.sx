@@ -13,7 +13,15 @@ import std.crypto.ecdsa {
     ecdsa_p256_verify_der
 };
 
+import std.json {
+    JsonVisitor,
+    json_visit_range
+};
+
 import std.crypto.x509 {
+    IntelPck,
+    x509_attest_intel_pck,
+    x509_attest_intel_tcb_signer_pem,
     x509_attest_gpu_pem_chain,
     x509_attest_blackwell_gpu_pem_chain,
     x509_attest_chain,
@@ -41,9 +49,19 @@ pub struct VerifiedSevSnpIdentity {
     guest_svn: u32,
     policy: u64,
     reported_tcb: u64,
+    launch_mit_vector: Option[u64],
+    current_mit_vector: Option[u64],
     chip_id: [u8; 64],
     measurement: [u8; 48],
     report_data: [u8; 64]
+}
+
+pub fn verified_snp_launch_mit_vector(let id: VerifiedSevSnpIdentity) -> Option[u64] {
+    id.launch_mit_vector
+}
+
+pub fn verified_snp_current_mit_vector(let id: VerifiedSevSnpIdentity) -> Option[u64] {
+    id.current_mit_vector
 }
 
 pub fn verified_snp_version(let id: VerifiedSevSnpIdentity) -> u32 {
@@ -139,6 +157,8 @@ pub fn verify_sev_snp_report_with_vcek(
                 guest_svn: p.guest_svn,
                 policy: p.policy,
                 reported_tcb: p.reported_tcb,
+                launch_mit_vector: p.launch_mit_vector,
+                current_mit_vector: p.current_mit_vector,
                 chip_id: p.chip_id,
                 measurement: p.measurement,
                 report_data: p.report_data
@@ -223,11 +243,11 @@ pub fn verify_sev_snp_report_with_chain_ex(
             var reserved = 0x0000ffffffff0000u64;
             if turin {
                 let tail = [0u8; 56];
-                if p.version != 3u32 || family != 26u8 || model > 31u8 || ct_eq_bytes(p.chip_id[8..], tail[..]) != 1u8 {
+                if p.version == 2u32 || family != 26u8 || model > 31u8 || ct_eq_bytes(p.chip_id[8..], tail[..]) != 1u8 {
                     return Option::None;
                 }
                 reserved = 0x00ffffff00000000u64;
-            } else if expected_generation != SEV_SNP_GEN_MILAN_GENOA || (p.version != 2u32 && (p.version != 3u32 || family != 25u8 || (model > 31u8 && (model < 160u8 || model > 175u8)))) {
+            } else if expected_generation != SEV_SNP_GEN_MILAN_GENOA || (p.version != 2u32 && (family != 25u8 || (model > 31u8 && (model < 160u8 || model > 175u8)))) {
                 return Option::None;
             }
             if (raw_report[72] & 28u8) != 0u8 || ((p.reported_tcb | min_tcb) & reserved) != 0u64 {
@@ -888,4 +908,872 @@ pub fn verify_blackwell_gpu_evidence_v1(
         envelope_sha256: sha256(raw_sxga),
         measurement_block_count: spdm.measurement_block_count
     })
+}
+
+pub struct VerifiedTdxPcsIdentity {
+    seal: Seal,
+    tcb_eval: u32,
+    qe_eval: u32,
+    body: UnverifiedTdxQuote,
+    qe_mrsigner: [u8; 32],
+    qe_isvsvn: u16
+}
+
+pub fn verified_tdx_pcs_tee_tcb_svn(let id: VerifiedTdxPcsIdentity) -> [u8; 16] {
+    id.body.tee_tcb_svn
+}
+
+pub fn verified_tdx_pcs_mrseam(let id: VerifiedTdxPcsIdentity) -> [u8; 48] {
+    id.body.mrseam
+}
+
+pub fn verified_tdx_pcs_mrsignerseam(let id: VerifiedTdxPcsIdentity) -> [u8; 48] {
+    id.body.mrsignerseam
+}
+
+pub fn verified_tdx_pcs_seam_attributes(let id: VerifiedTdxPcsIdentity) -> u64 {
+    id.body.seam_attributes
+}
+
+pub fn verified_tdx_pcs_td_attributes(let id: VerifiedTdxPcsIdentity) -> u64 {
+    id.body.td_attributes
+}
+
+pub fn verified_tdx_pcs_xfam(let id: VerifiedTdxPcsIdentity) -> u64 {
+    id.body.xfam
+}
+
+pub fn verified_tdx_pcs_mrtd(let id: VerifiedTdxPcsIdentity) -> [u8; 48] {
+    id.body.mrtd
+}
+
+pub fn verified_tdx_pcs_mrconfigid(let id: VerifiedTdxPcsIdentity) -> [u8; 48] {
+    id.body.mrconfigid
+}
+
+pub fn verified_tdx_pcs_mrowner(let id: VerifiedTdxPcsIdentity) -> [u8; 48] {
+    id.body.mrowner
+}
+
+pub fn verified_tdx_pcs_mrownerconfig(let id: VerifiedTdxPcsIdentity) -> [u8; 48] {
+    id.body.mrownerconfig
+}
+
+pub fn verified_tdx_pcs_rtmr0(let id: VerifiedTdxPcsIdentity) -> [u8; 48] {
+    id.body.rtmr0
+}
+
+pub fn verified_tdx_pcs_rtmr1(let id: VerifiedTdxPcsIdentity) -> [u8; 48] {
+    id.body.rtmr1
+}
+
+pub fn verified_tdx_pcs_rtmr2(let id: VerifiedTdxPcsIdentity) -> [u8; 48] {
+    id.body.rtmr2
+}
+
+pub fn verified_tdx_pcs_rtmr3(let id: VerifiedTdxPcsIdentity) -> [u8; 48] {
+    id.body.rtmr3
+}
+
+pub fn verified_tdx_pcs_report_data(let id: VerifiedTdxPcsIdentity) -> [u8; 64] {
+    id.body.report_data
+}
+
+pub fn verified_tdx_pcs_qe_mrsigner(let id: VerifiedTdxPcsIdentity) -> [u8; 32] {
+    id.qe_mrsigner
+}
+
+pub fn verified_tdx_pcs_qe_isvsvn(let id: VerifiedTdxPcsIdentity) -> u16 {
+    id.qe_isvsvn
+}
+
+pub fn verified_tdx_pcs_tcb_eval_data_number(let id: VerifiedTdxPcsIdentity) -> u32 {
+    id.tcb_eval
+}
+
+pub fn verified_tdx_pcs_qe_eval_data_number(let id: VerifiedTdxPcsIdentity) -> u32 {
+    id.qe_eval
+}
+
+fn pcs_digit(copy c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        return c - 48u8;
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return c - 55u8;
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return c - 87u8;
+    }
+    255u8
+}
+
+fn pcs_hex(let t: Slice[u8], inout out: MutSlice[u8]) -> bool {
+    if t.len != out.len * 2 + 2 || t[0] != 34u8 {
+        return false;
+    }
+    for i in 0..out.len {
+        let a = pcs_digit(t[1 + i * 2]);
+        let b = pcs_digit(t[2 + i * 2]);
+        if a > 15u8 || b > 15u8 {
+            return false;
+        }
+        out[i] = a * 16u8 + b;
+    }
+    true
+}
+
+// All policy integers fit u32. The sentinel cannot be a valid value.
+fn pcs_number(let t: Slice[u8]) -> u64 {
+    if t.len > 10usize {
+        return 4294967296u64;
+    }
+    var n = 0u64;
+    for i in 0..t.len {
+        if t[i] < 48u8 || t[i] > 57u8 {
+            return 4294967296u64;
+        }
+        n = n * 10u64 + ((t[i] - 48u8) as u64);
+    }
+    n
+}
+
+fn pcs_date(let t: Slice[u8], copy now: u64, copy issue: bool) -> bool {
+    let pattern = b"\"0000-00-00T00:00:00Z\"";
+    if t.len != pattern.len {
+        return false;
+    }
+    var digits = [0usize; 7];
+    var j = 0usize;
+    for i in 0..t.len {
+        if pattern[i] == 48u8 {
+            if t[i] < 48u8 || t[i] > 57u8 {
+                return false;
+            }
+            digits[j / 2] = digits[j / 2] * 10 + ((t[i] - 48u8) as usize);
+            j = j + 1;
+        } else if t[i] != pattern[i] {
+            return false;
+        }
+    }
+    let year = digits[0] * 100 + digits[1];
+    let month = digits[2];
+    let day = digits[3];
+    var lengths = [
+        31usize,
+        28usize,
+        31usize,
+        30usize,
+        31usize,
+        30usize,
+        31usize,
+        31usize,
+        30usize,
+        31usize,
+        30usize,
+        31usize
+    ];
+    if year % 4 == 0usize && (year % 100 != 0usize || year % 400 == 0usize) {
+        lengths[1] = 29usize;
+    }
+    if year == 0usize || month == 0usize || month > 12usize || day == 0usize || day > lengths[month - 1] || digits[4] >= 24usize || digits[5] >= 60usize || digits[6] >= 60usize {
+        return false;
+    }
+    let y = year - 1;
+    var days = y * 365 + y / 4 - y / 100 + y / 400 + day - 1;
+    for i in 0..month - 1 {
+        days = days + lengths[i];
+    }
+    let date = (days as u64) * 86400u64 + ((digits[4] * 3600 + digits[5] * 60 + digits[6]) as u64);
+    let current = now + 62135596800u64;
+    if issue {
+        date <= current
+    } else {
+        date >= current
+    }
+}
+
+struct PcsLevel {
+    svn: u16,
+    good: bool
+}
+
+struct PcsLevels {
+    entries: [PcsLevel; 32],
+    count: usize
+}
+
+struct PcsModule {
+    signer: [u8; 48],
+    attributes: [u8; 8],
+    mask: [u8; 8],
+    levels: PcsLevels
+}
+
+struct PlatformLevel {
+    sgx: [u8; 16],
+    tdx: [u8; 16],
+    pce: u16,
+    good: bool
+}
+
+struct PcsPolicy {
+    qe_eval: u32,
+    tcb_eval: u32,
+    signer: [u8; 32],
+    product: u16,
+    attributes: [u8; 16],
+    mask: [u8; 16],
+    misc: [u8; 4],
+    misc_mask: [u8; 4],
+    qe_levels: PcsLevels,
+    fmspc: [u8; 6],
+    pceid: [u8; 2],
+    base: PcsModule,
+    selected: PcsModule,
+    platform: [PlatformLevel; 64],
+    count: usize
+}
+
+// Each open container has its own schema and required-field count.
+// Unknown subtrees stay opaque. The parser rejects duplicate keys first.
+const ENVELOPE: u8 = 1u8;
+const HEADER: u8 = 2u8;
+const BASE: u8 = 3u8;
+const MODULES: u8 = 4u8;
+const MODULE: u8 = 5u8;
+const LEVELS: u8 = 6u8;
+const LEVEL: u8 = 7u8;
+const TCB: u8 = 8u8;
+const SGX: u8 = 9u8;
+const TDX: u8 = 10u8;
+const COMPONENT: u8 = 11u8;
+
+struct PcsReader {
+    policy: PcsPolicy,
+    now: u64,
+    floor: u32,
+    version: u8,
+    qe: bool,
+    signature: [u8; 64],
+    kind: [u8; 33],
+    seen: [usize; 33],
+    candidate: PcsModule,
+    matches: usize,
+    wanted: bool,
+    module_levels: bool,
+    level: PcsLevel,
+    platform: PlatformLevel,
+    component: u8
+}
+
+fn empty_levels() -> PcsLevels {
+    let level = PcsLevel {
+        svn: 0u16,
+        good: false
+    };
+    PcsLevels {
+        entries: [level; 32],
+        count: 0usize
+    }
+}
+
+fn empty_module() -> PcsModule {
+    PcsModule {
+        signer: [0u8; 48],
+        attributes: [0u8; 8],
+        mask: [0u8; 8],
+        levels: empty_levels()
+    }
+}
+
+fn empty_platform() -> PlatformLevel {
+    PlatformLevel {
+        sgx: [0u8; 16],
+        tdx: [0u8; 16],
+        pce: 0u16,
+        good: false
+    }
+}
+
+fn pcs_reader(copy now: u64, copy floor: u32, copy version: u8) -> PcsReader {
+    let platform = empty_platform();
+    PcsReader {
+        now: now,
+        floor: floor,
+        version: version,
+        qe: true,
+        signature: [0u8; 64],
+        kind: [0u8; 33],
+        seen: [0usize; 33],
+        candidate: empty_module(),
+        matches: 0usize,
+        wanted: false,
+        module_levels: false,
+        level: PcsLevel {
+            svn: 0u16,
+            good: false
+        },
+        platform: platform,
+        component: 0u8,
+        policy: PcsPolicy {
+            qe_eval: 0u32,
+            tcb_eval: 0u32,
+            signer: [0u8; 32],
+            product: 0u16,
+            attributes: [0u8; 16],
+            mask: [0u8; 16],
+            misc: [0u8; 4],
+            misc_mask: [0u8; 4],
+            qe_levels: empty_levels(),
+            fmspc: [0u8; 6],
+            pceid: [0u8; 2],
+            base: empty_module(),
+            selected: empty_module(),
+            platform: [platform; 64],
+            count: 0usize
+        }
+    }
+}
+
+fn pcs_close(inout r: PcsReader, copy d: usize) -> bool {
+    let kind = r.kind[d];
+    let n = r.seen[d];
+    if kind == ENVELOPE {
+        return n == 2usize;
+    }
+    if kind == HEADER {
+        if r.qe {
+            return n == 12usize;
+        }
+        return n == 10usize && (r.version == 0u8 || r.matches == 1usize);
+    }
+    if kind == BASE {
+        r.policy.base = r.candidate;
+        return n == 3usize;
+    }
+    if kind == MODULE {
+        if r.wanted {
+            r.matches = r.matches + 1;
+            r.policy.selected = r.candidate;
+        }
+        return n == 5usize;
+    }
+    if kind == LEVELS {
+        return n > 0usize;
+    }
+    if kind == LEVEL {
+        let i = r.seen[d - 1] - 1;
+        if r.qe {
+            r.policy.qe_levels.entries[i] = r.level;
+            r.policy.qe_levels.count = i + 1;
+        } else if r.module_levels {
+            r.candidate.levels.entries[i] = r.level;
+            r.candidate.levels.count = i + 1;
+        } else {
+            r.platform.good = r.level.good;
+            r.policy.platform[i] = r.platform;
+            r.policy.count = i + 1;
+        }
+        return n == 2usize;
+    }
+    if kind == TCB {
+        if r.qe || r.module_levels {
+            return n == 1usize;
+        }
+        return n == 3usize;
+    }
+    if kind == SGX || kind == TDX {
+        return n == 16usize;
+    }
+    if kind == COMPONENT {
+        let i = r.seen[d - 1] - 1;
+        if r.kind[d - 1] == SGX {
+            r.platform.sgx[i] = r.component;
+        } else {
+            r.platform.tdx[i] = r.component;
+        }
+        return n == 1usize;
+    }
+    true
+}
+
+fn pcs_header(
+    inout r: PcsReader,
+    copy d: usize,
+    let k: Slice[u8],
+    let t: Slice[u8]
+) -> bool {
+    let id = b"id";
+    let version = b"version";
+    let issue = b"issueDate";
+    let next = b"nextUpdate";
+    let eval = b"tcbEvaluationDataNumber";
+    let levels = b"tcbLevels";
+    let signer = b"mrsigner";
+    let product = b"isvprodid";
+    let attr = b"attributes";
+    let mask = b"attributesMask";
+    let misc = b"miscselect";
+    let misc_mask = b"miscselectMask";
+    let kind = b"tcbType";
+    let fmspc = b"fmspc";
+    let pce = b"pceId";
+    let base = b"tdxModule";
+    let modules = b"tdxModuleIdentities";
+    if !r.qe && ct_eq(k, modules[..]) {
+        r.kind[d] = MODULES;
+        return t[0] == 91u8;
+    }
+    r.seen[d - 1] = r.seen[d - 1] + 1;
+    if ct_eq(k, id[..]) {
+        let qe = b"\"TD_QE\"";
+        let tdx = b"\"TDX\"";
+        if r.qe {
+            return ct_eq(t, qe[..]);
+        }
+        return ct_eq(t, tdx[..]);
+    }
+    if ct_eq(k, version[..]) {
+        if r.qe {
+            return pcs_number(t) == 2u64;
+        }
+        return pcs_number(t) == 3u64;
+    }
+    if ct_eq(k, issue[..]) {
+        return pcs_date(t, r.now, true);
+    }
+    if ct_eq(k, next[..]) {
+        return pcs_date(t, r.now, false);
+    }
+    if ct_eq(k, eval[..]) {
+        let n = pcs_number(t);
+        if n > 4294967295u64 || n < (r.floor as u64) {
+            return false;
+        }
+        if r.qe {
+            r.policy.qe_eval = n as u32;
+        } else {
+            r.policy.tcb_eval = n as u32;
+        }
+        return true;
+    }
+    if ct_eq(k, levels[..]) {
+        r.kind[d] = LEVELS;
+        r.module_levels = false;
+        return t[0] == 91u8;
+    }
+    if r.qe {
+        if ct_eq(k, signer[..]) {
+            return pcs_hex(t, inout r.policy.signer[..]);
+        }
+        if ct_eq(k, product[..]) {
+            let n = pcs_number(t);
+            if n > 65535u64 {
+                return false;
+            }
+            r.policy.product = n as u16;
+            return true;
+        }
+        if ct_eq(k, attr[..]) {
+            return pcs_hex(t, inout r.policy.attributes[..]);
+        }
+        if ct_eq(k, mask[..]) {
+            return pcs_hex(t, inout r.policy.mask[..]);
+        }
+        if ct_eq(k, misc[..]) {
+            return pcs_hex(t, inout r.policy.misc[..]);
+        }
+        if ct_eq(k, misc_mask[..]) {
+            return pcs_hex(t, inout r.policy.misc_mask[..]);
+        }
+    } else {
+        if ct_eq(k, kind[..]) {
+            return pcs_number(t) == 0u64;
+        }
+        if ct_eq(k, fmspc[..]) {
+            return pcs_hex(t, inout r.policy.fmspc[..]);
+        }
+        if ct_eq(k, pce[..]) {
+            return pcs_hex(t, inout r.policy.pceid[..]);
+        }
+        if ct_eq(k, base[..]) {
+            r.kind[d] = BASE;
+            r.candidate = empty_module();
+            return t[0] == 123u8;
+        }
+    }
+    r.seen[d - 1] = r.seen[d - 1] - 1;
+    true
+}
+
+fn pcs_module_field(
+    inout r: PcsReader,
+    copy d: usize,
+    let k: Slice[u8],
+    let t: Slice[u8]
+) -> bool {
+    let id = b"id";
+    let signer = b"mrsigner";
+    let attr = b"attributes";
+    let mask = b"attributesMask";
+    let levels = b"tcbLevels";
+    r.seen[d - 1] = r.seen[d - 1] + 1;
+    if ct_eq(k, signer[..]) {
+        return pcs_hex(t, inout r.candidate.signer[..]);
+    }
+    if ct_eq(k, attr[..]) {
+        return pcs_hex(t, inout r.candidate.attributes[..]);
+    }
+    if ct_eq(k, mask[..]) {
+        return pcs_hex(t, inout r.candidate.mask[..]);
+    }
+    if r.kind[d - 1] == MODULE {
+        if ct_eq(k, id[..]) {
+            let hex = b"0123456789ABCDEF";
+            var expected = b"\"TDX_00\"";
+            expected[5] = hex[(r.version >> 4u8) as usize];
+            expected[6] = hex[(r.version & 15u8) as usize];
+            r.wanted = ct_eq(t, expected[..]);
+            return t[0] == 34u8;
+        }
+        if ct_eq(k, levels[..]) {
+            r.module_levels = true;
+            r.kind[d] = LEVELS;
+            return t[0] == 91u8;
+        }
+    }
+    r.seen[d - 1] = r.seen[d - 1] - 1;
+    true
+}
+
+fn pcs_level_field(
+    inout r: PcsReader,
+    copy d: usize,
+    let k: Slice[u8],
+    let t: Slice[u8]
+) -> bool {
+    let parent = r.kind[d - 1];
+    let tcb = b"tcb";
+    let status = b"tcbStatus";
+    let svn = b"isvsvn";
+    let pce = b"pcesvn";
+    let sgx = b"sgxtcbcomponents";
+    let tdx = b"tdxtcbcomponents";
+    let component = b"svn";
+    r.seen[d - 1] = r.seen[d - 1] + 1;
+    if parent == LEVEL {
+        if ct_eq(k, tcb[..]) {
+            r.kind[d] = TCB;
+            return t[0] == 123u8;
+        }
+        if ct_eq(k, status[..]) {
+            let current = b"\"UpToDate\"";
+            r.level.good = ct_eq(t, current[..]);
+            return t[0] == 34u8 && t.len > 2usize;
+        }
+    } else if parent == TCB {
+        if r.qe || r.module_levels {
+            if ct_eq(k, svn[..]) {
+                let n = pcs_number(t);
+                if n > 65535u64 {
+                    return false;
+                }
+                r.level.svn = n as u16;
+                return true;
+            }
+        } else {
+            if ct_eq(k, pce[..]) {
+                let n = pcs_number(t);
+                if n > 65535u64 {
+                    return false;
+                }
+                r.platform.pce = n as u16;
+                return true;
+            }
+            if ct_eq(k, sgx[..]) || ct_eq(k, tdx[..]) {
+                r.kind[d] = if ct_eq(k, sgx[..]) {
+                    SGX
+                } else {
+                    TDX
+                };
+                return t[0] == 91u8;
+            }
+        }
+    } else if parent == COMPONENT && ct_eq(k, component[..]) {
+        let n = pcs_number(t);
+        if n > 255u64 {
+            return false;
+        }
+        r.component = n as u8;
+        return true;
+    }
+    r.seen[d - 1] = r.seen[d - 1] - 1;
+    true
+}
+
+impl JsonVisitor for PcsReader {
+    fn visit(
+        inout self,
+        copy depth: usize,
+        let key: Slice[u8],
+        let token: Slice[u8]
+    ) -> bool {
+        let c = token[0];
+        if c == 125u8 || c == 93u8 {
+            return pcs_close(inout self, depth);
+        }
+        self.seen[depth] = 0usize;
+        self.kind[depth] = 0u8;
+        if depth == 0usize {
+            self.kind[0] = ENVELOPE;
+            return c == 123u8;
+        }
+        let p = depth - 1;
+        let parent = self.kind[p];
+        if parent == ENVELOPE {
+            let sig = b"signature";
+            let qe = b"enclaveIdentity";
+            let tcb = b"tcbInfo";
+            self.seen[p] = self.seen[p] + 1;
+            if ct_eq(key, sig[..]) {
+                return pcs_hex(token, inout self.signature[..]);
+            }
+            self.kind[depth] = HEADER;
+            return c == 123u8 && ((self.qe && ct_eq(key, qe[..])) || (!self.qe && ct_eq(key, tcb[..])));
+        }
+        if parent == HEADER {
+            return pcs_header(inout self, depth, key, token);
+        }
+        if parent == BASE || parent == MODULE {
+            return pcs_module_field(inout self, depth, key, token);
+        }
+        if parent == MODULES || parent == LEVELS || parent == SGX || parent == TDX {
+            if c != 123u8 {
+                return false;
+            }
+            self.seen[p] = self.seen[p] + 1;
+            if parent == MODULES {
+                self.kind[depth] = MODULE;
+                self.candidate = empty_module();
+                self.wanted = false;
+                return self.seen[p] <= 32usize;
+            }
+            if parent == LEVELS {
+                self.kind[depth] = LEVEL;
+                if self.qe || self.module_levels {
+                    return self.seen[p] <= 32usize;
+                }
+                return self.seen[p] <= 64usize;
+            }
+            self.kind[depth] = COMPONENT;
+            return self.seen[p] <= 16usize;
+        }
+        if parent == 0u8 {
+            return true;
+        }
+        pcs_level_field(inout self, depth, key, token)
+    }
+}
+
+fn pcs_signed(
+    let b: Slice[u8],
+    let field: Slice[u8],
+    let key: Slice[u8],
+    inout reader: PcsReader
+) -> bool {
+    match json_visit_range[PcsReader](b, field, inout reader) {
+        Result::Err(e) => false,
+        Result::Ok(r) => verify_p256(key, b[r.start..r.start + r.len], reader.signature[..])
+    }
+}
+
+fn pcs_svn(let levels: PcsLevels, copy svn: u16) -> bool {
+    for i in 0..levels.count {
+        if levels.entries[i].svn <= svn {
+            return levels.entries[i].good;
+        }
+    }
+    false
+}
+
+fn pcs_mask(let actual: Slice[u8], let mask: Slice[u8], let required: Slice[u8]) -> bool {
+    for i in 0..required.len {
+        if (actual[i] & mask[i]) != required[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn pcs_platform(let policy: PcsPolicy, let pck: IntelPck, let quote: UnverifiedTdxQuote) -> bool {
+    if !ct_eq(pck.fmspc[..], policy.fmspc[..]) || !ct_eq(pck.pceid[..], policy.pceid[..]) {
+        return false;
+    }
+    let attrs = to_le_bytes_u64(quote.seam_attributes);
+    var start = 0usize;
+    if quote.tee_tcb_svn[1] == 0u8 {
+        if !ct_eq(quote.mrsignerseam[..], policy.base.signer[..]) || !pcs_mask(attrs[..], policy.base.mask[..], policy.base.attributes[..]) {
+            return false;
+        }
+    } else {
+        if !ct_eq(quote.mrsignerseam[..], policy.selected.signer[..]) || !pcs_mask(
+            attrs[..],
+            policy.selected.mask[..],
+            policy.selected.attributes[..]
+        ) || !pcs_svn(policy.selected.levels, quote.tee_tcb_svn[0] as u16) {
+            return false;
+        }
+        // TDX 1.5 checks module SVN and version separately.
+        start = 2usize;
+    }
+    for i in 0..policy.count {
+        let level = policy.platform[i];
+        var fits = level.pce <= pck.pcesvn;
+        for j in 0..16 {
+            if level.sgx[j] > pck.components[j] || (j >= start && level.tdx[j] > quote.tee_tcb_svn[j]) {
+                fits = false;
+            }
+        }
+        if fits {
+            return level.good;
+        }
+    }
+    false
+}
+
+fn pcs_pck(
+    let pem: Slice[u8],
+    let root: Slice[u8],
+    let crl: Slice[u8],
+    let root_crl: Slice[u8],
+    copy now: u64
+) -> Option[IntelPck] {
+    var leaf = [0u8; 8192];
+    var ca = [0u8; 8192];
+    var pos = 0usize;
+    let n = pem_cert(pem, inout pos, inout leaf);
+    if n == 0usize {
+        return Option::None;
+    }
+    let m = pem_cert(pem, inout pos, inout ca);
+    if m == 0usize || (pos != pem.len && !pinned_root(pem[pos..], root)) {
+        return Option::None;
+    }
+    match x509_attest_intel_pck(leaf[..n], ca[..m], root, crl, root_crl, now) {
+        Result::Err(e) => Option::None,
+        Result::Ok(pck) => Option::Some(pck)
+    }
+}
+
+fn pcs_quote(
+    let raw: Slice[u8],
+    let root: Slice[u8],
+    let crl: Slice[u8],
+    let root_crl: Slice[u8],
+    copy now: u64,
+    let policy: PcsPolicy,
+    let data: Slice[u8],
+    let mrtd: Slice[u8]
+) -> Option[VerifiedTdxPcsIdentity] {
+    let p = match parse_tdx_quote_v4(raw) {
+        Option::None => return Option::None,
+        Option::Some(q) => q
+    };
+    if p.seam_attributes != 0u64 || (p.td_attributes & 255u64) != 0u64 || (ct_eq_bytes(p.report_data[..], data) & ct_eq_bytes(p.mrtd[..], mrtd)) != 1u8 {
+        return Option::None;
+    }
+    let qe = raw[770..1154];
+    let svn = from_le_bytes_u16([qe[258], qe[259]]);
+    if (qe[48] & 2u8) != 0u8 || !ct_eq(qe[128..160], policy.signer[..]) || from_le_bytes_u16([qe[256], qe[257]]) != policy.product || !pcs_mask(qe[48..64], policy.mask[..], policy.attributes[..]) || !pcs_mask(qe[16..20], policy.misc_mask[..], policy.misc[..]) || !pcs_svn(policy.qe_levels, svn) {
+        return Option::None;
+    }
+    let pos = 1220usize + (from_le_bytes_u16([raw[1218], raw[1219]]) as usize);
+    if raw[pos] != 5u8 {
+        return Option::None;
+    }
+    var key = [0u8; 65];
+    key[0] = 4u8;
+    for i in 0..64 {
+        key[i + 1] = raw[700 + i];
+    }
+    if !verify_p256(key[..], raw[..632], raw[636..700]) {
+        return Option::None;
+    }
+    var hash = sha256_init();
+    sha256_update(inout hash, raw[700..764]);
+    sha256_update(inout hash, raw[1220..pos]);
+    let digest = sha256_finalize(hash);
+    let zeros = [0u8; 32];
+    if !ct_eq(digest[..], qe[320..352]) || !ct_eq(qe[352..384], zeros[..]) {
+        return Option::None;
+    }
+    var end = raw.len;
+    if raw[end - 1] == 0u8 {
+        end = end - 1;
+    }
+    let pck = match pcs_pck(raw[pos + 6..end], root, crl, root_crl, now) {
+        Option::None => return Option::None,
+        Option::Some(cert) => cert
+    };
+    if !verify_p256(pck.key[..], qe, raw[1154..1218]) || !pcs_platform(policy, pck, p) {
+        return Option::None;
+    }
+    Option::Some(VerifiedTdxPcsIdentity {
+        seal: Seal::Verified,
+        body: p,
+        qe_mrsigner: policy.signer,
+        qe_isvsvn: svn,
+        tcb_eval: policy.tcb_eval,
+        qe_eval: policy.qe_eval
+    })
+}
+
+pub fn verify_tdx_quote_v4_with_pcs(
+    let raw_quote: Slice[u8],
+    let trusted_intel_root_ca_der: Slice[u8],
+    let pck_crl_der: Slice[u8],
+    let intermediate_crl_der: Slice[u8],
+    let tcb_signing_chain_pem: Slice[u8],
+    let tcb_info_json: Slice[u8],
+    let qe_identity_json: Slice[u8],
+    copy now_utc_secs: u64,
+    copy min_tcb_eval_data_number: u32,
+    let expected_report_data: Slice[u8],
+    let expected_mrtd: Slice[u8]
+) -> Option[VerifiedTdxPcsIdentity] {
+    if expected_report_data.len != 64usize || expected_mrtd.len != 48usize || raw_quote.len < 1226usize || raw_quote.len > 24576usize || trusted_intel_root_ca_der.len == 0usize || trusted_intel_root_ca_der.len > 8192usize || pck_crl_der.len == 0usize || pck_crl_der.len > 65536usize || intermediate_crl_der.len == 0usize || intermediate_crl_der.len > 65536usize || tcb_signing_chain_pem.len == 0usize || tcb_signing_chain_pem.len > 8192usize || tcb_info_json.len == 0usize || tcb_info_json.len > 65536usize || qe_identity_json.len == 0usize || qe_identity_json.len > 32768usize || now_utc_secs > 253402300799u64 {
+        return Option::None;
+    }
+    let key = match x509_attest_intel_tcb_signer_pem(
+        tcb_signing_chain_pem,
+        trusted_intel_root_ca_der,
+        intermediate_crl_der,
+        now_utc_secs
+    ) {
+        Result::Err(e) => return Option::None,
+        Result::Ok(k) => k
+    };
+    // The untrusted version only selects the candidate to retain. The
+    // signed quote below authenticates the same byte before acceptance.
+    var reader = pcs_reader(now_utc_secs, min_tcb_eval_data_number, raw_quote[49]);
+    let qe = b"enclaveIdentity";
+    if !pcs_signed(qe_identity_json, qe[..], key[..], inout reader) {
+        return Option::None;
+    }
+    reader.qe = false;
+    let tcb = b"tcbInfo";
+    if !pcs_signed(tcb_info_json, tcb[..], key[..], inout reader) {
+        return Option::None;
+    }
+    pcs_quote(
+        raw_quote,
+        trusted_intel_root_ca_der,
+        pck_crl_der,
+        intermediate_crl_der,
+        now_utc_secs,
+        reader.policy,
+        expected_report_data,
+        expected_mrtd
+    )
 }
