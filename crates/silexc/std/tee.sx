@@ -1,0 +1,128 @@
+module std.tee
+import core.tee {
+    parse_sev_snp_report
+};
+
+import std.crypto.ecdsa {
+    ecdsa_p384_verify_der
+};
+
+// An enum also prevents zero initialization inside this module.
+enum Seal {
+    Verified
+}
+
+// Only the verifier can construct this identity. Keep all fields private.
+pub struct VerifiedSevSnpIdentity {
+    seal: Seal,
+    version: u32,
+    guest_svn: u32,
+    policy: u64,
+    reported_tcb: u64,
+    chip_id: [u8; 64],
+    measurement: [u8; 48],
+    report_data: [u8; 64]
+}
+
+pub fn verified_snp_version(let id: VerifiedSevSnpIdentity) -> u32 {
+    id.version
+}
+
+pub fn verified_snp_guest_svn(let id: VerifiedSevSnpIdentity) -> u32 {
+    id.guest_svn
+}
+
+pub fn verified_snp_policy(let id: VerifiedSevSnpIdentity) -> u64 {
+    id.policy
+}
+
+pub fn verified_snp_reported_tcb(let id: VerifiedSevSnpIdentity) -> u64 {
+    id.reported_tcb
+}
+
+pub fn verified_snp_chip_id(let id: VerifiedSevSnpIdentity) -> [u8; 64] {
+    id.chip_id
+}
+
+pub fn verified_snp_measurement(let id: VerifiedSevSnpIdentity) -> [u8; 48] {
+    id.measurement
+}
+
+pub fn verified_snp_report_data(let id: VerifiedSevSnpIdentity) -> [u8; 64] {
+    id.report_data
+}
+
+// Trim the high end of a little-endian scalar, then emit it in reverse.
+// Return zero for an invalid zero scalar. Each INTEGER takes at most 51 bytes.
+fn put_integer(inout der: [u8; 104], copy pos: usize, let le: [u8; 48]) -> usize {
+    var n = 48usize;
+    while n > 0usize {
+        if le[n - 1] != 0u8 {
+            break;
+        }
+        n = n - 1;
+    }
+    if n == 0usize {
+        return 0usize;
+    }
+    var start = pos + 2;
+    if (le[n - 1] & 0x80u8) != 0u8 {
+        der[start] = 0u8;
+        start = start + 1;
+    }
+    der[pos] = 2u8;
+    der[pos + 1] = (start + n - pos - 2) as u8;
+    for i in 0..n {
+        der[start + i] = le[n - 1 - i];
+    }
+    start + n
+}
+
+// In v2.8.0 callers must supply a pinned trusted VCEK public key. AMD ARK/ASK
+// RSA-4096-PSS chain validation is out of scope. Before accepting the identity,
+// bind that key to verified_snp_chip_id and verified_snp_reported_tcb and
+// enforce a minimum TCB policy to prevent firmware rollback.
+pub fn verify_sev_snp_report_with_vcek(
+    let raw: Slice[u8],
+    let trusted_vcek_sec1_uncompressed: Slice[u8],
+    let expected_report_data: Slice[u8],
+    let expected_measurement: Slice[u8]
+) -> Option[VerifiedSevSnpIdentity] {
+    if expected_report_data.len != 64usize || expected_measurement.len != 48usize || trusted_vcek_sec1_uncompressed.len != 97usize || trusted_vcek_sec1_uncompressed[0] != 4u8 {
+        return Option::None;
+    }
+    match parse_sev_snp_report(raw) {
+        Option::None => Option::None,
+        Option::Some(p) => {
+            var der = [0u8; 104];
+            let next = put_integer(inout der, 2, p.sig_r);
+            if next == 0usize {
+                return Option::None;
+            }
+            let end = put_integer(inout der, next, p.sig_s);
+            if end == 0usize {
+                return Option::None;
+            }
+            der[0] = 0x30u8;
+            der[1] = (end - 2) as u8;
+            if !ecdsa_p384_verify_der(trusted_vcek_sec1_uncompressed, raw[0..672], der[0..end]) {
+                return Option::None;
+            }
+            let data_ok = ct_eq_bytes(p.report_data[..], expected_report_data);
+            let measurement_ok = ct_eq_bytes(p.measurement[..], expected_measurement);
+            if (data_ok & measurement_ok) != 1u8 {
+                return Option::None;
+            }
+            Option::Some(VerifiedSevSnpIdentity {
+                seal: Seal::Verified,
+                version: p.version,
+                guest_svn: p.guest_svn,
+                policy: p.policy,
+                reported_tcb: p.reported_tcb,
+                chip_id: p.chip_id,
+                measurement: p.measurement,
+                report_data: p.report_data
+            })
+        }
+    }
+}

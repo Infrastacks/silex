@@ -890,25 +890,31 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
-    pub(crate) fn zero_valid(&self, ty: &Ty) -> bool {
-        fn visit(env: &TypeEnv<'_>, ty: &Ty, seen: &mut std::collections::HashSet<Ty>) -> bool {
+    pub(crate) fn zero_valid(&self, ty: &Ty, module: &[String]) -> bool {
+        fn visit(
+            env: &TypeEnv<'_>,
+            ty: &Ty,
+            module: &[String],
+            seen: &mut std::collections::HashSet<Ty>,
+        ) -> bool {
             match ty {
                 Ty::Prim(_) => true,
-                Ty::Array { elem, .. } => visit(env, elem, seen),
+                Ty::Array { elem, .. } => visit(env, elem, module, seen),
                 Ty::Struct { id, args } => {
                     let def = &env.structs[id.0 as usize];
                     !def.is_scoped
                         && !def.is_linear
                         && (!seen.insert(ty.clone())
                             || def.fields.iter().all(|f| {
-                                f.refinement.is_none()
-                                    && visit(env, &f.ty.ty.substitute(args), seen)
+                                (f.is_pub || def.module_path == module)
+                                    && f.refinement.is_none()
+                                    && visit(env, &f.ty.ty.substitute(args), module, seen)
                             }))
                 }
                 _ => false,
             }
         }
-        visit(self, ty, &mut std::collections::HashSet::new())
+        visit(self, ty, module, &mut std::collections::HashSet::new())
     }
     pub fn is_copy(&self, ty: &Ty) -> bool {
         self.copy_with(ty, 0, &mut |_| false)
