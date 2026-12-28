@@ -1,6 +1,6 @@
 # Silex Language Guide
 
-This guide tours Silex (`v2.8.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
+This guide tours Silex (`v2.9.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
 
 ---
 
@@ -501,12 +501,12 @@ fn bad_close(sink m: MmapRo[Root("/weights")]) -> u8 {
 
 ---
 
-## 12. Known Limitations (`v2.8.0`)
+## 12. Known Limitations (`v2.9.0`)
 
-The following features are intentionally out of scope for `v2.8.0`:
+The following features are intentionally out of scope for `v2.9.0`:
 
 - **TLS 1.2, 0-RTT, PSK resumption & client-side SPIFFE server-SVID verification:** `std.tls` implements RFC 8446 TLS 1.3 with X25519, AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, ChaCha20-Poly1305/SHA-256, Ed25519 and constant-time RFC 6979 P-256 signing, mutual TLS (`tls_server_init_mtls`, `tls_server_init_mtls_strict`, `tls_client_init_mtls`), strict EKU enforcement (`X509EkuPolicy::RequireExplicit`), immediate fail-closed `tls_close`, `tls_peer_anchor_index`, server-side multi-CA-safe SPIFFE X.509-SVID extraction (`tls_peer_spiffe_id`, `tls_peer_leaf_sha256`), and offline RFC 5280 DER CRL verification with authenticated metadata (`x509_verify_crl`, `x509_verify_crl_with_meta`, `x509_verify_crl_issuer`); HelloRetryRequest, 0-RTT, PSK resumption, post-handshake auth, and TLS-client server-SVID verification remain out of scope.
-- **Physical GPU hardware CI, confidential GPU attestation, SEV-SNP/TDX boot intrinsics & DCAP Quote verification:** `runtime/silex_gpu_rt_cuda.c` is mock-`libcuda` CI-verified on macOS and Linux (not physical-GPU hardware-tested) and rejects `REAL + CONFIDENTIAL` with `SILEX_GPU_ERR_ATTESTATION_REQUIRED`; `core.tee::parse_tdx_quote_v4` is parse-only; `std.tee::verify_sev_snp_report_with_vcek` verifies P-384 signatures against a caller-pinned VCEK (AMD ARK/ASK RSA-4096-PSS chain validation, Intel DCAP QE/PCK X.509 verification, `--boot-tee=sev-snp|tdx`, and `pvalidate`/`vmgexit`/`tdcall` intrinsics are deferred to `v2.9.0`, alongside x86-64 AVX-VNNI / AVX-512 VNNI once LLVM 22+ stabilizes intrinsic signatures).
+- **Physical GPU/TEE hardware CI, SPDM 1.1 GPU verification, IGVM guest boot & AVX-VNNI:** `runtime/silex_gpu_rt_cuda.c` is mock-`libcuda`/mock-NVML CI-verified on macOS and Linux (not physical-GPU hardware-tested) and keeps opt-in `REAL + CONFIDENTIAL` sessions strictly attest-only (`SXGA` v1 evidence parsed as `core.tee::UnverifiedGpuEvidence`; cryptographic SPDM 1.1 `VerifiedGpuIdentity` is deferred to `v2.10.0`). `std.tee` provides offline AMD Milan/Genoa ARK→ASK→VCEK chain + ASK CRL verification and Intel TDX DCAP Quote v4 + PCK leaf CRL verification against caller-pinned roots (Intel intermediate CA revocation, online PCS TCB status JSON, AMD Turin `structVersion != 0`, and VCEK individual revocation are out of scope). Freestanding `x86_64-unknown-none-elf` TEE intrinsics (`tee_vmgexit`, `tee_pvalidate`, allowlisted `tee_tdcall` `{1, 3, 4, 6}`) are verified via `llvm-objdump` opcodes (hardware TEE boot via IGVM, TDX RTMR extension leaf `2`, and x86-64 AVX-VNNI / AVX-512 VNNI once LLVM 22+ ships in CI are deferred to `v2.10.0`).
 - **Packed SIMD on SPIR-V:** Portable SIMD supports `v4f32`, `v8f32`, `v8f16`, `v8bf16`, `v16i8`, and `v4i32` on CPU backends with strictly non-wrapping scaled-loop bounds/overflow elision; unsupported packed `v8bf16` and `v4i32` operations on SPIR-V reject upfront with `E0604_UNSUPPORTED_TARGET`.
 - **Open-world dynamic dispatch (vtables):** Silex provides bounded closed-world `dyn Trait[T1, T2, ...]` (`1..=64` concrete types, zero heap) rather than open-world heap vtables.
 - **Existential quantifiers (`exists`):** Only single-view `@host` universal range contracts `(forall i in lo..hi: P)` are supported (no nested `forall`, no multi-array relational quantifiers, no non-`@host` quantifiers).

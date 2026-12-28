@@ -1,5 +1,12 @@
 # Silex benchmarks
 
+## Silex v2.9.0 Zero-Regression Verification (`silexc 2.9.0`)
+
+Verified on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.9.0`, `SILEX_CACHE_DIR=""`, `--no-cache`):
+- **Default PVH Micro-VM (`examples/freestanding_vm/main.sx`):** exact **`12,288 B` (12 KiB)** (`sha256: 304194708754f6ae23dba166382c177b8c0cfb1eee309933be50468ac46c3b6c`, zero size regression vs. `v2.7.0`/`v2.8.0`, with `EFER.NXE` preserved; QEMU-verified MMIO + DMA windows in `m102_pvh_mmio_virtio` and `llvm-objdump`-verified `x86_64-unknown-none-elf` TEE intrinsics in `m107_tee_intrinsics`).
+- **Multi-Core Sandboxed `MmapRo` + `par_for_chunks` `Q4_0` Matmul (`benchmarks/par_q4_matmul/par_q4_matmul.sx`):** exact **`70,168 B`** binary hitting **`701.30 GOPS`** @ 8T (**6.41×** scaling, **3.34×** Clang `-O3 -pthread` at `209.92 GOPS`, **3.75×** Rust `-O3` at `187.21 GOPS`, bit-exact parity across `--dev` and `--release`).
+- **Pure-Silex `std.tee` Chain Verifiers (`m105_tee_chains_dma`, `m108_tee_evidence_fuzz`):** AMD SEV-SNP full ARK→ASK→VCEK + ASK CRL chain verifier max call-chain stack **`40,064 B`**; Intel TDX DCAP Quote v4 + PCK CRL chain verifier max call-chain stack **`65,680 B`** (both within 96 KiB stack budget); 350 labeled seeded cases per backend with 100% bit-exact 64-bit field-digest parity between `--dev` and `--release`.
+
 ## Silex v2.8.0 Zero-Regression Verification (`silexc 2.8.0`)
 
 Verified on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.8.0`, `SILEX_CACHE_DIR=""`, `--no-cache`):
