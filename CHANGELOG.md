@@ -2,6 +2,65 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.12.0] - 2026-12-28
+
+### Strict Read-Only Snapshots, Full-Edge GPU CRLs, Vulkan 1.2 Host Runtime & AVX-VNNI-INT8 (M120–M123)
+
+- **Strict snapshots and full-edge GPU revocation (M120):**
+  - Added `fs_mmap_ro_strict(sink h, max_bytes)`. It checks the open file's
+    metadata before and after the copy. The file must be regular, have exactly
+    one link, belong to root or the effective user, and have no group or other
+    write bit, setuid bit or setgid bit. A violation, or a change in the
+    observed metadata, gives EPERM. The two observations do not authenticate
+    the bytes and do not exclude every concurrent writer. `fs_mmap_ro` is
+    unchanged.
+  - Added `std.crypto.x509::x509_attest_gpu_pem_chain_v2` and
+    `std.tee::verify_gpu_evidence_v2`, which returns a sealed
+    `VerifiedGpuIdentityV2`. The caller names each issuer edge that needs a CRL
+    in `required_edge_mask` and supplies exactly those CRLs in order from the
+    root to the leaf. The root edge is mandatory. Compare `covered_edge_mask()`
+    or `all_edges_covered()` with your policy, because edges outside the mask
+    are not checked for revocation. The maximum call chain stack is `56,592 B`
+    on both backends. The v1 and Blackwell verifiers are unchanged.
+- **SPIR-V ABI records and the Vulkan 1.2 host runtime (M121):**
+  - `--emit=spv-bin` now embeds one `silex.spv.abi.v2` record per kernel in the
+    validated module and marks read-only slice bindings `NonWritable`.
+    `spirv_sha256` covers the records.
+  - Added `runtime/silex_gpu_rt_vk.c`, an opt-in host C runtime for host ABI v2
+    on 64-bit Linux. It loads only SPIR-V modules and only ordinary sessions.
+    Each 1, 2, 4 or 8-byte element occupies one 8-byte storage word. A failure to
+    end command recording, a failed submission, queue wait or wipe poisons the
+    session and quarantines the instance, the device and the loader.
+  - The host must authenticate the module against a trusted `spirv_sha256`
+    before it loads the module. The runtime's checks do not sandbox arbitrary
+    shaders.
+- **`--cpu-profile=x86-64-vnni-int8` (M122):**
+  - The signed 8-bit and Q4 dot products lower to 128-bit `vpdpbssd` on hosted
+    Linux x86-64 release builds. Clang 16 or later is required (`E0603`). Other
+    targets and `--dev` give `E0604`.
+  - The startup guard is baseline code. It checks the x86-64-v3 feature set,
+    OSXSAVE and XCR0, and CPUID leaf 7 subleaf 1 EDX bit 4 before user code
+    runs. `silexc verify` binds the profile to bit `1 << 12` of the embedded
+    startup flags (`E0607`).
+- **Seeded release gate (M123):**
+  - Added `m123_v212_fuzz_gate`. Lane 1 replays 240 evidence mutations through
+    an exported C entry. It runs 60 snapshot files and 13 evidence controls in
+    Silex executables with the `Sandbox` grant. Lane 2 checks 113 policy cases,
+    each with an explicit verdict, and the verifier stack. Lane 3 runs 82 isolated Vulkan faults, eight seeded call
+    sequences and a tampered SPIR-V corpus, then disassembles the VNNI profile.
+    Lanes 1 and 2 compare the complete result bytes of both backends with each
+    other and with the expected record. Rust does not verify the X.509 and SPDM
+    signatures again.
+  - CI and release workflows run M120–M123. The strict GPU job installs
+    `<vulkan/vulkan.h>` and fails if the header or a SPIR-V tool is missing.
+- **Verification limits:** The Vulkan runtime is tested against a mock driver.
+  The mock does not interpret SPIR-V. In the strict Linux jobs, the runtime also
+  parses modules from the real SPIR-V toolchain, still with the mock driver.
+  `vpdpbssd` is checked by cross-target disassembly and the CPU guard by
+  simulated CPUID values. No physical GPU, TEE or AVX-VNNI-INT8 CPU was used.
+- All ten workspace packages are version `2.12.0`. The lockfile still has 44
+  external packages.
+
 ## [2.11.1] - 2026-12-28
 
 - Fixed F-031. Rechecking shared dependencies no longer causes false E0805

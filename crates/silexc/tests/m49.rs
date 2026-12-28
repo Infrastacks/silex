@@ -215,7 +215,7 @@ fn external_lock_digest() {
         let name = field("name").unwrap();
         let version = field("version").unwrap();
         if local.remove(name) {
-            assert_eq!(version, "2.11.1");
+            assert_eq!(version, "2.12.0");
             assert!(field("source").is_none() && field("checksum").is_none());
         } else {
             let source = field("source").unwrap();
@@ -247,17 +247,57 @@ import json, subprocess, sys
 def report(*args):
     return json.loads(subprocess.check_output([sys.argv[1], *args, 'benchmarks/systems/verified_slice_parser.sx']))
 for doc in (report('check', '--no-cache', '--diag=json'), report('inspect', '--json')):
-    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.11.1'
+    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.12.0'
 sarif = report('check', '--no-cache', '--diag=sarif')
 assert sarif['version'] == '2.1.0'
 run, = sarif['runs']
-assert run['tool']['driver']['version'] == '2.11.1'
+assert run['tool']['driver']['version'] == '2.12.0'
 ", env!("CARGO_BIN_EXE_silexc")]).status().unwrap();
     assert!(status.success());
 }
 
 #[path = "support/ci.rs"]
 mod ci;
+
+/// The lines of one job, without its name.
+fn job<'a>(workflow: &'a str, name: &str) -> Vec<&'a str> {
+    workflow
+        .split_once(&format!("\n  {name}:\n"))
+        .unwrap_or_else(|| panic!("no job {name}"))
+        .1
+        .lines()
+        .take_while(|line| line.is_empty() || line.starts_with("    "))
+        .collect()
+}
+fn steps<'a>(job: &[&'a str]) -> Vec<Vec<&'a str>> {
+    let mut steps: Vec<Vec<&str>> = Vec::new();
+    for &line in job {
+        if line.starts_with("      - ") {
+            steps.push(Vec::new());
+        }
+        if let Some(step) = steps.last_mut() {
+            step.push(line);
+        }
+    }
+    steps
+}
+/// A comment (leading or inline) that mentions a gate does not run it.
+fn strip_shell_comment(line: &str) -> &str {
+    line.split('#').next().unwrap_or("").trim_start()
+}
+fn runs(line: &str, gate: &str) -> bool {
+    let line = strip_shell_comment(line);
+    line.contains("cargo test ")
+        && line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|args| args == ["--test", gate])
+}
+fn general_list(line: &str) -> bool {
+    let line = strip_shell_comment(line);
+    line.contains("cargo test ") && line.split_whitespace().filter(|w| *w == "--test").count() >= 20
+}
 
 #[test]
 fn ci_contract() {
@@ -320,25 +360,137 @@ fn ci_contract() {
         "push:\n    branches:\n      - main\n      - dev\n  pull_request:\n  workflow_dispatch:"
     );
     ci::check(ci);
-    for workflow in [ci, release] {
-        let test_lines: Vec<_> = workflow
-            .lines()
-            .filter(|line| line.contains("cargo test ") && line.contains("--test m119_v211_fuzz_gate"))
+    // Locate the general lists by job and size, not by a gate that they contain,
+    // so that a shortened or removed list fails.
+    for (workflow, name, expected) in [
+        (ci, "check-and-test", 1),
+        (ci, "native-macho", 2),
+        (release, "test", 3),
+    ] {
+        let lists: Vec<_> = job(workflow, name)
+            .into_iter()
+            .filter(|line| general_list(line))
             .collect();
-        assert!(!test_lines.is_empty());
-        for line in test_lines {
-            assert!(
-                line.split_whitespace()
-                    .collect::<Vec<_>>()
-                    .windows(2)
-                    .any(|args| args == ["--test", "m119b_f031_budget"]),
-                "missing m119b_f031_budget in: {line}"
-            );
+        assert_eq!(lists.len(), expected, "general test lists in {name}");
+        for line in lists {
+            for gate in [
+                "m119_v211_fuzz_gate",
+                "m119b_f031_budget",
+                "m120_fs_strict_gpu_crls",
+                "m121_gpu_rt_vk",
+                "m122_avx_vnni_int8",
+                "m123_v212_fuzz_gate",
+            ] {
+                assert!(runs(line, gate), "missing {gate} in {name}: {line}");
+            }
         }
     }
+    // No general list, and no other line with the M119 gate, is outside them.
+    for workflow in [ci, release] {
+        let count = |f: &dyn Fn(&str) -> bool| workflow.lines().filter(|l| f(l)).count();
+        assert_eq!(count(&general_list), 3);
+        assert_eq!(count(&|l| runs(l, "m119_v211_fuzz_gate")), 3);
+    }
+    // The Vulkan header and the SPIR-V tools must be present wherever a missing
+    // tool fails the suites.
+    let strict = ci
+        .split_once("\n  gpu-strict-validation:\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|line| line.is_empty() || line.starts_with("    "))
+        .collect::<Vec<_>>();
+    for lines in [strict.clone(), release.lines().collect()] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("SILEX_REQUIRE_SPIRV_TOOLS"))
+        );
+        let install = lines
+            .iter()
+            .find(|line| line.contains("apt-get install"))
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        for package in [
+            "mlir-18-tools",
+            "spirv-tools",
+            "libvulkan-dev",
+            "llvm",
+            "clang",
+        ] {
+            assert!(install.contains(&package), "missing {package}");
+        }
+    }
+    // The variable must be set on the step that runs the suites.
+    let suites: Vec<_> = steps(&strict)
+        .into_iter()
+        .filter(|step| step.iter().any(|line| line.contains("cargo test ")))
+        .collect();
+    let [step] = &suites[..] else {
+        panic!("gpu-strict-validation needs one test step: {suites:?}")
+    };
+    let env = step
+        .iter()
+        .position(|line| *line == "        env:")
+        .unwrap();
+    assert!(
+        step[env + 1..]
+            .iter()
+            .take_while(|line| line.starts_with("          "))
+            .any(|line| *line == r#"          SILEX_REQUIRE_SPIRV_TOOLS: "1""#),
+        "{step:?}"
+    );
+    assert!(
+        step.iter()
+            .any(|line| line.starts_with("        run: cargo test ")),
+        "{step:?}"
+    );
+    assert_eq!(ci.matches("SILEX_REQUIRE_SPIRV_TOOLS").count(), 1);
+    // One release step serves both systems, and macOS has no SPIR-V tools. The
+    // Linux branch therefore exports the variable before its first test.
+    let test = job(release, "test");
+    let linux: Vec<_> = test
+        .iter()
+        .map(|line| line.trim())
+        .skip_while(|line| *line != r#"if [ "$(uname -s)" = "Linux" ]; then"#)
+        .take_while(|line| *line != "else")
+        .collect();
+    let at = |what: &str, f: &dyn Fn(&str) -> bool| {
+        linux
+            .iter()
+            .position(|line| f(line))
+            .unwrap_or_else(|| panic!("release Linux branch: no {what}"))
+    };
+    let install = at("libvulkan-dev", &|line| {
+        line.starts_with("sudo apt-get ") && line.split_whitespace().any(|w| w == "libvulkan-dev")
+    });
+    let export = at("export", &|line| {
+        line == "export SILEX_REQUIRE_SPIRV_TOOLS=1"
+    });
+    let first = at("test", &|line| line.starts_with("cargo test "));
+    assert!(install < first && export < first);
+    assert_eq!(release.matches("SILEX_REQUIRE_SPIRV_TOOLS").count(), 1);
+    let tests = strict
+        .iter()
+        .map(|line| strip_shell_comment(line))
+        .find(|line| line.contains("cargo test "))
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    for gate in [
+        "m118_spv_bin_gpu_hardening",
+        "m121_gpu_rt_vk",
+        "m123_v212_fuzz_gate",
+    ] {
+        assert!(
+            tests.windows(2).any(|args| args == ["--test", gate]),
+            "gpu-strict-validation {gate}"
+        );
+    }
     for expected in [
-        r#"doc["compiler_version"] == "2.11.1""#,
-        r#"run["tool"]["driver"]["version"] == "2.11.1""#,
+        r#"doc["compiler_version"] == "2.12.0""#,
+        r#"run["tool"]["driver"]["version"] == "2.12.0""#,
     ] {
         assert!(ci.contains(expected), "{expected}");
     }

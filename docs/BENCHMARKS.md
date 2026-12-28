@@ -1,5 +1,21 @@
 # Silex benchmarks
 
+## Silex v2.12.0 Zero-Regression Verification (`silexc 2.12.0`)
+
+Verified on Apple Silicon (`arm64 Darwin 27.3.0`) with `silexc 2.12.0`, `SILEX_CACHE_DIR=""` and `--no-cache`.
+
+| Image or binary | Size | Change from `v2.11.0` | SHA-256 |
+|---|---:|---|---|
+| Default PVH (`--boot-format=pvh`) | **12,288 B** | Byte-identical | `304194708754f6ae23dba166382c177b8c0cfb1eee309933be50468ac46c3b6c` |
+| SEV-SNP IGVM (`--boot-tee=sev-snp`) | **65,536 B** | Byte-identical | `b5c7a46efa72458e1d978671403c1f61f679f87c956127f46824140613d7f6b4` |
+| Intel TDX IGVM (`--boot-tee=tdx`) | **65,536 B** | Byte-identical | `65d25bd318d74f17e3241e346dd97c52fde919eb40c5c57f43c4efa40cfb8aea` |
+| `par_q4_matmul` (`--release`, macOS Arm64) | **70,264 B** | `+96 B` from 70,168 B | Not pinned |
+
+- **`par_q4_matmul` size:** The baseline is re-pinned. The 96 added bytes come from `__silex_fs_mmap_ro_strict` and its `geteuid` import in the filesystem runtime.
+- **`par_q4_matmul` throughput:** Median **663.49 GOPS** with 8 threads (6.07× scaling, 3.35× Clang `-O3 -pthread` at 198.19 GOPS, 3.62× Rust `-O3` at 183.18 GOPS). Checksums match for `--dev`, `--release`, Clang and Rust. The machine had other work (load average 6.85), and all three programs were slower than in the `v2.11.0` run (709.05, 203.92 and 188.46 GOPS). Repeat the measurement on an idle machine before you compare releases.
+- **Verifier stack:** `verify_gpu_evidence_v2` uses at most **56,592 B** with `--dev` and `--release` (limit 73,728 B).
+- **AVX-VNNI-INT8 code:** `llvm-objdump` shows 128-bit `vpdpbssd` in the `q8_matmul`, `q4_matmul` and seeded dot product objects for `--cpu-profile=x86-64-vnni-int8`. This is cross-target disassembly evidence. No throughput was measured, because no AVX-VNNI-INT8 CPU was available.
+
 ## Silex v2.11.0 Zero-Regression Verification (`silexc 2.11.0`)
 
 Verified on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.11.0`, `SILEX_CACHE_DIR=""`, `--no-cache`):

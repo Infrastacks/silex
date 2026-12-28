@@ -166,13 +166,21 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 
 ---
 
-## Release 14: `v2.12.0` (Planned) — Physical Hardware CI, Vulkan Host Runtime & IGVM Paravirt I/O
+## Release 14: `v2.12.0` — Strict Snapshots, Full-Edge GPU CRLs, Vulkan 1.2 Host Runtime & AVX-VNNI-INT8 (M120–M123)
 
-These items are explicitly deferred from `v2.11.0`:
+- **M120 — Strict Snapshots & Full-Edge GPU Revocation:** `fs_mmap_ro_strict` checks the owner, link count and mode of the source file and compares its metadata before and after the copy. `std.tee::verify_gpu_evidence_v2` returns a sealed `VerifiedGpuIdentityV2` and requires a current CRL for each issuer edge in `required_edge_mask` (`56,592 B` stack).
+- **M121 — SPIR-V ABI Records & Vulkan 1.2 Host Runtime:** `--emit=spv-bin` embeds validated `silex.spv.abi.v2` records. `runtime/silex_gpu_rt_vk.c` loads those modules, checks each launch, and quarantines the device after a failed submission, wait or wipe. The host authenticates the module. Tests use a mock driver.
+- **M122 — AVX-VNNI-INT8 Profile:** `--cpu-profile=x86-64-vnni-int8` lowers signed 8-bit and Q4 dot products to `vpdpbssd` behind a baseline CPUID and OSXSAVE guard. Cross-target disassembly checks the instruction.
+- **M123 — Seeded Gate & `v2.12.0` General Availability:** `m123_v212_fuzz_gate` covers evidence and snapshot mutations, signed policy violations, Vulkan faults, SPIR-V tampering and VNNI code. The release includes the version bump, CI registration of M120–M123 and documentation parity, with 44 external packages.
 
-- **Physical GPU & TEE Silicon CI:** Self-hosted KVM AMD SEV-SNP / Intel TDX boot tests and physical NVIDIA H100/B200 CUDA/NVML/Vulkan tests.
-- **Verifier-In-Runtime Confidential GPU Compute:** Unlocking `REAL + CONFIDENTIAL` CUDA compute launches behind a verifier-enforced trust boundary.
-- **Vulkan SPIR-V Host-C Runtime (`runtime/silex_gpu_rt_vk.c`):** Loading and executing `--emit=spv-bin` Vulkan 1.2 / SPIR-V 1.5 binaries.
-- **IGVM Shared Device Windows:** `--boot-mmio` and `--boot-dma-shared` under IGVM once paravirt GHCB/TDVMCALL MMIO and `PVALIDATE`/`MapGPA` transitions have verified guest/loader contracts.
-- **Blackwell Multi-FWID & SPDM 1.2:** `MultiTcbInfo` (`2.23.133.5.4.5`), SPDM 1.2, and `NVDAOD` opaque v2 once verified against real hardware captures.
-- **Newer Silicon ISA:** AMD SEV-SNP v4/v6, AMD Venice, and `x86_64` AVX-VNNI-INT8 (`vpdpbssd`).
+---
+
+## Release 15: `v2.13.0+` (Planned) — Physical Hardware CI, Confidential GPU Launches & IGVM Device I/O
+
+These items are deferred from `v2.12.0`:
+
+- **Physical silicon CI:** KVM AMD SEV-SNP and Intel TDX boot tests, NVIDIA H100/B200 CUDA, NVML and Vulkan tests, and execution on an AVX-VNNI-INT8 CPU.
+- **Verifier-in-runtime confidential GPU compute:** `REAL + CONFIDENTIAL` launches behind a trust boundary that the verifier enforces.
+- **IGVM device windows and multiple vCPUs:** `--boot-mmio` and `--boot-dma-shared` under IGVM, and startup of application processors.
+- **Blackwell multi-FWID evidence and SPDM 1.2:** `MultiTcbInfo` (`2.23.133.5.4.5`), SPDM 1.2 with the VCA transcript, and `NVDAOD` opaque v2, after checks against real hardware captures.
+- **Newer AMD reports:** SEV-SNP report v4 and v6, and AMD Venice.
