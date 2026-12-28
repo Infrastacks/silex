@@ -1,5 +1,11 @@
 # Silex benchmarks
 
+## Silex v2.8.0 Zero-Regression Verification (`silexc 2.8.0`)
+
+Verified on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.8.0`, `SILEX_CACHE_DIR=""`, `--no-cache`):
+- **Default PVH Micro-VM (`examples/freestanding_vm/main.sx`):** exact **`12,288 B` (12 KiB)** (zero size regression vs. `v2.7.0`, with `EFER.NXE` preserved; QEMU-verified MMIO + DMA windows in `m102_pvh_mmio_virtio`).
+- **Multi-Core Sandboxed `MmapRo` + `par_for_chunks` `Q4_0` Matmul (`benchmarks/par_q4_matmul/par_q4_matmul.sx`):** exact **`70,168 B`** binary hitting **`680.30 GOPS`** @ 8T (**6.19×** scaling, **3.36×** Clang `-O3 -pthread` at `202.64 GOPS`, **3.67×** Rust `-O3` at `185.48 GOPS`, bit-exact parity across `--dev` and `--release`).
+
 ## Silex v2.7.0 Multi-Core `MmapRo` + `par_for_chunks` Quantized SIMD Benchmarks
 
 Measured on Apple Silicon (`arm64 Darwin 27.3.0`) with `target/release/silexc` (`silexc 2.7.0`), `rustc 1.96.1`, and Apple Clang 21.0.0 using [`benchmarks/run_par_q4_matmul.py`](../benchmarks/run_par_q4_matmul.py), [`benchmarks/run_bf16_matmul.py`](../benchmarks/run_bf16_matmul.py), [`benchmarks/run_q4_matmul.py`](../benchmarks/run_q4_matmul.py), and [`benchmarks/run_v2_2_benchmarks.py`](../benchmarks/run_v2_2_benchmarks.py) (`SILEX_CACHE_DIR=""`, `--no-cache`, bit-exact checksum/output parity verified across Silex `--dev`, Silex `--release`, Clang `-O3`, and Rust `-C opt-level=3`):
