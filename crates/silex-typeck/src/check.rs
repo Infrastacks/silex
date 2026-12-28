@@ -3088,7 +3088,7 @@ impl FnChecker<'_, '_> {
                     .function_types(self.fn_id)
                     .has_refinement(base, 0)
                     || !(deferred
-                        || env.zero_valid(&elem)
+                        || env.zero_valid(&elem, &self.scope.module_path)
                             && env.is_copy(&elem)
                             && crate::traits::charge(
                                 &self.prog.resolved.instances,
@@ -3103,7 +3103,7 @@ impl FnChecker<'_, '_> {
                 diags.push(Diagnostic::error(
                     ErrorCode::E0225_INVALID_ARENA_CAPACITY,
                     span,
-                    "expected a nonempty zero-valid Copy element with alignment at most 16",
+                    "expected a nonempty zero-valid Copy element with accessible fields and alignment at most 16",
                 ));
             }
             let mut call = self.check_intrinsic_call(K::ArenaAlloc, args, None, span, diags);

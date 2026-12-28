@@ -189,7 +189,7 @@ Generated directly from `ErrorCode::ALL` in `crates/silex-diag/src/lib.rs` (110 
 | `E0222_UNKNOWN_MODULE` | `type` | Check the module path and package sources. |
 | `E0223_UNKNOWN_IMPORT_SYMBOL` | `type` | Check the spelling of the imported declaration. |
 | `E0224_TEST_SIGNATURE` | `type` | Use a test with no parameters or one shared RootCap and a unit result. |
-| `E0225_INVALID_ARENA_CAPACITY` | `type` | Supply a supported constant arena capacity. |
+| `E0225_INVALID_ARENA_CAPACITY` | `type` | Use a supported constant arena capacity and a nonempty zero-valid Copy element with accessible fields and alignment at most 16. |
 | `E0226_TRAIT_ORPHAN_IMPL` | `type` | Implement a trait on a nominal type in the module that defines the trait or type. |
 | `E0227_TRAIT_IMPL_OVERLAP` | `type` | Remove overlapping implementations. Alias expansion and generic substitution must leave one matching impl. |
 | `E0228_TRAIT_CONTRACT_MISMATCH` | `type` | Satisfy every bound and match all method names, parameter modes, types, spaces, refinements and capabilities exactly. |

@@ -1,0 +1,194 @@
+module core.tee
+
+// Unverified parsed evidence. Never use these fields as an attested identity.
+pub struct UnverifiedSevSnpReport {
+    pub version: u32,
+    pub guest_svn: u32,
+    pub policy: u64,
+    pub reported_tcb: u64,
+    pub family_id: [u8; 16],
+    pub image_id: [u8; 16],
+    pub measurement: [u8; 48],
+    pub report_data: [u8; 64],
+    pub chip_id: [u8; 64],
+    pub sig_r: [u8; 48],
+    pub sig_s: [u8; 48]
+}
+
+// Unverified local TDREPORT_STRUCT. The platform-local MAC cannot provide
+// remote attestation. Remote verification requires a quoting enclave (QE).
+pub struct UnverifiedTdxTdReport {
+    pub report_type: u8,
+    pub report_subtype: u8,
+    pub report_version: u8,
+    pub cpu_svn: [u8; 16],
+    pub tee_tcb_info_hash: [u8; 48],
+    pub tee_info_hash: [u8; 48],
+    pub report_data: [u8; 64],
+    pub tee_tcb_svn: [u8; 16],
+    pub mrseam: [u8; 48],
+    pub mrsignerseam: [u8; 48],
+    pub seam_attributes: u64,
+    pub td_attributes: u64,
+    pub xfam: u64,
+    pub mrtd: [u8; 48],
+    pub mrconfigid: [u8; 48],
+    pub mrowner: [u8; 48],
+    pub mrownerconfig: [u8; 48],
+    pub rtmr0: [u8; 48],
+    pub rtmr1: [u8; 48],
+    pub rtmr2: [u8; 48],
+    pub rtmr3: [u8; 48]
+}
+
+// Unverified evidence, parse-only in v2.8.0. Intel DCAP QE/PCK X.509
+// verification is deferred to v2.9.0. Do not trust this as an identity.
+pub struct UnverifiedTdxQuote {
+    pub tee_tcb_svn: [u8; 16],
+    pub mrseam: [u8; 48],
+    pub mrsignerseam: [u8; 48],
+    pub seam_attributes: u64,
+    pub td_attributes: u64,
+    pub xfam: u64,
+    pub mrtd: [u8; 48],
+    pub mrconfigid: [u8; 48],
+    pub mrowner: [u8; 48],
+    pub mrownerconfig: [u8; 48],
+    pub rtmr0: [u8; 48],
+    pub rtmr1: [u8; 48],
+    pub rtmr2: [u8; 48],
+    pub rtmr3: [u8; 48],
+    pub report_data: [u8; 64]
+}
+
+// Callers check the full fixed layout before reading any field.
+fn block[const N: usize](let raw: Slice[u8], copy off: usize) -> [u8; N] {
+    var out = [0u8; N];
+    for i in 0..N {
+        out[i] = raw[off + i];
+    }
+    out
+}
+
+pub fn parse_sev_snp_report(let raw: Slice[u8]) -> Option[UnverifiedSevSnpReport] {
+    if raw.len != 1184usize {
+        return Option::None;
+    }
+    let version = from_le_bytes_u32(block[4](raw, 0));
+    let policy = from_le_bytes_u64(block[8](raw, 8));
+    if (version != 2u32 && version != 3u32) || (policy & 0xc0000u64) != 0u64 {
+        return Option::None;
+    }
+    if from_le_bytes_u32(block[4](raw, 0x30)) != 0u32 || from_le_bytes_u32(block[4](raw, 0x34)) != 1u32 {
+        return Option::None;
+    }
+    for i in 0..24 {
+        if raw[0x2d0 + i] != 0u8 || raw[0x318 + i] != 0u8 {
+            return Option::None;
+        }
+    }
+    Option::Some(UnverifiedSevSnpReport {
+        version: version,
+        guest_svn: from_le_bytes_u32(block[4](raw, 4)),
+        policy: policy,
+        reported_tcb: from_le_bytes_u64(block[8](raw, 0x180)),
+        family_id: block[16](raw, 0x10),
+        image_id: block[16](raw, 0x20),
+        measurement: block[48](raw, 0x90),
+        report_data: block[64](raw, 0x50),
+        chip_id: block[64](raw, 0x1a0),
+        sig_r: block[48](raw, 0x2a0),
+        sig_s: block[48](raw, 0x2e8)
+    })
+}
+
+// Intel TDX Module v1.5 ABI 348551-004, Tables 3.29 (TDREPORT_STRUCT),
+// 3.31 (REPORTMACSTRUCT at 0), 3.30 (TEE_TCB_INFO at 256),
+// 3.33 and 3.34 (TDINFO_STRUCT and TDINFO_BASE at 512).
+pub fn parse_tdx_tdreport(let raw: Slice[u8]) -> Option[UnverifiedTdxTdReport] {
+    if raw.len != 1024usize || raw[0] != 0x81u8 {
+        return Option::None;
+    }
+    for i in 495..512 {
+        if raw[i] != 0u8 {
+            return Option::None;
+        }
+    }
+    let attributes = from_le_bytes_u64(block[8](raw, 512));
+    if (attributes & 1u64) != 0u64 {
+        return Option::None;
+    }
+    Option::Some(UnverifiedTdxTdReport {
+        report_type: raw[0],
+        report_subtype: raw[1],
+        report_version: raw[2],
+        cpu_svn: block[16](raw, 16),
+        tee_tcb_info_hash: block[48](raw, 32),
+        tee_info_hash: block[48](raw, 80),
+        report_data: block[64](raw, 128),
+        tee_tcb_svn: block[16](raw, 264),
+        mrseam: block[48](raw, 280),
+        mrsignerseam: block[48](raw, 328),
+        seam_attributes: from_le_bytes_u64(block[8](raw, 376)),
+        td_attributes: attributes,
+        xfam: from_le_bytes_u64(block[8](raw, 520)),
+        mrtd: block[48](raw, 528),
+        mrconfigid: block[48](raw, 576),
+        mrowner: block[48](raw, 624),
+        mrownerconfig: block[48](raw, 672),
+        rtmr0: block[48](raw, 720),
+        rtmr1: block[48](raw, 768),
+        rtmr2: block[48](raw, 816),
+        rtmr3: block[48](raw, 864)
+    })
+}
+
+// Intel TDX DCAP Quote Library API 1.20, Appendix A.3, A.3.1 and A.3.2.
+// Quote v4 has a 48-byte header followed by the 584-byte TD10 body.
+pub fn parse_tdx_quote_v4(let raw: Slice[u8]) -> Option[UnverifiedTdxQuote] {
+    // Fixed prefix through auth length, inner header and at least one cert byte.
+    if raw.len < 1227usize {
+        return Option::None;
+    }
+    if from_le_bytes_u16(block[2](raw, 0)) != 4u16 || from_le_bytes_u16(block[2](raw, 2)) != 2u16 || from_le_bytes_u32(block[4](raw, 4)) != 0x81u32 {
+        return Option::None;
+    }
+    let attributes = from_le_bytes_u64(block[8](raw, 168));
+    if (attributes & 1u64) != 0u64 {
+        return Option::None;
+    }
+    // Subtract fixed headers before comparing untrusted lengths. The minimum
+    // above guarantees both outer payloads are nonempty.
+    let sig_len = from_le_bytes_u32(block[4](raw, 632));
+    let qe_size = from_le_bytes_u32(block[4](raw, 766));
+    if (sig_len as usize) != raw.len - 636usize || from_le_bytes_u16(block[2](raw, 764)) != 6u16 || (qe_size as usize) != raw.len - 770usize {
+        return Option::None;
+    }
+    let auth_len = from_le_bytes_u16(block[2](raw, 1218)) as usize;
+    if auth_len > raw.len - 1226usize {
+        return Option::None;
+    }
+    let pos = 1220usize + auth_len;
+    let kind = from_le_bytes_u16(block[2](raw, pos));
+    let size = from_le_bytes_u32(block[4](raw, pos + 2));
+    if kind < 1u16 || kind > 5u16 || size == 0u32 || (size as usize) != raw.len - pos - 6usize {
+        return Option::None;
+    }
+    Option::Some(UnverifiedTdxQuote {
+        tee_tcb_svn: block[16](raw, 48),
+        mrseam: block[48](raw, 64),
+        mrsignerseam: block[48](raw, 112),
+        seam_attributes: from_le_bytes_u64(block[8](raw, 160)),
+        td_attributes: attributes,
+        xfam: from_le_bytes_u64(block[8](raw, 176)),
+        mrtd: block[48](raw, 184),
+        mrconfigid: block[48](raw, 232),
+        mrowner: block[48](raw, 280),
+        mrownerconfig: block[48](raw, 328),
+        rtmr0: block[48](raw, 376),
+        rtmr1: block[48](raw, 424),
+        rtmr2: block[48](raw, 472),
+        rtmr3: block[48](raw, 520),
+        report_data: block[64](raw, 568)
+    })
+}
