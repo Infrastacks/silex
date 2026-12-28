@@ -1,10 +1,23 @@
 module std.tee
 import core.tee {
-    parse_sev_snp_report
+    parse_sev_snp_report,
+    parse_tdx_quote_v4,
+    UnverifiedTdxQuote
 };
 
 import std.crypto.ecdsa {
-    ecdsa_p384_verify_der
+    ecdsa_p384_verify_der,
+    ecdsa_p256_verify_der
+};
+
+import std.crypto.x509 {
+    x509_attest_chain
+};
+
+import std.crypto.hash {
+    sha256_init,
+    sha256_update,
+    sha256_finalize
 };
 
 // An enum also prevents zero initialization inside this module.
@@ -78,10 +91,8 @@ fn put_integer(inout der: [u8; 104], copy pos: usize, let le: [u8; 48]) -> usize
     start + n
 }
 
-// In v2.8.0 callers must supply a pinned trusted VCEK public key. AMD ARK/ASK
-// RSA-4096-PSS chain validation is out of scope. Before accepting the identity,
-// bind that key to verified_snp_chip_id and verified_snp_reported_tcb and
-// enforce a minimum TCB policy to prevent firmware rollback.
+// With a pinned key, the caller must authenticate its chip, signing-key
+// selection and TCB. Use the chain verifier for VCEK certificate binding.
 pub fn verify_sev_snp_report_with_vcek(
     let raw: Slice[u8],
     let trusted_vcek_sec1_uncompressed: Slice[u8],
@@ -122,6 +133,340 @@ pub fn verify_sev_snp_report_with_vcek(
                 chip_id: p.chip_id,
                 measurement: p.measurement,
                 report_data: p.report_data
+            })
+        }
+    }
+}
+
+pub fn verify_sev_snp_report_with_chain(
+    let raw_report: Slice[u8],
+    let vcek_der: Slice[u8],
+    let ask_der: Slice[u8],
+    let trusted_ark_der: Slice[u8],
+    let optional_ask_crl_der: Slice[u8],
+    copy now_utc_secs: u64,
+    let expected_report_data: Slice[u8],
+    let expected_measurement: Slice[u8],
+    copy min_tcb: u64
+) -> Option[VerifiedSevSnpIdentity] {
+    if vcek_der.len == 0usize || vcek_der.len > 8192usize || ask_der.len == 0usize || ask_der.len > 8192usize || trusted_ark_der.len == 0usize || trusted_ark_der.len > 8192usize || optional_ask_crl_der.len > 65536usize || expected_report_data.len != 64usize || expected_measurement.len != 48usize {
+        return Option::None;
+    }
+    match parse_sev_snp_report(raw_report) {
+        Option::None => Option::None,
+        Option::Some(p) => {
+            if (raw_report[72] & 28u8) != 0u8 || ((p.reported_tcb | min_tcb) & 0x0000ffffffff0000u64) != 0u64 {
+                return Option::None;
+            }
+            let minimum = to_le_bytes_u64(min_tcb);
+            for i in 0..8 {
+                if raw_report[384 + i] < minimum[i] {
+                    return Option::None;
+                }
+            }
+            match x509_attest_chain(
+                vcek_der,
+                ask_der,
+                trusted_ark_der,
+                optional_ask_crl_der,
+                now_utc_secs,
+                true,
+                p.chip_id[..],
+                p.reported_tcb
+            ) {
+                Result::Err(e) => Option::None,
+                Result::Ok(k) => verify_sev_snp_report_with_vcek(
+                    raw_report,
+                    vcek_der[k.offset..k.offset + k.len],
+                    expected_report_data,
+                    expected_measurement
+                )
+            }
+        }
+    }
+}
+
+pub struct VerifiedTdxIdentity {
+    seal: Seal,
+    body: UnverifiedTdxQuote,
+    qe_mrsigner: [u8; 32],
+    qe_isvsvn: u16
+}
+
+pub fn verified_tdx_tee_tcb_svn(let id: VerifiedTdxIdentity) -> [u8; 16] {
+    id.body.tee_tcb_svn
+}
+
+pub fn verified_tdx_mrseam(let id: VerifiedTdxIdentity) -> [u8; 48] {
+    id.body.mrseam
+}
+
+pub fn verified_tdx_mrsignerseam(let id: VerifiedTdxIdentity) -> [u8; 48] {
+    id.body.mrsignerseam
+}
+
+pub fn verified_tdx_seam_attributes(let id: VerifiedTdxIdentity) -> u64 {
+    id.body.seam_attributes
+}
+
+pub fn verified_tdx_td_attributes(let id: VerifiedTdxIdentity) -> u64 {
+    id.body.td_attributes
+}
+
+pub fn verified_tdx_xfam(let id: VerifiedTdxIdentity) -> u64 {
+    id.body.xfam
+}
+
+pub fn verified_tdx_mrtd(let id: VerifiedTdxIdentity) -> [u8; 48] {
+    id.body.mrtd
+}
+
+pub fn verified_tdx_mrconfigid(let id: VerifiedTdxIdentity) -> [u8; 48] {
+    id.body.mrconfigid
+}
+
+pub fn verified_tdx_mrowner(let id: VerifiedTdxIdentity) -> [u8; 48] {
+    id.body.mrowner
+}
+
+pub fn verified_tdx_mrownerconfig(let id: VerifiedTdxIdentity) -> [u8; 48] {
+    id.body.mrownerconfig
+}
+
+pub fn verified_tdx_rtmr0(let id: VerifiedTdxIdentity) -> [u8; 48] {
+    id.body.rtmr0
+}
+
+pub fn verified_tdx_rtmr1(let id: VerifiedTdxIdentity) -> [u8; 48] {
+    id.body.rtmr1
+}
+
+pub fn verified_tdx_rtmr2(let id: VerifiedTdxIdentity) -> [u8; 48] {
+    id.body.rtmr2
+}
+
+pub fn verified_tdx_rtmr3(let id: VerifiedTdxIdentity) -> [u8; 48] {
+    id.body.rtmr3
+}
+
+pub fn verified_tdx_report_data(let id: VerifiedTdxIdentity) -> [u8; 64] {
+    id.body.report_data
+}
+
+pub fn verified_tdx_qe_mrsigner(let id: VerifiedTdxIdentity) -> [u8; 32] {
+    id.qe_mrsigner
+}
+
+pub fn verified_tdx_qe_isvsvn(let id: VerifiedTdxIdentity) -> u16 {
+    id.qe_isvsvn
+}
+
+fn sextet(copy c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        return c - 65u8;
+    }
+    if c >= 97u8 && c <= 122u8 {
+        return c - 97u8 + 26u8;
+    }
+    if c >= 48u8 && c <= 57u8 {
+        return c - 48u8 + 52u8;
+    }
+    if c == 43u8 {
+        return 62u8;
+    }
+    if c == 47u8 {
+        return 63u8;
+    }
+    255u8
+}
+
+// Decode one certificate, leaving pos exactly after its END line.
+// A short or padded line must be the last line.
+fn pem_cert(let b: Slice[u8], inout pos: usize, inout out: [u8; 8192]) -> usize {
+    let begin = b"-----BEGIN CERTIFICATE-----\n";
+    let end = b"-----END CERTIFICATE-----\n";
+    if b.len - pos < begin.len || ct_eq_bytes(b[pos..pos + begin.len], begin[..]) != 1u8 {
+        return 0usize;
+    }
+    pos = pos + begin.len;
+    var n = 0usize;
+    var col = 0usize;
+    while b.len - pos >= 4usize {
+        let a = sextet(b[pos]);
+        let second = sextet(b[pos + 1]);
+        let c = sextet(b[pos + 2]);
+        let d = sextet(b[pos + 3]);
+        let two = b[pos + 2] == 61u8;
+        let pad = b[pos + 3] == 61u8;
+        if a > 63u8 || second > 63u8 || (two && (!pad || (second & 15u8) != 0u8)) || (!two && c > 63u8) || (!pad && d > 63u8) || (pad && !two && (c & 3u8) != 0u8) {
+            return 0usize;
+        }
+        if n >= 8192usize {
+            return 0usize;
+        }
+        out[n] = ((a & 63u8) << 2u8) | (second >> 4u8);
+        n = n + 1;
+        if !two {
+            if n >= 8192usize {
+                return 0usize;
+            }
+            out[n] = ((second & 15u8) << 4u8) | (c >> 2u8);
+            n = n + 1;
+        }
+        if !pad {
+            if n >= 8192usize {
+                return 0usize;
+            }
+            out[n] = ((c & 3u8) << 6u8) | d;
+            n = n + 1;
+        }
+        pos = pos + 4;
+        col = col + 4;
+        if pos < b.len && b[pos] == 10u8 {
+            pos = pos + 1;
+            if b.len - pos >= end.len && ct_eq_bytes(b[pos..pos + end.len], end[..]) == 1u8 {
+                pos = pos + end.len;
+                return n;
+            }
+            if col != 64usize || pad {
+                return 0usize;
+            }
+            col = 0usize;
+        } else if col == 64usize || pad {
+            return 0usize;
+        }
+    }
+    0usize
+}
+
+fn pinned_root(let pem: Slice[u8], let root: Slice[u8]) -> bool {
+    var buf = [0u8; 8192];
+    var pos = 0usize;
+    let n = pem_cert(pem, inout pos, inout buf);
+    n == root.len && pos == pem.len && ct_eq_bytes(buf[..n], root) == 1u8
+}
+
+// DCAP stores two fixed-width big-endian scalars. Reuse the SNP DER writer.
+fn verify_p256(let key: Slice[u8], let msg: Slice[u8], let sig: Slice[u8]) -> bool {
+    var scalar = [0u8; 48];
+    var der = [0u8; 104];
+    var pos = 2usize;
+    for j in 0..2 {
+        for i in 0..32 {
+            scalar[i] = sig[j * 32 + 31 - i];
+        }
+        pos = put_integer(inout der, pos, scalar);
+        if pos == 0usize {
+            return false;
+        }
+    }
+    der[0] = 48u8;
+    der[1] = (pos - 2) as u8;
+    ecdsa_p256_verify_der(key, msg, der[..pos])
+}
+
+fn verify_qe(
+    let pem: Slice[u8],
+    let root: Slice[u8],
+    let crl: Slice[u8],
+    copy now: u64,
+    let body: Slice[u8],
+    let sig: Slice[u8]
+) -> bool {
+    var leaf = [0u8; 8192];
+    var ca = [0u8; 8192];
+    var pos = 0usize;
+    let n = pem_cert(pem, inout pos, inout leaf);
+    if n == 0usize {
+        return false;
+    }
+    let m = pem_cert(pem, inout pos, inout ca);
+    if m == 0usize || (pos != pem.len && !pinned_root(pem[pos..], root)) {
+        return false;
+    }
+    match x509_attest_chain(leaf[..n], ca[..m], root, crl, now, false, pem[..0], 0u64) {
+        Result::Err(e) => false,
+        Result::Ok(k) => verify_p256(leaf[k.offset..k.offset + k.len], body, sig)
+    }
+}
+
+pub fn verify_tdx_quote_v4(
+    let raw_quote: Slice[u8],
+    let trusted_intel_root_ca_der: Slice[u8],
+    let optional_pck_crl_der: Slice[u8],
+    copy now_utc_secs: u64,
+    let expected_report_data: Slice[u8],
+    let expected_mrtd: Slice[u8],
+    let expected_qe_mrsigner: Slice[u8],
+    copy min_qe_svn: u16,
+    let expected_tee_tcb_svn: Slice[u8]
+) -> Option[VerifiedTdxIdentity] {
+    if raw_quote.len > 24576usize || trusted_intel_root_ca_der.len == 0usize || trusted_intel_root_ca_der.len > 8192usize || optional_pck_crl_der.len > 65536usize || expected_report_data.len != 64usize || expected_mrtd.len != 48usize || expected_qe_mrsigner.len != 32usize || expected_tee_tcb_svn.len != 16usize {
+        return Option::None;
+    }
+    match parse_tdx_quote_v4(raw_quote) {
+        Option::None => Option::None,
+        Option::Some(p) => {
+            let zeros = [0u8; 48];
+            if (p.td_attributes & 255u64) != 0u64 || p.seam_attributes != 0u64 || ct_eq_bytes(p.mrsignerseam[..], zeros[..]) != 1u8 || p.tee_tcb_svn[1] != expected_tee_tcb_svn[1] {
+                return Option::None;
+            }
+            for i in 0..16 {
+                if p.tee_tcb_svn[i] < expected_tee_tcb_svn[i] {
+                    return Option::None;
+                }
+            }
+            let qe = raw_quote[770..1154];
+            let svn = from_le_bytes_u16([qe[258], qe[259]]);
+            if (qe[48] & 2u8) != 0u8 || ct_eq_bytes(qe[128..160], expected_qe_mrsigner) != 1u8 || from_le_bytes_u16([qe[256], qe[257]]) != 2u16 || svn < min_qe_svn {
+                return Option::None;
+            }
+            // The core parser checked the auth length, type width and payload bounds.
+            let pos = 1220usize + (from_le_bytes_u16([raw_quote[1218], raw_quote[1219]]) as usize);
+            if raw_quote[pos] != 5u8 {
+                return Option::None;
+            }
+            var key = [0u8; 65];
+            key[0] = 4u8;
+            for i in 0..64 {
+                key[i + 1] = raw_quote[700 + i];
+            }
+            if !verify_p256(key[..], raw_quote[..632], raw_quote[636..700]) {
+                return Option::None;
+            }
+            var hash = sha256_init();
+            sha256_update(inout hash, raw_quote[700..764]);
+            sha256_update(inout hash, raw_quote[1220..pos]);
+            let digest = sha256_finalize(hash);
+            if (ct_eq_bytes(digest[..], qe[320..352]) & ct_eq_bytes(qe[352..384], zeros[..32])) != 1u8 {
+                return Option::None;
+            }
+            var end = raw_quote.len;
+            if raw_quote[end - 1] == 0u8 {
+                end = end - 1;
+            }
+            if !verify_qe(
+                raw_quote[pos + 6..end],
+                trusted_intel_root_ca_der,
+                optional_pck_crl_der,
+                now_utc_secs,
+                qe,
+                raw_quote[1154..1218]
+            ) {
+                return Option::None;
+            }
+            if (ct_eq_bytes(p.report_data[..], expected_report_data) & ct_eq_bytes(p.mrtd[..], expected_mrtd)) != 1u8 {
+                return Option::None;
+            }
+            var signer = [0u8; 32];
+            for i in 0..32 {
+                signer[i] = qe[128 + i];
+            }
+            Option::Some(VerifiedTdxIdentity {
+                seal: Seal::Verified,
+                body: p,
+                qe_mrsigner: signer,
+                qe_isvsvn: svn
             })
         }
     }

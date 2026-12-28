@@ -24,7 +24,7 @@ pub const RNG_RUNTIME: &str = include_str!("silex_rt_rng.c");
 pub const FS_RUNTIME: &str = include_str!("silex_rt_fs.c");
 pub mod sim;
 pub mod wasm_verify;
-pub use gpu::{emit_ptx, emit_ptx_with_metadata, emit_spirv_mlir};
+pub use gpu::{emit_ptx, emit_ptx_with_metadata, emit_spirv_mlir, emit_spirv_mlir_with_metadata};
 mod debug;
 mod llvm_ir;
 mod mlir;
@@ -127,6 +127,7 @@ pub struct ReleaseArtifacts {
     pub ptx: String,
     pub gpu_json: String,
     pub spv: String,
+    pub spv_gpu_json: String,
 }
 fn driver() -> Command {
     let mut cmd = Command::new("clang");

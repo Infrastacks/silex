@@ -367,14 +367,16 @@ fn compute(
 pub(crate) fn is_dma_pod(
     env: &crate::types::TypeEnv<'_>,
     ty: &Ty,
+    module: &[String],
 ) -> Result<(), silex_diag::ErrorCode> {
     // A descriptor can reuse the same nested structure in many fields.
-    check_pod(env, ty, &mut std::collections::HashSet::new())
+    check_pod(env, ty, module, &mut std::collections::HashSet::new())
 }
 
 fn check_pod(
     env: &crate::types::TypeEnv<'_>,
     ty: &Ty,
+    module: &[String],
     valid: &mut std::collections::HashSet<Ty>,
 ) -> Result<(), silex_diag::ErrorCode> {
     use silex_ast::IntPrim::{I8, I16, I32, I64, U8, U16, U32, U64};
@@ -387,11 +389,19 @@ fn check_pod(
     let l = checked(env, ty).map_err(|_| invalid)?;
     match ty {
         Ty::Prim(PrimType::Int(U8 | U16 | U32 | U64 | I8 | I16 | I32 | I64)) => Ok(()),
-        Ty::Array { elem, len: 1.. } => check_pod(env, elem, valid),
+        Ty::Array { elem, len: 1.. } => check_pod(env, elem, module, valid),
         Ty::Struct { id, args } => {
             let def = &env.structs[id.0 as usize];
+            if (!def.is_pub && def.module_path != module)
+                || !args.iter().all(|arg| visible_argument(env, arg, module))
+            {
+                return Err(silex_diag::ErrorCode::E0308_PRIVATE_FIELD);
+            }
             let mut bytes = 0;
             for field in &def.fields {
+                if !field.is_pub && def.module_path != module {
+                    return Err(silex_diag::ErrorCode::E0308_PRIVATE_FIELD);
+                }
                 if field.ty.space != silex_ast::MemorySpace::Host {
                     return Err(E0401_SPACE_MISMATCH);
                 }
@@ -399,7 +409,7 @@ fn check_pod(
                     return Err(E0703_REFINEMENT_INVALID_PREDICATE);
                 }
                 let t = field.ty.ty.substitute(args);
-                check_pod(env, &t, valid)?;
+                check_pod(env, &t, module, valid)?;
                 bytes += checked(env, &t).map_err(|_| invalid)?.size;
             }
             if def.is_repr_c && !def.is_linear && !def.is_scoped && bytes > 0 && bytes == l.size {
@@ -410,5 +420,45 @@ fn check_pod(
             }
         }
         _ => Err(invalid),
+    }
+}
+
+// Phantom arguments have no storage. Check the names they expose without
+// imposing descriptor layout rules on types that are never transferred.
+fn visible_argument(env: &crate::types::TypeEnv<'_>, ty: &Ty, module: &[String]) -> bool {
+    let visible = |t: &Ty| visible_argument(env, t, module);
+    match ty {
+        Ty::Struct { id, args } => {
+            let def = &env.structs[id.0 as usize];
+            (def.is_pub || def.module_path == module) && args.iter().all(visible)
+        }
+        Ty::Enum { id, args } => {
+            let def = &env.enums[id.0 as usize];
+            (def.is_pub || def.module_path == module) && args.iter().all(visible)
+        }
+        Ty::AssocProj { receiver, args, .. } => visible(receiver) && args.iter().all(visible),
+        Ty::Result { ok, err } => visible(ok) && visible(err),
+        Ty::Array { elem, .. }
+        | Ty::ProjectedArray { elem, .. }
+        | Ty::Slice(elem)
+        | Ty::MutSlice(elem)
+        | Ty::Option(elem)
+        | Ty::ThreadHandle(elem)
+        | Ty::Spsc(_, elem, _) => visible(elem),
+        Ty::TypeParam(_)
+        | Ty::Prim(_)
+        | Ty::Unit
+        | Ty::Never
+        | Ty::Cap(_)
+        | Ty::Atomic(_)
+        | Ty::ProcHandle(..)
+        | Ty::NetHandle(..)
+        | Ty::FileHandle(_)
+        | Ty::MmapRo(_)
+        | Ty::WasiFd(_)
+        | Ty::MmioRegion
+        | Ty::Arena { .. }
+        | Ty::RootCap
+        | Ty::Error => true,
     }
 }

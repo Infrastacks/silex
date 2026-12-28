@@ -16,6 +16,10 @@ extern "C" {
  * must be disjoint from input and report storage and are zero on error
  * when disjoint. No caller-owned pointer is retained after return. */
 #define SILEX_GPU_RT_ABI_VERSION 2u
+/* SXGA v1: "SXGA", version, unverified device_ordinal, nonce[32], report_len,
+ * cert_chain_len, report, cert_chain. Integers are little-endian u32.
+ * The caller must verify the evidence. Maximum size is 52 + 8192 + 5120. */
+#define SILEX_GPU_ATTEST_MAX_ENVELOPE_BYTES 13364u
 typedef int32_t silex_gpu_status_t;
 enum silex_gpu_status {
     SILEX_GPU_OK = 0,

@@ -1183,6 +1183,7 @@ fn build_package(
                 artifacts.ptx,
                 artifacts.spv,
                 artifacts.gpu_json,
+                artifacts.spv_gpu_json,
             ],
         ));
         headers.push((stem.clone(), artifacts.header));
@@ -1294,6 +1295,8 @@ fn build_package(
             }
             if kind == "ptx" {
                 outputs.stage(&format!("{stem}.gpu.json"), &t[5])?;
+            } else if kind == "spv" {
+                outputs.stage(&format!("{stem}.spv.gpu.json"), &t[6])?;
             }
             outputs.stage(&format!("{stem}.{ext}"), &t[i])
         }),
@@ -1762,7 +1765,10 @@ fn write_artifacts(
                 outputs.stage(&format!("{stem}.gpu.json"), &a.gpu_json)?;
                 (format!("{stem}.ptx"), a.ptx.as_bytes())
             }
-            "spv" => (format!("{stem}.spv.mlir"), a.spv.as_bytes()),
+            "spv" => {
+                outputs.stage(&format!("{stem}.spv.gpu.json"), &a.spv_gpu_json)?;
+                (format!("{stem}.spv.mlir"), a.spv.as_bytes())
+            }
             "mlir" => (format!("{stem}.mlir"), a.mlir_text.as_bytes()),
             "obj" => (format!("{stem}.o"), a.object.as_slice()),
             "lib" => (format!("lib{stem}.a"), a.archive.as_slice()),
@@ -1866,12 +1872,17 @@ fn generate(
     } else {
         Default::default()
     };
-    let spv = if wants("spv") {
-        silex_codegen_mlir::emit_spirv_mlir(&ir)
+    let (spv, spv_gpu_json) = if wants("spv") {
+        let (spv, kernels) = silex_codegen_mlir::emit_spirv_mlir_with_metadata(&ir)
             .map_err(&mut fail)
-            .ok()?
+            .ok()?;
+        let hash = sha256::stream(spv.as_bytes()).expect("memory read");
+        let json = format!(
+            r#"{{"schema_version":2,"format":"spirv-mlir","mlir_sha256":"{hash}","kernels":{kernels}}}"#
+        );
+        (spv, json)
     } else {
-        String::new()
+        Default::default()
     };
     let mut pending = None;
     let mut result = if !cpu {
@@ -1951,6 +1962,7 @@ fn generate(
     result.ptx = ptx;
     result.gpu_json = gpu_json;
     result.spv = spv;
+    result.spv_gpu_json = spv_gpu_json;
     if wants("ir") {
         result.ir_text = ir.to_text();
     }

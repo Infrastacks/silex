@@ -1,5 +1,5 @@
 /* Opt-in host backend. Verification scope is mock libcuda on macOS/Linux,
- * with no physical GPU testing. The absolute path pins only libcuda. Its
+ * with no physical GPU testing. Absolute paths pin libcuda and optional NVML. Its
  * transitive loads are outside Silex's control. This backend cannot start
  * under cap Sandbox, which blocks PROT_EXEC and GPU ioctl.
  *
@@ -40,6 +40,88 @@ static bool context_fatal(CUresult result) {
            (result >= CUDA_ERROR_HARDWARE_STACK_ERROR && result <= CUDA_ERROR_LAUNCH_FAILED);
 }
 
+#ifdef SILEX_NVML_PATH
+/* Mirror the NVML wire-facing structures without an SDK dependency. */
+typedef struct {
+    unsigned int environment, ccFeature, devToolsMode;
+} nvmlConfComputeSystemState_t;
+_Static_assert(sizeof(nvmlConfComputeSystemState_t) == 12, "NVML state size");
+_Static_assert(offsetof(nvmlConfComputeSystemState_t, environment) == 0, "environment");
+_Static_assert(offsetof(nvmlConfComputeSystemState_t, ccFeature) == 4, "ccFeature");
+_Static_assert(offsetof(nvmlConfComputeSystemState_t, devToolsMode) == 8, "devToolsMode");
+
+typedef struct {
+    unsigned int isCecAttestationReportPresent;
+    unsigned int attestationReportSize;
+    unsigned int cecAttestationReportSize;
+    unsigned char nonce[32];
+    unsigned char attestationReport[8192];
+    unsigned char cecAttestationReport[4096];
+} nvmlConfComputeGpuAttestationReport_t;
+_Static_assert(sizeof(nvmlConfComputeGpuAttestationReport_t) == 12332, "NVML size");
+_Static_assert(offsetof(nvmlConfComputeGpuAttestationReport_t, isCecAttestationReportPresent) == 0, "isCecAttestationReportPresent");
+_Static_assert(offsetof(nvmlConfComputeGpuAttestationReport_t, attestationReportSize) == 4, "attestationReportSize");
+_Static_assert(offsetof(nvmlConfComputeGpuAttestationReport_t, cecAttestationReportSize) == 8, "cecAttestationReportSize");
+_Static_assert(offsetof(nvmlConfComputeGpuAttestationReport_t, nonce) == 12, "nonce");
+_Static_assert(offsetof(nvmlConfComputeGpuAttestationReport_t, attestationReport) == 44, "attestationReport");
+_Static_assert(offsetof(nvmlConfComputeGpuAttestationReport_t, cecAttestationReport) == 8236, "cecAttestationReport");
+
+typedef struct {
+    unsigned int certChainSize;
+    unsigned int attestationCertChainSize;
+    unsigned char certChain[4096];
+    unsigned char attestationCertChain[5120];
+} nvmlConfComputeGpuCertificate_t;
+_Static_assert(sizeof(nvmlConfComputeGpuCertificate_t) == 9224, "NVML size");
+_Static_assert(offsetof(nvmlConfComputeGpuCertificate_t, certChainSize) == 0, "certChainSize");
+_Static_assert(offsetof(nvmlConfComputeGpuCertificate_t, attestationCertChainSize) == 4, "attestationCertChainSize");
+_Static_assert(offsetof(nvmlConfComputeGpuCertificate_t, certChain) == 8, "certChain");
+_Static_assert(offsetof(nvmlConfComputeGpuCertificate_t, attestationCertChain) == 4104, "attestationCertChain");
+
+#define NVML_API(X) \
+    X(nvmlInit_v2, void) \
+    X(nvmlShutdown, void) \
+    X(nvmlSystemGetConfComputeState, nvmlConfComputeSystemState_t *) \
+    X(nvmlDeviceGetHandleByPciBusId_v2, const char *, void **) \
+    X(nvmlDeviceGetMigMode, void *, unsigned int *, unsigned int *) \
+    X(nvmlDeviceGetConfComputeGpuAttestationReport, void *, nvmlConfComputeGpuAttestationReport_t *) \
+    X(nvmlDeviceGetConfComputeGpuCertificate, void *, nvmlConfComputeGpuCertificate_t *)
+
+typedef struct {
+    void *library;
+#define FIELD(name, ...) int (*name)(__VA_ARGS__);
+    NVML_API(FIELD)
+#undef FIELD
+} Nvml;
+static Nvml nvml;
+
+static bool init_nvml(void) {
+    // A quarantined runtime retains its initialized NVML reference.
+    if (nvml.library) return true;
+    Nvml api = {.library = dlopen(SILEX_NVML_PATH, RTLD_NOW | RTLD_LOCAL)};
+    if (!api.library) return false;
+#define LOAD(name, ...) \
+    api.name = (int (*)(__VA_ARGS__))dlsym(api.library, #name); \
+    if (!api.name) goto fail;
+    NVML_API(LOAD)
+#undef LOAD
+    if (api.nvmlInit_v2()) goto fail;
+    nvml = api;
+    return true;
+fail:
+    dlclose(api.library);
+    return false;
+}
+
+static silex_gpu_status_t check_cc_state(void) {
+    nvmlConfComputeSystemState_t state = {0};
+    if (nvml.nvmlSystemGetConfComputeState(&state)) return SILEX_GPU_ERR_DEVICE_FAULT;
+    if (state.environment != 2u || state.ccFeature != 1u || state.devToolsMode != 0u)
+        return SILEX_GPU_ERR_ATTESTATION_REQUIRED;
+    return SILEX_GPU_OK;
+}
+#endif
+
 /* Keep declarations and the mandatory symbol list in lockstep. */
 #define CUDA_API(X) \
     X(cuInit, unsigned) \
@@ -70,6 +152,9 @@ typedef struct {
     void *library;
 #define FIELD(name, ...) name##_fn name;
     CUDA_API(FIELD)
+#ifdef SILEX_NVML_PATH
+    CUresult (*cuDeviceGetPCIBusId)(char *, int, CUdevice);
+#endif
 #undef FIELD
 } Driver;
 static Driver cu;
@@ -92,6 +177,10 @@ typedef struct {
     bool live, poisoned;
     Signature signature;
     CUcontext ctx;
+#ifdef SILEX_NVML_PATH
+    void *nvml_device;
+    uint32_t device_ordinal;
+#endif
     CUstream stream;
     CUdeviceptr dev_ptr;
     size_t len;
@@ -132,15 +221,27 @@ static silex_gpu_status_t validate_resource(uint32_t id, uint32_t generation,
     return SILEX_GPU_OK;
 }
 
-static silex_gpu_status_t validate_session(silex_gpu_session_t s) {
+static silex_gpu_status_t live_session(silex_gpu_session_t s) {
     silex_gpu_status_t status = validate_resource(s.id, s.generation, Session, 0);
     if (!status && resources[s.id].poisoned) return SILEX_GPU_ERR_SESSION_POISONED;
     return status;
 }
 
+/* All operations except close and attest require a compute session. */
+static silex_gpu_status_t validate_session(silex_gpu_session_t s) {
+    silex_gpu_status_t status = live_session(s);
+    if (status) return status;
+    if (resources[s.id].protection == SILEX_GPU_PROT_CONFIDENTIAL)
+        return SILEX_GPU_ERR_ATTESTATION_REQUIRED;
+    return SILEX_GPU_OK;
+}
+
 static silex_gpu_status_t rt_init(uint32_t version) {
     if (version != SILEX_GPU_RT_ABI_VERSION) return SILEX_GPU_ERR_ABI_MISMATCH;
     if (SILEX_CUDA_DRIVER_PATH[0] != '/') return SILEX_GPU_ERR_INVALID_ARG;
+#ifdef SILEX_NVML_PATH
+    if (SILEX_NVML_PATH[0] != '/') return SILEX_GPU_ERR_DEVICE_FAULT;
+#endif
     if (cu.library) return SILEX_GPU_OK;
     Driver driver = {.library = dlopen(SILEX_CUDA_DRIVER_PATH, RTLD_NOW | RTLD_LOCAL)};
     if (!driver.library) return SILEX_GPU_ERR_UNSUPPORTED;
@@ -169,9 +270,57 @@ static silex_gpu_status_t rt_init(uint32_t version) {
             return SILEX_GPU_ERR_UNSUPPORTED;
         }
     }
+#ifdef SILEX_NVML_PATH
+    driver.cuDeviceGetPCIBusId = (CUresult (*)(char *, int, CUdevice))
+        dlsym(driver.library, "cuDeviceGetPCIBusId");
+    if (!driver.cuDeviceGetPCIBusId || !init_nvml()) {
+        if (!quarantined) {
+            dlclose(pinned_library);
+            pinned_library = NULL;
+        }
+        dlclose(driver.library);
+        return SILEX_GPU_ERR_DEVICE_FAULT;
+    }
+#endif
     cu = driver;
     return SILEX_GPU_OK;
 }
+
+#ifdef SILEX_NVML_PATH
+static silex_gpu_status_t check_mig_disabled(void *device) {
+    unsigned int current = 1, pending = 1;
+    if (nvml.nvmlDeviceGetMigMode(device, &current, &pending)) return SILEX_GPU_ERR_DEVICE_FAULT;
+    if (current || pending) return SILEX_GPU_ERR_ATTESTATION_REQUIRED;
+    return SILEX_GPU_OK;
+}
+
+static silex_gpu_status_t open_attest_only(uint32_t ordinal, silex_gpu_session_t *out) {
+    if (quarantined) return SILEX_GPU_ERR_SESSION_POISONED;
+    silex_gpu_status_t status = check_cc_state();
+    if (status) return status;
+    if (ordinal > INT32_MAX) return SILEX_GPU_ERR_INVALID_ARG;
+    CUdevice dev;
+    char pci[32];
+    memset(pci, 0xff, sizeof(pci));
+    void *device = NULL;
+    if (cu.cuDeviceGet(&dev, (int)ordinal) ||
+        cu.cuDeviceGetPCIBusId(pci, sizeof(pci), dev) ||
+        !pci[0] || !memchr(pci, 0, sizeof(pci)) ||
+        nvml.nvmlDeviceGetHandleByPciBusId_v2(pci, &device) || !device)
+        return SILEX_GPU_ERR_DEVICE_FAULT;
+    status = check_mig_disabled(device);
+    if (status) return status;
+    uint32_t id = reserve(Session, 0);
+    if (!id) return SILEX_GPU_ERR_CAPACITY;
+    Resource *slot = &resources[id];
+    slot->protection = SILEX_GPU_PROT_CONFIDENTIAL;
+    slot->ctx = NULL;
+    slot->nvml_device = device;
+    slot->device_ordinal = ordinal;
+    *out = (silex_gpu_session_t){id, slot->generation};
+    return SILEX_GPU_OK;
+}
+#endif
 
 static silex_gpu_status_t session_open(uint32_t mode, uint32_t protection,
                                       uint32_t ordinal, silex_gpu_session_t *out) {
@@ -180,7 +329,13 @@ static silex_gpu_status_t session_open(uint32_t mode, uint32_t protection,
     if (!out) return SILEX_GPU_ERR_INVALID_ARG;
     if (mode == SILEX_GPU_MODE_SIM) return SILEX_GPU_ERR_UNSUPPORTED;
     if (mode != SILEX_GPU_MODE_REAL) return SILEX_GPU_ERR_INVALID_ARG;
-    if (protection == SILEX_GPU_PROT_CONFIDENTIAL) return SILEX_GPU_ERR_ATTESTATION_REQUIRED;
+    if (protection == SILEX_GPU_PROT_CONFIDENTIAL) {
+#ifdef SILEX_NVML_PATH
+        return open_attest_only(ordinal, out);
+#else
+        return SILEX_GPU_ERR_ATTESTATION_REQUIRED;
+#endif
+    }
     if (protection != SILEX_GPU_PROT_ORDINARY) return SILEX_GPU_ERR_INVALID_ARG;
     int count;
     CUdevice dev;
@@ -190,6 +345,10 @@ static silex_gpu_status_t session_open(uint32_t mode, uint32_t protection,
     uint32_t id = reserve(Session, 0);
     if (!id) return SILEX_GPU_ERR_CAPACITY;
     Resource *r = &resources[id];
+    r->protection = protection;
+#ifdef SILEX_NVML_PATH
+    r->device_ordinal = ordinal;
+#endif
     CUcontext popped = NULL;
     if (cu.cuCtxCreate_v2(&r->ctx, 0, dev)) {
         retire(r);
@@ -250,7 +409,7 @@ static silex_gpu_status_t session_close(silex_gpu_session_t s) {
     silex_gpu_status_t status = validate_resource(s.id, s.generation, Session, 0);
     if (status) return status;
     Resource *session = &resources[s.id];
-    if (!session->poisoned) {
+    if (!session->poisoned && session->ctx) {
         if (push(session)) return SILEX_GPU_ERR_DEVICE_FAULT;
         const enum ResourceKind order[] = {Buffer, Module, Stream};
         for (size_t k = 0; k < sizeof(order) / sizeof(order[0]); ++k) {
@@ -280,6 +439,11 @@ static void rt_shutdown(void) {
     }
     dlclose(cu.library);
     if (!quarantined) {
+#ifdef SILEX_NVML_PATH
+        nvml.nvmlShutdown();
+        dlclose(nvml.library);
+        nvml = (Nvml){0};
+#endif
         dlclose(pinned_library);
         pinned_library = NULL;
     }
@@ -287,8 +451,8 @@ static void rt_shutdown(void) {
 }
 
 static silex_gpu_status_t stream_create(silex_gpu_session_t s, silex_gpu_stream_t *out) {
-    if (out) *out = (silex_gpu_stream_t){0};
     silex_gpu_status_t status = validate_session(s);
+    if (out) *out = (silex_gpu_stream_t){0};
     if (status) return status;
     if (!out) return SILEX_GPU_ERR_INVALID_ARG;
     uint32_t id = reserve(Stream, s.id);
@@ -324,8 +488,8 @@ static silex_gpu_status_t stream_destroy(silex_gpu_session_t s, silex_gpu_stream
 
 static silex_gpu_status_t buffer_alloc(silex_gpu_session_t s, uint64_t n,
                                       uint32_t protection, silex_gpu_buffer_t *out) {
-    if (out) *out = (silex_gpu_buffer_t){0};
     silex_gpu_status_t status = validate_session(s);
+    if (out) *out = (silex_gpu_buffer_t){0};
     if (status) return status;
     if (!out || !n || protection > SILEX_GPU_PROT_CONFIDENTIAL) return SILEX_GPU_ERR_INVALID_ARG;
     if (protection) return SILEX_GPU_ERR_PROTECTION_MISMATCH;
@@ -368,10 +532,10 @@ static silex_gpu_status_t transfer(
     silex_gpu_session_t s, silex_gpu_stream_t stream, silex_gpu_buffer_t buf,
     uint64_t offset, void *host, uint64_t host_len, uint64_t n,
     uint32_t direction, uint32_t protection, uint64_t *done) {
+    silex_gpu_status_t status = validate_session(s);
     bool host_overflow = host && (host_len > SIZE_MAX || host_len > UINTPTR_MAX - (uintptr_t)host);
     bool overlap = host && done && ranges_overlap(host, host_len, done, sizeof(*done));
     if (done && !overlap) *done = 0;
-    silex_gpu_status_t status = validate_session(s);
     if (status) return status;
     status = validate_resource(stream.id, stream.generation, Stream, s.id);
     if (status) return status;
@@ -414,10 +578,10 @@ static bool header(const char *p, const char *token) {
 
 static silex_gpu_status_t module_load(silex_gpu_session_t s, uint32_t format,
     const uint8_t *bytes, uint64_t n, silex_gpu_module_t *out) {
-    if (!out || (bytes && ranges_overlap(bytes, n, out, sizeof(*out))))
-        return SILEX_GPU_ERR_INVALID_ARG;
-    *out = (silex_gpu_module_t){0, 0};
     silex_gpu_status_t status = validate_session(s);
+    if (!out || (bytes && ranges_overlap(bytes, n, out, sizeof(*out))))
+        return status == SILEX_GPU_ERR_ATTESTATION_REQUIRED ? status : SILEX_GPU_ERR_INVALID_ARG;
+    *out = (silex_gpu_module_t){0, 0};
     if (status) return status;
     if (format == SILEX_GPU_MODULE_SPIRV) return SILEX_GPU_ERR_UNSUPPORTED;
     if (format != SILEX_GPU_MODULE_PTX) return SILEX_GPU_ERR_INVALID_ARG;
@@ -564,16 +728,17 @@ static silex_gpu_status_t lookup(const char *text, const char *name, Signature *
 
 static silex_gpu_status_t kernel_get(silex_gpu_session_t s, silex_gpu_module_t m,
     const char *name, uint64_t n, silex_gpu_kernel_t *out) {
+    silex_gpu_status_t status = validate_session(s);
     if (!out || (name && ranges_overlap(name, n, out, sizeof(*out))))
-        return SILEX_GPU_ERR_INVALID_ARG;
+        return status == SILEX_GPU_ERR_ATTESTATION_REQUIRED ? status : SILEX_GPU_ERR_INVALID_ARG;
     *out = (silex_gpu_kernel_t){0, 0};
+    if (status == SILEX_GPU_ERR_ATTESTATION_REQUIRED) return status;
     if (!name || !n || n > 256) return SILEX_GPU_ERR_INVALID_ARG;
     char name_buf[257];
     memcpy(name_buf, name, n);
     name_buf[n] = 0;
     for (size_t i = 0; i < n; ++i)
         if (!initial(name_buf[i]) && !(i && digit(name_buf[i]))) return SILEX_GPU_ERR_INVALID_ARG;
-    silex_gpu_status_t status = validate_session(s);
     if (status) return status;
     status = validate_resource(m.id, m.generation, Module, s.id);
     if (status) return status;
@@ -688,19 +853,75 @@ static silex_gpu_status_t launch(silex_gpu_session_t s, silex_gpu_stream_t strea
     return sync_current(session, st);
 }
 
+#ifdef SILEX_NVML_PATH
+static void put_le32(uint8_t *p, uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) p[i] = (uint8_t)(value >> (8 * i));
+}
+
+static silex_gpu_status_t collect_evidence(silex_gpu_session_t s, const uint8_t *nonce,
+                                           uint8_t *out, uint64_t cap, uint64_t *len) {
+    if (!cu.library) return SILEX_GPU_ERR_NOT_INITIALIZED;
+    if (quarantined) return SILEX_GPU_ERR_SESSION_POISONED;
+    silex_gpu_status_t status = live_session(s);
+    if (status == SILEX_GPU_ERR_STALE_HANDLE) return SILEX_GPU_ERR_INVALID_HANDLE;
+    if (status) return status;
+    Resource *slot = &resources[s.id];
+    if (slot->protection != SILEX_GPU_PROT_CONFIDENTIAL)
+        return SILEX_GPU_ERR_ATTESTATION_REQUIRED;
+    status = check_cc_state();
+    if (status) return status;
+
+    status = check_mig_disabled(slot->nvml_device);
+    if (status) return status;
+
+    uint8_t nonce_copy[32];
+    memcpy(nonce_copy, nonce, sizeof(nonce_copy));
+    nvmlConfComputeGpuAttestationReport_t att_report = {0};
+    nvmlConfComputeGpuCertificate_t gpu_cert = {0};
+    memcpy(att_report.nonce, nonce_copy, sizeof(nonce_copy));
+    if (nvml.nvmlDeviceGetConfComputeGpuAttestationReport(slot->nvml_device, &att_report) ||
+        nvml.nvmlDeviceGetConfComputeGpuCertificate(slot->nvml_device, &gpu_cert))
+        return SILEX_GPU_ERR_DEVICE_FAULT;
+    uint32_t r = att_report.attestationReportSize, c = gpu_cert.attestationCertChainSize;
+    if (!r || r > sizeof(att_report.attestationReport) ||
+        !c || c > sizeof(gpu_cert.attestationCertChain)) return SILEX_GPU_ERR_DEVICE_FAULT;
+    size_t total = 52u + (size_t)r + (size_t)c;
+    if (total > cap) return SILEX_GPU_ERR_CAPACITY;
+    memcpy(out, "SXGA", 4);
+    put_le32(out + 4, 1);
+    put_le32(out + 8, slot->device_ordinal);
+    memcpy(out + 12, nonce_copy, sizeof(nonce_copy));
+    put_le32(out + 44, r);
+    put_le32(out + 48, c);
+    memcpy(out + 52, att_report.attestationReport, r);
+    memcpy(out + 52 + r, gpu_cert.attestationCertChain, c);
+    *len = total;
+    return SILEX_GPU_OK;
+}
+#endif
+
 static silex_gpu_status_t attest(silex_gpu_session_t s, const uint8_t *nonce,
     uint64_t n, uint8_t *report, uint64_t cap, uint64_t *len) {
-    if (!len || (nonce && ranges_overlap(nonce, n, len, sizeof(*len))) ||
-        (report && ranges_overlap(report, cap, len, sizeof(*len))))
+    if (!len || (report && ranges_overlap(report, cap, len, sizeof(*len))) ||
+        (nonce && ranges_overlap(nonce, n, len, sizeof(*len))))
         return SILEX_GPU_ERR_INVALID_ARG;
     *len = 0;
-    if (!nonce || n != 32 || (cap && !report) || ranges_overlap(nonce, n, report, cap) ||
-        cap > UINTPTR_MAX - (uintptr_t)report) return SILEX_GPU_ERR_INVALID_ARG;
+    if ((cap && !report) || cap > UINTPTR_MAX - (uintptr_t)report ||
+        (nonce && ranges_overlap(nonce, n, report, cap))) return SILEX_GPU_ERR_INVALID_ARG;
+#ifdef SILEX_NVML_PATH
+    silex_gpu_status_t status = SILEX_GPU_ERR_INVALID_ARG;
+    if (nonce && n == 32 && n <= UINTPTR_MAX - (uintptr_t)nonce)
+        status = collect_evidence(s, nonce, report, cap, len);
+    if (status && cap) memset(report, 0, (size_t)cap);
+    return status;
+#else
+    if (!nonce || n != 32) return SILEX_GPU_ERR_INVALID_ARG;
     silex_gpu_status_t status = validate_session(s);
     if (status) return status;
     Resource *session = &resources[s.id];
     if (push(session) || pop(session, 0)) return SILEX_GPU_ERR_DEVICE_FAULT;
     return SILEX_GPU_ERR_ATTESTATION_REQUIRED;
+#endif
 }
 
 /* Public calls hold this mutex from output validation through publication.

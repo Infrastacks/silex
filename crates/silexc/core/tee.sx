@@ -41,8 +41,7 @@ pub struct UnverifiedTdxTdReport {
     pub rtmr3: [u8; 48]
 }
 
-// Unverified evidence, parse-only in v2.8.0. Intel DCAP QE/PCK X.509
-// verification is deferred to v2.9.0. Do not trust this as an identity.
+// Structural evidence only. Use std.tee for remote verification.
 pub struct UnverifiedTdxQuote {
     pub tee_tcb_svn: [u8; 16],
     pub mrseam: [u8; 48],

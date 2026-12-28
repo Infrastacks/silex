@@ -115,7 +115,7 @@ fn orders() {
 }
 const RING: &str = r#"module m
 import core.dma_ring { dma_ring64_init_header,dma_ring64_producer_init,dma_ring64_consumer_init,DMA_RING_ERR_INVALID,DMA_RING_ERR_CORRUPT_PEER }
-@repr(C) @align(128) struct Wide { pub data:[u32;32] }
+@repr(C) @align(128) pub struct Wide { pub data:[u32;32] }
 export "C" fn init(inout d:MutSlice[u8]@dma_shared)->u32{
  match dma_ring64_init_header(inout d,4294967295u32){Result::Ok(_)=>0u32,Result::Err(e)=>e}
 }

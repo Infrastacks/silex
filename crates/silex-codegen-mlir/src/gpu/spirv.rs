@@ -69,7 +69,7 @@ fn wipe(text: &mut String, f: &IrFunction, key: &str, exit: bool) {
     }
 }
 impl Shader<'_> {
-    fn init(&mut self, size: u32) {
+    fn init(&mut self, size: u64) {
         let text = &mut self.text;
         for l in self.f.locals.iter().filter(|l| !l.shared) {
             for off in (0..l.size).step_by(usize::try_from(l.align).unwrap()) {
@@ -549,6 +549,14 @@ fn predicate(text: &mut String, v: Value, key: usize) -> String {
     format!("%pred{key}")
 }
 pub fn emit_spirv_mlir(ir: &IrProgram) -> Result<String, String> {
+    emit_spirv_mlir_with_metadata(ir).map(|(text, _)| text)
+}
+
+/// Return SPIR-V MLIR and the kernel array in descriptor binding order.
+pub fn emit_spirv_mlir_with_metadata(ir: &IrProgram) -> Result<(String, String), String> {
+    use silex_ir::GpuParamKind;
+    let mut json = silex_diag::json::JsonWriter::new();
+    json.begin_array();
     if ir.target_layout.is_32bit() {
         return Err("E0604_UNSUPPORTED_TARGET: GPU emission requires a 64-bit target".into());
     }
@@ -563,7 +571,7 @@ pub fn emit_spirv_mlir(ir: &IrProgram) -> Result<String, String> {
         .unwrap();
     }
     check_kernels(ir, "SPIR-V")?;
-    let sizes = super::workgroup_sizes(ir);
+    let sizes = super::checked_workgroup_sizes(ir)?;
     for (id, f) in ir
         .functions
         .iter()
@@ -647,7 +655,28 @@ pub fn emit_spirv_mlir(ir: &IrProgram) -> Result<String, String> {
             .unwrap();
             write!(interface, ", @{}_tile{}", f.name, l.ptr.id).unwrap();
         }
-        for v in &f.params {
+        json.begin_object();
+        json.field_str("name", &f.name);
+        json.field_u64("local_size_x", size);
+        json.field_u64("storage_stride_bytes", 8);
+        json.key("bindings");
+        json.begin_array();
+        let words = f.gpu_args()?.iter().flat_map(|arg| {
+            let kind = match arg.kind {
+                GpuParamKind::SliceRo => "slice_ro",
+                GpuParamKind::SliceRw => "slice_rw",
+                GpuParamKind::ScalarU64 => "scalar_u64",
+            };
+            let length = (arg.kind != GpuParamKind::ScalarU64).then_some(("slice_len", 8));
+            std::iter::once((kind, arg.elem_bytes)).chain(length)
+        });
+        for (v, (kind, width)) in f.params.iter().zip(words) {
+            json.begin_object();
+            json.field_usize("binding", v.id);
+            json.field_str("kind", kind);
+            json.field_str("space", v.space.name());
+            json.field_u64("elem_bytes", width);
+            json.end_object();
             writeln!(
                 text,
                 "  spirv.GlobalVariable @{}_arg{} bind(0, {}) : {BUFFER}",
@@ -657,6 +686,8 @@ pub fn emit_spirv_mlir(ir: &IrProgram) -> Result<String, String> {
             write!(interface, ", @{}_arg{}", f.name, v.id).unwrap();
         }
         writeln!(text, "  spirv.func @{}() \"None\" {{", f.name).unwrap();
+        json.end_array();
+        json.end_object();
         let mut shader = Shader {
             f,
             text: String::new(),
@@ -673,5 +704,6 @@ pub fn emit_spirv_mlir(ir: &IrProgram) -> Result<String, String> {
         writeln!(text,"    spirv.Return\n  }}\n  spirv.EntryPoint \"GLCompute\" @{}, {interface}\n  spirv.ExecutionMode @{} \"LocalSize\", {size}, 1, 1",f.name,f.name).unwrap();
     }
     text.push_str("}\n");
-    Ok(text)
+    json.end_array();
+    Ok((text, json.finish()))
 }

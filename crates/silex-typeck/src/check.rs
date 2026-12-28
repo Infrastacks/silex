@@ -3018,12 +3018,17 @@ impl FnChecker<'_, '_> {
                 ));
             } else if !(ty.ty.is_error()
                 || self.is_polymorphic_template && ty.ty.contains_type_param())
-                && let Err(code) = crate::layout::is_dma_pod(&self.type_env(), &ty.ty)
+                && let Err(code) =
+                    crate::layout::is_dma_pod(&self.type_env(), &ty.ty, &self.scope.module_path)
             {
                 diags.push(Diagnostic::error(
                     code,
                     span,
-                    "expected an unrefined, padding-free host DMA descriptor",
+                    if code == ErrorCode::E0308_PRIVATE_FIELD {
+                        "DMA descriptor types, fields and type arguments from other modules must be public (`pub`)"
+                    } else {
+                        "expected an unrefined, padding-free host DMA descriptor"
+                    },
                 ));
             }
             return self.check_intrinsic_call(

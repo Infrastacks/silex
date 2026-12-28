@@ -82,7 +82,7 @@ fn sealed_identity() {
             (construct, "E0308"),
             (read, "E0308"),
             (write, "E0308"),
-            (dma, "E0602"),
+            (dma, "E0308"),
             (
                 "fn forge(){var a:Arena[512]=Arena::new();arena_alloc_slice[VerifiedSevSnpIdentity](inout a,1);}",
                 "E0225",

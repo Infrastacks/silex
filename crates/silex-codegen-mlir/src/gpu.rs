@@ -420,6 +420,19 @@ fn collect_workgroup_sizes<T: Ord + Default>(
     }
     sizes
 }
+fn checked_workgroup_sizes(ir: &IrProgram) -> Result<BTreeMap<usize, BTreeSet<u64>>, String> {
+    // block_x is a 64-bit usize. Check it before narrowing or merging launch sizes.
+    let sizes = collect_workgroup_sizes(ir, i64::cast_unsigned);
+    if let Some(n) = sizes
+        .values()
+        .filter_map(BTreeSet::last)
+        .find(|&&n| n > 1024)
+    {
+        return Err(format!("PTX block_x {n} exceeds the maximum of 1024"));
+    }
+    Ok(sizes)
+}
+
 fn requires_warp(f: &IrFunction) -> bool {
     f.blocks
         .iter()
@@ -441,15 +454,7 @@ pub fn emit_ptx_with_metadata(ir: &IrProgram) -> Result<(String, String), String
     }
     let mut s = String::from(".version 8.0\n.target sm_80\n.address_size 64\n");
     check_kernels(ir, "PTX")?;
-    // block_x is a 64-bit usize. Check it before narrowing or merging launch sizes.
-    let sizes = collect_workgroup_sizes(ir, i64::cast_unsigned);
-    if let Some(n) = sizes
-        .values()
-        .filter_map(BTreeSet::last)
-        .find(|&&n| n > 1024)
-    {
-        return Err(format!("PTX block_x {n} exceeds the maximum of 1024"));
-    }
+    let sizes = checked_workgroup_sizes(ir)?;
     for (id, f) in ir
         .functions
         .iter()
@@ -542,4 +547,4 @@ pub fn emit_ptx_with_metadata(ir: &IrProgram) -> Result<(String, String), String
 }
 
 mod spirv;
-pub use spirv::emit_spirv_mlir;
+pub use spirv::{emit_spirv_mlir, emit_spirv_mlir_with_metadata};

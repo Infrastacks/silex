@@ -5,7 +5,7 @@ import core.dma_ring {
     dma_ring_consumer_init
 };
 
-@repr(C) struct Descriptor {
+@repr(C) pub struct Descriptor {
     pub offset: u32,
     pub length: u32
 }

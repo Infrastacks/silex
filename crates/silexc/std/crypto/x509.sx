@@ -365,6 +365,7 @@ fn names(
 fn extensions(
     let b: Slice[u8],
     let wrapper: Tlv,
+    copy attest: bool,
     let host: Slice[u8],
     copy ip: bool,
     copy client: bool,
@@ -402,7 +403,7 @@ fn extensions(
         if oid.end - oid.off == 3usize && b[oid.off] == 85u8 && b[oid.off + 1] == 29u8 {
             kind = b[oid.off + 2];
         }
-        if kind == 30u8 {
+        if kind == 30u8 || (attest && critical && kind != 19u8 && kind != 15u8) {
             return Result::Err(X509Error::Unsupported);
         }
         if kind == 19u8 {
@@ -844,7 +845,7 @@ fn parse(
     copy client: bool
 ) -> Result[Cert, X509Error] {
     var uris = uri_scan();
-    parse_with_uris(b, host, ip, now, anchor, verify_chain, client, inout uris)
+    parse_with_uris(b, host, ip, now, anchor, verify_chain, client, inout uris, false)
 }
 
 fn parse_with_uris(
@@ -855,7 +856,8 @@ fn parse_with_uris(
     copy anchor: bool,
     copy verify_chain: bool,
     copy client: bool,
-    inout uris: UriScan
+    inout uris: UriScan,
+    copy attest: bool
 ) -> Result[Cert, X509Error] {
     let cert = exact(b, 0usize, b.len, 48u8)?;
     var p = cert.off;
@@ -879,7 +881,10 @@ fn parse_with_uris(
         return Result::Err(X509Error::Version);
     }
     let serial = read_tlv(b, inout i, tbs.end, 2u8, anchor)?;
-    if !anchor && (serial.end - serial.off > 20usize || (serial.end - serial.off == 1usize && b[serial.off] == 0u8)) {
+    if attest && !attest_serial(b, serial) {
+        return Result::Err(X509Error::Der);
+    }
+    if !attest && !anchor && (serial.end - serial.off > 20usize || (serial.end - serial.off == 1usize && b[serial.off] == 0u8)) {
         return Result::Err(X509Error::Der);
     }
     let inner = tlv(b, inout i, tbs.end, 48u8)?;
@@ -897,7 +902,7 @@ fn parse_with_uris(
             }
         }
     } else {
-        scheme = signature_scheme(b[inner.off..inner.end])?;
+        scheme = profile_scheme(b[inner.off..inner.end], attest)?;
     }
     let issuer = tlv(b, inout i, tbs.end, 48u8)?;
     let _ = name(b, issuer)?;
@@ -946,7 +951,7 @@ fn parse_with_uris(
             return Result::Err(X509Error::Version);
         }
         let ext = exact(b, i, tbs.end, 163u8)?;
-        let _ = extensions(b, ext, host, ip, client, inout uris, inout policy)?;
+        let _ = extensions(b, ext, attest, host, ip, client, inout uris, inout policy)?;
     }
     if subject.off == subject.end && (!policy.san_critical || policy.ca) {
         return Result::Err(X509Error::Extension);
@@ -1214,7 +1219,7 @@ pub fn x509_extract_spiffe_id(
         return Result::Err(X509Error::Bounds);
     }
     var uris = uri_scan();
-    let cert = parse_with_uris(der, der[..0], false, 0u64, false, false, true, inout uris)?;
+    let cert = parse_with_uris(der, der[..0], false, 0u64, false, false, true, inout uris, false)?;
     if uris.count == 0usize {
         return Result::Ok(false);
     }
@@ -1601,6 +1606,7 @@ fn crl_leaf_serial(let b: Slice[u8], let leaf: Cert) -> Result[Tlv, X509Error] {
 fn crl_extensions(
     let b: Slice[u8],
     let seq: Tlv,
+    copy attest: bool,
     copy entry: bool,
     inout meta: X509CrlMetadata
 ) -> Result[bool, X509Error] {
@@ -1641,7 +1647,7 @@ fn crl_extensions(
         }
         let val = exact(b, q, ext.end, 4u8)?;
         let id = crl_oid(b, oid);
-        if critical || (entry && id == 29u8) || (!entry && (id == 27u8 || id == 28u8)) {
+        if critical || (attest && (id == 27u8 || id == 28u8 || id == 29u8)) || (entry && id == 29u8) || (!entry && (id == 27u8 || id == 28u8)) {
             return Result::Err(X509Error::Unsupported);
         }
         if !entry && id == 20u8 {
@@ -1669,6 +1675,7 @@ fn crl_extensions(
 fn crl_entries(
     let b: Slice[u8],
     let list: Tlv,
+    copy attest: bool,
     copy check_leaf: bool,
     let target: Slice[u8],
     inout meta: X509CrlMetadata
@@ -1687,13 +1694,13 @@ fn crl_entries(
         var q = entry.off;
         let serial = read_tlv(b, inout q, entry.end, 2u8, false)?;
         let n = serial.end - serial.off;
-        if n == 0usize || n > 20usize || (n == 1usize && b[serial.off] == 0u8) {
+        if n == 0usize || (n > 20usize && (!attest || !attest_serial(b, serial))) || (n == 1usize && b[serial.off] == 0u8) {
             return Result::Err(X509Error::Der);
         }
         let _ = time(b, tlv(b, inout q, entry.end, 0u8)?)?;
         if q < entry.end {
             let seq = exact(b, q, entry.end, 48u8)?;
-            let _ = crl_extensions(b, seq, true, inout meta)?;
+            let _ = crl_extensions(b, seq, attest, true, inout meta)?;
         }
         // A future date or removeFromCRL cannot undo a match. Keep parsing.
         if check_leaf && ct_eq(b[serial.off..serial.end], target) {
@@ -1821,6 +1828,18 @@ fn verify_crl_parsed(
     copy check_leaf: bool,
     let target: Slice[u8]
 ) -> Result[X509CrlCheck, X509Error] {
+    verify_profile_crl(issuer_der, issuer, crl_der, now, check_leaf, target, false)
+}
+
+fn verify_profile_crl(
+    let issuer_der: Slice[u8],
+    let issuer: Cert,
+    let crl_der: Slice[u8],
+    copy now: u64,
+    copy check_leaf: bool,
+    let target: Slice[u8],
+    copy attest: bool
+) -> Result[X509CrlCheck, X509Error] {
     let outer = exact(crl_der, 0usize, crl_der.len, 48u8)?;
     var p = outer.off;
     let tbs = tlv(crl_der, inout p, outer.end, 48u8)?;
@@ -1841,7 +1860,10 @@ fn verify_crl_parsed(
     if !ct_eq(crl_der[inner.start..inner.end], crl_der[alg.start..alg.end]) {
         return Result::Err(X509Error::Algorithm);
     }
-    let scheme = signature_scheme(crl_der[inner.off..inner.end])?;
+    let scheme = profile_scheme(crl_der[inner.off..inner.end], attest)?;
+    if attest && scheme != issuer.scheme {
+        return Result::Err(X509Error::Algorithm);
+    }
     let dn = tlv(crl_der, inout i, tbs.end, 48u8)?;
     let _ = name(crl_der, dn)?;
     if dn.off == dn.end || !ct_eq(
@@ -1869,12 +1891,12 @@ fn verify_crl_parsed(
     var revoked = false;
     if i < tbs.end && crl_der[i] == 48u8 {
         let list = tlv(crl_der, inout i, tbs.end, 48u8)?;
-        revoked = crl_entries(crl_der, list, check_leaf, target, inout meta)?;
+        revoked = crl_entries(crl_der, list, attest, check_leaf, target, inout meta)?;
     }
     if i < tbs.end {
         let wrap = exact(crl_der, i, tbs.end, 160u8)?;
         let seq = exact(crl_der, wrap.off, wrap.end, 48u8)?;
-        let _ = crl_extensions(crl_der, seq, false, inout meta)?;
+        let _ = crl_extensions(crl_der, seq, attest, false, inout meta)?;
     }
     if !signature(
         scheme,
@@ -1893,5 +1915,279 @@ fn verify_crl_parsed(
     Result::Ok(X509CrlCheck {
         status: status,
         meta: meta
+    })
+}
+
+// Only the silicon profile accepts a sign octet before a 20-byte magnitude.
+// read_tlv already checked minimality and rejected negative INTEGERs.
+fn attest_serial(let b: Slice[u8], let serial: Tlv) -> bool {
+    let n = serial.end - serial.off;
+    n <= 20usize || (n == 21usize && b[serial.off] == 0u8)
+}
+
+fn profile_scheme(let b: Slice[u8], copy attest: bool) -> Result[usize, X509Error] {
+    // AMD explicitly encodes the DEFAULT trailerField. Compare the entire
+    // remaining AlgorithmIdentifier against the canonical SHA384 PSS form.
+    if attest && b.len == 70usize {
+        let trailer = [163u8, 3u8, 2u8, 1u8, 1u8];
+        if b[12] != 57u8 || !ct_eq(b[65..], trailer[..]) {
+            return Result::Err(X509Error::Algorithm);
+        }
+        var canonical = [0u8; 65];
+        for i in 0..65 {
+            canonical[i] = b[i];
+        }
+        canonical[12] = 52u8;
+        let scheme = signature_scheme(canonical[..])?;
+        if scheme != 7usize {
+            return Result::Err(X509Error::Algorithm);
+        }
+        return Result::Ok(scheme);
+    }
+    signature_scheme(b)
+}
+
+fn x509_attest_parse_cert(
+    let b: Slice[u8],
+    copy now: u64,
+    copy amd: bool,
+    copy ca: bool,
+    copy root: bool
+) -> Result[Cert, X509Error] {
+    if b.len == 0usize || b.len > X509_MAX_CERT_BYTES || now > 253402300799u64 {
+        return Result::Err(X509Error::Bounds);
+    }
+    var uris = uri_scan();
+    let c = parse_with_uris(
+        b,
+        b[..0],
+        false,
+        now + 62135596800u64,
+        false,
+        true,
+        true,
+        inout uris,
+        true
+    )?;
+    if amd {
+        if c.scheme != 7usize || (ca && (c.kind != 4usize || rsa_modulus_size(b[c.key.off..c.key.end]) != 512usize)) || (!ca && c.kind != 3usize) {
+            return Result::Err(X509Error::Algorithm);
+        }
+    } else if c.scheme != 2usize || c.kind != 2usize {
+        return Result::Err(X509Error::Algorithm);
+    }
+    let p = c.policy;
+    if ca {
+        if !p.basic || !p.ca || !p.usage || !p.cert_sign || (root && p.path == 0usize) {
+            return Result::Err(X509Error::Usage);
+        }
+    } else if p.ca || (!amd && !p.usage) || (p.usage && (!p.sign || p.cert_sign)) {
+        return Result::Err(X509Error::Usage);
+    }
+    Result::Ok(c)
+}
+
+// Called only after checking all three roles, including the pinned root.
+fn x509_attest_verify_sig(
+    let b: Slice[u8],
+    let c: Cert,
+    let parent: Slice[u8],
+    let issuer: Cert
+) -> Result[bool, X509Error] {
+    if !link(b, c, parent, issuer) {
+        return Result::Err(X509Error::Signature);
+    }
+    Result::Ok(true)
+}
+
+// The subject signature and issuer name have already been checked by link.
+// The certificate parser rejects critical distribution points.
+fn x509_attest_verify_crl(
+    let parent: Slice[u8],
+    let issuer: Cert,
+    let b: Slice[u8],
+    let c: Cert,
+    let crl: Slice[u8],
+    copy now: u64
+) -> Result[bool, X509Error] {
+    if crl.len > X509_MAX_CRL_BYTES || !issuer.policy.crl_sign {
+        return Result::Err(X509Error::Usage);
+    }
+    var i = c.tbs.off;
+    let _ = tlv(b, inout i, c.tbs.end, 160u8)?;
+    let serial = tlv(b, inout i, c.tbs.end, 2u8)?;
+    if serial.end - serial.off == 1usize && b[serial.off] == 0u8 {
+        return Result::Err(X509Error::Der);
+    }
+    let check = verify_profile_crl(
+        parent,
+        issuer,
+        crl,
+        now + 62135596800u64,
+        true,
+        b[serial.off..serial.end],
+        true
+    )?;
+    match check.status {
+        X509RevocationStatus::Good => Result::Ok(true),
+        X509RevocationStatus::Revoked => Result::Err(X509Error::Untrusted)
+    }
+}
+
+// Walk constructed SGX values without recursion. At each level, reject
+// repeated identifiers in sibling SEQUENCE { oid, value } entries.
+fn sgx_sequence(let b: Slice[u8], let seq: Tlv) -> Result[bool, X509Error] {
+    if seq.off == seq.end {
+        return Result::Err(X509Error::Extension);
+    }
+    var levels = [seq; 16];
+    var depth = 0usize;
+    var p = seq.off;
+    loop {
+        let current = levels[depth];
+        if p == current.end {
+            if depth == 0usize {
+                return Result::Ok(true);
+            }
+            depth = depth - 1;
+            continue;
+        }
+        let child = tlv(b, inout p, current.end, 0u8)?;
+        // Intel encodes TCB and configuration values with these primitive
+        // types. tlv already validated BOOLEAN, INTEGER and OBJECT IDENTIFIER.
+        let tag = child.tag;
+        if tag == 5u8 {
+            if child.off != child.end {
+                return Result::Err(X509Error::Der);
+            }
+        } else if tag == 10u8 {
+            if child.off == child.end || b[child.off] >= 128u8 || (child.end - child.off > 1usize && b[child.off] == 0u8 && b[child.off + 1] < 128u8) {
+                return Result::Err(X509Error::Der);
+            }
+        } else if tag != 1u8 && tag != 2u8 && tag != 4u8 && tag != 6u8 && tag != 48u8 {
+            return Result::Err(X509Error::Unsupported);
+        }
+        if child.tag == 48u8 && child.off < child.end && b[child.off] == 6u8 {
+            var q = child.off;
+            let id = tlv(b, inout q, child.end, 6u8)?;
+            var prev = current.off;
+            while prev < child.start {
+                let other = tlv(b, inout prev, child.start, 0u8)?;
+                if other.tag == 48u8 && other.off < other.end && b[other.off] == 6u8 {
+                    var j = other.off;
+                    let old = tlv(b, inout j, other.end, 6u8)?;
+                    if ct_eq(b[id.off..id.end], b[old.off..old.end]) {
+                        return Result::Err(X509Error::Duplicate);
+                    }
+                }
+            }
+        }
+        if (child.tag & 32u8) != 0u8 {
+            if depth == 15usize {
+                return Result::Err(X509Error::Bounds);
+            }
+            depth = depth + 1;
+            levels[depth] = child;
+            p = child.off;
+        }
+    }
+}
+
+fn attest_extensions(
+    let b: Slice[u8],
+    let c: Cert,
+    copy amd: bool,
+    let chip: Slice[u8],
+    copy tcb: u64
+) -> Result[bool, X509Error] {
+    let wrap = exact(b, c.spki.end, c.tbs.end, 163u8)?;
+    let seq = exact(b, wrap.off, wrap.end, 48u8)?;
+    let intel = [42u8, 134u8, 72u8, 134u8, 248u8, 77u8, 1u8, 13u8, 1u8];
+    let prefix = [43u8, 6u8, 1u8, 4u8, 1u8, 156u8, 120u8, 1u8];
+    let components = to_le_bytes_u64(tcb);
+    var found = 0usize;
+    var p = seq.off;
+    // The common parser has already rejected duplicate OIDs and malformed flags.
+    while p < seq.end {
+        let ext = tlv(b, inout p, seq.end, 48u8)?;
+        var q = ext.off;
+        let oid = tlv(b, inout q, ext.end, 6u8)?;
+        if q < ext.end && b[q] == 1u8 {
+            let _ = tlv(b, inout q, ext.end, 1u8)?;
+        }
+        let val = exact(b, q, ext.end, 4u8)?;
+        if !amd {
+            if ct_eq(b[oid.off..oid.end], intel[..]) {
+                let sgx = exact(b, val.off, val.end, 48u8)?;
+                return sgx_sequence(b, sgx);
+            }
+        } else if oid.end - oid.off >= 9usize && ct_eq(b[oid.off..oid.off + 8], prefix[..]) {
+            let kind = b[oid.off + 8];
+            if oid.end - oid.off == 9usize && kind == 4u8 {
+                if val.end - val.off != 64usize || ct_eq_bytes(b[val.off..val.end], chip) != 1u8 {
+                    return Result::Err(X509Error::Identity);
+                }
+                found = found + 1;
+            } else {
+                var expected = 0u8;
+                if oid.end - oid.off == 10usize && kind == 3u8 {
+                    let component = b[oid.off + 9];
+                    if component == 1u8 {
+                        expected = components[0];
+                    } else if component == 2u8 {
+                        expected = components[1];
+                    } else if component == 3u8 {
+                        expected = components[6];
+                    } else if component == 8u8 {
+                        expected = components[7];
+                    } else {
+                        continue;
+                    }
+                } else if kind != 1u8 || oid.end - oid.off != 9usize {
+                    continue;
+                }
+                let n = exact(b, val.off, val.end, 2u8)?;
+                if n.end - n.off > 2usize || (n.end - n.off == 2usize && b[n.off] != 0u8) || b[n.end - 1] != expected {
+                    return Result::Err(X509Error::Identity);
+                }
+                found = found + 1;
+            }
+        }
+    }
+    if !amd || found != 6usize {
+        return Result::Err(X509Error::Extension);
+    }
+    Result::Ok(true)
+}
+
+// Internal bridge to std.tee. The range refers to the leaf DER only.
+// This does not authenticate the report or authorize an identity.
+pub fn x509_attest_chain(
+    let leaf: Slice[u8],
+    let intermediate: Slice[u8],
+    let root: Slice[u8],
+    let crl: Slice[u8],
+    copy now: u64,
+    copy amd: bool,
+    let chip: Slice[u8],
+    copy tcb: u64
+) -> Result[ByteRange, X509Error] {
+    let r = x509_attest_parse_cert(root, now, amd, true, true)?;
+    let ca = x509_attest_parse_cert(intermediate, now, amd, true, false)?;
+    let c = x509_attest_parse_cert(leaf, now, amd, false, false)?;
+    let _ = attest_extensions(leaf, c, amd, chip, tcb)?;
+    let _ = x509_attest_verify_sig(root, r, root, r)?;
+    let _ = x509_attest_verify_sig(intermediate, ca, root, r)?;
+    let _ = x509_attest_verify_sig(leaf, c, intermediate, ca)?;
+    if crl.len > 0usize {
+        if amd {
+            let _ = x509_attest_verify_crl(root, r, intermediate, ca, crl, now)?;
+        } else {
+            let _ = x509_attest_verify_crl(intermediate, ca, leaf, c, crl, now)?;
+        }
+    }
+    Result::Ok(ByteRange {
+        offset: c.key.off,
+        len: c.key.end - c.key.off
     })
 }
