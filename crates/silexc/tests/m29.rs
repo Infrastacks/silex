@@ -98,18 +98,18 @@ fn reports_and_format() {
     fs::write(d.0.join("demo.sx"), PARSER).unwrap();
     fs::write(d.0.join("wasi_entropy.sx"), WASI).unwrap();
     d.run(&["fmt", "--check", "demo.sx", "wasi_entropy.sx"], None);
-    assert_eq!(d.run(&["--version"], None).trim(), "silexc 2.11.0");
+    assert_eq!(d.run(&["--version"], None).trim(), "silexc 2.11.1");
     assert!(
         d.run(&["--help"], None)
-            .contains("silexc 2.11.0 — Silex v2.11 compiler")
+            .contains("silexc 2.11.1 — Silex v2.11 compiler")
     );
     assert!(
         d.run(&["inspect", "--json", "demo.sx"], None)
-            .contains(r#""compiler_version":"2.11.0""#)
+            .contains(r#""compiler_version":"2.11.1""#)
     );
     let sarif = d.run(&["check", "--diag=sarif", "demo.sx"], None);
     assert!(sarif.contains(r#""version":"2.1.0""#));
-    assert!(sarif.contains(r#""driver":{"name":"silexc","version":"2.11.0""#));
+    assert!(sarif.contains(r#""driver":{"name":"silexc","version":"2.11.1""#));
 }
 
 #[test]

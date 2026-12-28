@@ -25,6 +25,10 @@ pub struct ResolvedModule<'a> {
     pub(crate) impls: crate::traits::ImplIndex<'a>,
     pub(crate) instances: crate::instances::Instances,
     pub(crate) staging: bool,
+    // Each dependency closure resolves its annotations and walks its layouts again.
+    // Shared across staging clones of the same ResolvedModule so comptime retries
+    // cannot reset the local budget.
+    pub(crate) type_nodes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     // Count requests, including repeated uses of the same unresolved name.
     pub(crate) unresolved: std::cell::Cell<usize>,
     pub(crate) provisional: std::cell::RefCell<std::collections::HashSet<FnId>>,
@@ -73,6 +77,13 @@ pub struct Scope<'a> {
 }
 
 impl<'a> ResolvedModule<'a> {
+    fn charge_type_node(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.type_nodes
+            .fetch_update(Relaxed, Relaxed, |used| (used < 65_536).then_some(used + 1))
+            .is_ok()
+    }
+
     pub(crate) fn function_scope(&self, id: FnId) -> &Scope<'a> {
         self.inherited
             .get(&id)
@@ -559,7 +570,10 @@ impl<'r> TypeLookup<'r, '_> {
         alias_depth: usize,
         diags: &mut DiagBag,
     ) -> Ty {
-        if !self.resolved.instances.charge_template(1, false) {
+        // Alias expansion also consumes the shared build budget.
+        if !self.resolved.charge_type_node()
+            || (alias_depth > 0 && !self.resolved.instances.charge_template(1, false))
+        {
             if !diags.has_errors() {
                 diags.push(Diagnostic::error(
                     ErrorCode::E0805_GENERIC_INSTANTIATION_LIMIT,
@@ -2140,7 +2154,7 @@ fn finite_definitions(resolved: &ResolvedModule<'_>, diags: &mut DiagBag) -> boo
     for (ty, span) in fields.chain(payloads) {
         let mut exhausted = false;
         if !finite(&env, ty, 0, &mut || {
-            exhausted = !resolved.instances.charge_template(1, false);
+            exhausted = !resolved.charge_type_node();
             !exhausted
         }) {
             diags.push(Diagnostic::error(
@@ -2699,4 +2713,34 @@ fn c_component_walk(
         }
         _ => false,
     }
+}
+
+#[test]
+fn plain_annotations_have_a_local_limit() {
+    let resolved = ResolvedModule::default();
+    let lookup = resolved.types_in(&resolved.scope);
+    let annotation = BaseType {
+        kind: BaseTypeKind::Prim(PrimType::Bool),
+        span: Span::dummy(),
+    };
+    let mut diags = DiagBag::new();
+    for _ in 0..65_536 {
+        assert_eq!(
+            lookup.resolve_base_type(&annotation, &[], false, &mut diags),
+            Ty::Prim(PrimType::Bool)
+        );
+    }
+    assert!(!diags.has_errors());
+    assert_eq!(
+        lookup.resolve_base_type(&annotation, &[], false, &mut diags),
+        Ty::Error
+    );
+    assert_eq!(
+        diags.items()[0].code,
+        ErrorCode::E0805_GENERIC_INSTANTIATION_LIMIT
+    );
+    assert!(resolved.instances.charge_template(65_536, false));
+    // Clones (used across comptime staging passes) share the same counter.
+    let cloned = resolved.clone();
+    assert!(!cloned.charge_type_node());
 }

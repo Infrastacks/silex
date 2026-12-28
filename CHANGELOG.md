@@ -2,6 +2,13 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.11.1] - 2026-12-28
+
+- Fixed F-031. Rechecking shared dependencies no longer causes false E0805
+  errors in large workspaces. Each module check has its own limit for type
+  annotations and layout checks. Alias expansion and generic instantiation
+  still share the build-wide limit.
+
 ## [2.11.0] - 2026-12-28
 
 ### NVIDIA Blackwell 5-Cert `DiceTcbInfo` GPU Verifier, `F-028` Delegated `inout` Diagnostic, IGVM v1 Intel TDX Private-RAM Boot Emitter, AMD SEV-SNP v5, Offline Signed Intel PCS Verifier, `--emit=spv-bin` & 3-Lane Fuzz Gate (M115–M119)

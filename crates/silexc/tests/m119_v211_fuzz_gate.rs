@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Seeded gate for the v2.11.0 evidence verifiers and the IGVM writer.
+//! Seeded gate for the v2.11.1 evidence verifiers and the IGVM writer.
 //! Lane 1 mutates frozen vectors, so a seed replays identical bytes.
 //! Lane 2 signs fresh violations of one policy field each, next to controls
 //! that the same builders sign and the verifiers accept.

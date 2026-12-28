@@ -215,7 +215,7 @@ fn external_lock_digest() {
         let name = field("name").unwrap();
         let version = field("version").unwrap();
         if local.remove(name) {
-            assert_eq!(version, "2.11.0");
+            assert_eq!(version, "2.11.1");
             assert!(field("source").is_none() && field("checksum").is_none());
         } else {
             let source = field("source").unwrap();
@@ -247,11 +247,11 @@ import json, subprocess, sys
 def report(*args):
     return json.loads(subprocess.check_output([sys.argv[1], *args, 'benchmarks/systems/verified_slice_parser.sx']))
 for doc in (report('check', '--no-cache', '--diag=json'), report('inspect', '--json')):
-    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.11.0'
+    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.11.1'
 sarif = report('check', '--no-cache', '--diag=sarif')
 assert sarif['version'] == '2.1.0'
 run, = sarif['runs']
-assert run['tool']['driver']['version'] == '2.11.0'
+assert run['tool']['driver']['version'] == '2.11.1'
 ", env!("CARGO_BIN_EXE_silexc")]).status().unwrap();
     assert!(status.success());
 }
@@ -282,7 +282,11 @@ fn ci_contract() {
     assert_eq!(release.matches("\non:").count(), 1);
     ci::check_security(release, true);
     let (build, sign) = release.split_once("\n  sign:\n").unwrap();
-    assert!(build.contains("\n  test:\n") && build.contains("\n  build:\n") && !build.contains("secrets"));
+    assert!(
+        build.contains("\n  test:\n")
+            && build.contains("\n  build:\n")
+            && !build.contains("secrets")
+    );
     assert!(build.contains("scripts/package-release.sh"));
     assert!(build.contains("refs/tags/v$version"));
     assert!(sign.starts_with("    needs: [test, build]\n    if: startsWith(github.ref, 'refs/tags/v')\n    environment: release\n"));
@@ -316,9 +320,25 @@ fn ci_contract() {
         "push:\n    branches:\n      - main\n      - dev\n  pull_request:\n  workflow_dispatch:"
     );
     ci::check(ci);
+    for workflow in [ci, release] {
+        let test_lines: Vec<_> = workflow
+            .lines()
+            .filter(|line| line.contains("cargo test ") && line.contains("--test m119_v211_fuzz_gate"))
+            .collect();
+        assert!(!test_lines.is_empty());
+        for line in test_lines {
+            assert!(
+                line.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|args| args == ["--test", "m119b_f031_budget"]),
+                "missing m119b_f031_budget in: {line}"
+            );
+        }
+    }
     for expected in [
-        r#"doc["compiler_version"] == "2.11.0""#,
-        r#"run["tool"]["driver"]["version"] == "2.11.0""#,
+        r#"doc["compiler_version"] == "2.11.1""#,
+        r#"run["tool"]["driver"]["version"] == "2.11.1""#,
     ] {
         assert!(ci.contains(expected), "{expected}");
     }
