@@ -167,43 +167,100 @@ pub fn parse_tdx_quote_v4(let raw: Slice[u8]) -> Option[UnverifiedTdxQuote] {
     if from_le_bytes_u16(block[2](raw, 0)) != 4u16 || from_le_bytes_u16(block[2](raw, 2)) != 2u16 || from_le_bytes_u32(block[4](raw, 4)) != 0x81u32 {
         return Option::None;
     }
-    let attributes = from_le_bytes_u64(block[8](raw, 168));
+    if (from_le_bytes_u32(block[4](raw, 632)) as usize) != raw.len - 636usize || !tdx_signature_data(raw[636..]) {
+        return Option::None;
+    }
+    tdx_body(raw[48..632])
+}
+
+pub const TDX_QUOTE_BODY_TD10: u16 = 2u16;
+
+pub const TDX_QUOTE_BODY_TD15: u16 = 3u16;
+
+pub struct UnverifiedTdxQuoteV5 {
+    pub body_type: u16,
+    pub base: UnverifiedTdxQuote,
+    pub tee_tcb_svn_2: Option[[u8; 16]],
+    pub mrservicetd: Option[[u8; 48]],
+    pub signed_len: usize
+}
+
+pub fn parse_tdx_quote_v5(let raw: Slice[u8]) -> Option[UnverifiedTdxQuoteV5] {
+    if raw.len < 54usize || from_le_bytes_u16(block[2](raw, 0)) != 5u16 || from_le_bytes_u16(block[2](raw, 2)) != 2u16 || from_le_bytes_u32(block[4](raw, 4)) != 0x81u32 {
+        return Option::None;
+    }
+    let kind = from_le_bytes_u16(block[2](raw, 48));
+    let size = from_le_bytes_u32(block[4](raw, 50));
+    let end = if kind == TDX_QUOTE_BODY_TD10 && size == 584u32 {
+        638usize
+    } else if kind == TDX_QUOTE_BODY_TD15 && size == 648u32 {
+        702usize
+    } else {
+        return Option::None;
+    };
+    // The signature needs a length word and at least 591 payload bytes.
+    if raw.len < end + 595usize {
+        return Option::None;
+    }
+    let sig_len = from_le_bytes_u32(block[4](raw, end)) as usize;
+    if raw.len - (end + 4usize) != sig_len || !tdx_signature_data(raw[end + 4usize..]) {
+        return Option::None;
+    }
+    let base = match tdx_body(raw[54..638]) {
+        Option::None => return Option::None,
+        Option::Some(q) => q
+    };
+    var current: Option[[u8; 16]] = Option::None;
+    var service: Option[[u8; 48]] = Option::None;
+    if kind == TDX_QUOTE_BODY_TD15 {
+        current = Option::Some(block[16](raw, 638));
+        service = Option::Some(block[48](raw, 654));
+    }
+    Option::Some(UnverifiedTdxQuoteV5 {
+        body_type: kind,
+        base: base,
+        tee_tcb_svn_2: current,
+        mrservicetd: service,
+        signed_len: end
+    })
+}
+
+// Both callers bound the signature slice to at least 591 bytes.
+fn tdx_signature_data(let sig: Slice[u8]) -> bool {
+    if from_le_bytes_u16(block[2](sig, 128)) != 6u16 || (from_le_bytes_u32(block[4](sig, 130)) as usize) != sig.len - 134usize {
+        return false;
+    }
+    let auth_len = from_le_bytes_u16(block[2](sig, 582)) as usize;
+    if auth_len > sig.len - 590usize {
+        return false;
+    }
+    let pos = 584usize + auth_len;
+    let kind = from_le_bytes_u16(block[2](sig, pos));
+    let size = from_le_bytes_u32(block[4](sig, pos + 2));
+    kind >= 1u16 && kind <= 5u16 && size != 0u32 && (size as usize) == sig.len - pos - 6usize
+}
+
+fn tdx_body(let body: Slice[u8]) -> Option[UnverifiedTdxQuote] {
+    let attributes = from_le_bytes_u64(block[8](body, 120));
     if (attributes & 1u64) != 0u64 {
         return Option::None;
     }
-    // Subtract fixed headers before comparing untrusted lengths. The minimum
-    // above guarantees both outer payloads are nonempty.
-    let sig_len = from_le_bytes_u32(block[4](raw, 632));
-    let qe_size = from_le_bytes_u32(block[4](raw, 766));
-    if (sig_len as usize) != raw.len - 636usize || from_le_bytes_u16(block[2](raw, 764)) != 6u16 || (qe_size as usize) != raw.len - 770usize {
-        return Option::None;
-    }
-    let auth_len = from_le_bytes_u16(block[2](raw, 1218)) as usize;
-    if auth_len > raw.len - 1226usize {
-        return Option::None;
-    }
-    let pos = 1220usize + auth_len;
-    let kind = from_le_bytes_u16(block[2](raw, pos));
-    let size = from_le_bytes_u32(block[4](raw, pos + 2));
-    if kind < 1u16 || kind > 5u16 || size == 0u32 || (size as usize) != raw.len - pos - 6usize {
-        return Option::None;
-    }
     Option::Some(UnverifiedTdxQuote {
-        tee_tcb_svn: block[16](raw, 48),
-        mrseam: block[48](raw, 64),
-        mrsignerseam: block[48](raw, 112),
-        seam_attributes: from_le_bytes_u64(block[8](raw, 160)),
+        tee_tcb_svn: block[16](body, 0),
+        mrseam: block[48](body, 16),
+        mrsignerseam: block[48](body, 64),
+        seam_attributes: from_le_bytes_u64(block[8](body, 112)),
         td_attributes: attributes,
-        xfam: from_le_bytes_u64(block[8](raw, 176)),
-        mrtd: block[48](raw, 184),
-        mrconfigid: block[48](raw, 232),
-        mrowner: block[48](raw, 280),
-        mrownerconfig: block[48](raw, 328),
-        rtmr0: block[48](raw, 376),
-        rtmr1: block[48](raw, 424),
-        rtmr2: block[48](raw, 472),
-        rtmr3: block[48](raw, 520),
-        report_data: block[64](raw, 568)
+        xfam: from_le_bytes_u64(block[8](body, 128)),
+        mrtd: block[48](body, 136),
+        mrconfigid: block[48](body, 184),
+        mrowner: block[48](body, 232),
+        mrownerconfig: block[48](body, 280),
+        rtmr0: block[48](body, 328),
+        rtmr1: block[48](body, 376),
+        rtmr2: block[48](body, 424),
+        rtmr3: block[48](body, 472),
+        report_data: block[64](body, 520)
     })
 }
 

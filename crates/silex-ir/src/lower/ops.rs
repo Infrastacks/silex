@@ -692,8 +692,16 @@ impl Cx<'_, '_> {
                 self.b.effect(IrInst::PioOut(input[0], input[1]));
                 out
             }
-            K::MmioRead(i) | K::MmioWrite(i) | K::TeeTdxMmioRead(i) | K::TeeTdxMmioWrite(i) => {
-                let write = matches!(kind, K::MmioWrite(_) | K::TeeTdxMmioWrite(_));
+            K::MmioRead(i)
+            | K::MmioWrite(i)
+            | K::TeeTdxMmioRead(i)
+            | K::TeeSnpMmioRead(i)
+            | K::TeeTdxMmioWrite(i)
+            | K::TeeSnpMmioWrite(i) => {
+                let write = matches!(
+                    kind,
+                    K::MmioWrite(_) | K::TeeTdxMmioWrite(_) | K::TeeSnpMmioWrite(_)
+                );
                 let (width, bit, ty) = match i {
                     IntPrim::U8 => (1, 4, I8),
                     IntPrim::U16 => (2, 8, Type::Int(16)),
@@ -714,9 +722,25 @@ impl Cx<'_, '_> {
                 let bad = self.b.icmp_imm("eq", allowed, 0);
                 self.trap(bad);
                 let addr = self.checked_device_address(base, len, offset, width, width);
+                if matches!(kind, K::TeeSnpMmioRead(_) | K::TeeSnpMmioWrite(_)) {
+                    // The GHCB overlap check needs a representable exclusive end.
+                    let end = self.b.imm("add", addr, width);
+                    let wrapped = self.b.icmp("ult", end, addr);
+                    self.trap(wrapped);
+                }
                 if kind.tee() {
                     let width = u8::try_from(width)?;
-                    let op = if write {
+                    let op = if matches!(kind, K::TeeSnpMmioWrite(_)) {
+                        IrInst::TeeSnpMmioWrite {
+                            width,
+                            args: [addr, input[2], input[3], input[4]],
+                        }
+                    } else if matches!(kind, K::TeeSnpMmioRead(_)) {
+                        IrInst::TeeSnpMmioRead {
+                            width,
+                            args: [addr, input[2], input[3]],
+                        }
+                    } else if write {
                         IrInst::TeeTdxMmioWrite {
                             width,
                             args: [addr, input[2], input[3], input[4]],

@@ -251,6 +251,26 @@ impl<'a> Object<'a> {
         }
         Ok(Self { sections, sym })
     }
+    fn references_ghcb(&self) -> Result<bool> {
+        let sym = &self.sections[self.sym];
+        let strings = self.sections[sym.link].data;
+        for rela in self
+            .sections
+            .iter()
+            .filter(|s| s.kind == 4 && self.sections[s.info].group.is_some())
+        {
+            for r in rela.data.chunks_exact(24) {
+                let i = index(number(r, 12, 4)?)?;
+                if let Some(raw) = sym.data.chunks_exact(24).nth(i)
+                    && number(raw, 6, 2)? == 0
+                    && string(strings, number(raw, 0, 4)?)? == super::native_verify::GHCB
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
     fn link(
         &self,
         out: &mut [u8],
@@ -418,6 +438,7 @@ impl Windows {
 }
 
 struct Layout {
+    ghcb: Option<u64>,
     dma: Option<(u64, u64)>,
     runs: Vec<(u64, u64, u64)>,
     ro: u64,
@@ -723,6 +744,18 @@ pub fn build_with_windows(
     }
     let bss = align(place(2, data)?, if is_igvm { PAGE } else { 4 })?;
     let tail = align(place(3, bss)?, PAGE)?;
+    let mut ghcb = None;
+    if matches!(format, Format::IgvmSevSnp) && !windows.regions().is_empty() {
+        for obj in &objects {
+            if obj.references_ghcb()? {
+                let page = add(tail, PAGE)?;
+                helpers.insert(super::native_verify::GHCB, page);
+                ghcb = Some(page);
+                break;
+            }
+        }
+    }
+    let tail = ghcb.map_or(tail, |g| g + 2 * PAGE);
     let dma = windows.dma.map(|len| (tail + PAGE, len));
     let tables = dma.map_or(tail, |(start, len)| start + len + PAGE);
     let tdx = matches!(format, Format::IgvmTdx);
@@ -736,6 +769,7 @@ pub fn build_with_windows(
         return Err("boot memory limit exceeded".into());
     }
     let layout = Layout {
+        ghcb,
         dma,
         runs,
         ro,

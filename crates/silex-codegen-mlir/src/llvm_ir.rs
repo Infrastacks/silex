@@ -201,6 +201,9 @@ pub(crate) fn emit(
     if let Some(t) = target.map(super::llvm_triple) {
         writeln!(text, "target triple = \"{t}\"").unwrap();
     }
+    if super::native_verify::uses_ghcb(ir) {
+        text.push_str("@__silex_snp_ghcb = external dso_local global [4096 x i8], align 4096\n");
+    }
     let imports = super::wasm_verify::lowered_imports(ir);
     if imports.contains("clock_time_get") {
         text.push_str(r#"
@@ -759,7 +762,9 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         format!("call i32 @__silex_random_get(i32 {ptr}, i32 {len})")
                     }
                     Op::TeeTdxMmioRead { .. }
+                    | Op::TeeSnpMmioRead { .. }
                     | Op::TeeTdxMmioWrite { .. }
+                    | Op::TeeSnpMmioWrite { .. }
                     | Op::TeeVmgexit(..)
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
@@ -770,6 +775,13 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                             || triple != "x86_64-unknown-none-elf" =>
                     {
                         return Err("E0604_UNSUPPORTED_TARGET: TEE operations require freestanding x86_64-unknown-none-elf LLVM".into());
+                    }
+                    Op::TeeSnpMmioWrite {
+                        width,
+                        args: [addr, v, ptr, len],
+                    } => snp_mmio(&mut text, &key, *width, [*addr, *ptr, *len], Some(*v)),
+                    Op::TeeSnpMmioRead { width, args } => {
+                        snp_mmio(&mut text, &key, *width, *args, None)
                     }
                     Op::TeeTdxMmioWrite {
                         width,
@@ -1562,12 +1574,153 @@ fn tdx_mmio(
     format!("phi i64 [ -1, %{k}fail ], [ {t}rax, %{k}call ]")
 }
 
+pub(super) const SNP_EXIT: &str = "movq $0, %rax; movq %rax, %rdx; shrq $$32, %rdx; movl $$0xc0010130, %ecx; wrmsr; .byte 0xf3, 0x0f, 0x01, 0xd9";
+pub(super) const SNP_REGS: &str = "r,~{rax},~{rcx},~{rdx},~{dirflag},~{fpsr},~{flags},~{memory}";
+
+fn snp_mmio(
+    text: &mut String,
+    key: &str,
+    width: u8,
+    [addr, ptr, len]: [Value; 3],
+    val: Option<Value>,
+) -> String {
+    let k = format!("snp{key}");
+    let t = format!("%{k}");
+    let limit = (1u64 << 51) - u64::from(width);
+    let code = if val.is_some() {
+        0x8000_0002u64
+    } else {
+        0x8000_0001
+    };
+    // Only the second rejection path owns a writable, disjoint output.
+    writeln!(
+        text,
+        "  {t}g = ptrtoint ptr @__silex_snp_ghcb to i64
+  {t}end = add i64 {t}g, 4096
+  {t}large = icmp ugt i64 {len}, 2305843009213693951
+  {t}bytes = shl i64 {len}, 3
+  {t}past = add i64 {ptr}, {t}bytes
+  {t}wrap = icmp ult i64 {t}past, {ptr}
+  {t}overflow = or i1 {t}large, {t}wrap
+  {t}left = icmp ult i64 {ptr}, {t}end
+  {t}right = icmp ugt i64 {t}past, {t}g
+  {t}cross = and i1 {t}left, {t}right
+  {t}any = icmp ne i64 {len}, 0
+  {t}alias = and i1 {t}cross, {t}any
+  {t}unsafe = or i1 {t}overflow, {t}alias
+  br i1 {t}unsafe, label %{k}fail, label %{k}check
+{k}check:
+  {t}out = inttoptr i64 {ptr} to ptr
+  {t}second = getelementptr i64, ptr {t}out, i64 1
+  {t}enough = icmp uge i64 {len}, 2
+  {t}fits = icmp ule i64 {addr}, {limit}
+  {t}next = add i64 {addr}, {width}
+  {t}before = icmp ule i64 {t}next, {t}g
+  {t}after = icmp uge i64 {addr}, {t}end
+  {t}apart = or i1 {t}before, {t}after
+  {t}valid = and i1 {t}fits, {t}apart
+  {t}ok = and i1 {t}valid, {t}enough
+  br i1 {t}ok, label %{k}call, label %{k}reject
+{k}reject:
+  br i1 {t}any, label %{k}clear, label %{k}fail
+{k}clear:
+  store volatile i64 0, ptr {t}out, align 8
+  br i1 {t}enough, label %{k}clear2, label %{k}fail
+{k}clear2:
+  store volatile i64 0, ptr {t}second, align 8
+  br label %{k}fail
+{k}fail:
+  br label %{k}done
+{k}call:"
+    )
+    .unwrap();
+    for off in [1008, 1016, 2048, 4090, 4092, 912, 920, 928, 936, 1022] {
+        writeln!(
+            text,
+            "  {t}p{off} = getelementptr i8, ptr @__silex_snp_ghcb, i64 {off}"
+        )
+        .unwrap();
+    }
+    let scrub = format!(
+        "  store volatile i64 0, ptr {t}p2048
+  store volatile i64 0, ptr {t}p1008
+  store volatile i64 0, ptr {t}p1016"
+    );
+    writeln!(
+        text,
+        "{scrub}
+  store volatile i16 2, ptr {t}p4090
+  store volatile i32 0, ptr {t}p4092"
+    )
+    .unwrap();
+    if let Some(v) = val {
+        let payload = if width == 8 {
+            v.to_string()
+        } else {
+            writeln!(text, "  {t}payload = zext {} {v} to i64", v.ty).unwrap();
+            format!("{t}payload")
+        };
+        writeln!(text, "  store volatile i64 {payload}, ptr {t}p2048").unwrap();
+    }
+    writeln!(
+        text,
+        r#"  {t}scratch = add i64 {t}g, 2048
+  store volatile i64 {code}, ptr {t}p912
+  store volatile i64 {addr}, ptr {t}p920
+  store volatile i64 {width}, ptr {t}p928
+  store volatile i64 {t}scratch, ptr {t}p936
+  store volatile i8 60, ptr {t}p1022
+  call void asm sideeffect "{SNP_EXIT}", "{SNP_REGS}"(i64 {t}g)
+  {t}info1 = load volatile i64, ptr {t}p920
+  {t}info2 = load volatile i64, ptr {t}p928
+  ; Pin both captures before the branch, even when write success discards info2.
+  call void asm sideeffect "", "r,r,~{{memory}}"(i64 {t}info1, i64 {t}info2)
+  {t}success = icmp eq i64 {t}info1, 0
+  br i1 {t}success, label %{k}accepted, label %{k}publish
+{k}accepted:"#
+    )
+    .unwrap();
+    let data = if val.is_some() {
+        "0".to_string()
+    } else {
+        let mask = u64::MAX >> (64 - 8 * width);
+        writeln!(
+            text,
+            "  {t}raw = load volatile i64, ptr {t}p2048
+  {t}masked = and i64 {t}raw, {mask}"
+        )
+        .unwrap();
+        format!("{t}masked")
+    };
+    writeln!(
+        text,
+        "  br label %{k}publish
+{k}publish:
+  {t}data = phi i64 [ {data}, %{k}accepted ], [ {t}info2, %{k}call ]
+{scrub}
+  store volatile i64 {t}info1, ptr {t}out, align 8
+  store volatile i64 {t}data, ptr {t}second, align 8
+  br label %{k}done
+{k}done:"
+    )
+    .unwrap();
+    format!("phi i64 [ -1, %{k}fail ], [ 0, %{k}publish ]")
+}
 #[cfg(test)]
 mod tdx_mmio_sim_tests {
     use super::*;
 
     #[test]
     fn llvm_ir_rejects_tdx_mmio_when_only_sim_is_set() {
+        reject_mmio("tdx");
+    }
+
+    #[test]
+    fn llvm_ir_rejects_snp_mmio_on_sim_and_hosted_targets() {
+        reject_mmio("snp");
+    }
+
+    fn reject_mmio(tee: &str) {
         let target = "x86_64-unknown-none-elf";
         for bits in [8u32, 16, 32, 64] {
             for write in [false, true] {
@@ -1577,7 +1730,7 @@ mod tdx_mmio_sim_tests {
                     ("read", String::new(), "")
                 };
                 let src = format!(
-                    "module m fn probe(let r:MmioRegion,copy off:usize,{param}inout dst:MutSlice[u64]@host,let u:cap Unsafe)->u64{{tee_tdx_mmio_{op}_u{bits}(r,off,{arg}inout dst)}}"
+                    "module m fn probe(let r:MmioRegion,copy off:usize,{param}inout dst:MutSlice[u64]@host,let u:cap Unsafe)->u64{{tee_{tee}_mmio_{op}_u{bits}(r,off,{arg}inout dst)}}"
                 );
                 let mut d = silex_diag::DiagBag::new();
                 let m = silex_parser::parse_module(silex_diag::FileId(0), &src, &mut d).unwrap();
@@ -1595,6 +1748,22 @@ mod tdx_mmio_sim_tests {
                 .unwrap()
                 .remove(0);
                 let ir = silex_ir::lower_program(&prog, &mut d).unwrap();
+                let mut hosted = ir.clone();
+                hosted.source_triple = "x86_64-unknown-linux-gnu";
+                hosted.target_layout =
+                    silex_ast::TargetLayout::from_triple(Some(hosted.source_triple)).unwrap();
+                assert!(
+                    emit(
+                        &hosted,
+                        Some(hosted.source_triple),
+                        None,
+                        crate::CpuProfile::Baseline,
+                        None,
+                        true
+                    )
+                    .unwrap_err()
+                    .starts_with("E0604")
+                );
                 // Keep freestanding=true, target=Some(x86_64-unknown-none-elf), and triple=x86_64-unknown-none-elf
                 // so ONLY `sim.is_some()` triggers the E0604 guard.
                 let err = emit(

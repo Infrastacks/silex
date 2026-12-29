@@ -143,7 +143,23 @@ fn par_symbol(name: &str) -> bool {
     name.strip_prefix("__silex_par_trampoline_")
         .is_some_and(|n| n.parse::<usize>().is_ok_and(|i| i.to_string() == n))
 }
-fn check_symbol(name: &str) -> Check<()> {
+pub(super) const GHCB: &str = "__silex_snp_ghcb";
+
+pub(super) fn uses_ghcb(ir: &IrProgram) -> bool {
+    use silex_ir::IrInst::{TeeSnpMmioRead, TeeSnpMmioWrite};
+    ir.target_layout.triple == "x86_64-unknown-none-elf"
+        && ir
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.kind, TeeSnpMmioRead { .. } | TeeSnpMmioWrite { .. }))
+}
+
+fn check_symbol(name: &str, ghcb_import: bool) -> Check<()> {
+    if ghcb_import && name == GHCB {
+        return Ok(());
+    }
     if name.starts_with("__silex_") && !ct_helper(name) {
         static KNOWN: std::sync::LazyLock<BTreeSet<&'static str>> =
             std::sync::LazyLock::new(|| {
@@ -628,7 +644,7 @@ pub fn authorized_expected(
         if par_symbol(&f.name) {
             trampolines.insert(index);
         } else {
-            check_symbol(&f.name)?;
+            check_symbol(&f.name, false)?;
         }
     }
     let mut expected = expected_from_ir(ir);
@@ -643,6 +659,12 @@ pub fn authorized_expected(
             .any(|s| s == "syscall" || s.starts_with("__silex_")),
         "forbidden native import",
     )?;
+    // The driver normalizes bare-metal triples to the Linux ELF container
+    // format. Authorize the data import here, while the real target is known.
+    if uses_ghcb(ir) {
+        silex_ir::verify_ir(ir).map_err(|errors| errors.join("\n"))?;
+        expected.ghcb = GhcbAuthorization(true);
+    }
     for (index, function) in ir.functions.iter().enumerate() {
         let insts = || function.blocks.iter().flat_map(|b| &b.insts);
         if !insts().any(|i| {
@@ -1004,14 +1026,21 @@ pub fn authorized_expected(
     Ok(expected)
 }
 
+/// Separate from the user-controlled extern-name set. Only checked bare-metal
+/// IR can grant access to the linker-owned data page.
+#[derive(Debug, Default)]
+pub struct GhcbAuthorization(bool);
+
 #[derive(Debug, Default)]
 pub struct NativeExpected {
+    pub ghcb: GhcbAuthorization,
     pub exports: BTreeSet<String>,
     pub externs: BTreeSet<String>,
 }
 
 impl NativeExpected {
     pub fn merge(&mut self, other: Self) {
+        self.ghcb.0 |= other.ghcb.0;
         self.exports.extend(other.exports);
         self.externs.extend(other.externs);
     }
@@ -1090,6 +1119,7 @@ fn ascii(bytes: &[u8]) -> Check<&str> {
 
 #[derive(Default)]
 struct Symbols<'a> {
+    ghcb_import: bool,
     definitions: BTreeMap<&'a str, usize>,
     imports: BTreeSet<&'a str>,
 }
@@ -1103,7 +1133,7 @@ impl<'a> Symbols<'a> {
     fn object(&mut self, r: Reader<'a>, target: &str, member: usize) -> Check<()> {
         match target {
             "aarch64-apple-darwin" => self.macho(r, member),
-            "x86_64-unknown-linux-gnu" => self.elf(r, member, true, 62),
+            "x86_64-unknown-linux-gnu" | "x86_64-unknown-none-elf" => self.elf(r, member, true, 62),
             "aarch64-unknown-linux-gnu" => self.elf(r, member, true, 183),
             "thumbv7em-none-eabihf" => self.elf(r, member, false, 40),
             "riscv32imac-unknown-none-elf" => self.elf(r, member, false, 243),
@@ -1123,7 +1153,8 @@ impl<'a> Symbols<'a> {
         }
         for &name in &self.imports {
             require(name != "syscall", "forbidden syscall import")?;
-            if !(expected.externs.contains(name)
+            if !(name == GHCB && self.ghcb_import
+                || expected.externs.contains(name)
                 || archive && self.definitions.contains_key(name)
                 || silex_ast::compiler_runtime_helpers(target).any(|s| s == name))
             {
@@ -1240,7 +1271,10 @@ impl<'a> Symbols<'a> {
                 let sym = Reader(b);
                 let name = strtab.name(sym.uint(0)?)?;
                 if !par_symbol(name) {
-                    check_symbol(name)?;
+                    check_symbol(
+                        name,
+                        self.ghcb_import && machine == 62 && b[4] == 16 && sym.short(6)? == 0,
+                    )?;
                 }
                 let at = if wide { 4 } else { 12 };
                 let bind = b[at] >> 4;
@@ -1360,7 +1394,7 @@ impl<'a> Symbols<'a> {
             let raw = strings.name(sym.uint(0)?)?;
             let local = raw.strip_prefix('_').unwrap_or(raw);
             if !par_symbol(local) {
-                check_symbol(local)?;
+                check_symbol(local, false)?;
             }
             let ty = sym.0[4];
             let idx = usize::from(sym.0[5]);
@@ -1403,7 +1437,10 @@ pub fn verify_native_object(
     target: &str,
     expected: &NativeExpected,
 ) -> Result<(), String> {
-    let mut symbols = Symbols::default();
+    let mut symbols = Symbols {
+        ghcb_import: expected.ghcb.0,
+        ..Default::default()
+    };
     symbols.object(Reader(bytes), target, 0)?;
     symbols.check(target, expected, false)
 }
@@ -1470,7 +1507,10 @@ pub fn verify_native_archive(
 ) -> Result<(), String> {
     let mut r = Reader(bytes);
     require(r.take(8)?.0 == b"!<arch>\n", "bad archive magic")?;
-    let mut symbols = Symbols::default();
+    let mut symbols = Symbols {
+        ghcb_import: expected.ghcb.0,
+        ..Default::default()
+    };
     let mut names = None;
     let mut index = None;
     let mut objects = 0;

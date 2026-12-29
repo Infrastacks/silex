@@ -5,7 +5,10 @@ import core.tee {
     parse_spdm_measurement_report_v1,
     parse_sev_snp_report,
     parse_tdx_quote_v4,
-    UnverifiedTdxQuote
+    UnverifiedTdxQuote,
+    parse_tdx_quote_v5,
+    UnverifiedTdxQuoteV5,
+    TDX_QUOTE_BODY_TD15
 };
 
 import std.crypto.ecdsa {
@@ -1114,6 +1117,103 @@ pub fn verified_tdx_pcs_qe_eval_data_number(let id: VerifiedTdxPcsIdentity) -> u
     id.qe_eval
 }
 
+pub struct VerifiedTdxPcsIdentityV5 {
+    seal: Seal,
+    tcb_eval: u32,
+    qe_eval: u32,
+    body: UnverifiedTdxQuoteV5,
+    qe_mrsigner: [u8; 32],
+    qe_isvsvn: u16
+}
+
+pub fn verified_tdx_v5_tee_tcb_svn(let id: VerifiedTdxPcsIdentityV5) -> [u8; 16] {
+    id.body.base.tee_tcb_svn
+}
+
+pub fn verified_tdx_v5_mrseam(let id: VerifiedTdxPcsIdentityV5) -> [u8; 48] {
+    id.body.base.mrseam
+}
+
+pub fn verified_tdx_v5_mrsignerseam(let id: VerifiedTdxPcsIdentityV5) -> [u8; 48] {
+    id.body.base.mrsignerseam
+}
+
+pub fn verified_tdx_v5_seam_attributes(let id: VerifiedTdxPcsIdentityV5) -> u64 {
+    id.body.base.seam_attributes
+}
+
+pub fn verified_tdx_v5_td_attributes(let id: VerifiedTdxPcsIdentityV5) -> u64 {
+    id.body.base.td_attributes
+}
+
+pub fn verified_tdx_v5_xfam(let id: VerifiedTdxPcsIdentityV5) -> u64 {
+    id.body.base.xfam
+}
+
+pub fn verified_tdx_v5_mrtd(let id: VerifiedTdxPcsIdentityV5) -> [u8; 48] {
+    id.body.base.mrtd
+}
+
+pub fn verified_tdx_v5_mrconfigid(let id: VerifiedTdxPcsIdentityV5) -> [u8; 48] {
+    id.body.base.mrconfigid
+}
+
+pub fn verified_tdx_v5_mrowner(let id: VerifiedTdxPcsIdentityV5) -> [u8; 48] {
+    id.body.base.mrowner
+}
+
+pub fn verified_tdx_v5_mrownerconfig(let id: VerifiedTdxPcsIdentityV5) -> [u8; 48] {
+    id.body.base.mrownerconfig
+}
+
+pub fn verified_tdx_v5_rtmr0(let id: VerifiedTdxPcsIdentityV5) -> [u8; 48] {
+    id.body.base.rtmr0
+}
+
+pub fn verified_tdx_v5_rtmr1(let id: VerifiedTdxPcsIdentityV5) -> [u8; 48] {
+    id.body.base.rtmr1
+}
+
+pub fn verified_tdx_v5_rtmr2(let id: VerifiedTdxPcsIdentityV5) -> [u8; 48] {
+    id.body.base.rtmr2
+}
+
+pub fn verified_tdx_v5_rtmr3(let id: VerifiedTdxPcsIdentityV5) -> [u8; 48] {
+    id.body.base.rtmr3
+}
+
+pub fn verified_tdx_v5_report_data(let id: VerifiedTdxPcsIdentityV5) -> [u8; 64] {
+    id.body.base.report_data
+}
+
+pub fn verified_tdx_v5_qe_mrsigner(let id: VerifiedTdxPcsIdentityV5) -> [u8; 32] {
+    id.qe_mrsigner
+}
+
+pub fn verified_tdx_v5_qe_isvsvn(let id: VerifiedTdxPcsIdentityV5) -> u16 {
+    id.qe_isvsvn
+}
+
+pub fn verified_tdx_v5_tcb_eval_data_number(let id: VerifiedTdxPcsIdentityV5) -> u32 {
+    id.tcb_eval
+}
+
+pub fn verified_tdx_v5_qe_eval_data_number(let id: VerifiedTdxPcsIdentityV5) -> u32 {
+    id.qe_eval
+}
+
+pub fn verified_tdx_v5_body_type(let id: VerifiedTdxPcsIdentityV5) -> u16 {
+    id.body.body_type
+}
+
+pub fn verified_tdx_v5_tee_tcb_svn_2(let id: VerifiedTdxPcsIdentityV5) -> Option[[u8; 16]] {
+    id.body.tee_tcb_svn_2
+}
+
+pub fn verified_tdx_v5_mrservicetd(let id: VerifiedTdxPcsIdentityV5) -> Option[[u8; 48]] {
+    id.body.mrservicetd
+}
+
 fn pcs_digit(copy c: u8) -> u8 {
     if c >= 48u8 && c <= 57u8 {
         return c - 48u8;
@@ -1786,6 +1886,9 @@ fn pcs_pck(
 }
 
 fn pcs_quote(
+    let p: UnverifiedTdxQuote,
+    copy signed_len: usize,
+    let current: Option[[u8; 16]],
     let raw: Slice[u8],
     let root: Slice[u8],
     let crl: Slice[u8],
@@ -1794,58 +1897,58 @@ fn pcs_quote(
     let policy: PcsPolicy,
     let data: Slice[u8],
     let mrtd: Slice[u8]
-) -> Option[VerifiedTdxPcsIdentity] {
-    let p = match parse_tdx_quote_v4(raw) {
-        Option::None => return Option::None,
-        Option::Some(q) => q
-    };
+) -> Option[u16] {
     if p.seam_attributes != 0u64 || (p.td_attributes & 255u64) != 0u64 || (ct_eq_bytes(p.report_data[..], data) & ct_eq_bytes(p.mrtd[..], mrtd)) != 1u8 {
         return Option::None;
     }
-    let qe = raw[770..1154];
+    let sig = raw[signed_len + 4usize..];
+    let qe = sig[134..518];
     let svn = from_le_bytes_u16([qe[258], qe[259]]);
     if (qe[48] & 2u8) != 0u8 || !ct_eq(qe[128..160], policy.signer[..]) || from_le_bytes_u16([qe[256], qe[257]]) != policy.product || !pcs_mask(qe[48..64], policy.mask[..], policy.attributes[..]) || !pcs_mask(qe[16..20], policy.misc_mask[..], policy.misc[..]) || !pcs_svn(policy.qe_levels, svn) {
         return Option::None;
     }
-    let pos = 1220usize + (from_le_bytes_u16([raw[1218], raw[1219]]) as usize);
-    if raw[pos] != 5u8 {
+    let pos = 584usize + (from_le_bytes_u16([sig[582], sig[583]]) as usize);
+    if sig[pos] != 5u8 {
         return Option::None;
     }
     var key = [0u8; 65];
     key[0] = 4u8;
     for i in 0..64 {
-        key[i + 1] = raw[700 + i];
+        key[i + 1] = sig[64 + i];
     }
-    if !verify_p256(key[..], raw[..632], raw[636..700]) {
+    if !verify_p256(key[..], raw[..signed_len], sig[..64]) {
         return Option::None;
     }
     var hash = sha256_init();
-    sha256_update(inout hash, raw[700..764]);
-    sha256_update(inout hash, raw[1220..pos]);
+    sha256_update(inout hash, sig[64..128]);
+    sha256_update(inout hash, sig[584..pos]);
     let digest = sha256_finalize(hash);
     let zeros = [0u8; 32];
     if !ct_eq(digest[..], qe[320..352]) || !ct_eq(qe[352..384], zeros[..]) {
         return Option::None;
     }
-    var end = raw.len;
-    if raw[end - 1] == 0u8 {
+    var end = sig.len;
+    if sig[end - 1] == 0u8 {
         end = end - 1;
     }
-    let pck = match pcs_pck(raw[pos + 6..end], root, crl, root_crl, now) {
+    let pck = match pcs_pck(sig[pos + 6..end], root, crl, root_crl, now) {
         Option::None => return Option::None,
         Option::Some(cert) => cert
     };
-    if !verify_p256(pck.key[..], qe, raw[1154..1218]) || !pcs_platform(policy, pck, p) {
+    if !verify_p256(pck.key[..], qe, sig[518..582]) || !pcs_platform(policy, pck, p) {
         return Option::None;
     }
-    Option::Some(VerifiedTdxPcsIdentity {
-        seal: Seal::Verified,
-        body: p,
-        qe_mrsigner: policy.signer,
-        qe_isvsvn: svn,
-        tcb_eval: policy.tcb_eval,
-        qe_eval: policy.qe_eval
-    })
+    match current {
+        Option::None => Option::Some(svn),
+        Option::Some(svn2) => {
+            var updated = p;
+            updated.tee_tcb_svn = svn2;
+            if !pcs_platform(policy, pck, updated) {
+                return Option::None;
+            }
+            Option::Some(svn)
+        }
+    }
 }
 
 pub fn verify_tdx_quote_v4_with_pcs(
@@ -1885,7 +1988,14 @@ pub fn verify_tdx_quote_v4_with_pcs(
     if !pcs_signed(tcb_info_json, tcb[..], key[..], inout reader) {
         return Option::None;
     }
-    pcs_quote(
+    let p = match parse_tdx_quote_v4(raw_quote) {
+        Option::None => return Option::None,
+        Option::Some(q) => q
+    };
+    let svn = match pcs_quote(
+        p,
+        632usize,
+        Option::None,
         raw_quote,
         trusted_intel_root_ca_der,
         pck_crl_der,
@@ -1894,5 +2004,109 @@ pub fn verify_tdx_quote_v4_with_pcs(
         reader.policy,
         expected_report_data,
         expected_mrtd
-    )
+    ) {
+        Option::None => return Option::None,
+        Option::Some(value) => value
+    };
+    Option::Some(VerifiedTdxPcsIdentity {
+        seal: Seal::Verified,
+        body: p,
+        qe_mrsigner: reader.policy.signer,
+        qe_isvsvn: svn,
+        tcb_eval: reader.policy.tcb_eval,
+        qe_eval: reader.policy.qe_eval
+    })
+}
+
+// Verifies an Intel TDX Quote v5 (TD10 or TD15) against pinned Intel PCS collateral.
+// `expected_mrservicetd` must be 0 or 48 bytes; empty rejects a nonzero TD15 value,
+// and proving absence of a service TD also requires `require_td15 = true`.
+pub fn verify_tdx_quote_v5_with_pcs(
+    let raw_quote: Slice[u8],
+    let trusted_intel_root_ca_der: Slice[u8],
+    let pck_crl_der: Slice[u8],
+    let intermediate_crl_der: Slice[u8],
+    let tcb_signing_chain_pem: Slice[u8],
+    let tcb_info_json: Slice[u8],
+    let qe_identity_json: Slice[u8],
+    copy now_utc_secs: u64,
+    copy min_tcb_eval_data_number: u32,
+    let expected_report_data: Slice[u8],
+    let expected_mrtd: Slice[u8],
+    copy require_td15: bool,
+    let expected_mrservicetd: Slice[u8]
+) -> Option[VerifiedTdxPcsIdentityV5] {
+    if expected_report_data.len != 64usize || expected_mrtd.len != 48usize || raw_quote.len < 1233usize || raw_quote.len > 24576usize || trusted_intel_root_ca_der.len == 0usize || trusted_intel_root_ca_der.len > 8192usize || pck_crl_der.len == 0usize || pck_crl_der.len > 65536usize || intermediate_crl_der.len == 0usize || intermediate_crl_der.len > 65536usize || tcb_signing_chain_pem.len == 0usize || tcb_signing_chain_pem.len > 8192usize || tcb_info_json.len == 0usize || tcb_info_json.len > 65536usize || qe_identity_json.len == 0usize || qe_identity_json.len > 32768usize || now_utc_secs > 253402300799u64 {
+        return Option::None;
+    }
+    if expected_mrservicetd.len != 0usize && expected_mrservicetd.len != 48usize {
+        return Option::None;
+    }
+    let q = match parse_tdx_quote_v5(raw_quote) {
+        Option::None => return Option::None,
+        Option::Some(parsed) => parsed
+    };
+    if (q.base.td_attributes & (1u64 << 29u64)) != 0u64 {
+        return Option::None;
+    }
+    if q.body_type == TDX_QUOTE_BODY_TD15 {
+        if raw_quote[639] != raw_quote[55] {
+            return Option::None;
+        }
+        let zeros = [0u8; 48];
+        if expected_mrservicetd.len == 0usize {
+            if !ct_eq(raw_quote[654..702], zeros[..]) {
+                return Option::None;
+            }
+        } else if !ct_eq(raw_quote[654..702], expected_mrservicetd) {
+            return Option::None;
+        }
+    } else if require_td15 || expected_mrservicetd.len != 0usize {
+        return Option::None;
+    }
+    let key = match x509_attest_intel_tcb_signer_pem(
+        tcb_signing_chain_pem,
+        trusted_intel_root_ca_der,
+        intermediate_crl_der,
+        now_utc_secs
+    ) {
+        Result::Err(e) => return Option::None,
+        Result::Ok(k) => k
+    };
+    // The untrusted version only selects the candidate to retain. The
+    // signed quote below authenticates the same byte before acceptance.
+    var reader = pcs_reader(now_utc_secs, min_tcb_eval_data_number, raw_quote[55]);
+    let qe = b"enclaveIdentity";
+    if !pcs_signed(qe_identity_json, qe[..], key[..], inout reader) {
+        return Option::None;
+    }
+    reader.qe = false;
+    let tcb = b"tcbInfo";
+    if !pcs_signed(tcb_info_json, tcb[..], key[..], inout reader) {
+        return Option::None;
+    }
+    let svn = match pcs_quote(
+        q.base,
+        q.signed_len,
+        q.tee_tcb_svn_2,
+        raw_quote,
+        trusted_intel_root_ca_der,
+        pck_crl_der,
+        intermediate_crl_der,
+        now_utc_secs,
+        reader.policy,
+        expected_report_data,
+        expected_mrtd
+    ) {
+        Option::None => return Option::None,
+        Option::Some(value) => value
+    };
+    Option::Some(VerifiedTdxPcsIdentityV5 {
+        seal: Seal::Verified,
+        body: q,
+        qe_mrsigner: reader.policy.signer,
+        qe_isvsvn: svn,
+        tcb_eval: reader.policy.tcb_eval,
+        qe_eval: reader.policy.qe_eval
+    })
 }

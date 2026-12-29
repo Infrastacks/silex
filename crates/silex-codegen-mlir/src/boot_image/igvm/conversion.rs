@@ -95,3 +95,50 @@ pub(super) fn map_gpa(c: &mut Vec<u8>, start: u64, len: u64) -> Result<Vec<usize
     }
     Ok(fail)
 }
+
+// All linker-owned pages are below the 16 MiB boot ceiling.
+fn request(c: &mut Vec<u8>, value: u64) {
+    imm(c, &[0xb8], value);
+    c.extend([0x31, 0xd2]);
+    imm(c, &[0xb9], 0xc001_0130);
+    c.extend([15, 0x30, 0xf3, 15, 1, 0xd9]);
+    imm(c, &[0xb9], 0xc001_0130);
+    c.extend([15, 0x32]);
+}
+
+pub(super) fn ghcb(c: &mut Vec<u8>, g: u64) -> Result<Vec<usize>> {
+    let mut fail = Vec::new();
+    request(c, 2);
+    imm(c, &[0x25], 0xff00_0fff); // C-bit position and response code
+    imm(c, &[0x3d], 0x3300_0001);
+    fail.push(branch(c, &[15, 0x85]));
+    c.extend([0x66, 0x83, 0xfa, 3]); // min (dx) < 3
+    fail.push(branch(c, &[15, 0x83]));
+    imm(c, &[0x81, 0xfa], 2 << 16); // max (edx >> 16) >= 2
+    fail.push(branch(c, &[15, 0x82]));
+    request(c, 0x80);
+    imm(c, &[0x25], 0x1fff);
+    imm(c, &[0x3d], 0x1081);
+    fail.push(branch(c, &[15, 0x85]));
+    // No PAGE_DATA means no validation to rescind. First touch follows PSC.
+    fail.extend(psc(c, g, PAGE)?);
+    imm(c, &[0xbf], g);
+    imm(c, &[0xb9], PAGE / 8);
+    c.extend([0x31, 0xc0, 0xfc, 0xf3, 0x48, 0xab]); // cld; rep stosq
+    request(c, g | 0x12);
+    imm(c, &[0x3d], g | 0x13);
+    fail.push(branch(c, &[15, 0x85]));
+    c.extend([0x85, 0xd2]);
+    fail.push(branch(c, &[15, 0x85]));
+    Ok(fail)
+}
+
+pub(super) fn restore(c: &mut Vec<u8>, g: u64) {
+    imm(c, &[0xb8], g);
+    imm(c, &[0xb9], 0xc001_0130);
+    c.extend([0x31, 0xd2, 15, 0x30]);
+    for reg in [0, 1, 2, 7] {
+        c.extend([0x31, 0xc0 + 9 * reg]);
+    }
+    c.extend([0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9]);
+}

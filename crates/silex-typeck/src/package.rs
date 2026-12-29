@@ -1013,7 +1013,9 @@ fn wasm_intrinsic(k: crate::intrinsics::IntrinsicKind) -> bool {
         | K::MmioRead(..)
         | K::MmioWrite(..)
         | K::TeeTdxMmioRead(_)
+        | K::TeeSnpMmioRead(_)
         | K::TeeTdxMmioWrite(_)
+        | K::TeeSnpMmioWrite(_)
         | K::TeeVmgexit
         | K::TeePvalidate
         | K::TeeTdcall

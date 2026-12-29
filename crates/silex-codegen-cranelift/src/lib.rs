@@ -245,6 +245,15 @@ mod tdx_mmio_tests {
 
     #[test]
     fn cranelift_rejects_tdx_mmio_directly() {
+        reject_mmio(false);
+    }
+
+    #[test]
+    fn cranelift_rejects_snp_mmio_directly() {
+        reject_mmio(true);
+    }
+
+    fn reject_mmio(snp: bool) {
         let triple: Triple = "x86_64-unknown-linux-gnu".parse().unwrap();
         let mut flags = settings::builder();
         flags.set("opt_level", "speed").unwrap();
@@ -300,6 +309,15 @@ mod tdx_mmio_tests {
                             args: [addr, ptr, len],
                         },
                     )
+                };
+                let kind = match kind {
+                    IrInst::TeeTdxMmioRead { width, args } if snp => {
+                        IrInst::TeeSnpMmioRead { width, args }
+                    }
+                    IrInst::TeeTdxMmioWrite { width, args } if snp => {
+                        IrInst::TeeSnpMmioWrite { width, args }
+                    }
+                    other => other,
                 };
                 let count = params.len();
                 let ir = IrProgram {

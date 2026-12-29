@@ -162,6 +162,11 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
     }
     let mut inside = gpu;
     let mut globals = String::new();
+    if super::native_verify::uses_ghcb(ir) {
+        globals.push_str(
+            "  llvm.mlir.global external @__silex_snp_ghcb() {alignment = 4096 : i64, dso_local} : !llvm.array<4096 x i8>\n",
+        );
+    }
     let mut shims = std::collections::BTreeSet::new();
     let mut functions: Vec<_> = ir.functions.iter().enumerate().collect();
     functions.sort_by_key(|(_, f)| f.linkage != Linkage::GpuKernel);
@@ -479,7 +484,9 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                         return Err("unsupported WASI instruction in MLIR".into());
                     }
                     Op::TeeTdxMmioRead { .. }
+                    | Op::TeeSnpMmioRead { .. }
                     | Op::TeeTdxMmioWrite { .. }
+                    | Op::TeeSnpMmioWrite { .. }
                     | Op::TeeVmgexit(..)
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
@@ -487,6 +494,24 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                         if gpu || !freestanding || target != "x86_64-unknown-none-elf" =>
                     {
                         return Err("E0604_UNSUPPORTED_TARGET: TEE operations require freestanding x86_64-unknown-none-elf LLVM".into());
+                    }
+                    Op::TeeSnpMmioWrite {
+                        width,
+                        args: [addr, v, ptr, len],
+                    } => {
+                        snp_mmio(
+                            &mut text,
+                            &key,
+                            inst.outputs[0],
+                            *width,
+                            [*addr, *ptr, *len],
+                            Some(*v),
+                        );
+                        continue;
+                    }
+                    Op::TeeSnpMmioRead { width, args } => {
+                        snp_mmio(&mut text, &key, inst.outputs[0], *width, *args, None);
+                        continue;
                     }
                     Op::TeeTdxMmioWrite {
                         width,
@@ -1127,6 +1152,156 @@ fn tdx_mmio(
       }}
       {t}err = arith.constant -1 : i64
       scf.yield {t}err : i64
+    }}"
+    )
+    .unwrap();
+}
+
+fn snp_mmio(
+    text: &mut String,
+    key: &str,
+    result: Value,
+    width: u8,
+    [addr, ptr, len]: [Value; 3],
+    val: Option<Value>,
+) {
+    use super::llvm_ir::{SNP_EXIT, SNP_REGS};
+    let t = format!("%snp{key}");
+    let limit = (1u64 << 51) - u64::from(width);
+    let code = if val.is_some() {
+        0x8000_0002u64
+    } else {
+        0x8000_0001
+    };
+    writeln!(
+        text,
+        "    {t}page = llvm.mlir.addressof @__silex_snp_ghcb : !llvm.ptr
+    {t}g = llvm.ptrtoint {t}page : !llvm.ptr to i64
+    {t}pageSize = arith.constant 4096 : i64
+    {t}end = arith.addi {t}g, {t}pageSize : i64
+    {t}zero = arith.constant 0 : i64
+    {t}two = arith.constant 2 : i64
+    {t}eight = arith.constant 8 : i64
+    {t}err = arith.constant -1 : i64
+    {t}max = arith.constant 2305843009213693951 : i64
+    {t}large = arith.cmpi ugt, {len}, {t}max : i64
+    {t}bytes = arith.muli {len}, {t}eight : i64
+    {t}past = arith.addi {ptr}, {t}bytes : i64
+    {t}wrap = arith.cmpi ult, {t}past, {ptr} : i64
+    {t}overflow = arith.ori {t}large, {t}wrap : i1
+    {t}left = arith.cmpi ult, {ptr}, {t}end : i64
+    {t}right = arith.cmpi ugt, {t}past, {t}g : i64
+    {t}cross = arith.andi {t}left, {t}right : i1
+    {t}any = arith.cmpi ne, {len}, {t}zero : i64
+    {t}alias = arith.andi {t}cross, {t}any : i1
+    {t}unsafe = arith.ori {t}overflow, {t}alias : i1
+    {result} = scf.if {t}unsafe -> (i64) {{
+      scf.yield {t}err : i64
+    }} else {{
+      {t}out = llvm.inttoptr {ptr} : i64 to !llvm.ptr
+      {t}second = llvm.getelementptr {t}out[1] : (!llvm.ptr) -> !llvm.ptr, i64
+      {t}enough = arith.cmpi uge, {len}, {t}two : i64
+      {t}limit = arith.constant {limit} : i64
+      {t}width = arith.constant {width} : i64
+      {t}fits = arith.cmpi ule, {addr}, {t}limit : i64
+      {t}next = arith.addi {addr}, {t}width : i64
+      {t}before = arith.cmpi ule, {t}next, {t}g : i64
+      {t}after = arith.cmpi uge, {addr}, {t}end : i64
+      {t}apart = arith.ori {t}before, {t}after : i1
+      {t}valid = arith.andi {t}fits, {t}apart : i1
+      {t}ok = arith.andi {t}valid, {t}enough : i1
+      {t}ret = scf.if {t}ok -> (i64) {{"
+    )
+    .unwrap();
+    for off in [1008, 1016, 2048, 4090, 4092, 912, 920, 928, 936, 1022] {
+        writeln!(
+            text,
+            "        {t}p{off} = llvm.getelementptr {t}page[{off}] : (!llvm.ptr) -> !llvm.ptr, i8"
+        )
+        .unwrap();
+    }
+    let scrub = format!(
+        "        llvm.store volatile {t}zero, {t}p2048 : i64, !llvm.ptr
+        llvm.store volatile {t}zero, {t}p1008 : i64, !llvm.ptr
+        llvm.store volatile {t}zero, {t}p1016 : i64, !llvm.ptr"
+    );
+    writeln!(
+        text,
+        "{scrub}
+        {t}version = arith.constant 2 : i16
+        {t}usage = arith.constant 0 : i32
+        llvm.store volatile {t}version, {t}p4090 : i16, !llvm.ptr
+        llvm.store volatile {t}usage, {t}p4092 : i32, !llvm.ptr"
+    )
+    .unwrap();
+    if let Some(v) = val {
+        let payload = if width == 8 {
+            v.to_string()
+        } else {
+            writeln!(
+                text,
+                "        {t}payload = arith.extui {v} : {} to i64",
+                v.ty
+            )
+            .unwrap();
+            format!("{t}payload")
+        };
+        writeln!(
+            text,
+            "        llvm.store volatile {payload}, {t}p2048 : i64, !llvm.ptr"
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        r#"        {t}scratch = llvm.ptrtoint {t}p2048 : !llvm.ptr to i64
+        {t}code = arith.constant {code} : i64
+        {t}bitmap = arith.constant 60 : i8
+        llvm.store volatile {t}code, {t}p912 : i64, !llvm.ptr
+        llvm.store volatile {addr}, {t}p920 : i64, !llvm.ptr
+        llvm.store volatile {t}width, {t}p928 : i64, !llvm.ptr
+        llvm.store volatile {t}scratch, {t}p936 : i64, !llvm.ptr
+        llvm.store volatile {t}bitmap, {t}p1022 : i8, !llvm.ptr
+        llvm.inline_asm has_side_effects "{SNP_EXIT}", "{SNP_REGS}" {t}g : (i64) -> ()
+        {t}info1 = llvm.load volatile {t}p920 : !llvm.ptr -> i64
+        {t}info2 = llvm.load volatile {t}p928 : !llvm.ptr -> i64
+        llvm.inline_asm has_side_effects "", "r,r,~{{memory}}" {t}info1, {t}info2 : (i64, i64) -> ()
+        {t}success = arith.cmpi eq, {t}info1, {t}zero : i64
+        {t}data = scf.if {t}success -> (i64) {{"#
+    )
+    .unwrap();
+    if val.is_some() {
+        writeln!(text, "          scf.yield {t}zero : i64").unwrap();
+    } else {
+        let mask = u64::MAX >> (64 - 8 * width);
+        writeln!(
+            text,
+            "          {t}raw = llvm.load volatile {t}p2048 : !llvm.ptr -> i64
+          {t}mask = arith.constant {mask} : i64
+          {t}masked = arith.andi {t}raw, {t}mask : i64
+          scf.yield {t}masked : i64"
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        "        }} else {{
+          scf.yield {t}info2 : i64
+        }}
+{scrub}
+        llvm.store volatile {t}info1, {t}out : i64, !llvm.ptr
+        llvm.store volatile {t}data, {t}second : i64, !llvm.ptr
+        scf.yield {t}zero : i64
+      }} else {{
+        scf.if {t}any {{
+          llvm.store volatile {t}zero, {t}out : i64, !llvm.ptr
+        }}
+        scf.if {t}enough {{
+          llvm.store volatile {t}zero, {t}second : i64, !llvm.ptr
+        }}
+        scf.yield {t}err : i64
+      }}
+      scf.yield {t}ret : i64
     }}"
     )
     .unwrap();

@@ -32,6 +32,7 @@ enum Role {
     Cpuid,
     Guard,
     Reset,
+    Ghcb,
     DmaShared,
     Mmio,
 }
@@ -39,7 +40,7 @@ impl Role {
     fn flags(self) -> u64 {
         match self {
             Self::Code => 1,
-            Self::Data | Self::Zero | Self::DmaShared => NX | 3,
+            Self::Data | Self::Zero | Self::Ghcb | Self::DmaShared => NX | 3,
             Self::Mmio => NX | 0x1b,
             Self::ReadOnly | Self::Tables | Self::Descriptors | Self::Secrets | Self::Cpuid => {
                 NX | 1
@@ -132,7 +133,7 @@ impl IgvmPageTables {
         }
         for (addr, role) in map.mapped() {
             let bit = match role {
-                Role::DmaShared | Role::Mmio => shared,
+                Role::Ghcb | Role::DmaShared | Role::Mmio => shared,
                 Role::Code
                 | Role::ReadOnly
                 | Role::Data
@@ -262,7 +263,9 @@ impl PhysicalMap {
             (l.data, l.bss, Role::Data),
             (
                 l.bss,
-                l.dma.map_or(l.tables, |(start, _)| start - PAGE),
+                l.ghcb
+                    .or(l.dma.map(|(start, _)| start))
+                    .map_or(l.tables, |start| start - PAGE),
                 Role::Zero,
             ),
             (l.tables, idt, Role::Tables),
@@ -272,6 +275,11 @@ impl PhysicalMap {
                 end.checked_sub(start).ok_or("reversed IGVM region")?,
                 role,
             )?;
+        }
+        if let Some(g) = l.ghcb {
+            map.reserve(g - PAGE, PAGE, Role::Guard)?;
+            map.reserve(g, PAGE, Role::Ghcb)?;
+            map.reserve(g + PAGE, PAGE, Role::Guard)?;
         }
         if let Some((start, len)) = l.dma {
             map.reserve(start - PAGE, PAGE, Role::Guard)?;
@@ -310,6 +318,7 @@ impl PhysicalMap {
                 | Role::Descriptors
                 | Role::Secrets
                 | Role::Cpuid
+                | Role::Ghcb
                 | Role::DmaShared
                 | Role::Mmio => true,
                 Role::Guard | Role::Reset => false,
@@ -486,18 +495,34 @@ pub(super) fn emit(
         tdx_start(l, main, idt, shared)?
     } else {
         let mut stub = Vec::new();
-        let failures = l
+        let mut failures = Vec::new();
+        if let Some(g) = l.ghcb {
+            failures = conversion::ghcb(&mut stub, g)?;
+        }
+        let dma_failures = l
             .dma
             .map(|(start, len)| conversion::psc(&mut stub, start, len))
             .transpose()?;
+        if let Some(g) = l.ghcb {
+            conversion::restore(&mut stub, g);
+        }
         let handler = call_main(&mut stub, l, main)?;
         let terminate = stub.len();
-        if let Some(sites) = failures {
+        if let Some(sites) = dma_failures {
             for site in sites {
                 patch(&mut stub, site, terminate)?;
             }
         }
         stub.extend(TERMINATE);
+        if !failures.is_empty() {
+            let fatal = stub.len();
+            for site in failures {
+                patch(&mut stub, site, fatal)?;
+            }
+            imm(&mut stub, &[0xb9], 0xc001_0130);
+            imm(&mut stub, &[0xb8], 0x001e_2100);
+            stub.extend([0x31, 0xd2, 15, 0x30, 0xf3, 15, 1, 0xd9, 0xfa, 0xeb, 0xfe]);
+        }
         (stub, handler)
     };
     let special = if shared {
@@ -578,7 +603,7 @@ pub(super) fn emit(
                 addr.checked_sub(l.tables).ok_or("invalid table")?,
                 PAGE,
             )?,
-            Role::Guard | Role::DmaShared | Role::Mmio => {
+            Role::Guard | Role::Ghcb | Role::DmaShared | Role::Mmio => {
                 return Err("non-private IGVM directive".into());
             }
             Role::Code | Role::ReadOnly | Role::Data => bytes(linked, l.file_offset(addr)?, PAGE)?,
@@ -626,6 +651,7 @@ mod tests {
         let stub = |start, len| {
             validate_dma(start, len).unwrap();
             let layout = Layout {
+                ghcb: None,
                 dma: Some((start, len)),
                 data: TOP,
                 tables: TOP + PAGE,
@@ -668,6 +694,7 @@ mod tests {
         let high_len = 2 * PAGE;
         validate_dma(high_start, high_len).unwrap();
         let snp_layout = Layout {
+            ghcb: None,
             dma: Some((high_start, high_len)),
             data: TOP,
             tables: TOP + PAGE,
