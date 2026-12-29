@@ -1232,6 +1232,91 @@ pub fn verified_tdx_v5_mrservicetd(let id: VerifiedTdxPcsIdentityV5) -> Option[[
     id.body.mrservicetd
 }
 
+// The launch TCB is OutOfDate. Only the current TCB is UpToDate.
+pub struct VerifiedTdxPcsRelaunchIdentityV5 {
+    seal: Seal,
+    tcb_eval: u32,
+    qe_eval: u32,
+    body: UnverifiedTdxQuoteV5,
+    qe_mrsigner: [u8; 32],
+    qe_isvsvn: u16
+}
+
+impl VerifiedTdxPcsRelaunchIdentityV5 {
+    pub fn launch_tdx_module_version(let self) -> u8 {
+        self.body.base.tee_tcb_svn[1]
+    }
+    pub fn current_tdx_module_version(let self) -> u8 {
+        match self.body.tee_tcb_svn_2 {
+            Option::None => self.body.base.tee_tcb_svn[1],
+            Option::Some(current) => current[1]
+        }
+    }
+    pub fn tdx_module_updated(let self) -> bool {
+        match self.body.tee_tcb_svn_2 {
+            Option::None => false,
+            Option::Some(current) => current[0] != self.body.base.tee_tcb_svn[0] || current[1] != self.body.base.tee_tcb_svn[1]
+        }
+    }
+}
+
+pub fn verified_tdx_v5_relaunch_tee_tcb_svn(let id: VerifiedTdxPcsRelaunchIdentityV5) -> [u8; 16] {
+    id.body.base.tee_tcb_svn
+}
+
+pub fn verified_tdx_v5_relaunch_mrtd(let id: VerifiedTdxPcsRelaunchIdentityV5) -> [u8; 48] {
+    id.body.base.mrtd
+}
+
+pub fn verified_tdx_v5_relaunch_rtmr0(let id: VerifiedTdxPcsRelaunchIdentityV5) -> [u8; 48] {
+    id.body.base.rtmr0
+}
+
+pub fn verified_tdx_v5_relaunch_rtmr1(let id: VerifiedTdxPcsRelaunchIdentityV5) -> [u8; 48] {
+    id.body.base.rtmr1
+}
+
+pub fn verified_tdx_v5_relaunch_rtmr2(let id: VerifiedTdxPcsRelaunchIdentityV5) -> [u8; 48] {
+    id.body.base.rtmr2
+}
+
+pub fn verified_tdx_v5_relaunch_rtmr3(let id: VerifiedTdxPcsRelaunchIdentityV5) -> [u8; 48] {
+    id.body.base.rtmr3
+}
+
+pub fn verified_tdx_v5_relaunch_report_data(let id: VerifiedTdxPcsRelaunchIdentityV5) -> [u8; 64] {
+    id.body.base.report_data
+}
+
+pub fn verified_tdx_v5_relaunch_qe_mrsigner(let id: VerifiedTdxPcsRelaunchIdentityV5) -> [u8; 32] {
+    id.qe_mrsigner
+}
+
+pub fn verified_tdx_v5_relaunch_qe_isvsvn(let id: VerifiedTdxPcsRelaunchIdentityV5) -> u16 {
+    id.qe_isvsvn
+}
+
+pub fn verified_tdx_v5_relaunch_tcb_eval_data_number(let id: VerifiedTdxPcsRelaunchIdentityV5) -> u32 {
+    id.tcb_eval
+}
+
+pub fn verified_tdx_v5_relaunch_qe_eval_data_number(let id: VerifiedTdxPcsRelaunchIdentityV5) -> u32 {
+    id.qe_eval
+}
+
+pub fn verified_tdx_v5_relaunch_tee_tcb_svn_2(let id: VerifiedTdxPcsRelaunchIdentityV5) -> Option[[u8; 16]] {
+    id.body.tee_tcb_svn_2
+}
+
+pub fn verified_tdx_v5_relaunch_mrservicetd(let id: VerifiedTdxPcsRelaunchIdentityV5) -> Option[[u8; 48]] {
+    id.body.mrservicetd
+}
+
+pub enum TdxPcsAppraisalV5 {
+    UpToDate(VerifiedTdxPcsIdentityV5),
+    RelaunchAdvised(VerifiedTdxPcsRelaunchIdentityV5)
+}
+
 fn pcs_digit(copy c: u8) -> u8 {
     if c >= 48u8 && c <= 57u8 {
         return c - 48u8;
@@ -1330,9 +1415,13 @@ fn pcs_date(let t: Slice[u8], copy now: u64, copy issue: bool) -> bool {
     }
 }
 
+const TCB_STATUS_REJECTED: u8 = 0u8;
+const TCB_STATUS_UP_TO_DATE: u8 = 1u8;
+const TCB_STATUS_OUT_OF_DATE: u8 = 2u8;
+
 struct PcsLevel {
     svn: u16,
-    good: bool
+    status: u8
 }
 
 struct PcsLevels {
@@ -1351,7 +1440,7 @@ struct PlatformLevel {
     sgx: [u8; 16],
     tdx: [u8; 16],
     pce: u16,
-    good: bool
+    status: u8
 }
 
 struct PcsPolicy {
@@ -1411,7 +1500,7 @@ struct PcsReader {
 fn empty_levels() -> PcsLevels {
     let level = PcsLevel {
         svn: 0u16,
-        good: false
+        status: TCB_STATUS_REJECTED
     };
     PcsLevels {
         entries: [level; 32],
@@ -1433,7 +1522,7 @@ fn empty_platform() -> PlatformLevel {
         sgx: [0u8; 16],
         tdx: [0u8; 16],
         pce: 0u16,
-        good: false
+        status: TCB_STATUS_REJECTED
     }
 }
 
@@ -1454,7 +1543,7 @@ fn pcs_reader(copy now: u64, copy floor: u32, copy launch_ver: u8, copy current_
         module_levels: false,
         level: PcsLevel {
             svn: 0u16,
-            good: false
+            status: TCB_STATUS_REJECTED
         },
         platform: platform,
         component: 0u8,
@@ -1520,7 +1609,7 @@ fn pcs_close(inout r: PcsReader, copy d: usize) -> bool {
             r.candidate.levels.entries[i] = r.level;
             r.candidate.levels.count = i + 1;
         } else {
-            r.platform.good = r.level.good;
+            r.platform.status = r.level.status;
             r.policy.platform[i] = r.platform;
             r.policy.count = i + 1;
         }
@@ -1724,7 +1813,14 @@ fn pcs_level_field(
         }
         if ct_eq(k, status[..]) {
             let current = b"\"UpToDate\"";
-            r.level.good = ct_eq(t, current[..]);
+            let stale = b"\"OutOfDate\"";
+            r.level.status = if ct_eq(t, current[..]) {
+                TCB_STATUS_UP_TO_DATE
+            } else if ct_eq(t, stale[..]) {
+                TCB_STATUS_OUT_OF_DATE
+            } else {
+                TCB_STATUS_REJECTED
+            };
             return t[0] == 34u8 && t.len > 2usize;
         }
     } else if parent == TCB {
@@ -1844,13 +1940,13 @@ fn pcs_signed(
     }
 }
 
-fn pcs_svn(let levels: PcsLevels, copy svn: u16) -> bool {
+fn pcs_svn_status(let levels: PcsLevels, copy svn: u16) -> u8 {
     for i in 0..levels.count {
         if levels.entries[i].svn <= svn {
-            return levels.entries[i].good;
+            return levels.entries[i].status;
         }
     }
-    false
+    TCB_STATUS_REJECTED
 }
 
 fn pcs_mask(let actual: Slice[u8], let mask: Slice[u8], let required: Slice[u8]) -> bool {
@@ -1867,21 +1963,23 @@ fn pcs_platform(
     let identity: PcsModule,
     let pck: IntelPck,
     let quote: UnverifiedTdxQuote
-) -> bool {
+) -> u8 {
     if !ct_eq(pck.fmspc[..], policy.fmspc[..]) || !ct_eq(pck.pceid[..], policy.pceid[..]) {
-        return false;
+        return TCB_STATUS_REJECTED;
     }
     let attrs = to_le_bytes_u64(quote.seam_attributes);
+    var mod_status = TCB_STATUS_UP_TO_DATE;
     var start = 0usize;
     if quote.tee_tcb_svn[1] == 0u8 {
         if !ct_eq(quote.mrsignerseam[..], policy.base.signer[..]) || !pcs_mask(attrs[..], policy.base.mask[..], policy.base.attributes[..]) {
-            return false;
+            return TCB_STATUS_REJECTED;
         }
     } else {
-        if !ct_eq(quote.mrsignerseam[..], identity.signer[..]) || !pcs_mask(attrs[..], identity.mask[..], identity.attributes[..]) || !pcs_svn(identity.levels, quote.tee_tcb_svn[0] as u16) {
-            return false;
+        if !ct_eq(quote.mrsignerseam[..], identity.signer[..]) || !pcs_mask(attrs[..], identity.mask[..], identity.attributes[..]) {
+            return TCB_STATUS_REJECTED;
         }
         // TDX 1.5 checks module SVN and version separately.
+        mod_status = pcs_svn_status(identity.levels, quote.tee_tcb_svn[0] as u16);
         start = 2usize;
     }
     for i in 0..policy.count {
@@ -1893,10 +1991,16 @@ fn pcs_platform(
             }
         }
         if fits {
-            return level.good;
+            if mod_status == TCB_STATUS_REJECTED || level.status == TCB_STATUS_REJECTED {
+                return TCB_STATUS_REJECTED;
+            }
+            if mod_status == TCB_STATUS_UP_TO_DATE && level.status == TCB_STATUS_UP_TO_DATE {
+                return TCB_STATUS_UP_TO_DATE;
+            }
+            return TCB_STATUS_OUT_OF_DATE;
         }
     }
-    false
+    TCB_STATUS_REJECTED
 }
 
 fn pcs_pck(
@@ -1923,6 +2027,11 @@ fn pcs_pck(
     }
 }
 
+struct PcsQuoteResult {
+    svn: u16,
+    relaunch_advised: bool
+}
+
 fn pcs_quote(
     let p: UnverifiedTdxQuote,
     copy signed_len: usize,
@@ -1934,15 +2043,16 @@ fn pcs_quote(
     copy now: u64,
     let policy: PcsPolicy,
     let data: Slice[u8],
-    let mrtd: Slice[u8]
-) -> Option[u16] {
+    let mrtd: Slice[u8],
+    copy allow_relaunch: bool
+) -> Option[PcsQuoteResult] {
     if p.seam_attributes != 0u64 || (p.td_attributes & 255u64) != 0u64 || (ct_eq_bytes(p.report_data[..], data) & ct_eq_bytes(p.mrtd[..], mrtd)) != 1u8 {
         return Option::None;
     }
     let sig = raw[signed_len + 4usize..];
     let qe = sig[134..518];
     let svn = from_le_bytes_u16([qe[258], qe[259]]);
-    if (qe[48] & 2u8) != 0u8 || !ct_eq(qe[128..160], policy.signer[..]) || from_le_bytes_u16([qe[256], qe[257]]) != policy.product || !pcs_mask(qe[48..64], policy.mask[..], policy.attributes[..]) || !pcs_mask(qe[16..20], policy.misc_mask[..], policy.misc[..]) || !pcs_svn(policy.qe_levels, svn) {
+    if (qe[48] & 2u8) != 0u8 || !ct_eq(qe[128..160], policy.signer[..]) || from_le_bytes_u16([qe[256], qe[257]]) != policy.product || !pcs_mask(qe[48..64], policy.mask[..], policy.attributes[..]) || !pcs_mask(qe[16..20], policy.misc_mask[..], policy.misc[..]) || pcs_svn_status(policy.qe_levels, svn) != TCB_STATUS_UP_TO_DATE {
         return Option::None;
     }
     let pos = 584usize + (from_le_bytes_u16([sig[582], sig[583]]) as usize);
@@ -1973,27 +2083,48 @@ fn pcs_quote(
         Option::None => return Option::None,
         Option::Some(cert) => cert
     };
-    if !verify_p256(pck.key[..], qe, sig[518..582]) || p.tee_tcb_svn[1] != policy.launch_ver || !pcs_platform(policy, policy.launch, pck, p) {
+    if !verify_p256(pck.key[..], qe, sig[518..582]) || p.tee_tcb_svn[1] != policy.launch_ver {
         return Option::None;
     }
+    let launch_status = pcs_platform(policy, policy.launch, pck, p);
     match current {
         Option::None => {
-            if p.tee_tcb_svn[1] != policy.current_ver {
+            if p.tee_tcb_svn[1] != policy.current_ver || launch_status != TCB_STATUS_UP_TO_DATE {
                 return Option::None;
             }
-            Option::Some(svn)
+            Option::Some(PcsQuoteResult {
+                svn: svn,
+                relaunch_advised: false
+            })
         },
         Option::Some(svn2) => {
             // A new module version can restart its SVN at zero.
             if svn2[1] != policy.current_ver || svn2[1] < p.tee_tcb_svn[1] || (svn2[1] == p.tee_tcb_svn[1] && svn2[0] < p.tee_tcb_svn[0]) {
                 return Option::None;
             }
+            for j in 2..16 {
+                if svn2[j] < p.tee_tcb_svn[j] {
+                    return Option::None;
+                }
+            }
             var updated = p;
             updated.tee_tcb_svn = svn2;
-            if !pcs_platform(policy, policy.current, pck, updated) {
+            if pcs_platform(policy, policy.current, pck, updated) != TCB_STATUS_UP_TO_DATE {
                 return Option::None;
             }
-            Option::Some(svn)
+            if launch_status == TCB_STATUS_UP_TO_DATE {
+                return Option::Some(PcsQuoteResult {
+                    svn: svn,
+                    relaunch_advised: false
+                });
+            }
+            if launch_status == TCB_STATUS_OUT_OF_DATE && allow_relaunch && !ct_eq(svn2[..], p.tee_tcb_svn[..]) {
+                return Option::Some(PcsQuoteResult {
+                    svn: svn,
+                    relaunch_advised: true
+                });
+            }
+            Option::None
         }
     }
 }
@@ -2039,7 +2170,7 @@ pub fn verify_tdx_quote_v4_with_pcs(
     if !pcs_signed(tcb_info_json, tcb[..], key[..], inout reader) {
         return Option::None;
     }
-    let svn = match pcs_quote(
+    let result = match pcs_quote(
         p,
         632usize,
         Option::None,
@@ -2050,7 +2181,8 @@ pub fn verify_tdx_quote_v4_with_pcs(
         now_utc_secs,
         reader.policy,
         expected_report_data,
-        expected_mrtd
+        expected_mrtd,
+        false
     ) {
         Option::None => return Option::None,
         Option::Some(value) => value
@@ -2059,7 +2191,7 @@ pub fn verify_tdx_quote_v4_with_pcs(
         seal: Seal::Verified,
         body: p,
         qe_mrsigner: reader.policy.signer,
-        qe_isvsvn: svn,
+        qe_isvsvn: result.svn,
         tcb_eval: reader.policy.tcb_eval,
         qe_eval: reader.policy.qe_eval
     })
@@ -2083,6 +2215,47 @@ pub fn verify_tdx_quote_v5_with_pcs(
     copy require_td15: bool,
     let expected_mrservicetd: Slice[u8]
 ) -> Option[VerifiedTdxPcsIdentityV5] {
+    match verify_tdx_quote_v5_with_pcs_ex(
+        raw_quote,
+        trusted_intel_root_ca_der,
+        pck_crl_der,
+        intermediate_crl_der,
+        tcb_signing_chain_pem,
+        tcb_info_json,
+        qe_identity_json,
+        now_utc_secs,
+        min_tcb_eval_data_number,
+        expected_report_data,
+        expected_mrtd,
+        require_td15,
+        expected_mrservicetd,
+        false
+    ) {
+        Option::None => Option::None,
+        Option::Some(appraisal) => match appraisal {
+            TdxPcsAppraisalV5::UpToDate(id) => Option::Some(id),
+            TdxPcsAppraisalV5::RelaunchAdvised(r) => Option::None
+        }
+    }
+}
+
+// Opt-in applies only to TD15 with an updated, UpToDate current TCB.
+pub fn verify_tdx_quote_v5_with_pcs_ex(
+    let raw_quote: Slice[u8],
+    let trusted_intel_root_ca_der: Slice[u8],
+    let pck_crl_der: Slice[u8],
+    let intermediate_crl_der: Slice[u8],
+    let tcb_signing_chain_pem: Slice[u8],
+    let tcb_info_json: Slice[u8],
+    let qe_identity_json: Slice[u8],
+    copy now_utc_secs: u64,
+    copy min_tcb_eval_data_number: u32,
+    let expected_report_data: Slice[u8],
+    let expected_mrtd: Slice[u8],
+    copy require_td15: bool,
+    let expected_mrservicetd: Slice[u8],
+    copy allow_td_relaunch_advised: bool
+) -> Option[TdxPcsAppraisalV5] {
     if expected_report_data.len != 64usize || expected_mrtd.len != 48usize || raw_quote.len < 1233usize || raw_quote.len > 24576usize || trusted_intel_root_ca_der.len == 0usize || trusted_intel_root_ca_der.len > 8192usize || pck_crl_der.len == 0usize || pck_crl_der.len > 65536usize || intermediate_crl_der.len == 0usize || intermediate_crl_der.len > 65536usize || tcb_signing_chain_pem.len == 0usize || tcb_signing_chain_pem.len > 8192usize || tcb_info_json.len == 0usize || tcb_info_json.len > 65536usize || qe_identity_json.len == 0usize || qe_identity_json.len > 32768usize || now_utc_secs > 253402300799u64 {
         return Option::None;
     }
@@ -2134,7 +2307,7 @@ pub fn verify_tdx_quote_v5_with_pcs(
     if !pcs_signed(tcb_info_json, tcb[..], key[..], inout reader) {
         return Option::None;
     }
-    let svn = match pcs_quote(
+    let result = match pcs_quote(
         q.base,
         q.signed_len,
         q.tee_tcb_svn_2,
@@ -2145,17 +2318,28 @@ pub fn verify_tdx_quote_v5_with_pcs(
         now_utc_secs,
         reader.policy,
         expected_report_data,
-        expected_mrtd
+        expected_mrtd,
+        allow_td_relaunch_advised && q.body_type == TDX_QUOTE_BODY_TD15
     ) {
         Option::None => return Option::None,
         Option::Some(value) => value
     };
-    Option::Some(VerifiedTdxPcsIdentityV5 {
+    if result.relaunch_advised {
+        return Option::Some(TdxPcsAppraisalV5::RelaunchAdvised(VerifiedTdxPcsRelaunchIdentityV5 {
+            seal: Seal::Verified,
+            body: q,
+            qe_mrsigner: reader.policy.signer,
+            qe_isvsvn: result.svn,
+            tcb_eval: reader.policy.tcb_eval,
+            qe_eval: reader.policy.qe_eval
+        }));
+    }
+    Option::Some(TdxPcsAppraisalV5::UpToDate(VerifiedTdxPcsIdentityV5 {
         seal: Seal::Verified,
         body: q,
         qe_mrsigner: reader.policy.signer,
-        qe_isvsvn: svn,
+        qe_isvsvn: result.svn,
         tcb_eval: reader.policy.tcb_eval,
         qe_eval: reader.policy.qe_eval
-    })
+    }))
 }

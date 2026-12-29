@@ -2553,11 +2553,11 @@ mod quote {
         let base = "!ct_eq(quote.mrsignerseam[..], policy.base.signer[..]) || !pcs_mask(attrs[..], policy.base.mask[..], policy.base.attributes[..])";
         let m3 = swap(STD_TEE, "version != 0u8 && ct_eq(token", "ct_eq(token");
         let m3 = swap(&m3, base, &base.replace("policy.base", "identity"));
-        let launch = "|| !pcs_platform(policy, policy.launch, pck, p)";
+        let launch = "let launch_status = pcs_platform(policy, policy.launch, pck, p);";
         let m4 = swap(
             STD_TEE,
             launch,
-            "|| (p.tee_tcb_svn[1] == policy.current_ver && !pcs_platform(policy, policy.launch, pck, p))",
+            "let launch_status = if p.tee_tcb_svn[1] == policy.current_ver { pcs_platform(policy, policy.launch, pck, p) } else { TCB_STATUS_UP_TO_DATE };",
         );
         let control = lane.build_mutant("control", STD_TEE);
         for (name, source) in [("m1", &m1), ("m2", &m2), ("m3", &m3), ("m4", &m4)] {
