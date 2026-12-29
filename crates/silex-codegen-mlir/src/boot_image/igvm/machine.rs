@@ -299,10 +299,44 @@ pub mod snp {
         Trap,
         Park,
     }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Claim {
+        pub has_lock_prefix: bool,
+        pub target: u64,
+        pub bit: u8,
+        pub previous: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct VpInfo {
+        pub status: u64,
+        pub rcx: u64,
+        pub rdx: u64,
+        pub count: u32,
+        pub index: u32,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Mode {
+        Reset,
+        Paged,
+        Long,
+    }
+
     #[derive(Clone)]
     pub struct Guest {
         pub r: Registers,
         pub ip: u64,
+        pub claims: Vec<Claim>,
+        pub pauses: usize,
+        pub maps: Vec<(u64, u64)>,
+        pub fatal: Option<u64>,
+        pub info_calls: usize,
+        pub cr3: u64,
+        pub gdtr: u64,
+        pub idtr: u64,
+        tdx: Option<VpInfo>,
+        mode: Mode,
         pub msr: u64,
         pub msr_writes: Vec<u64>,
         pub requests: Vec<u64>,
@@ -327,10 +361,26 @@ pub mod snp {
     }
     impl Guest {
         pub fn new(image: &[u8]) -> Self {
-            let v = &image[image.len() - 4096..];
+            let (mut guest, contexts) = Self::image(image);
+            assert_eq!(contexts.len(), 1);
+            guest.start_snp(contexts[0]);
+            guest
+        }
+
+        fn image(image: &[u8]) -> (Self, Vec<&[u8]>) {
             let mut g = Self {
                 r: [0; 16],
-                ip: q(v, 0x178),
+                ip: 0,
+                claims: vec![],
+                pauses: 0,
+                maps: vec![],
+                fatal: None,
+                info_calls: 0,
+                cr3: 0,
+                gdtr: 0,
+                idtr: 0,
+                tdx: None,
+                mode: Mode::Reset,
                 msr: 0,
                 msr_writes: vec![],
                 requests: vec![],
@@ -350,14 +400,21 @@ pub mod snp {
                 cf: false,
                 zf: false,
                 xmm0: None,
-                df: q(v, 0x170) & 1024 != 0,
+                df: false,
                 depth: 0,
             };
-            g.r[4] = q(v, 0x1d8);
-            for h in image[72..24 + d(image, 12)]
-                .chunks_exact(32)
-                .filter(|h| d(h, 0) == 0x302)
-            {
+            let mut contexts = vec![];
+            let mut headers = &image[72..24 + d(image, 12)];
+            while !headers.is_empty() {
+                let (h, rest) = headers.split_at(8 + d(headers, 4).next_multiple_of(8));
+                headers = rest;
+                if d(h, 0) == 0x304 {
+                    assert_eq!(d(h, 24), contexts.len());
+                    let off = d(h, 20);
+                    contexts.push(&image[off..off + 4096]);
+                    continue;
+                }
+                assert_eq!(d(h, 0), 0x302);
                 let a = q(h, 8);
                 let mut page = Box::new([0; 4096]);
                 let off = d(h, 20);
@@ -367,11 +424,81 @@ pub mod snp {
                 assert!(g.mem.insert(a, page).is_none());
                 g.rmp.insert(a, Rmp::PrivateValidated);
             }
-            g.walk(q(v, 0x150), 39, 0);
-            g
+            (g, contexts)
+        }
+        fn start_snp(&mut self, v: &[u8]) {
+            self.ip = q(v, 0x178);
+            self.r[4] = q(v, 0x1d8);
+            self.df = q(v, 0x170) & 1024 != 0;
+            self.cr3 = q(v, 0x150);
+            self.gdtr = q(v, 0x68);
+            self.idtr = q(v, 0x88);
+            assert_eq!(
+                (q(v, 0xd0), q(v, 0x148), q(v, 0x158)),
+                (0x1d00, 0x660, 0x8001_0033)
+            );
+            self.mode = Mode::Long;
+            self.walk(self.cr3, 39, 0);
+        }
+
+        // Only the scheduled VP owns the physical pages and RMP during a step.
+        // Translation caches, registers, flags and event logs stay local to each VP.
+        pub fn interleave(image: &[u8], infos: &[VpInfo], mut seed: u64) -> Vec<(Self, Stop)> {
+            let (mut template, contexts) = Self::image(image);
+            let mut mem = std::mem::take(&mut template.mem);
+            let mut rmp = std::mem::take(&mut template.rmp);
+            let mut vps = Vec::new();
+            for &info in infos {
+                let mut vp = template.clone();
+                if contexts.is_empty() {
+                    vp.tdx = Some(info);
+                    vp.ip = 0xffff_fff0;
+                    vp.r[4] = u64::MAX;
+                } else {
+                    std::mem::swap(&mut vp.mem, &mut mem);
+                    std::mem::swap(&mut vp.rmp, &mut rmp);
+                    vp.start_snp(contexts[info.index as usize]);
+                    std::mem::swap(&mut vp.mem, &mut mem);
+                    std::mem::swap(&mut vp.rmp, &mut rmp);
+                }
+                vps.push((vp, None));
+            }
+            let mut live: Vec<_> = (0..vps.len()).collect();
+            for _ in 0..250_000 {
+                if live.is_empty() {
+                    return vps
+                        .into_iter()
+                        .map(|(vp, stop)| (vp, stop.unwrap()))
+                        .collect();
+                }
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let slot = (seed >> 32) as usize % live.len();
+                let (vp, stop) = &mut vps[live[slot]];
+                std::mem::swap(&mut vp.mem, &mut mem);
+                std::mem::swap(&mut vp.rmp, &mut rmp);
+                *stop = vp.execute(1);
+                std::mem::swap(&mut vp.mem, &mut mem);
+                std::mem::swap(&mut vp.rmp, &mut rmp);
+                if stop.is_some() {
+                    live.swap_remove(slot);
+                }
+            }
+            panic!("multi-VP instruction limit")
+        }
+        fn physical(&self, entry: u64) -> u64 {
+            if self.tdx.is_some() {
+                entry & MASK & !super::TAG
+            } else {
+                entry & MASK
+            }
         }
         fn walk(&mut self, entry: u64, shift: u32, va: u64) {
-            assert_eq!(entry & C, C, "shared page table");
+            let tag = if self.tdx.is_some() { super::TAG } else { C };
+            assert_eq!(
+                entry & tag,
+                if self.tdx.is_some() { 0 } else { C },
+                "shared page table"
+            );
             let base = entry & MASK;
             assert_eq!(self.rmp[&base], Rmp::PrivateValidated);
             for i in 0..512 {
@@ -384,7 +511,7 @@ pub mod snp {
                     assert_eq!(e & (NX | 0x83), 3);
                     self.walk(e, shift - 9, a);
                 } else {
-                    let pa = e & MASK;
+                    let pa = self.physical(e);
                     assert_eq!(pa, a, "nonidentity leaf");
                     self.leaves.insert(a, e);
                     self.rmp.entry(pa).or_insert(Rmp::UnvalidatedPrivate);
@@ -403,21 +530,26 @@ pub mod snp {
         }
         pub fn translate(&self, a: u64, write: bool, exec: bool) -> Option<u64> {
             let e = *self.leaves.get(&(a & !(P - 1)))?;
-            let pa = e & MASK;
-            if write && e & 2 == 0
-                || exec && e & NX != 0
-                || self.rmp[&pa]
-                    != if e & C == 0 {
-                        Rmp::Shared
-                    } else {
-                        Rmp::PrivateValidated
-                    }
-            {
+            let pa = self.physical(e);
+            let shared = if self.tdx.is_some() {
+                e & super::TAG != 0
+            } else {
+                e & C == 0
+            };
+            let expected = if shared {
+                Rmp::Shared
+            } else {
+                Rmp::PrivateValidated
+            };
+            if write && e & 2 == 0 || exec && e & NX != 0 || self.rmp[&pa] != expected {
                 return None;
             }
             Some(pa | (a & (P - 1)))
         }
         fn byte(&self, a: u64, exec: bool) -> u8 {
+            if self.tdx.is_some() && self.mode == Mode::Reset {
+                return self.mem[&(a & MASK)][(a % P) as usize];
+            }
             let pa = self
                 .translate(a, false, exec)
                 .unwrap_or_else(|| panic!("read fault {a:x} at {:x}", self.ip));
@@ -480,6 +612,39 @@ pub mod snp {
                 _ => panic!("unknown GHCB request {req:x}"),
             };
         }
+        fn tdcall(&mut self) {
+            let info = self.tdx.unwrap();
+            assert!(self.mode == Mode::Long && self.idtr != 0 && self.gdtr == self.idtr + 512);
+            match (self.r[0], self.r[1], self.r[10], self.r[11]) {
+                (1, 0, 0, 0) => {
+                    assert_eq!(self.r[4], u64::MAX);
+                    self.info_calls += 1;
+                    self.r[0] = info.status;
+                    self.r[1] = info.rcx;
+                    self.r[2] = info.rdx;
+                    self.r[8] = 0xfeed_0000_0000_0000 | u64::from(info.count);
+                    self.r[9] = 0xbeef_0000_0000_0000 | u64::from(info.index);
+                }
+                (0, 0x3c00, 0, 0x10001) => {
+                    let start = self.r[12] ^ super::TAG;
+                    let len = self.r[13];
+                    self.maps.push((start, len));
+                    for pa in (start..start + len).step_by(4096) {
+                        assert_eq!(self.leaves[&pa], pa | super::TAG | NX | 3);
+                        assert_eq!(
+                            self.rmp.insert(pa, Rmp::Shared),
+                            Some(Rmp::UnvalidatedPrivate)
+                        );
+                    }
+                    self.r[0] = 0;
+                    self.r[10] = 0;
+                }
+                (0, 0x1c00, 0, 0x10003) => {
+                    assert!(self.fatal.replace(self.r[12]).is_none());
+                }
+                _ => panic!("unexpected TDCALL"),
+            }
+        }
         fn take(&mut self, n: usize) -> u64 {
             let mut v = 0;
             for i in 0..n {
@@ -520,9 +685,16 @@ pub mod snp {
             self.load(a, 8)
         }
         pub fn run(&mut self) -> Stop {
-            for _ in 0..250_000 {
+            self.execute(250_000).expect("SNP instruction limit")
+        }
+        fn execute(&mut self, limit: usize) -> Option<Stop> {
+            for _ in 0..limit {
                 let start = self.ip;
                 let mut op = self.next();
+                let locked = op == 0xf0;
+                if locked {
+                    op = self.next();
+                }
                 let short = op == 0x66;
                 if short {
                     op = self.next();
@@ -546,8 +718,104 @@ pub mod snp {
                 if escape {
                     op = self.next();
                 }
+                if locked {
+                    assert_eq!((escape, op), (true, 0xba));
+                }
                 match (escape, op) {
-                    (false, 0xfa) => continue,
+                    (false, 0xe9) if start == 0xffff_fff0 => {
+                        let delta = self.signed(4);
+                        self.ip = self.ip.wrapping_add(delta) & 0xffff_ffff;
+                        assert_eq!(self.ip, 0x10_0000);
+                        continue;
+                    }
+                    (true, 0x01) if short => {
+                        assert_eq!(self.next(), 0xcc);
+                        self.tdcall();
+                        continue;
+                    }
+                    (true, 0x01) if self.tdx.is_some() => {
+                        match self.next() {
+                            0x15 => {
+                                assert_eq!(self.mode, Mode::Reset);
+                                let ptr = self.take(4);
+                                assert_eq!(self.load(ptr, 2), 23);
+                                self.gdtr = self.load(ptr + 2, 4);
+                            }
+                            0x1c => {
+                                assert_eq!(self.mode, Mode::Long);
+                                assert_eq!(self.next(), 0x25);
+                                let ptr = self.take(4);
+                                assert_eq!(self.load(ptr, 2), 511);
+                                self.idtr = self.load(ptr + 2, 8);
+                            }
+                            _ => panic!("descriptor load"),
+                        }
+                        continue;
+                    }
+                    (true, 0x20 | 0x22) if self.tdx.is_some() => {
+                        match (op, self.next()) {
+                            (0x20, 0xe0) => self.r[0] = 0x40,
+                            (0x22, 0xe0) => assert_eq!(self.r[0], 0x660),
+                            (0x22, 0xd8) => self.cr3 = self.r[0],
+                            (0x20, 0xc0) => self.r[0] = 1,
+                            (0x22, 0xc0) => {
+                                assert_eq!(self.r[0], 0x8001_0001);
+                                self.walk(self.cr3, 39, 0);
+                                self.mode = Mode::Paged;
+                            }
+                            _ => panic!("control register"),
+                        }
+                        continue;
+                    }
+                    (false, 0xea) => {
+                        assert_eq!(self.mode, Mode::Paged);
+                        let target = self.take(4);
+                        assert_eq!(self.take(2), 8);
+                        assert_eq!(self.load(self.gdtr + 8, 8), 0x00af_9b00_0000_ffff);
+                        self.ip = target;
+                        self.mode = Mode::Long;
+                        continue;
+                    }
+                    (false, 0x8e) => {
+                        assert!(matches!(self.next(), 0xd8 | 0xc0 | 0xd0));
+                        assert_eq!(self.r[0] & 0xffff, 16);
+                        assert_eq!(self.load(self.gdtr + 16, 8), 0x00cf_9300_0000_ffff);
+                        continue;
+                    }
+                    (false, 0x69) => {
+                        assert_eq!((rex, self.next()), (0x41, 0xc1));
+                        let factor = self.take(4);
+                        self.reg(0, 4, self.r[9].wrapping_mul(factor));
+                        continue;
+                    }
+                    (false, 0x05) => {
+                        let value = self.take(4);
+                        self.reg(0, 4, self.r[0].wrapping_add(value));
+                        continue;
+                    }
+                    (true, 0xba) => {
+                        assert_eq!((rex, self.next()), (0x48, 0x2d));
+                        let disp = self.signed(4);
+                        let bit = self.next();
+                        let target = self.ip.wrapping_add(disp);
+                        assert!(
+                            self.maps.is_empty()
+                                && self.msr_writes.is_empty()
+                                && self.requests.is_empty()
+                        );
+                        let old = self.load(target, 8);
+                        let mask = 1u64 << (bit & 63);
+                        self.cf = old & mask != 0;
+                        self.claims.push(Claim {
+                            has_lock_prefix: locked,
+                            target,
+                            bit,
+                            previous: self.cf,
+                        });
+                        self.store(target, 8, old | mask);
+                        continue;
+                    }
+                    (false, 0xfa | 0x90) => continue, // CLI or NOP
                     (false, 0xfc) => {
                         self.df = false;
                         continue;
@@ -562,6 +830,14 @@ pub mod snp {
                     }
                     (false, 0xf3) => {
                         match self.next() {
+                            0x90 => {
+                                assert_eq!(self.byte(self.ip, true), 0xeb);
+                                assert_eq!(self.byte(self.ip + 1, true), 0xfc);
+                                self.pauses += 1;
+                                if self.pauses == 2 {
+                                    return Some(Stop::Park);
+                                }
+                            }
                             15 => {
                                 assert_eq!(self.take(2), 0xd901);
                                 self.exit();
@@ -594,7 +870,7 @@ pub mod snp {
                         }
                         continue;
                     }
-                    (true, 0x0b) => return Stop::Trap,
+                    (true, 0x0b) => return Some(Stop::Trap),
                     (false, 0x50..=0x57) => {
                         self.push(self.r[ext + usize::from(op & 7)]);
                         continue;
@@ -609,7 +885,7 @@ pub mod snp {
                         self.ip = self.ip.wrapping_add(disp);
                         self.depth += 1;
                         if self.depth == 1 {
-                            return Stop::Main;
+                            return Some(Stop::Main);
                         }
                         continue;
                     }
@@ -617,7 +893,7 @@ pub mod snp {
                         self.ip = self.pop();
                         self.depth -= 1;
                         if self.depth == 0 {
-                            return Stop::Returned;
+                            return Some(Stop::Returned);
                         }
                         continue;
                     }
@@ -627,7 +903,7 @@ pub mod snp {
                             self.ip = self.ip.wrapping_add(delta);
                         }
                         if self.ip == start {
-                            return Stop::Park;
+                            return Some(Stop::Park);
                         }
                         continue;
                     }
@@ -792,7 +1068,7 @@ pub mod snp {
                     self.reg(dst, width, v);
                 }
             }
-            panic!("SNP instruction limit")
+            None
         }
     }
 }

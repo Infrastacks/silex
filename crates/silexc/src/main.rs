@@ -170,6 +170,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
     let mut mode = BuildMode::default();
     let mut boot = None;
     let mut tee = None;
+    let mut vcpus = None;
     let mut windows = Vec::new();
     let mut debug = false;
     let mut release = false;
@@ -192,9 +193,11 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
             windows.push((flag, value));
             continue;
         }
-        if matches!(flag, "--boot-format" | "--boot-tee") {
+        if matches!(flag, "--boot-format" | "--boot-tee" | "--boot-vcpus") {
             let slot = if flag == "--boot-format" {
                 &mut boot
+            } else if flag == "--boot-vcpus" {
+                &mut vcpus
             } else {
                 &mut tee
             };
@@ -429,7 +432,7 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
         .collect::<Vec<_>>()
         .join(",");
     let emit = normalized.as_str();
-    if boot.is_some() || tee.is_some() {
+    if boot.is_some() || tee.is_some() || vcpus.is_some() {
         use silex_codegen_mlir::boot_image::Format;
         mode.boot = match (boot, tee) {
             (Some("pvh"), None) => Some(Format::Pvh),
@@ -438,6 +441,21 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
             (Some("igvm"), Some("tdx")) => Some(Format::IgvmTdx),
             _ => None,
         };
+        if let Some(value) = vcpus
+            && (boot != Some("igvm")
+                || !value.bytes().all(|b| b.is_ascii_digit())
+                || !value
+                    .parse::<u8>()
+                    .is_ok_and(|n| mode.windows.set_vcpus(n).is_ok()))
+        {
+            diags.push(Diagnostic::error(
+                ErrorCode::E0604_UNSUPPORTED_TARGET,
+                Span::dummy(),
+                "expected one --boot-vcpus=1..64 with --boot-format=igvm",
+            ));
+            emit_diagnostics(diag_fmt, &diags, &sources);
+            return ExitCode::FAILURE;
+        }
         if mode.boot.is_none()
             || cmd != "build"
             || !mode.freestanding
@@ -1775,7 +1793,7 @@ fn print_usage() {
         "  silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|x86-64-avx512-vnni|armv8-dotprod] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|x86-64-avx512-vnni|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2|igvm] [--boot-tee=sev-snp|tdx] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared <size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,spv-bin,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
+        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|x86-64-avx512-vnni|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2|igvm] [--boot-tee=sev-snp|tdx] [--boot-vcpus=1..64] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared <size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,spv-bin,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
     println!("  IGVM requires --boot-tee=sev-snp or --boot-tee=tdx and rejects port I/O. --boot-dma-shared reserves zeroed RAM for PVH and Multiboot2. For IGVM, the host backs untrusted DMA memory. Before silex_main the guest converts it with SEV-SNP GHCB MSR PSC (0x014/0x015) or Intel TDX MapGPA (0x10001).");
     println!("  Shared-window IGVM images install fail-closed IDT handlers with stack-free bodies for #VC (vector 29) or #VE (vector 20). Freestanding x86-64 TDX guests can use tee_tdx_mmio_{{read,write}}_{{u8,u16,u32,u64}} under cap Unsafe for trapping MMIO.");

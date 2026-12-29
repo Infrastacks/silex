@@ -1,4 +1,4 @@
-//! IGVM v1, one active SNP or TDX VP. The ownership map drives both leaf permissions
+//! IGVM v1, one active BSP and optional parked APs. The ownership map drives both leaf permissions
 //! and launch directives, including zero-backed and firmware-owned pages.
 mod conversion;
 #[cfg(test)]
@@ -10,6 +10,31 @@ use silex_diag::ErrorCode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 const BFV: u64 = 0xffff_f000;
+
+const SLOT: u64 = 5 * PAGE;
+const PARK: [u8; 4] = [0xf3, 0x90, 0xeb, 0xfc];
+
+#[derive(Clone, Copy)]
+pub(super) struct Smp {
+    pub state: u64,
+    pub aps: u8,
+}
+impl Smp {
+    // Index zero denotes the first guard. Each subsequent boundary is an AP's RSP.
+    pub fn top(self, index: u8) -> Result<u64> {
+        add(add(self.state, PAGE)?, mul(u64::from(index), SLOT)?)
+    }
+    fn claim(self, code: &mut Vec<u8>) -> Result<usize> {
+        // LOCK BTS qword [RIP + disp32], 0. RIP includes the trailing imm8.
+        let next = add(BASE, code.len() as u64 + 10)?;
+        let disp = i32::try_from(i128::from(self.state) - i128::from(next))
+            .map_err(|_| "BSP claim out of range")?;
+        code.extend([0xf0, 0x48, 15, 0xba, 0x2d]);
+        code.extend(disp.to_le_bytes());
+        code.push(0);
+        Ok(branch(code, &[15, 0x82])) // jc duplicate
+    }
+}
 
 const C: u64 = 1 << 51;
 const NX: u64 = 1 << 63;
@@ -183,7 +208,7 @@ fn descriptors(default: u64, special: Option<(usize, u64)>) -> [u8; 4096] {
     page
 }
 
-fn vmsa(l: &Layout, idt: u64) -> Result<[u8; 4096]> {
+fn vmsa(l: &Layout, idt: u64, rip: u64, rsp: u64) -> Result<[u8; 4096]> {
     let mut v = [0; 4096];
     for seg in v[..96].chunks_exact_mut(16) {
         put(seg, 0, 0x10, 2);
@@ -204,8 +229,8 @@ fn vmsa(l: &Layout, idt: u64) -> Result<[u8; 4096]> {
         (0x160, 0x400),
         (0x168, 0xffff_0ff0),
         (0x170, 2),
-        (0x178, BASE),
-        (0x1d8, l.data),
+        (0x178, rip),
+        (0x1d8, rsp),
         (0x268, 0x0007_0406_0007_0406),
         (0x3b0, 1),
         (0x3e8, 1),
@@ -265,7 +290,7 @@ impl PhysicalMap {
                 l.bss,
                 l.ghcb
                     .or(l.dma.map(|(start, _)| start))
-                    .map_or(l.tables, |start| start - PAGE),
+                    .map_or(l.smp.map_or(l.tables, |v| v.state), |start| start - PAGE),
                 Role::Zero,
             ),
             (l.tables, idt, Role::Tables),
@@ -275,6 +300,14 @@ impl PhysicalMap {
                 end.checked_sub(start).ok_or("reversed IGVM region")?,
                 role,
             )?;
+        }
+        if let Some(v) = l.smp {
+            map.reserve(v.state, PAGE, Role::Zero)?;
+            for k in 0..v.aps {
+                let guard = v.top(k)?;
+                map.reserve(guard, PAGE, Role::Guard)?;
+                map.reserve(add(guard, PAGE)?, SLOT - PAGE, Role::Zero)?;
+            }
         }
         if let Some(g) = l.ghcb {
             map.reserve(g - PAGE, PAGE, Role::Guard)?;
@@ -398,17 +431,20 @@ fn tdx_start(l: &Layout, main: u64, idt: u64, shared: bool) -> Result<(Vec<u8>, 
         0x45, 0x31, 0xd2, 0x45, 0x31, 0xdb, // r10d, r11d
         0x66, 0x0f, 1, 0xcc,
     ]);
-    // Preserve the original short branches only for private images.
+    let wide = shared || l.smp.is_some();
     let check = |code: &mut Vec<u8>, op: u8| {
-        if shared {
+        if wide {
             branch(code, &[15, op + 0x10])
         } else {
             code.extend([op, 0]);
             code.len() - 1
         }
     };
-    code.extend([0x45, 0x85, 0xc9]); // test r9d,r9d
-    let ap = check(&mut code, 0x75);
+    let mut checks = Vec::new();
+    let legacy_ap = l.smp.is_none().then(|| {
+        code.extend([0x45, 0x85, 0xc9]); // test r9d,r9d
+        check(&mut code, 0x75)
+    });
     code.extend([0x48, 0x85, 0xc0]); // TDCALL status
     let status = check(&mut code, 0x75);
     code.extend([0x83, 0xe1, 0x3f, 0x83, 0xf9, 48]);
@@ -417,7 +453,18 @@ fn tdx_start(l: &Layout, main: u64, idt: u64, shared: bool) -> Result<(Vec<u8>, 
     let debug = check(&mut code, 0x75);
     imm(&mut code, &[0xf7, 0xc2], 1 << 28); // SEPT_VE_DISABLE
     let ve = check(&mut code, 0x74);
+    checks.extend([status, gpaw, debug, ve]);
+    let ap = l.smp.map(|v| {
+        let n = v.aps + 1;
+        code.extend([0x41, 0x83, 0xf8, n]); // cmp r8d,N
+        checks.push(check(&mut code, 0x75));
+        code.extend([0x41, 0x83, 0xf9, n]); // cmp r9d,N
+        checks.push(check(&mut code, 0x73)); // jae fatal
+        code.extend([0x45, 0x85, 0xc9]);
+        check(&mut code, 0x75)
+    });
     imm(&mut code, &[0x48, 0xc7, 0xc4], l.data); // aligned RSP, BSP only
+    let duplicate = l.smp.map(|v| v.claim(&mut code)).transpose()?;
     let failures = if let Some((start, len)) = l.dma {
         conversion::map_gpa(&mut code, start, len)?
     } else {
@@ -429,9 +476,21 @@ fn tdx_start(l: &Layout, main: u64, idt: u64, shared: bool) -> Result<(Vec<u8>, 
     for site in failures {
         patch(&mut code, site, fatal)?;
     }
-    for pos in [ap, status, gpaw, debug, ve] {
-        let target = if pos == ap { park } else { fatal };
-        if shared {
+    if let (Some(v), Some(ap), Some(duplicate)) = (l.smp, ap, duplicate) {
+        let dup = code.len();
+        patch(&mut code, duplicate, dup)?;
+        report_fatal(&mut code, 31);
+        let setup = code.len();
+        patch(&mut code, ap, setup)?;
+        // The checked index is 1..63. All slots lie below LIMIT.
+        imm(&mut code, &[0x41, 0x69, 0xc1], SLOT); // imul eax,r9d,SLOT
+        imm(&mut code, &[0x05], v.top(0)?); // add eax,slots
+        code.extend([0x89, 0xc4]); // mov esp,eax
+        code.extend(PARK);
+    }
+    for pos in checks.into_iter().chain(legacy_ap) {
+        let target = if Some(pos) == legacy_ap { park } else { fatal };
+        if wide {
             patch(&mut code, pos, target)?;
             continue;
         }
@@ -495,6 +554,7 @@ pub(super) fn emit(
         tdx_start(l, main, idt, shared)?
     } else {
         let mut stub = Vec::new();
+        let duplicate = l.smp.map(|v| v.claim(&mut stub)).transpose()?;
         let mut failures = Vec::new();
         if let Some(g) = l.ghcb {
             failures = conversion::ghcb(&mut stub, g)?;
@@ -523,6 +583,13 @@ pub(super) fn emit(
             imm(&mut stub, &[0xb8], 0x001e_2100);
             stub.extend([0x31, 0xd2, 15, 0x30, 0xf3, 15, 1, 0xd9, 0xfa, 0xeb, 0xfe]);
         }
+        if let Some(site) = duplicate {
+            let dup = stub.len();
+            patch(&mut stub, site, dup)?;
+            imm(&mut stub, &[0xb9], 0xc001_0130);
+            imm(&mut stub, &[0xb8], 0x001f_2100);
+            stub.extend([0x31, 0xd2, 15, 0x30, 0xf3, 15, 1, 0xd9, 0xfa, 0xeb, 0xfe]);
+        }
         (stub, handler)
     };
     let special = if shared {
@@ -539,6 +606,10 @@ pub(super) fn emit(
     } else {
         None
     };
+    let ap_park = add(BASE, stub.len() as u64)?;
+    if !tdx && l.smp.is_some() {
+        stub.extend(PARK);
+    }
     if stub.len() as u64 > super::STUB || main < BASE + super::STUB {
         return Err("IGVM stub too large".into());
     }
@@ -552,11 +623,20 @@ pub(super) fn emit(
     let reset = reset_page();
     let tables = plan.encode(l.tables, &map, tdx)?;
 
-    // Platform and policy take 24 bytes each. Each directive takes 32,
-    // including the four bytes of padding after the 20-byte VP context.
+    let directive = |payload| add(8, align(payload, 8)?);
+    let page_size = directive(24)?;
+    let context_size = directive(20)?;
+    let contexts = if tdx {
+        0
+    } else {
+        l.smp.map_or(1, |v| v.aps + 1)
+    };
     let variable = add(
-        48,
-        mul(add(map.measured().count() as u64, u64::from(!tdx))?, 32)?,
+        mul(2, directive(16)?)?,
+        add(
+            mul(map.measured().count() as u64, page_size)?,
+            mul(u64::from(contexts), context_size)?,
+        )?,
     )?;
     let headers = add(24, variable)?;
     let mut out = vec![0; index(align(headers, PAGE)?)?];
@@ -583,7 +663,7 @@ pub(super) fn emit(
     let mut pos = 72u64;
     for (addr, role) in map.measured() {
         let header = index(pos)?;
-        pos = add(pos, 32)?;
+        pos = add(pos, page_size)?;
         let offset = out.len();
         let h = &mut out[header..index(pos)?];
         put(h, 0, 0x302, 4);
@@ -614,15 +694,23 @@ pub(super) fn emit(
             out[offset..offset + stub.len()].copy_from_slice(&stub);
         }
     }
-    if !tdx {
+    for index_vp in 0..contexts {
         let offset = word(out.len() as u64)?;
-        let vp = &mut out[index(pos)?..index(headers)?];
+        let header = index(pos)?;
+        pos = add(pos, context_size)?;
+        let vp = &mut out[header..index(pos)?];
         put(vp, 0, 0x304, 4);
         put(vp, 4, 20, 4);
         put(vp, 8, 0xffff_ffff_f000, 8);
         put(vp, 16, 1, 4);
         put(vp, 20, u64::from(offset), 4);
-        out.extend_from_slice(&vmsa(l, idt)?);
+        put(vp, 24, u64::from(index_vp), 2);
+        let (rip, rsp) = if index_vp == 0 {
+            (BASE, l.data)
+        } else {
+            (ap_park, l.smp.ok_or("missing AP layout")?.top(index_vp)?)
+        };
+        out.extend_from_slice(&vmsa(l, idt, rip, rsp)?);
     }
     let size = word(out.len() as u64)?;
     put(&mut out, 16, u64::from(size), 4);
@@ -651,6 +739,7 @@ mod tests {
         let stub = |start, len| {
             validate_dma(start, len).unwrap();
             let layout = Layout {
+                smp: None,
                 ghcb: None,
                 dma: Some((start, len)),
                 data: TOP,
@@ -694,6 +783,7 @@ mod tests {
         let high_len = 2 * PAGE;
         validate_dma(high_start, high_len).unwrap();
         let snp_layout = Layout {
+            smp: None,
             ghcb: None,
             dma: Some((high_start, high_len)),
             data: TOP,

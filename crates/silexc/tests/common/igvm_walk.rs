@@ -7,6 +7,24 @@ fn q(b: &[u8], i: usize) -> u64 {
 
 type Pages<'a> = BTreeMap<u64, Option<&'a [u8]>>;
 fn parse(b: &[u8], tdx: bool) -> (Pages<'_>, Option<&[u8]>) {
+    let (pages, contexts) = parse_all(b, tdx);
+    assert_eq!(contexts.len(), usize::from(!tdx));
+    (pages, contexts.first().copied())
+}
+
+fn directives(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
+        }
+        let payload = dword(bytes, 4) as usize;
+        let (h, rest) = bytes.split_at(8 + payload.next_multiple_of(8));
+        bytes = rest;
+        Some(h)
+    })
+}
+
+fn parse_all(b: &[u8], tdx: bool) -> (Pages<'_>, Vec<&[u8]>) {
     assert_eq!(&b[..4], b"IGVM");
     assert_eq!(
         (dword(b, 4), dword(b, 8), dword(b, 16) as usize),
@@ -33,10 +51,9 @@ fn parse(b: &[u8], tdx: bool) -> (Pages<'_>, Option<&[u8]>) {
         (0x101, 16, if tdx { 2 } else { 0x30000 }, 1)
     );
     let mut pages = Pages::new();
-    let mut vp = None;
+    let mut vp = Vec::new();
     let mut offsets = BTreeSet::new();
-    assert_eq!((end - 72) % 32, 0);
-    for h in b[72..end].chunks_exact(32) {
+    for h in directives(&b[72..end]) {
         let addr = q(h, 8);
         assert_eq!((addr % P, dword(h, 16)), (0, 1));
         let off = dword(h, 20) as usize;
@@ -54,13 +71,15 @@ fn parse(b: &[u8], tdx: bool) -> (Pages<'_>, Option<&[u8]>) {
                 assert!(pages.insert(addr, data).is_none());
             }
             (0x304, 20) => {
-                assert!(!tdx && vp.is_none() && addr == 0xffff_ffff_f000);
-                vp = Some(data.unwrap());
+                assert!(!tdx && vp.len() < 64 && addr == 0xffff_ffff_f000);
+                assert_eq!(dword(h, 24) as usize, vp.len()); // index + zero reserved
+                assert_eq!(dword(h, 28), 0);
+                vp.push(data.unwrap());
             }
             other => panic!("unexpected directive {other:?}"),
         }
     }
-    assert_eq!(vp.is_none(), tdx);
+    assert_eq!(vp.is_empty(), tdx);
     assert!(
         offsets
             .into_iter()

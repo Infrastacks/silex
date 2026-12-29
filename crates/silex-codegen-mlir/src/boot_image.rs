@@ -374,11 +374,19 @@ fn relocate(kind: u64, s: u64, a: i64, p: u64) -> Result<[u8; 8]> {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Windows {
+    aps: u8,
     regions: [(u64, u64); 8],
     count: usize,
     dma: Option<u64>,
 }
 impl Windows {
+    pub fn set_vcpus(&mut self, count: u8) -> Result<()> {
+        if !(1..=64).contains(&count) {
+            return Err("expected 1..64 boot vCPUs".into());
+        }
+        self.aps = count - 1;
+        Ok(())
+    }
     pub fn dma_bytes(&self) -> Option<u64> {
         self.dma
     }
@@ -438,6 +446,7 @@ impl Windows {
 }
 
 struct Layout {
+    smp: Option<igvm::Smp>,
     ghcb: Option<u64>,
     dma: Option<(u64, u64)>,
     runs: Vec<(u64, u64, u64)>,
@@ -758,6 +767,18 @@ pub fn build_with_windows(
     let tail = ghcb.map_or(tail, |g| g + 2 * PAGE);
     let dma = windows.dma.map(|len| (tail + PAGE, len));
     let tables = dma.map_or(tail, |(start, len)| start + len + PAGE);
+    let smp = (windows.aps != 0).then_some(igvm::Smp {
+        state: tables,
+        aps: windows.aps,
+    });
+    let tables = if let Some(vps) = smp {
+        if !is_igvm {
+            return Err("multiple vCPUs require IGVM".into());
+        }
+        vps.top(vps.aps)?
+    } else {
+        tables
+    };
     let tdx = matches!(format, Format::IgvmTdx);
     let mut plan = IgvmPageTables::default();
     let (end, runs) = if is_igvm {
@@ -769,6 +790,7 @@ pub fn build_with_windows(
         return Err("boot memory limit exceeded".into());
     }
     let layout = Layout {
+        smp,
         ghcb,
         dma,
         runs,
