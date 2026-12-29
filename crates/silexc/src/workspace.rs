@@ -62,7 +62,6 @@ fn validate(
     selected: Option<&str>,
     cmd: &str,
     d: &mut DiagBag,
-    igvm: bool,
 ) -> Result<Vec<Member>, String> {
     if root.ancestors().any(|a| {
         a.file_name()
@@ -80,16 +79,8 @@ fn validate(
     let mut edges = 0;
     let mut manifest_budget = lockfile::LIMIT;
     for path in paths {
-        let member = validate_member(
-            root,
-            &path,
-            d,
-            &mut dirs,
-            &mut names,
-            &mut manifest_budget,
-            igvm,
-        )
-        .map_err(|e| member_error(d, &path, &e))?;
+        let member = validate_member(root, &path, d, &mut dirs, &mut names, &mut manifest_budget)
+            .map_err(|e| member_error(d, &path, &e))?;
         edges += member.policy.dependencies.len();
         if edges > 256 {
             return Err("too many workspace dependency edges".into());
@@ -337,7 +328,6 @@ fn validate_member(
     dirs: &mut BTreeSet<(u64, u64)>,
     names: &mut BTreeSet<String>,
     manifest_budget: &mut usize,
-    igvm: bool,
 ) -> Result<Member, String> {
     let (dir, meta) = member_directory(root, path)?;
     let relative = dir
@@ -388,10 +378,6 @@ fn validate_member(
         .map_err(|e| format!("cannot read silex.toml: {e}"))?;
     *manifest_budget -= manifest.len();
     let policy = BuildPolicy::workspace_index(&manifest, d);
-    // Indexing can fail before the selected member reaches admission.
-    if igvm && d.has_errors() {
-        diagnose_igvm_windows(d, |_| Some(&manifest));
-    }
     let policy = policy.filter(|_| !d.has_errors()).ok_or_else(|| {
         d.items()
             .first()
@@ -440,15 +426,7 @@ pub(super) fn resolve(
     cmd: &str,
     d: &mut DiagBag,
 ) -> Option<Result<Vec<Member>, Failure>> {
-    discover(
-        input,
-        selected,
-        cmd,
-        d,
-        &mut format::Collection::default(),
-        false,
-    )
-    .transpose()
+    discover(input, selected, cmd, d, &mut format::Collection::default()).transpose()
 }
 
 fn fmt_root(
@@ -497,7 +475,6 @@ fn discover(
     cmd: &str,
     d: &mut DiagBag,
     collection: &mut format::Collection,
-    igvm: bool,
 ) -> Result<Option<Vec<Member>>, Failure> {
     let fmt = cmd == "fmt";
     let source = fmt && format::source(input);
@@ -593,7 +570,7 @@ fn discover(
     }
     let root = file.parent().unwrap();
     admission::validate_root(root, true).map_err(|e| (true, e.to_string()))?;
-    let mut members = validate(root, paths, selected, cmd, d, igvm).map_err(|e| (true, e))?;
+    let mut members = validate(root, paths, selected, cmd, d).map_err(|e| (true, e))?;
     if fmt {
         for m in &members {
             format::Collection::default()
@@ -630,7 +607,6 @@ pub fn dispatch(
     input: &Path,
     selected: Option<&str>,
     fmt: DiagFormat,
-    igvm: bool,
 ) -> Option<ExitCode> {
     dispatch_with_inputs(
         args,
@@ -638,7 +614,6 @@ pub fn dispatch(
         selected,
         fmt,
         &mut format::Collection::default(),
-        igvm,
     )
 }
 
@@ -648,7 +623,6 @@ fn dispatch_with_inputs(
     selected: Option<&str>,
     fmt: DiagFormat,
     collection: &mut format::Collection,
-    igvm: bool,
 ) -> Option<ExitCode> {
     let mut d = DiagBag::new();
     let cmd = if args[0] == "lock" && args.iter().any(|a| a == "--locked") {
@@ -656,7 +630,7 @@ fn dispatch_with_inputs(
     } else {
         &args[0]
     };
-    let Some(result) = discover(input, selected, cmd, &mut d, collection, igvm).transpose() else {
+    let Some(result) = discover(input, selected, cmd, &mut d, collection).transpose() else {
         return selected.map(|_| error(fmt, "package selection requires a workspace"));
     };
     let members = match result {
@@ -724,14 +698,7 @@ pub fn fmt(args: &[String], member: Option<&Member>) -> ExitCode {
         let mut errors = DiagBag::new();
         for input in &inputs {
             let mut d = DiagBag::new();
-            let message = match discover(
-                Path::new(input),
-                None,
-                "fmt",
-                &mut d,
-                &mut collection,
-                false,
-            ) {
+            let message = match discover(Path::new(input), None, "fmt", &mut d, &mut collection) {
                 Ok(Some(_)) => "a workspace must be the only fmt input".into(),
                 Err((true, message)) => message,
                 Err((false, _)) => {
@@ -751,14 +718,8 @@ pub fn fmt(args: &[String], member: Option<&Member>) -> ExitCode {
         }
     }
     if let [input] = inputs.as_slice()
-        && let Some(status) = dispatch_with_inputs(
-            args,
-            Path::new(input),
-            selected,
-            diag,
-            &mut collection,
-            false,
-        )
+        && let Some(status) =
+            dispatch_with_inputs(args, Path::new(input), selected, diag, &mut collection)
     {
         return status;
     }
@@ -783,11 +744,8 @@ pub fn boot_windows(
         return Err(Box::new(Diagnostic::error(
             ErrorCode::E0604_UNSUPPORTED_TARGET,
             Span::dummy(),
-            "boot windows require a freestanding x86_64 PVH or Multiboot2 image",
+            "boot windows require a freestanding x86_64 PVH, Multiboot2 or IGVM image",
         )));
-    }
-    if mode.is_igvm() {
-        return Err(Box::new(igvm_windows_error(Span::dummy())));
     }
     let invalid = |msg: String| {
         Box::new(Diagnostic::error(
@@ -821,43 +779,4 @@ pub fn boot_windows(
         }
     }
     Ok(())
-}
-
-fn igvm_windows_error(span: Span) -> Diagnostic {
-    Diagnostic::error(
-        ErrorCode::E0604_UNSUPPORTED_TARGET,
-        span,
-        "TDX or SEV-SNP IGVM does not support MMIO or shared DMA windows",
-    )
-}
-
-// The manifest parser accepts windows under [boot] only. Give the same
-// target diagnostic for the [build] spelling without accepting new keys.
-pub(super) fn diagnose_igvm_windows<'a>(
-    d: &mut DiagBag,
-    source: impl Fn(silex_diag::FileId) -> Option<&'a str>,
-) {
-    let mut result = DiagBag::new();
-    for item in d.items() {
-        let span = item.span;
-        if matches!(
-            item.message.as_str(),
-            "unknown build setting"
-                | "unknown boot setting"
-                | "expected DMA byte count"
-                | "expected an array of { base, size } tables"
-        ) && let Some(file) = source(span.file)
-            && let Some(line) = file.get(span.start as usize..span.end as usize)
-            && let Some((key, _)) = line.split_once('=')
-            && matches!(
-                key.trim(),
-                "boot_mmio" | "mmio" | "dma_shared" | "dma_shared_bytes"
-            )
-        {
-            result.push(igvm_windows_error(span));
-        } else {
-            result.push(item.clone());
-        }
-    }
-    *d = result;
 }

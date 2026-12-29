@@ -1,7 +1,9 @@
 //! IGVM v1, one active SNP or TDX VP. The ownership map drives both leaf permissions
 //! and launch directives, including zero-backed and firmware-owned pages.
+use super::Windows;
 use super::{BASE, LIMIT, Layout, PAGE, Result, add, align, bytes, index, put};
 use silex_diag::ErrorCode;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 const BFV: u64 = 0xffff_f000;
 
@@ -26,14 +28,126 @@ enum Role {
     Cpuid,
     Guard,
     Reset,
+    DmaShared,
+    Mmio,
 }
 impl Role {
     fn flags(self) -> u64 {
         match self {
             Self::Code => 1,
-            Self::Data | Self::Zero => NX | 3,
-            _ => NX | 1,
+            Self::Data | Self::Zero | Self::DmaShared => NX | 3,
+            Self::Mmio => NX | 0x1b,
+            Self::ReadOnly | Self::Tables | Self::Descriptors | Self::Secrets | Self::Cpuid => {
+                NX | 1
+            }
+            Self::Guard | Self::Reset => 0,
         }
+    }
+}
+
+/// Keys are (depth, concatenated 9-bit indices from the root).
+/// Sorting by depth keeps parents first and preserves the original low layout.
+#[derive(Default)]
+pub struct IgvmPageTables {
+    buckets: BTreeSet<(u8, u64)>,
+    #[cfg(test)]
+    visits: usize,
+}
+impl IgvmPageTables {
+    /// Includes the PML4 root.
+    pub fn pages(&self) -> u64 {
+        1 + self.buckets.len() as u64
+    }
+
+    /// Plan a nonempty, page-aligned, half-open range. Discard the plan on error.
+    pub fn reserve(&mut self, range: Range<u64>) -> Result<()> {
+        let invalid = || {
+            format!(
+                "{:?}: invalid IGVM range or table budget exceeded",
+                ErrorCode::E0609_BOOT_IMAGE_LINK_FAILED
+            )
+        };
+        if range.start >= range.end
+            || range.end > 1 << 47
+            || !(range.start | range.end).is_multiple_of(PAGE)
+        {
+            return Err(invalid());
+        }
+        for (depth, shift) in [(1, 39), (2, 30), (3, 21)] {
+            for prefix in range.start >> shift..=(range.end - 1) >> shift {
+                #[cfg(test)]
+                {
+                    self.visits += 1;
+                }
+                let key = (depth, prefix);
+                if self.pages() == 64 && !self.buckets.contains(&key) {
+                    return Err(invalid());
+                }
+                self.buckets.insert(key);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn layout(&mut self, tables: u64, windows: &Windows, tdx: bool) -> Result<u64> {
+        for &(base, size) in windows.regions() {
+            self.reserve(base..add(base, size)?)?;
+        }
+        // Private-only images historically cover all eight low PT buckets.
+        if windows.regions().is_empty() && windows.dma_bytes().is_none() {
+            self.reserve(0..LIMIT)?;
+        }
+        // The tables themselves can extend the image into another PT bucket.
+        loop {
+            let pages = self.pages();
+            let end = add(tables, (pages + if tdx { 1 } else { 3 }) * PAGE)?;
+            if end > LIMIT {
+                return Err("boot memory limit exceeded".into());
+            }
+            self.reserve(BASE..end)?;
+            if pages == self.pages() {
+                return Ok(end);
+            }
+        }
+    }
+
+    fn encode(&self, base: u64, map: &PhysicalMap, tdx: bool) -> Result<Vec<u8>> {
+        let (private, shared) = if tdx { (0, 1 << 47) } else { (C, 0) };
+        let mut bytes = vec![0; index(self.pages() * PAGE)?];
+        let mut offsets = BTreeMap::from([((0, 0), 0)]);
+        for (i, &(depth, prefix)) in self.buckets.iter().enumerate() {
+            let offset = (i as u64 + 1) * PAGE;
+            let parent = offsets[&(depth - 1, prefix >> 9)];
+            put(
+                &mut bytes,
+                index(parent + (prefix & 511) * 8)?,
+                (base + offset) | private | 3,
+                8,
+            );
+            offsets.insert((depth, prefix), offset);
+        }
+        for (addr, role) in map.mapped() {
+            let bit = match role {
+                Role::DmaShared | Role::Mmio => shared,
+                Role::Code
+                | Role::ReadOnly
+                | Role::Data
+                | Role::Zero
+                | Role::Tables
+                | Role::Descriptors
+                | Role::Secrets
+                | Role::Cpuid => private,
+                Role::Guard | Role::Reset => return Err("unmappable IGVM page role".into()),
+            };
+            let pt = offsets[&(3, addr >> 21)];
+            put(
+                &mut bytes,
+                index(pt + ((addr >> 12) & 511) * 8)?,
+                addr | bit | role.flags(),
+                8,
+            );
+        }
+        Ok(bytes)
     }
 }
 
@@ -130,7 +244,7 @@ impl PhysicalMap {
         Ok(())
     }
 
-    fn layout(l: &Layout, idt: u64, tdx: bool) -> Result<Self> {
+    fn layout(l: &Layout, idt: u64, tdx: bool, windows: &Windows) -> Result<Self> {
         let mut map = Self::default();
         for (start, end, role) in [
             (BASE, l.ro, Role::Code),
@@ -138,7 +252,11 @@ impl PhysicalMap {
             (l.guard, l.stack, Role::Guard),
             (l.stack, l.data, Role::Zero),
             (l.data, l.bss, Role::Data),
-            (l.bss, l.tables, Role::Zero),
+            (
+                l.bss,
+                l.dma.map_or(l.tables, |(start, _)| start - PAGE),
+                Role::Zero,
+            ),
             (l.tables, idt, Role::Tables),
         ] {
             map.reserve(
@@ -146,6 +264,14 @@ impl PhysicalMap {
                 end.checked_sub(start).ok_or("reversed IGVM region")?,
                 role,
             )?;
+        }
+        if let Some((start, len)) = l.dma {
+            map.reserve(start - PAGE, PAGE, Role::Guard)?;
+            map.reserve(start, len, Role::DmaShared)?;
+            map.reserve(add(start, len)?, PAGE, Role::Guard)?;
+        }
+        for &(base, size) in windows.regions() {
+            map.reserve(base, size, Role::Mmio)?;
         }
         map.reserve(idt, PAGE, Role::Descriptors)?;
         let next = add(idt, PAGE)?;
@@ -164,10 +290,42 @@ impl PhysicalMap {
         Ok(map)
     }
 
-    fn pages(&self) -> impl Iterator<Item = (u64, Role)> + '_ {
+    fn mapped(&self) -> impl Iterator<Item = (u64, Role)> + '_ {
         self.0
             .iter()
-            .filter(|(_, role)| !matches!(role, Role::Guard))
+            .filter(|(_, role)| match role {
+                Role::Code
+                | Role::ReadOnly
+                | Role::Data
+                | Role::Zero
+                | Role::Tables
+                | Role::Descriptors
+                | Role::Secrets
+                | Role::Cpuid
+                | Role::DmaShared
+                | Role::Mmio => true,
+                Role::Guard | Role::Reset => false,
+            })
+            .flat_map(|(range, role)| range.clone().step_by(4096).map(move |addr| (addr, *role)))
+    }
+
+    fn measured(&self) -> impl Iterator<Item = (u64, Role)> + '_ {
+        self.0
+            .iter()
+            .filter(|(_, role)| {
+                matches!(
+                    role,
+                    Role::Code
+                        | Role::ReadOnly
+                        | Role::Data
+                        | Role::Zero
+                        | Role::Tables
+                        | Role::Descriptors
+                        | Role::Secrets
+                        | Role::Cpuid
+                        | Role::Reset
+                )
+            })
             .flat_map(|(range, role)| range.clone().step_by(4096).map(move |addr| (addr, *role)))
     }
 }
@@ -179,6 +337,21 @@ fn reset_page() -> [u8; 4096] {
     page[0xff0] = 0xe9;
     page[0xff1..0xff5].copy_from_slice(&super::ENTRY.wrapping_sub(0xffff_fff5).to_le_bytes());
     page
+}
+
+fn call_main(code: &mut Vec<u8>, l: &Layout, main: u64) -> Result<u64> {
+    if let Some((start, len)) = l.dma {
+        // The device receives the untagged GPA even on TDX.
+        super::imm(code, &[0xbf], start);
+        super::imm(code, &[0xbe], len);
+        super::imm(code, &[0xba], start);
+    }
+    code.push(0xe8);
+    let handler = add(BASE, code.len() as u64 + 4)?;
+    let displacement = i32::try_from(main.checked_sub(handler).ok_or("invalid IGVM entry")?)
+        .map_err(|_| "IGVM call out of range")?;
+    code.extend(displacement.to_le_bytes());
+    Ok(handler)
 }
 
 fn tdx_start(l: &Layout, main: u64, idt: u64) -> Result<(Vec<u8>, u64)> {
@@ -221,12 +394,7 @@ fn tdx_start(l: &Layout, main: u64, idt: u64) -> Result<(Vec<u8>, u64)> {
     imm(&mut code, &[0xf7, 0xc2], 1 << 28); // SEPT_VE_DISABLE
     let ve = branch(&mut code, 0x74);
     imm(&mut code, &[0x48, 0xc7, 0xc4], l.data); // aligned RSP, BSP only
-    let handler = add(BASE, add(code.len() as u64, 5)?)?;
-    imm(
-        &mut code,
-        &[0xe8],
-        main.checked_sub(handler).ok_or("invalid TDX main")?,
-    );
+    let handler = call_main(&mut code, l, main)?;
     let fatal = code.len();
     code.extend([0x31, 0xc0]); // TDG.VP.VMCALL ReportFatalError
     imm(&mut code, &[0xb9], 0x1c00);
@@ -244,17 +412,21 @@ fn tdx_start(l: &Layout, main: u64, idt: u64) -> Result<(Vec<u8>, u64)> {
     Ok((code, handler))
 }
 
-pub(super) fn emit(l: &Layout, linked: &[u8], main: u64, tdx: bool) -> Result<Vec<u8>> {
-    let idt = add(l.tables, 11 * PAGE)?;
-    let map = PhysicalMap::layout(l, idt, tdx)?;
+pub(super) fn emit(
+    l: &Layout,
+    linked: &[u8],
+    main: u64,
+    tdx: bool,
+    windows: &Windows,
+    plan: &IgvmPageTables,
+) -> Result<Vec<u8>> {
+    let idt = add(l.tables, plan.pages() * PAGE)?;
+    let map = PhysicalMap::layout(l, idt, tdx, windows)?;
     let (stub, handler) = if tdx {
         tdx_start(l, main, idt)?
     } else {
-        let handler = add(BASE, 5)?;
-        let displacement = i32::try_from(main.checked_sub(handler).ok_or("invalid IGVM entry")?)
-            .map_err(|_| "IGVM call out of range")?;
-        let mut stub = vec![0xe8];
-        stub.extend(displacement.to_le_bytes());
+        let mut stub = Vec::new();
+        let handler = call_main(&mut stub, l, main)?;
         stub.extend(TERMINATE);
         (stub, handler)
     };
@@ -269,30 +441,13 @@ pub(super) fn emit(l: &Layout, linked: &[u8], main: u64, tdx: bool) -> Result<Ve
         put(&mut desc, 546, idt, 8);
     }
     let reset = reset_page();
-    let private = if tdx { 0 } else { C };
-    let mut tables = vec![0; 11 * 4096];
-    // PML4 -> PDPT -> PD -> eight PTs covering the low 16 MiB.
-    for (n, slot) in [0, PAGE]
-        .into_iter()
-        .chain((2 * PAGE..2 * PAGE + 64).step_by(8))
-        .enumerate()
-    {
-        let child = add(l.tables, mul(add(n as u64, 1)?, PAGE)?)?;
-        put(&mut tables, index(slot)?, child | private | 3, 8);
-    }
-    for (addr, role) in map.pages() {
-        if matches!(role, Role::Reset) {
-            continue;
-        }
-        let slot = add(3 * PAGE, mul(addr / PAGE, 8)?)?;
-        put(&mut tables, index(slot)?, addr | private | role.flags(), 8);
-    }
+    let tables = plan.encode(l.tables, &map, tdx)?;
 
     // Platform and policy take 24 bytes each. Each directive takes 32,
     // including the four bytes of padding after the 20-byte VP context.
     let variable = add(
         48,
-        mul(add(map.pages().count() as u64, u64::from(!tdx))?, 32)?,
+        mul(add(map.measured().count() as u64, u64::from(!tdx))?, 32)?,
     )?;
     let headers = add(24, variable)?;
     let mut out = vec![0; index(align(headers, PAGE)?)?];
@@ -317,7 +472,7 @@ pub(super) fn emit(l: &Layout, linked: &[u8], main: u64, tdx: bool) -> Result<Ve
     out[38] = 1;
     put(&mut out, 56, if tdx { 2 } else { 0x0003_0000 }, 8);
     let mut pos = 72u64;
-    for (addr, role) in map.pages() {
+    for (addr, role) in map.measured() {
         let header = index(pos)?;
         pos = add(pos, 32)?;
         let offset = out.len();
@@ -339,7 +494,10 @@ pub(super) fn emit(l: &Layout, linked: &[u8], main: u64, tdx: bool) -> Result<Ve
                 addr.checked_sub(l.tables).ok_or("invalid table")?,
                 PAGE,
             )?,
-            _ => bytes(linked, l.file_offset(addr)?, PAGE)?,
+            Role::Guard | Role::DmaShared | Role::Mmio => {
+                return Err("non-private IGVM directive".into());
+            }
+            Role::Code | Role::ReadOnly | Role::Data => bytes(linked, l.file_offset(addr)?, PAGE)?,
         };
         put(h, 20, u64::from(word(offset as u64)?), 4);
         out.extend_from_slice(data);
@@ -373,18 +531,49 @@ mod tests {
         let mut map = PhysicalMap::default();
         map.reserve(BASE, PAGE, Role::Code).unwrap();
         map.reserve(BASE + PAGE, PAGE, Role::Guard).unwrap();
+        map.reserve(BASE + 2 * PAGE, PAGE, Role::DmaShared).unwrap();
+        map.reserve(LIMIT, PAGE, Role::Mmio).unwrap();
         map.reserve(BFV, PAGE, Role::Reset).unwrap();
         for (start, size) in [
             (u64::MAX - PAGE + 1, PAGE),
-            (BASE + 2 * PAGE + 1, PAGE),
-            (BASE + 2 * PAGE, PAGE - 1),
+            (BASE + 3 * PAGE + 1, PAGE),
+            (BASE + 3 * PAGE, PAGE - 1),
             (BASE - PAGE, 2 * PAGE),
             (BASE + PAGE, PAGE),
+            (BASE + 2 * PAGE, PAGE),
+            (LIMIT, PAGE),
             (BFV - PAGE, 2 * PAGE),
         ] {
             let error = map.reserve(start, size, Role::Data).unwrap_err();
             assert!(error.starts_with("E0609_BOOT_IMAGE_LINK_FAILED"), "{error}");
         }
-        assert_eq!(map.pages().map(|(a, _)| a).collect::<Vec<_>>(), [BASE, BFV]);
+        assert_eq!(
+            map.measured().map(|(a, _)| a).collect::<Vec<_>>(),
+            [BASE, BFV]
+        );
+        assert_eq!(
+            map.mapped().map(|(a, _)| a).collect::<Vec<_>>(),
+            [BASE, BASE + 2 * PAGE, LIMIT]
+        );
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    #[test]
+    fn bounded_planning() {
+        let mut exact = IgvmPageTables::default();
+        exact.reserve(0..61 << 21).unwrap();
+        assert_eq!(exact.pages(), 64);
+        for range in [0..62 << 21, (1 << 32)..(1 << 47)] {
+            let mut plan = IgvmPageTables::default();
+            let start = std::time::Instant::now();
+            let error = plan.reserve(range).unwrap_err();
+            let elapsed = start.elapsed();
+            assert!(error.starts_with("E0609_BOOT_IMAGE_LINK_FAILED"));
+            assert_eq!((plan.pages(), plan.visits), (64, 64));
+            assert!(elapsed < std::time::Duration::from_millis(1), "{elapsed:?}");
+        }
     }
 }

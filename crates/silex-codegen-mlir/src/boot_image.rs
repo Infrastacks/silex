@@ -1,5 +1,5 @@
 //! Closed-world linker for the x86-64 freestanding compiler object subset.
-//! All address arithmetic after layout is bounded by LIMIT. File offsets in
+//! Low guest RAM is bounded by LIMIT. File offsets in
 //! input objects are never used as machine addresses.
 //! The VMM must supply the static 16 MiB low-memory layout and reserve each
 //! requested MMIO range outside RAM. The stub does not discover the memory map.
@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 mod igvm;
+pub use igvm::IgvmPageTables;
 
 type Result<T> = std::result::Result<T, String>;
 const PAGE: u64 = 4096;
@@ -368,7 +369,6 @@ impl Windows {
         let end = add(base, size)?;
         if self.count == 8
             || base < LIMIT
-            || end > 0xffff_f000
             || size == 0
             || !base.is_multiple_of(PAGE)
             || !size.is_multiple_of(PAGE)
@@ -680,8 +680,14 @@ pub fn build_with_windows(
     windows: Windows,
 ) -> Result<Vec<u8>> {
     let is_igvm = matches!(format, Format::IgvmSevSnp | Format::IgvmTdx);
-    if is_igvm && (!windows.regions().is_empty() || windows.dma_bytes().is_some()) {
-        return Err("IGVM requires private RAM only".into());
+    // The legacy stub writes only the low 32 bits of MMIO addresses.
+    let ceiling = if is_igvm { 1 << 47 } else { 0xffff_f000 };
+    if windows
+        .regions()
+        .iter()
+        .any(|&(base, size)| base + size > ceiling)
+    {
+        return Err("boot MMIO window exceeds address limit".into());
     }
     let mut objects = inputs
         .iter()
@@ -719,14 +725,10 @@ pub fn build_with_windows(
     let tail = align(place(3, bss)?, PAGE)?;
     let dma = windows.dma.map(|len| (tail + PAGE, len));
     let tables = dma.map_or(tail, |(start, len)| start + len + PAGE);
+    let tdx = matches!(format, Format::IgvmTdx);
+    let mut plan = IgvmPageTables::default();
     let (end, runs) = if is_igvm {
-        // Only SNP requires two additional low pages for secrets and CPUID.
-        let pages = if matches!(format, Format::IgvmTdx) {
-            12
-        } else {
-            14
-        };
-        (add(tables, pages * PAGE)?, Vec::new())
+        (plan.layout(tables, &windows, tdx)?, Vec::new())
     } else {
         windows.tables(tables)
     };
@@ -763,7 +765,7 @@ pub fn build_with_windows(
     }
     let main = entry.ok_or("missing silex_main")?;
     if is_igvm {
-        return igvm::emit(&layout, &out, main, matches!(format, Format::IgvmTdx));
+        return igvm::emit(&layout, &out, main, tdx, &windows, &plan);
     }
     let stub = layout.stub(main)?;
     out[index(PAGE)?..index(PAGE)? + stub.len()].copy_from_slice(&stub);

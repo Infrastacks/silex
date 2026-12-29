@@ -2145,6 +2145,16 @@ static silex_gpu_status_t attest(silex_gpu_session_t s, const uint8_t *nonce, ui
  * Internal helpers call only unlocked helpers. */
 static pthread_mutex_t runtime_lock = PTHREAD_MUTEX_INITIALIZER;
 
+silex_gpu_status_t silex_gpu_session_activate_confidential(
+    silex_gpu_session_t s, const silex_gpu_cc_policy_t *policy) {
+    pthread_mutex_lock(&runtime_lock);
+    silex_gpu_status_t status = !initialized ? SILEX_GPU_ERR_NOT_INITIALIZED
+                                : !policy ? SILEX_GPU_ERR_INVALID_ARG
+                                          : validate_session(s);
+    pthread_mutex_unlock(&runtime_lock);
+    return status ? status : SILEX_GPU_ERR_ATTESTATION_REQUIRED;
+}
+
 silex_gpu_status_t silex_gpu_rt_init(uint32_t version) {
     pthread_mutex_lock(&runtime_lock);
     silex_gpu_status_t result = rt_init(version);

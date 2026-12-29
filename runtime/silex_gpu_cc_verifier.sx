@@ -1,0 +1,108 @@
+module silex_gpu_cc_verifier
+import std.crypto.hash {
+    ct_eq
+};
+
+import std.tee {
+    verify_gpu_evidence_v2,
+    VerifiedGpuIdentityV2,
+    verify_blackwell_gpu_evidence_v1,
+    VerifiedBlackwellGpuIdentity
+};
+
+// Return the complete DER element length, or zero. With the 64 KiB
+// element bound, canonical lengths need at most two payload octets.
+fn sequence_len(let b: Slice[u8]) -> usize {
+    if b.len < 2 || b[0] != 48u8 {
+        return 0usize;
+    }
+    var n = b[1] as usize;
+    var header = 2usize;
+    if n == 129 {
+        if b.len < 3 || b[2] < 128u8 {
+            return 0usize;
+        }
+        n = b[2] as usize;
+        header = 3usize;
+    } else if n == 130 {
+        if b.len < 4 || b[2] == 0u8 {
+            return 0usize;
+        }
+        n = (b[2] as usize) * 256 + (b[3] as usize);
+        header = 4usize;
+    } else if n >= 128 {
+        return 0usize;
+    }
+    let total = header + n;
+    if total > 65536 || total > b.len {
+        return 0usize;
+    }
+    total
+}
+
+export "C" fn silex_cc_verify_gpu_evidence(
+    copy profile: u32,
+    let raw_sxga: Slice[u8],
+    let trusted_root_der: Slice[u8],
+    let edge_crls_der: Slice[u8],
+    copy required_edge_mask: u8,
+    copy now_utc_secs: u64,
+    let expected_nonce: Slice[u8],
+    let expected_fwid: Slice[u8],
+    let expected_measurement_record_sha384: Slice[u8]
+) -> u32 {
+    if expected_nonce.len != 32 || expected_fwid.len != 48 || expected_measurement_record_sha384.len != 48 {
+        return 0u32;
+    }
+    if profile == 1u32 {
+        match verify_gpu_evidence_v2(
+            raw_sxga,
+            trusted_root_der,
+            edge_crls_der,
+            required_edge_mask,
+            now_utc_secs,
+            expected_nonce,
+            expected_measurement_record_sha384
+        ) {
+            Option::None => 0u32,
+            Option::Some(id) => {
+                let fw = id.fwid();
+                if id.covered_edge_mask() == required_edge_mask && ct_eq(fw[..], expected_fwid) {
+                    1u32
+                } else {
+                    0u32
+                }
+            }
+        }
+    } else if profile == 2u32 && required_edge_mask == 0u8 {
+        let split = sequence_len(edge_crls_der);
+        if split == 0 || split == edge_crls_der.len {
+            return 0u32;
+        }
+        if sequence_len(edge_crls_der[split..]) != edge_crls_der.len - split {
+            return 0u32;
+        }
+        match verify_blackwell_gpu_evidence_v1(
+            raw_sxga,
+            trusted_root_der,
+            edge_crls_der[..split],
+            edge_crls_der[split..],
+            now_utc_secs,
+            expected_nonce,
+            expected_fwid,
+            expected_measurement_record_sha384
+        ) {
+            Option::None => 0u32,
+            Option::Some(id) => {
+                let fw = id.fwid();
+                if ct_eq(fw[..], expected_fwid) {
+                    1u32
+                } else {
+                    0u32
+                }
+            }
+        }
+    } else {
+        0u32
+    }
+}

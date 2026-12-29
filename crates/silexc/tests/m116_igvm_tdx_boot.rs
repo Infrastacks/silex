@@ -119,19 +119,27 @@ fn invalid_modes_and_entry() {
     );
 }
 #[test]
-fn private_only() {
-    const WINDOWS: &str = "does not support MMIO or shared DMA windows";
+fn shared_windows() {
+    const DMA: &str =
+        "fn main(sink root:RootCap,inout dma:MutSlice[u8]@dma_shared,copy dma_phys:u64){}";
+    const ROOT: &str = "fn main(sink root:RootCap){}";
     for tee in [TDX, SNP] {
         let d = wasi::temp();
-        d.source("fn main(sink root:RootCap){}");
         for flag in ["--boot-mmio=0xfe000000:4096", "--boot-dma-shared=4096"] {
-            reject(
-                &d,
-                "m.sx",
+            d.source(if flag.contains("dma") { DMA } else { ROOT });
+            d.run(
+                &[
+                    "build",
+                    "m.sx",
+                    "--release",
+                    "--freestanding",
+                    "--emit=exe",
+                    IGVM,
+                    tee,
+                    flag,
+                ],
                 X86,
-                &["--release", IGVM, tee, flag],
-                UNSUPPORTED,
-                WINDOWS,
+                None,
             );
         }
         for setting in [
@@ -146,7 +154,35 @@ fn private_only() {
                 format!("[package]\nname = \"m\"\nversion = \"0.1.0\"\n{setting}\n"),
             )
             .unwrap();
-            reject(&d, ".", X86, &["--release", IGVM, tee], UNSUPPORTED, WINDOWS);
+            d.source(if setting.contains("dma_shared_bytes") {
+                DMA
+            } else {
+                ROOT
+            });
+            if setting.starts_with("[build]") || setting.contains("dma_shared =") {
+                reject(
+                    &d,
+                    ".",
+                    X86,
+                    &["--release", IGVM, tee],
+                    "\"code\":\"E0506_INVALID_MANIFEST\"",
+                    "unknown",
+                );
+            } else {
+                d.run(
+                    &[
+                        "build",
+                        ".",
+                        "--release",
+                        "--freestanding",
+                        "--emit=exe",
+                        IGVM,
+                        tee,
+                    ],
+                    X86,
+                    None,
+                );
+            }
         }
     }
 }
@@ -337,9 +373,15 @@ fn writable_sections() {
     }
     let mut dma_win = Windows::default();
     dma_win.set_dma(4096).unwrap();
+    let image = build_with_windows(&objects, Format::IgvmTdx, 16384, dma_win).unwrap();
+    let pages = parse(&image);
+    let root = u64::from(u32_at(pages[&BASE].unwrap(), 19));
+    for addr in [root - 3 * P, root - 2 * P, root - P] {
+        assert!(!pages.contains_key(&addr));
+    }
     assert_eq!(
-        build_with_windows(&objects, Format::IgvmTdx, 16384, dma_win).unwrap_err(),
-        "IGVM requires private RAM only"
+        build_with_windows(&objects, Format::IgvmTdx, max_stack, dma_win).unwrap_err(),
+        "boot memory limit exceeded"
     );
 }
 

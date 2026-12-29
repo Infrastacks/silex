@@ -53,7 +53,8 @@ fn pvh() {
 }
 #[test]
 fn rejected() {
-    const WINDOWS: &str = "SEV-SNP IGVM does not support MMIO or shared DMA windows";
+    const DMA: &str =
+        "fn main(sink root:RootCap,inout dma:MutSlice[u8]@dma_shared,copy dma_phys:u64){}";
     const FORMAT: &str = "--boot-tee is only valid with --boot-format=igvm";
     const TEE: &str = "--boot-format=igvm requires --boot-tee=sev-snp";
     const MODE: &str =
@@ -73,10 +74,6 @@ fn rejected() {
         (&["--boot-format=pvh", "--boot-tee=tdx"], FORMAT),
         (&["--boot-format=pvh", SNP], FORMAT),
         (&["--boot-format=multiboot2", SNP], FORMAT),
-        (&[IGVM, SNP, "--boot-mmio=0xfe000000:4096"], WINDOWS),
-        (&[IGVM, SNP, "--boot-dma-shared=65536"], WINDOWS),
-        (&[IGVM, SNP, "--boot-dma-shared=1"], WINDOWS),
-        (&[IGVM, SNP, "--boot-mmio=bad"], WINDOWS),
     ] {
         assert!(
             reject("m.sx", &FLAGS, X86, opts).contains(message),
@@ -93,6 +90,20 @@ fn rejected() {
     for target in ["aarch64-unknown-none-elf", "x86_64-unknown-linux-gnu"] {
         assert!(reject("m.sx", &FLAGS, target, &[IGVM, SNP]).contains(MODE));
     }
+    for bad in ["--boot-dma-shared=1", "--boot-mmio=bad"] {
+        let mut args = vec!["build", "m.sx", IGVM, SNP, bad];
+        args.extend(FLAGS);
+        d.run(&args, X86, Some("E0609_BOOT_IMAGE_LINK_FAILED"));
+    }
+    assert_eq!(
+        &build(&d, &[IGVM, SNP, "--boot-mmio=0xfe000000:4096"])[..4],
+        b"IGVM"
+    );
+    d.source(DMA);
+    assert_eq!(
+        &build(&d, &[IGVM, SNP, "--boot-dma-shared=65536"])[..4],
+        b"IGVM"
+    );
     let workspace = wasi::temp();
     fs::write(
         workspace.0.join("silex.toml"),
@@ -101,7 +112,6 @@ fn rejected() {
     .unwrap();
     let member = workspace.0.join("guest");
     fs::create_dir(&member).unwrap();
-    fs::copy(d.0.join("m.sx"), member.join("m.sx")).unwrap();
     for setting in [
         "[boot]\nmmio = [{base=0xfe000000,size=4096}]",
         "[boot]\ndma_shared_bytes = 65536",
@@ -110,15 +120,23 @@ fn rejected() {
     ] {
         let manifest = format!("[package]\nname = \"guest\"\nversion = \"0.1.0\"\n{setting}\n");
         fs::write(d.0.join("silex.toml"), &manifest).unwrap();
-        assert!(reject(".", &FLAGS, X86, &[IGVM, SNP]).contains(WINDOWS));
-        fs::write(member.join("silex.toml"), manifest).unwrap();
-        let mut args = vec!["build", ".", "-p", "guest", IGVM, SNP];
+        d.source(if setting.contains("dma_shared_bytes") {
+            DMA
+        } else {
+            "fn main(sink root:RootCap){}"
+        });
+        fs::copy(d.0.join("m.sx"), member.join("m.sx")).unwrap();
+        let error = setting
+            .starts_with("[build]")
+            .then_some("E0506_INVALID_MANIFEST");
+        let mut args = vec!["build", ".", IGVM, SNP];
         args.extend(FLAGS);
-        let output = workspace.run(&args, X86, Some("\"code\":\"E0604_UNSUPPORTED_TARGET\""));
-        assert!(
-            output.contains(WINDOWS) && !output.contains("E0506"),
-            "{output}"
-        );
+        let output = d.run(&args, X86, error);
+        assert!(!output.contains("E0604"), "{output}");
+        fs::write(member.join("silex.toml"), manifest).unwrap();
+        args.extend(["-p", "guest"]);
+        let output = workspace.run(&args, X86, error);
+        assert!(!output.contains("E0604"), "{output}");
     }
 }
 #[test]

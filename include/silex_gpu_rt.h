@@ -54,6 +54,31 @@ silex_gpu_status_t silex_gpu_rt_init(uint32_t abi_version);
 void silex_gpu_rt_shutdown(void);
 silex_gpu_status_t silex_gpu_session_open(uint32_t mode, uint32_t protection,
                                          uint32_t device_ordinal, silex_gpu_session_t *out_session);
+enum {
+    SILEX_GPU_ATTEST_PROFILE_HOPPER_V2 = 1,
+    SILEX_GPU_ATTEST_PROFILE_BLACKWELL_V1 = 2
+};
+
+/* Keep the policy and DER slices readable for the call. The runtime
+ * snapshots the fields, checks bounds, then copies DER before verification.
+ * Confidential sessions permit attestation only until activation succeeds. */
+typedef struct {
+    uint32_t profile;
+    uint32_t flags;                     /* zero */
+    const uint8_t *trusted_root_der;
+    uint64_t trusted_root_len;          /* 1..4096 bytes */
+    const uint8_t *edge_crls_der;       /* Hopper: 1..4 concatenated DER CRLs.
+                                          Blackwell: root then intermediate. */
+    uint64_t edge_crls_len;             /* 1..262144 or 1..131072 respectively */
+    uint64_t min_utc_secs;              /* mandatory clock floor, 1..253402300799 */
+    uint8_t required_edge_mask;         /* Hopper: 1..15 including root. Blackwell: 0. */
+    uint8_t _pad[7];                    /* zero */
+    uint8_t expected_fwid[48];
+    uint8_t expected_measurement_record_sha384[48];
+} silex_gpu_cc_policy_t;
+
+silex_gpu_status_t silex_gpu_session_activate_confidential(
+    silex_gpu_session_t session, const silex_gpu_cc_policy_t *policy);
 silex_gpu_status_t silex_gpu_session_close(silex_gpu_session_t session);
 silex_gpu_status_t silex_gpu_stream_create(silex_gpu_session_t session,
                                           silex_gpu_stream_t *out_stream);

@@ -3260,8 +3260,21 @@ fn igvm_boundaries() {
             reject_args(&lab, &args, UNSUPPORTED, needle);
         }
         for window in [&mmio, &dma] {
-            let needle = "does not support MMIO or shared DMA windows";
-            reject(&lab, "m.sx", &[tee, window], UNSUPPORTED, needle);
+            if window == &dma {
+                write(
+                    "m.sx",
+                    "module m fn main(sink root:RootCap,inout dma:MutSlice[u8]@dma_shared,copy dma_phys:u64){}",
+                );
+            }
+            lab.silexc(
+                &[
+                    &BOOT[..],
+                    &["m.sx", "--emit=exe", "--boot-format=igvm", tee, window],
+                ]
+                .concat(),
+            );
+            assert_eq!(&fs::read(lab.0.join("out/m")).unwrap()[..4], b"IGVM");
+            fs::remove_dir_all(lab.0.join("out")).unwrap();
         }
         for main in ["fn main(){}", "fn main(let root:RootCap){}"] {
             write("m.sx", &format!("module m {main}"));

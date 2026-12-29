@@ -645,10 +645,9 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
     }
 
     let input_path = Path::new(&input_str);
-    let igvm = mode.is_igvm();
     if member.is_none()
         && matches!(cmd, "check" | "build" | "test" | "lock" | "inspect")
-        && let Some(status) = workspace::dispatch(args, input_path, selected, diag_fmt, igvm)
+        && let Some(status) = workspace::dispatch(args, input_path, selected, diag_fmt)
     {
         return status;
     }
@@ -686,11 +685,6 @@ fn run(args: &[String], member: Option<&workspace::Member>) -> ExitCode {
         manifest_name,
     }) = checked
     else {
-        if igvm {
-            workspace::diagnose_igvm_windows(&mut diags, |file| {
-                sources.get(file).map(|f| f.content.as_str())
-            });
-        }
         emit_diagnostics(diag_fmt, &diags, &sources);
         return ExitCode::FAILURE;
     };
@@ -1784,7 +1778,7 @@ fn print_usage() {
         "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2|igvm] [--boot-tee=sev-snp|tdx] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared <size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,spv-bin,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
     println!(
-        "  IGVM requires --boot-tee=sev-snp or --boot-tee=tdx and private RAM only (no MMIO, shared DMA or port I/O)."
+        "  IGVM requires --boot-tee=sev-snp or --boot-tee=tdx and rejects port I/O."
     );
     println!(
         "  silexc test <file.sx|dir|silex.toml> [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|armv8-dotprod] [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--diag=human|json]"
