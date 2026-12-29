@@ -65,8 +65,8 @@ fn governance_and_attribution() {
         "SECURITY.md",
         &[
             contact,
+            "v2.14.x",
             "v2.13.x",
-            "v2.12.x",
             "v1.0.x",
             "GitHub Private Vulnerability Reporting",
             "SHA256:4CumIxg28usg07kgzVCSUV6xvrqC79aw1Rnb2+6l18M",

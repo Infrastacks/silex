@@ -87,6 +87,22 @@ fn doc_sx_blocks_compile() {
                     fs::write(&file, &code).unwrap();
                     (true, file)
                 }
+                ",strict-read" | ",tdx-mmio" => {
+                    let pkg = case.0.join(format!("native_{checked}_{idx}"));
+                    fs::create_dir_all(&pkg).unwrap();
+                    let grant = if tag == ",tdx-mmio" {
+                        cmd.args(["--target", "x86_64-unknown-none-elf", "--freestanding"]);
+                        "Unsafe"
+                    } else {
+                        r#"Fs[ReadOnly, Root(\"/keys\")]"#
+                    };
+                    fs::write(
+                        pkg.join("silex.toml"),
+                        format!("[package]\nname=\"example\"\nversion=\"1.0.0\"\n[policy]\ncapabilities=[\"{grant}\"]\n"),
+                    ).unwrap();
+                    fs::write(pkg.join("main.sx"), &code).unwrap();
+                    (true, pkg)
+                }
                 ",wasi" => {
                     let pkg = case.0.join(format!("wasi_{checked}_{idx}"));
                     fs::create_dir_all(&pkg).unwrap();

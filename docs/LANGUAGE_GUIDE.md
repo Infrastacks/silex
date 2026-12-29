@@ -1,6 +1,6 @@
 # Silex Language Guide
 
-This guide tours Silex (`v2.13.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
+This guide tours Silex (`v2.14.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
 
 ---
 
@@ -443,14 +443,42 @@ kernel fn scale_tile(
 }
 ```
 
-### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.13`)
+### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.14`)
 
 - **Freestanding PVH / Multiboot2 images:** Compile bare-metal x86-64 kernels with `silexc build examples/freestanding_vm/main.sx --freestanding --release --emit=exe --target=x86_64-unknown-none-elf --boot-format=pvh --no-cache` (pure-Rust ELF64 builder, 4 KiB hardware `W^X` paging, unmapped 4 KiB stack guard page, `12,288 B` bootable image).
 - **Virtual `[workspace]` manifests (`E0513`):** Declare `[workspace] members = [...]` with sibling `[dependencies.<name>] workspace = true` in flat closures, select a member with `-p <name>`, and format explicit `.sx` files or clean explicit nested virtual manifests (`silexc fmt --check <stage>/silex.toml`) with full confinement.
 - **Target ISA profiles (`--cpu-profile`):** Select `--cpu-profile=x86-64-v3` (AVX2 `vpmaddwd`) or `--cpu-profile=armv8-dotprod` (Linux `sdot.4s`) on hosted `--release` builds (or `[build] cpu_profile = "..."` in `silex.toml`). Hosted executables embed a strictly baseline startup CPU guard before `__silex_sandbox_init`; `--emit=obj` and `--emit=lib` carry no guard and require a compatible host CPU.
 - **AVX-VNNI-INT8 (`v2.12`):** Select `--cpu-profile=x86-64-vnni-int8` with `--release --target=x86_64-unknown-linux-gnu` to lower signed 8-bit and Q4 dot products to `vpdpbssd`. The source does not change. Use Clang 16 or later (`E0603`). Other targets give `E0604`. The program exits with code 126 at startup if the CPU or the operating system lacks the required support.
 - **AVX-512 VNNI (`v2.13`):** Select `--cpu-profile=x86-64-avx512-vnni` with the same target to lower those dot products to `vpdpbusd`. Use Clang 18 or later (`E0603`). The startup guard also requires AVX512F/DQ/BW/VL, AVX512_VNNI and operating system support for the ZMM state.
-- **IGVM shared windows (`v2.13`):** Add `--boot-mmio` or `--boot-dma-shared` to a `--boot-format=igvm` build for SEV-SNP or TDX. The host controls the initial contents of IGVM DMA memory, unlike the zeroed PVH window, so validate everything that you read from it. The host must convert the range to shared memory before entry.
+- **IGVM shared windows (`v2.14`)** support `--boot-mmio` and `--boot-dma-shared`. The guest converts host-backed DMA memory with SEV-SNP PSC or TDX MapGPA before `silex_main`. Validate all shared data. The dedicated `#VC` and `#VE` handlers terminate the guest.
+
+#### Read a private file on a hosted target
+
+Grant `Fs[ReadOnly, Root("/keys")]` in the manifest. Open an owner-only regular file with `FS_OPEN_READ`. The caller must close the handle. A successful read clears the unused tail. An error clears the full slice. Authenticate the data before use.
+
+```sx,strict-read
+module keys
+fn load(inout h: FileHandle[ReadOnly, Root("/keys")],
+        inout dst: MutSlice[u8]@enclave) -> Result[usize, i32] {
+    fs_read_enclave_strict(inout h, inout dst)
+}
+```
+
+#### Request trapping MMIO from a TDX guest
+
+Grant `Unsafe` and build with `--release --freestanding --target x86_64-unknown-none-elf`. Map `--boot-mmio=0xfeb00000:4096` for this example. The caller must check the region against the boot configuration. Supply at least two output words. Check both the return value and `out[0]` before using `out[1]`.
+
+```sx,tdx-mmio
+module device
+fn read_status(inout out: MutSlice[u64]@host, let u: cap Unsafe) -> u64 {
+    let r = mmio_region(0xfeb00000u64, 4096u64, ReadOnly, u32);
+    tee_tdx_mmio_read_u32(r, 0usize, inout out)
+}
+fn write_command(copy value: u32, inout out: MutSlice[u64]@host, let u: cap Unsafe) -> u64 {
+    let r = mmio_region(0xfeb00000u64, 4096u64, WriteOnly, u32);
+    tee_tdx_mmio_write_u32(r, 4usize, value, inout out)
+}
+```
 
 ### 11.5 Read-Only Snapshot Mapping (`MmapRo`) & Scoped Multi-Core Parallelism (`par_for_chunks`) (`v2.7`)
 
@@ -548,13 +576,13 @@ If an issuer in your device chain cannot sign CRLs, clear that edge's bit and co
 
 ---
 
-## 12. Known Limitations (`v2.13.0`)
+## 12. Known Limitations (`v2.14.0`)
 
-The following features are intentionally out of scope for `v2.13.0`:
+The following features are intentionally out of scope for `v2.14.0`:
 
 - **TLS 1.2, 0-RTT, PSK resumption & client-side SPIFFE server-SVID verification:** `std.tls` implements RFC 8446 TLS 1.3 with X25519, AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, ChaCha20-Poly1305/SHA-256, Ed25519 and constant-time RFC 6979 P-256 signing, mutual TLS (`tls_server_init_mtls`, `tls_server_init_mtls_strict`, `tls_client_init_mtls`), strict EKU enforcement (`X509EkuPolicy::RequireExplicit`), immediate fail-closed `tls_close`, `tls_peer_anchor_index`, server-side multi-CA-safe SPIFFE X.509-SVID extraction (`tls_peer_spiffe_id`, `tls_peer_leaf_sha256`), and offline RFC 5280 DER CRL verification with authenticated metadata (`x509_verify_crl`, `x509_verify_crl_with_meta`, `x509_verify_crl_issuer`); HelloRetryRequest, 0-RTT, PSK resumption, post-handshake auth, and TLS-client server-SVID verification remain out of scope.
 - **Vulkan and VNNI hardware tests:** `runtime/silex_gpu_rt_vk.c` loads `--emit=spv-bin` modules on 64-bit Linux and is tested only with a mock driver. The host must authenticate each module against a trusted `spirv_sha256`, because the runtime does not sandbox shaders. The `x86-64-vnni-int8` and `x86-64-avx512-vnni` profiles are checked by disassembly and simulated CPUID values, not on a physical CPU with those instructions.
-- **Physical GPU/TEE hardware CI & IGVM device access:** `runtime/silex_gpu_rt_cuda.c` is mock-`libcuda`/mock-NVML CI-verified on macOS and Linux (not physical-GPU hardware-tested) and keeps `REAL + CONFIDENTIAL` sessions attest-only until `silex_gpu_session_activate_confidential` succeeds in an opt-in build that links `runtime/silex_gpu_cc_verifier.sx` (`SXGA` v1 SPDM 1.1 evidence verified offline for **NVIDIA Hopper** via `std.tee::verify_gpu_evidence_v1 -> Option[VerifiedGpuIdentity]` and **NVIDIA Blackwell** 5-cert `DiceTcbInfo` `.5.4.1.1` via `std.tee::verify_blackwell_gpu_evidence_v1 -> Option[VerifiedBlackwellGpuIdentity]`; Blackwell `MultiTcbInfo` `.5.4.5`, SPDM 1.2, `NVDAOD` opaque v2 and physical-GPU compute launches remain deferred to `v2.14.0+`). `std.tee` provides offline AMD Milan/Genoa (v2/v3/v5) and AMD Turin (v3/v5) ARK→ASK→VCEK + complete direct ASK CRL verification (`verify_sev_snp_report_with_chain_ex`) and Intel TDX DCAP Quote v4 mandatory dual-CRL (`verify_tdx_quote_v4_with_crls`) plus offline signed Intel PCS `TcbInfo` v3 / `QEIdentity` v2 verification (`verify_tdx_quote_v4_with_pcs -> Option[VerifiedTdxPcsIdentity]`) against caller-pinned roots (AMD Venice and physical TEE silicon execution remain deferred). Freestanding `x86_64-unknown-none-elf` provides pure-Rust IGVM v1 guest packaging for both SEV-SNP (`--boot-tee=sev-snp`) and single-vCPU Intel TDX (`--boot-tee=tdx`) plus `tee_vmgexit`, `tee_pvalidate`, allowlisted `tee_tdcall` `{1, 3, 4, 6}`, and `tee_tdcall_rtmr_extend` (verified via independent parsers and `llvm-objdump`); IGVM MMIO/DMA windows are shared mappings only: the host must convert the DMA range before entry, and MMIO must not trap. Guest `PSC`/`MapGPA` conversion, `#VC`/`#VE` handling, multiple vCPUs and live KVM SEV-SNP/TDX silicon boot remain deferred to `v2.14.0+`.
+- **Physical GPU/TEE hardware CI & IGVM device access:** `runtime/silex_gpu_rt_cuda.c` is mock-`libcuda`/mock-NVML CI-verified on macOS and Linux (not physical-GPU hardware-tested) and keeps `REAL + CONFIDENTIAL` sessions attest-only until `silex_gpu_session_activate_confidential` succeeds in an opt-in build that links `runtime/silex_gpu_cc_verifier.sx` (`SXGA` v1 SPDM 1.1 evidence verified offline for **NVIDIA Hopper** via `std.tee::verify_gpu_evidence_v1 -> Option[VerifiedGpuIdentity]` and **NVIDIA Blackwell** 5-cert `DiceTcbInfo` `.5.4.1.1` via `std.tee::verify_blackwell_gpu_evidence_v1 -> Option[VerifiedBlackwellGpuIdentity]`; Blackwell `MultiTcbInfo` `.5.4.5`, SPDM 1.2, `NVDAOD` opaque v2 and physical-GPU compute launches remain deferred to `v2.15.0+`). `std.tee` provides offline AMD Milan/Genoa (v2/v3/v5) and AMD Turin (v3/v5) ARK→ASK→VCEK + complete direct ASK CRL verification (`verify_sev_snp_report_with_chain_ex`) and Intel TDX DCAP Quote v4 mandatory dual-CRL (`verify_tdx_quote_v4_with_crls`) plus offline signed Intel PCS `TcbInfo` v3 / `QEIdentity` v2 verification (`verify_tdx_quote_v4_with_pcs -> Option[VerifiedTdxPcsIdentity]`) against caller-pinned roots (AMD Venice and physical TEE silicon execution remain deferred). Freestanding `x86_64-unknown-none-elf` provides pure-Rust IGVM v1 guest packaging for both SEV-SNP (`--boot-tee=sev-snp`) and single-vCPU Intel TDX (`--boot-tee=tdx`) plus `tee_vmgexit`, `tee_pvalidate`, allowlisted `tee_tdcall` `{1, 3, 4, 6}`, and `tee_tdcall_rtmr_extend` (verified via independent parsers and `llvm-objdump`). Shared-window fault handlers terminate the guest. General instruction emulation, multiple vCPUs and live KVM SEV-SNP/TDX boot tests remain deferred.
 - **Packed SIMD on SPIR-V:** Portable SIMD supports `v4f32`, `v8f32`, `v8f16`, `v8bf16`, `v16i8`, and `v4i32` on CPU backends with strictly non-wrapping scaled-loop bounds/overflow elision; unsupported packed `v8bf16` and `v4i32` operations on SPIR-V reject upfront with `E0604_UNSUPPORTED_TARGET`.
 - **Open-world dynamic dispatch (vtables):** Silex provides bounded closed-world `dyn Trait[T1, T2, ...]` (`1..=64` concrete types, zero heap) rather than open-world heap vtables.
 - **Existential quantifiers (`exists`):** Only single-view `@host` universal range contracts `(forall i in lo..hi: P)` are supported (no nested `forall`, no multi-array relational quantifiers, no non-`@host` quantifiers).

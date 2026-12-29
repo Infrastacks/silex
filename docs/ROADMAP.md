@@ -184,13 +184,19 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 
 ---
 
-## Release 16: `v2.14.0+` (Planned) — Physical Hardware CI, Guest Page Conversion & Newer Evidence
+## Release 16 — `v2.14.0` shipped (M128–M131)
 
-These items are deferred from `v2.13.0`:
+- **M128** shipped `fs_read_enclave_strict` with descriptor checks and volatile clearing.
+- **M129** shipped guest PSC and MapGPA conversion for IGVM DMA windows and fail-closed `#VC` and `#VE` handlers.
+- **M130** shipped eight capability-gated TDX MMIO intrinsics for freestanding x86-64.
+- **M131** shipped the three-lane seeded release gate, CI and release parity, version update, CLI help and documentation.
+
+## Release 17 — `v2.15.0+` planned
+
+These items are deferred from `v2.14.0`:
 
 - **Physical silicon CI:** KVM AMD SEV-SNP and Intel TDX boot tests, NVIDIA H100/B200 CUDA, NVML and Vulkan tests, and execution on AVX-VNNI-INT8 and AVX-512 VNNI CPUs.
-- **Strict enclave file reads (`F-032`):** `fs_read_enclave_strict`.
-- **Guest page conversion and exception handling:** `PSC` for SEV-SNP, `MapGPA` for TDX, and `#VC` and `#VE` handlers, so that a guest can convert its own shared memory and use MMIO that traps.
+- **Device fault emulation:** Recovery from arbitrary trapping loads and stores remains out of scope for the fatal handlers.
 - **Multiple vCPUs:** Startup of application processors in IGVM images.
 - **Blackwell multi-FWID evidence and SPDM 1.2:** `MultiTcbInfo` (`2.23.133.5.4.5`), SPDM 1.2 with the VCA transcript, and `NVDAOD` opaque v2, after checks against real hardware captures.
 - **Newer AMD reports:** SEV-SNP report v4 and v6, and AMD Venice.

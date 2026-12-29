@@ -215,7 +215,7 @@ fn external_lock_digest() {
         let name = field("name").unwrap();
         let version = field("version").unwrap();
         if local.remove(name) {
-            assert_eq!(version, "2.13.0");
+            assert_eq!(version, "2.14.0");
             assert!(field("source").is_none() && field("checksum").is_none());
         } else {
             let source = field("source").unwrap();
@@ -247,11 +247,11 @@ import json, subprocess, sys
 def report(*args):
     return json.loads(subprocess.check_output([sys.argv[1], *args, 'benchmarks/systems/verified_slice_parser.sx']))
 for doc in (report('check', '--no-cache', '--diag=json'), report('inspect', '--json')):
-    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.13.0'
+    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.14.0'
 sarif = report('check', '--no-cache', '--diag=sarif')
 assert sarif['version'] == '2.1.0'
 run, = sarif['runs']
-assert run['tool']['driver']['version'] == '2.13.0'
+assert run['tool']['driver']['version'] == '2.14.0'
 ", env!("CARGO_BIN_EXE_silexc")]).status().unwrap();
     assert!(status.success());
 }
@@ -384,10 +384,43 @@ fn ci_contract() {
                 "m125_igvm_shared_windows",
                 "m126_avx512_vnni",
                 "m127_v213_fuzz_gate",
+                "m128_fs_read_enclave_strict",
+                "m129_igvm_guest_psc_mapgpa",
+                "m130_tee_guest_ops",
+                "m131_v214_fuzz_gate",
             ] {
                 assert!(runs(line, gate), "missing {gate} in {name}: {line}");
             }
         }
+    }
+    // Every explicit list, including the GPU and WASM lists, runs the v2.14 gates.
+    for (workflow, expected) in [(ci, 5), (release, 3)] {
+        let lists: Vec<_> = workflow
+            .lines()
+            .filter(|line| {
+                let line = strip_shell_comment(line);
+                line.contains("cargo test ") && line.contains(" --test ")
+            })
+            .collect();
+        assert_eq!(lists.len(), expected);
+        for line in lists {
+            for gate in [
+                "m128_fs_read_enclave_strict",
+                "m129_igvm_guest_psc_mapgpa",
+                "m130_tee_guest_ops",
+                "m131_v214_fuzz_gate",
+            ] {
+                assert!(runs(line, gate), "missing {gate}: {line}");
+            }
+        }
+    }
+    for smoke in ["out_rtmr/rtmr_smoke", "out_mmio/mmio_smoke"] {
+        let cmd = format!(r#"mlir-opt --verify-diagnostics "$tmp/{smoke}.mlir""#);
+        assert!(
+            ci.lines()
+                .any(|line| strip_shell_comment(line).contains(&cmd)),
+            "missing active MLIR smoke validation: {cmd}"
+        );
     }
     // No general list, and no other line with the M119 gate, is outside them.
     for workflow in [ci, release] {
@@ -490,6 +523,10 @@ fn ci_contract() {
         "m125_igvm_shared_windows",
         "m126_avx512_vnni",
         "m127_v213_fuzz_gate",
+        "m128_fs_read_enclave_strict",
+        "m129_igvm_guest_psc_mapgpa",
+        "m130_tee_guest_ops",
+        "m131_v214_fuzz_gate",
     ] {
         assert!(
             tests.windows(2).any(|args| args == ["--test", gate]),
@@ -497,8 +534,8 @@ fn ci_contract() {
         );
     }
     for expected in [
-        r#"doc["compiler_version"] == "2.13.0""#,
-        r#"run["tool"]["driver"]["version"] == "2.13.0""#,
+        r#"doc["compiler_version"] == "2.14.0""#,
+        r#"run["tool"]["driver"]["version"] == "2.14.0""#,
     ] {
         assert!(ci.contains(expected), "{expected}");
     }

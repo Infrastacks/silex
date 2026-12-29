@@ -1,8 +1,8 @@
-# Silex language specification v2.13.0
+# Silex language specification v2.14.0
 
-## v2.13 Implementation Parity Matrix
+## v2.14 Implementation Parity Matrix
 
-The compiler and all ten Cargo workspace packages share version `2.13.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
+The compiler and all ten Cargo workspace packages share version `2.14.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
 
 | Area | Implemented in silexc | Deferred or limited |
 |---|---|---|
@@ -48,7 +48,7 @@ The compiler and all ten Cargo workspace packages share version `2.13.0`. The CL
 | Embedded standard library (M64, M70–M72, M76, M79, M84, M88, M92) | Fixed collections, byte streams, bounded JSON, deterministic CBOR, streaming HTTP/1.1 & SSE, pure-Silex `std.crypto.*` (`sha256_wipe`/`sha384_wipe`/`sha512_wipe`, `x509_parse_cert`, SPIFFE URI SANs, `X509EkuPolicy`, offline RFC 5280 DER CRL `x509_verify_crl`/`x509_verify_crl_with_meta`/`x509_verify_crl_issuer`/`X509CrlMetadata`/`x509_crl_number_cmp`), and sans-I/O RFC 8446 TLS 1.3 (`tls_client_init_pinned`, P-256/mTLS, `tls_server_init_mtls_strict`, `tls_peer_leaf_sha256`, `tls_peer_spiffe_id`, `tls_peer_anchor_index`, immediate fail-closed `tls_close`) | Caller storage and no ambient authority |
 | Floating-point & portable SIMD (M74, M78, M83, M86, M90) | `f32`/`f64`, storage-only `f16`/`bf16` (with portable `uint16_t*` C-ABI for `Slice[bf16]`/`MutSlice[bf16]`/`inout bf16`/`#[repr(C)]` fields; `let`/`copy`/`-> bf16` and `@enclave` `bf16` C params rejected with `E0601`), `v4f32`/`v8f32`/`v8f16`/`v8bf16`/`v16i8`/`v4i32`, zero-`libm` deterministic activations, unfused `simd_mul_add_*`, `simd_dot_i8x16`/`simd_dot_q4x16`, `simd_dot_acc_*` (register-only `V8I8` + `SIMD_UNPACK_Q4X16`), `simd_load`/`store_bf16x8`, register-only `SIMD_BF16X8_TO_F32X8`, `simd_f32x8_to_bf16x8`, `simd_load`/`store`/`add_i32x4`, strictly non-wrapping scaled-loop bounds/overflow elision, NaN-safe refinements, DMA SIMD taint, enclave temp wiping | `riscv32imac` and `thumbv7em` `f64`/math and unsupported SPIR-V packed `v8bf16`/`v4i32` ops reject upfront with `E0604` |
 | GPU `@gpu_shared` & race checking (M75) | Workgroup `@gpu_shared` SRAM (`E0238`, entry/exit zeroing), `gpu_barrier()`, `gpu_warp_shuffle_xor_f32`, `gpu_mma_f16_f32`, IR divergence analysis (`E0237`), static race checking (`E0219`), lockstep `--gpu=sim` race detection | Driver/runtime must clear residual SRAM on hardware fault or host cancellation |
-| Freestanding micro-VM & TEE boot harness (M76, M102, M111, M116, M125) | Pure-Rust ELF64 PVH/Multiboot2 image builder (`--boot-format=pvh\|multiboot2`, `E0609`) with 4 KiB hardware `W^X` paging, stack guard page, and optional uncached MMIO/DMA windows, plus pure-Rust IGVM v1 guest emitters for SEV-SNP (`--boot-format=igvm --boot-tee=sev-snp`, C-bit 51 W^X paging, GHCB MSR zero-`hlt` termination stub, 4 KiB SEV-SNP VMSA at `0xFFFFFFFFF000`) and single-vCPU Intel TDX (`--boot-tee=tdx`), both with optional shared MMIO/DMA windows | `x86_64-unknown-none-elf` `--freestanding --release --emit=exe` only; IGVM rejects `pio_*` with `E0604`. IGVM DMA memory has untrusted, host-controlled initial contents. No live KVM SEV-SNP or TDX boot |
+| Freestanding micro-VM & TEE boot harness (M76, M102, M111, M116, M125, M129, M130) | Pure-Rust ELF64 PVH/Multiboot2 image builder (`--boot-format=pvh\|multiboot2`, `E0609`) with 4 KiB hardware `W^X` paging, stack guard page, and optional uncached MMIO/DMA windows, plus pure-Rust IGVM v1 guest emitters for SEV-SNP (`--boot-format=igvm --boot-tee=sev-snp`, C-bit 51 W^X paging, GHCB MSR zero-`hlt` termination stub, 4 KiB SEV-SNP VMSA at `0xFFFFFFFFF000`) and single-vCPU Intel TDX (`--boot-tee=tdx`), both with optional shared MMIO/DMA windows, guest `PSC`/`MapGPA` conversion of the DMA window and fatal `#VC`/`#VE` handlers. Eight `tee_tdx_mmio_*` intrinsics request trapping MMIO from a TDX guest | `x86_64-unknown-none-elf` `--freestanding --release --emit=exe` only; IGVM rejects `pio_*` with `E0604`. IGVM DMA memory has untrusted, host-controlled initial contents. No live KVM SEV-SNP or TDX boot |
 
 ### Virtual workspaces (M80, M82, M91)
 
@@ -295,12 +295,13 @@ Linux permits clock reads in the base filter. Time can also come from the vDSO. 
 
 Declare the widest permitted root in the package manifest. For example, use `capabilities = ["Fs[ReadWrite, Root(\"/data\")]"]` under `[policy]`. A dependency needs both a local grant and a grant on its dependency edge. Extract a capability with `let fs: cap Fs[ReadOnly, Root("/data/input")] = cap_fs(root);`. Use `attenuate` to remove write permission or select a descendant by complete path components.
 
-`FileHandle[ReadOnly, Root("/data/input")]` and its `ReadWrite` form are linear. Each uses one host `i32` descriptor. Mode and root must match exactly. Transfer a handle with `sink` and close it exactly once on each path. A failed close also consumes it. Handles cannot cross the C ABI or appear in arrays or non-linear fields. All operands must be in host memory except the destination of `fs_read_enclave`. Declassify enclave data before writing it to a file.
+`FileHandle[ReadOnly, Root("/data/input")]` and its `ReadWrite` form are linear. Each uses one host `i32` descriptor. Mode and root must match exactly. Transfer a handle with `sink` and close it exactly once on each path. A failed close also consumes it. Handles cannot cross the C ABI or appear in arrays or non-linear fields. All operands must be in host memory except the destination of `fs_read_enclave` and `fs_read_enclave_strict`. Declassify enclave data before writing it to a file.
 
 | Operation | Success value |
 |---|---|
 | `fs_open(fs, path, flags)` | A handle with the capability's brand. The path is a relative byte slice. |
 | `fs_read_enclave(inout h, inout dst)` | Read directly into `MutSlice[u8]@enclave` with a ReadOnly or ReadWrite handle. The result is `Result[usize, i32]`. An error wipes the full destination before returning. A short successful read changes only the bytes read. |
+| `fs_read_enclave_strict(inout h, inout dst)` | Read a complete private file into `MutSlice[u8]@enclave` with a ReadOnly handle. The result is `Result[usize, i32]`. Success returns the file size and clears the rest of the destination. An error wipes the full destination. See [strict enclave reads](#strict-enclave-reads-m128). |
 | `fs_read(inout h, inout buf)`, `fs_write(inout h, data)` | Byte count as `usize`. Check for short transfers. |
 | `fs_pread(inout h, offset, inout buf)`, `fs_pwrite(inout h, offset, data)` | Byte count at a `u64` offset. The file position does not change. |
 | `fs_sync(inout h)`, `fs_close(sink h)` | Unit. Sync uses full sync on macOS. |
@@ -312,6 +313,24 @@ Portable errors are EPERM (1), ENOENT (2), EIO (5), E2BIG (7), EBADF (9), EAGAIN
 The runtime copies paths before use. Roots can contain up to 256 bytes and relative paths up to 4096 bytes. NUL, backslash, empty components, dot and double dot are invalid. Use canonical absolute roots without symlinks. Linux requires `openat2` (kernel 5.6 or later) and fails closed if unavailable. macOS uses `O_NOFOLLOW_ANY` for the base and checks each child directory and device. Use `/private/tmp` in place of its symlink. Only regular files are permitted. Writes require a single link. The runtime checks the opened descriptor before truncation.
 
 Protect the directory tree from concurrent changes by untrusted host processes. Use OS isolation and a mount that disallows devices. The runtime alone cannot prevent hostile same-filesystem directory renames, device swaps between checks, or new hard links after validation. Pure test blocks have no root authority. Run native I/O integration tests as [host executables](CLI_AND_DIAGNOSTICS.md#native-executables).
+
+#### Strict enclave reads (M128)
+
+`fs_read_enclave_strict` reads from offset 0 to the end of the file and does not move the file position. The file must be a nonempty regular file with one link and mode exactly `0600` or `0400`. Its owner must be the effective user, so a root-owned file is rejected unless the process runs as root. The descriptor must be open for reading only.
+
+The runtime compares `fstat` results from before and after the read. The device, inode, owner, group, mode, link count, size, modification time and change time must match.
+
+| Error | Cause |
+|---|---|
+| EPERM (1) | Wrong owner, mode, link count or access mode, or a metadata change during the read |
+| EIO (5) | The file ended early |
+| EBADF (9) | The descriptor is below 3 |
+| EINVAL (22) | An empty file or a file that is not regular |
+| EFBIG (27) | The file is larger than the destination |
+
+Other system call failures return their portable error. `EINTR` is retried. A host, DMA or GPU destination gives `E0401`, a ReadWrite handle gives `E0510`, a missing manifest grant gives `E0503`, and freestanding and WebAssembly targets give `E0604`.
+
+The checks do not authenticate the bytes. They do not inspect extended POSIX or macOS ACLs. They cannot detect a concurrent in-place write that leaves the compared metadata unchanged. Verify a digest, signature or authenticated encryption tag before you use the data.
 
 #### Read-only snapshots
 
@@ -541,7 +560,7 @@ The list is `none` or comma-separated entries in parameter order: `ro<width>@<sp
 
 The tests use a mock Vulkan driver that does not interpret SPIR-V. The strict Linux jobs also compile the runtime against `<vulkan/vulkan.h>` and load real `--emit=spv-bin` modules through the mock driver. No test executes a shader on a physical GPU. macOS support is for the mock only.
 
-### PVH uncached MMIO, boot DMA, IGVM v1 SEV-SNP and TDX boot, `pio_*`, `tee_*`, `core.virtq`, and `core.tee` / `std.tee` (M102–M125)
+### PVH uncached MMIO, boot DMA, IGVM v1 SEV-SNP and TDX boot, `pio_*`, `tee_*`, `core.virtq`, and `core.tee` / `std.tee` (M102–M130)
 
 Freestanding `x86_64-unknown-none-elf` PVH/Multiboot2 builds accept repeatable `--boot-mmio <hex_base>:<size>` (`<= 8` disjoint 4 KiB-aligned regions, `<= 512` total pages, no 2 MiB straddle, `[0x0100_0000, 0xFFFF_F000]`) mapped via linker-computed multi-level PDPT/PD/PT tables with `PRESENT | WRITABLE | PWT | PCD | NX` (`0x8000_0000_0000_001b`, assuming standard x86 reset PAT where `PCD|PWT` selects `UC` and VMM-matching non-RAM MMIO addresses) and optional `--boot-dma-shared=<size>` (`4096..=2_097_152`, 4 KiB-aligned, guard-paged zero-initialized `RW | NX`, requiring exact non-refined `fn main(sink root: RootCap, inout dma: MutSlice[u8]@dma_shared, copy dma_phys: u64)`). Freestanding `x86_64-unknown-none-elf --release --emit=exe` additionally accepts `--boot-format=igvm --boot-tee=sev-snp` (emitting pinned IGVM v1 `format_version = 1` with 24 B header + IEEE CRC-32, `SUPPORTED_PLATFORM` SEV-SNP, `GUEST_POLICY = 0x30000`, C-bit 51 W^X identity page tables, `SECRETS`/`CPUID` GPAs inside `[0x0010_0000, 0x0100_0000)`, unmapped stack guard page, accessed-bit GDT + 32-gate 64-bit IDT pointing to a zero-`hlt` GHCB MSR termination stub, and 4 KiB SEV-SNP VMSA at `0xFFFF_FFFF_F000` with `EFER = 0x1D00`, `CR4 = 0x0660`, `CR0 = 0x8001_0033`, `SEV_FEATURES = 1`) or `--boot-tee=tdx` (single-vCPU TDX image with a measured reset page at `0xFFFF_F000`). Both accept the CLI and manifest MMIO/DMA windows that [IGVM shared windows](#igvm-shared-windows-m125) describes, and both reject `pio_*` with `E0604`. `mmio_{read,write}_{u8,u16,u32,u64}` support exhaustive widths (width mask `1..=15`, permission mask `<= 3`) and freestanding `x86_64` `pio_{in,out}_{u8,u16,u32}` lower to fixed compiler-internal `in`/`out` templates under `cap Unsafe` (`E0401` on `@enclave`, `E0604` outside freestanding `x86_64`). Freestanding `x86_64-unknown-none-elf --release` additionally provides parameterless `cap Unsafe`, `@host`-only TEE intrinsics (`tee_vmgexit`, `tee_pvalidate` with bit 31 = `CF` RMP failure, leaf-allowlisted `tee_tdcall` `{1, 3, 4, 6}` with `out.len < 6` pre-check, zero-init `R10`/`R11`, and `RAX != 0` zeroing of `out[0..6]`, and dedicated `tee_tdcall_rtmr_extend(copy rtmr_idx: u64, let digest: Slice[u8]@host) -> u64` executing `TDG.MR.RTMR.EXTEND` leaf `2` with pre-call `rtmr_idx > 3 || digest.len != 48 -> u64::MAX`, entry-block 112 B 16-aligned local tracked in `.stack_sizes` rounded to 64 B, zeroed `R8..R11`, and unconditional 64-byte volatile zeroing on every returning path; **`cap Unsafe` precondition:** caller's freestanding TDX runtime MUST provide a private, identity-mapped stack where VA == GPA; all other targets including `x86_64-unknown-linux-gnu --freestanding` and Cranelift `--dev` reject with `E0604`). `core.virtq` provides linear const-generic `Virtq[const Q]` (`Q` power-of-two `1..=256`) with payload confinement, private RAM bookkeeping, and release/acquire `dma_fence()` ordering. `core.tee` provides freestanding-safe `Unverified*` parsers for AMD SEV-SNP v2/v3 reports, Intel `TDREPORT_STRUCT`, Intel TDX Quote v4, `SXGA` v1 GPU evidence (`parse_gpu_evidence_v1`), and SPDM 1.1 `GET_MEASUREMENTS` reports (`parse_spdm_measurement_report_v1 -> Option[UnverifiedSpdmMeasurementReport]`); `std.tee` provides sealed `VerifiedSevSnpIdentity` (`verify_sev_snp_report_with_vcek`, `verify_sev_snp_report_with_chain`, and generation-tagged `verify_sev_snp_report_with_chain_ex` supporting `SEV_SNP_GEN_MILAN_GENOA = 0u8` and `SEV_SNP_GEN_TURIN = 1u8` with `structVersion = 1`, raw 8-byte `hwID`, `chip_id[8..64] == 0`, `fmcSPL`, and complete direct ASK CRL), sealed `VerifiedTdxIdentity` (`verify_tdx_quote_v4` and mandatory dual-CRL `verify_tdx_quote_v4_with_crls` requiring complete direct PCK + Intermediate CA CRLs plus full QE MRSIGNER/SVN & `TEE_TCB_SVN` policy), and sealed `VerifiedGpuIdentity` (`verify_gpu_evidence_v1` for NVIDIA Hopper 1–5 cert PEM chains, exact leaf `2.23.133.5.4.1` FWID + `chain[1]` SPKI binding, P-384/SHA-384 SPDM signature, and role-bound optional Root & Identity-CA complete direct CRLs).
 
@@ -551,7 +570,44 @@ Freestanding `x86_64-unknown-none-elf` PVH/Multiboot2 builds accept repeatable `
 
 Each window page has a shared leaf entry with `NX`: the C-bit is clear under SEV-SNP, and GPA bit 47 is set under TDX. MMIO entries also set `PCD` and `PWT`. All page tables and all other pages stay private. The pages next to the DMA window are unmapped. The entry stub passes the untagged DMA address and size to `main`.
 
-The image contains no launch directive for a window page, so windows are neither measured nor initialized. PVH zeroes its DMA window. Under IGVM, the host controls the initial DMA contents and can change them at any time. Treat every byte as untrusted. The host must back the DMA range and convert it to shared memory before the guest starts. The image does not call `PSC` or `MapGPA` and has no `#VC` or `#VE` handler that emulates access, so an MMIO access that traps ends the guest. Tests parse the images and walk their page tables. They do not boot them.
+The image contains no launch directive for a window page, so windows are neither measured nor initialized. PVH zeroes its DMA window. Under IGVM, the host controls the initial DMA contents and can change them at any time. Treat every byte as untrusted. The host must back the DMA range. The guest requests its conversion to shared memory, as described below.
+
+#### IGVM guest conversion and fault handlers (M129)
+
+If the image has a DMA window, the entry stub converts it before it calls `silex_main`:
+
+- **SEV-SNP:** The stub sends one GHCB MSR page state change request (`0x014`) for each 4 KiB page, with the shared operation. The response must be exactly `0x015` with a zero error code and zero reserved bits. Any other response terminates the guest.
+- **Intel TDX:** The stub calls `MapGPA` (`0x10001`) on the range with GPA bit 47 set. On a retry status it accepts a next address only if that address is shared, 4 KiB-aligned and inside the remaining range. Three retries in a row without progress can still succeed. A fourth terminates the guest, as does any other status. The total number of calls is also limited.
+
+Conversion does not make the memory trusted. The host can read and change every byte, and it can refuse the request. An image with only MMIO windows makes no conversion request.
+
+Every IGVM image with a shared window has a dedicated fatal handler. Under SEV-SNP, `#VC` (vector 29) requests GHCB termination with `0x001d_2100`. Under TDX, `#VE` (vector 20) calls `ReportFatalError` with `R12 = 20 << 32`. The handlers do not decode, emulate or resume the access, so an ordinary `mmio_*` access that traps ends the guest. The handler bodies do not use the stack, but the IDT entries use `IST = 0`, so the CPU still pushes its exception frame on the current stack. Delivery fails if that stack is not usable.
+
+Private images without a window are byte-identical to the `v2.13.0` images. Tests parse the images, walk their page tables and interpret the emitted entry code with hostile VMM responses. They do not boot the images, and CI has no SEV-SNP or TDX hardware.
+
+#### Trapping MMIO from a TDX guest (M130)
+
+A TDX guest can ask the VMM to perform an MMIO access with these intrinsics, where `uN` is `u8`, `u16`, `u32` or `u64`:
+
+```text
+tee_tdx_mmio_read_uN(let r: MmioRegion, copy off: usize, inout out: MutSlice[u64]@host) -> u64
+tee_tdx_mmio_write_uN(let r: MmioRegion, copy off: usize, copy v: uN, inout out: MutSlice[u64]@host) -> u64
+```
+
+Each call needs `cap Unsafe` and the `x86_64-unknown-none-elf` target with `--release --freestanding`. It executes one `TDG.VP.VMCALL` with the `#VE.RequestMMIO` function (48) and GPA bit 47 set. It does not raise `#VE`.
+
+The region checks match `mmio_*`: a null base, a wrong width or permission, a misaligned address, a wrapped address or a range outside the region traps before the call. The results are:
+
+| Return value | `out[0]` | `out[1]` | Meaning |
+|---|---|---|---|
+| `u64::MAX` | 0 | 0 | No call was made. `out` has fewer than two words, or the access ends above `1 << 47`. Only words that exist are cleared. |
+| Other nonzero value | 0 | 0 | The TDX module rejected the call. |
+| 0 | Nonzero VMM status | 0 | The VMM rejected the access. |
+| 0 | 0 | Read data, or 0 for a write | The VMM reports success. |
+
+Check the return value and `out[0]` before you use `out[1]`. The VMM controls the status and the data, so validate both. All other words of `out` keep their values.
+
+`mmio_region` does not prove that its base lies in a `--boot-mmio` window. The caller of the `cap Unsafe` operation must ensure that. The intrinsics assume `GPAW == 48`. The Silex TDX entry stub checks this value, and another boot environment must do the same. `core.tee` remains capability-free and does not wrap these intrinsics. A missing capability gives `E0502`, a missing manifest grant gives `E0503`, an output slice outside `@host` gives `E0401`, and any other target or mode gives `E0604`.
 
 #### Confidential CUDA activation (M124)
 

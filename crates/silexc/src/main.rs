@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `silexc` — Silex v2.13 compiler CLI.
+//! `silexc` — Silex v2.14 compiler CLI.
 
 mod admission;
 mod cache;
@@ -1753,7 +1753,7 @@ fn generate_test_runner_c(tests: &[(String, String)], sim: bool, startup: &str) 
 
 fn print_usage() {
     println!(
-        "silexc {} — Silex v2.13 compiler",
+        "silexc {} — Silex v2.14 compiler",
         silex_diag::COMPILER_VERSION
     );
     println!("Usage:");
@@ -1777,7 +1777,8 @@ fn print_usage() {
     println!(
         "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|x86-64-avx512-vnni|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2|igvm] [--boot-tee=sev-snp|tdx] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared <size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,spv-bin,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
-    println!("  IGVM requires --boot-tee=sev-snp or --boot-tee=tdx and rejects port I/O. --boot-dma-shared reserves zeroed RAM for PVH and Multiboot2. For IGVM, the host controls its initial contents, so treat them as untrusted. The host must back that range and convert it to shared memory before entry. IGVM --boot-mmio windows must be pass-through MMIO that does not trap. Guest #VC/#VE handlers and guest PSC/MapGPA conversion are deferred.");
+    println!("  IGVM requires --boot-tee=sev-snp or --boot-tee=tdx and rejects port I/O. --boot-dma-shared reserves zeroed RAM for PVH and Multiboot2. For IGVM, the host backs untrusted DMA memory. Before silex_main the guest converts it with SEV-SNP GHCB MSR PSC (0x014/0x015) or Intel TDX MapGPA (0x10001).");
+    println!("  Shared-window IGVM images install fail-closed IDT handlers with stack-free bodies for #VC (vector 29) or #VE (vector 20). Freestanding x86-64 TDX guests can use tee_tdx_mmio_{{read,write}}_{{u8,u16,u32,u64}} under cap Unsafe for trapping MMIO.");
     println!(
         "  silexc test <file.sx|dir|silex.toml> [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|x86-64-avx512-vnni|armv8-dotprod] [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--diag=human|json]"
     );

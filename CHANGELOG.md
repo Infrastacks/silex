@@ -2,6 +2,13 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.14.0] - 2026-12-28
+
+- **M128** adds `fs_read_enclave_strict` for whole-file reads into enclave memory. It checks the open descriptor before and after the read, clears the unused tail on success and wipes the destination on failure. Metadata checks cannot authenticate file contents.
+- **M129** converts IGVM DMA pages before `silex_main` with SEV-SNP GHCB MSR PSC or TDX MapGPA. Shared-window images terminate on `#VC` or `#VE`. Private boot images retain their previous hashes.
+- **M130** adds eight `tee_tdx_mmio_{read,write}_{u8,u16,u32,u64}` intrinsics for freestanding x86-64 TDX guests under `cap Unsafe`. The embedded `core.tee` module remains capability-free.
+- **M131** adds a three-lane `SILEX_SIM_SEED` release gate, mutation checks, CI and release coverage, and updated CLI help. The gate interprets emitted guest instructions without physical TEE hardware. There are no new diagnostic codes or dependencies.
+
 ## [2.13.0] - 2026-12-28
 
 ### Confidential CUDA Activation, IGVM Shared Windows & AVX-512 VNNI (M124–M127)

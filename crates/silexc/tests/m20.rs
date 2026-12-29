@@ -50,7 +50,7 @@ fn reject(src: &str, code: &str, rv: bool) {
     let msg = run(&mut c, false);
     assert!(msg.contains(code), "{src} {msg}");
     assert!(
-        msg.contains(r#""compiler_version":"2.13.0""#) && msg.contains(r#""schema_version":1"#)
+        msg.contains(r#""compiler_version":"2.14.0""#) && msg.contains(r#""schema_version":1"#)
     );
 }
 
@@ -205,7 +205,7 @@ int main(void){
 fn version() {
     assert_eq!(
         run(Command::new(BIN).arg("--version"), true).trim(),
-        "silexc 2.13.0"
+        "silexc 2.14.0"
     );
     reject("fn f(){unknown();}", "E0208_UNKNOWN_IDENT", false);
 }
