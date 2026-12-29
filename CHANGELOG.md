@@ -2,6 +2,13 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.15.0] - 2026-12-29
+
+- **M132** adds eight `tee_snp_mmio_{read,write}_{u8,u16,u32,u64}` intrinsics for freestanding x86-64 SEV-SNP guests under `cap Unsafe`. The IGVM linker reserves one shared GHCB page only for an image that uses them. The boot stub negotiates the GHCB protocol, converts and registers the page, and terminates the guest on any unexpected reply.
+- **M133** adds `core.tee::parse_tdx_quote_v5` and the sealed `std.tee::verify_tdx_quote_v5_with_pcs` for TD 1.0 and TD 1.5 quotes. The TD 1.5 policy requires an `UpToDate` result for both TCB SVNs and checks the service TD measurement. Quotes from a migratable TD are rejected.
+- **M134** adds `--boot-vcpus=<1..64>` for IGVM images. Only the bootstrap processor (BSP) runs `silex_main`. Each application processor (AP) parks on a private stack behind an unmapped guard page. Images with one vCPU are byte-identical to `v2.14.0`.
+- **M135** adds a three-lane `SILEX_SIM_SEED` release gate with named mutants, CI and release coverage, an SNP MMIO MLIR smoke check, a pin on the diagnostic inventory (109 errors and 2 warnings) and updated CLI help. The gate interprets emitted guest instructions without physical TEE hardware. There are no new diagnostic codes or dependencies.
+
 ## [2.14.0] - 2026-12-28
 
 - **M128** adds `fs_read_enclave_strict` for whole-file reads into enclave memory. It checks the open descriptor before and after the read, clears the unused tail on success and wipes the destination on failure. Metadata checks cannot authenticate file contents.

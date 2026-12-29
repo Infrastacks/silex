@@ -24,7 +24,19 @@ fn directives(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
+/// A refused directive. `context` counts the `VP_CONTEXT` directives before it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirectiveReject {
+    UnexpectedId { context: usize, id: u32, len: u32 },
+    VpContextGpa { context: usize, gpa: u64 },
+}
+
 fn parse_all(b: &[u8], tdx: bool) -> (Pages<'_>, Vec<&[u8]>) {
+    try_parse_all(b, tdx).unwrap_or_else(|e| panic!("{e:x?}"))
+}
+
+/// Return a refused directive as a value. Any other defect still panics.
+pub fn try_parse_all(b: &[u8], tdx: bool) -> Result<(Pages<'_>, Vec<&[u8]>), DirectiveReject> {
     assert_eq!(&b[..4], b"IGVM");
     assert_eq!(
         (dword(b, 4), dword(b, 8), dword(b, 16) as usize),
@@ -71,12 +83,24 @@ fn parse_all(b: &[u8], tdx: bool) -> (Pages<'_>, Vec<&[u8]>) {
                 assert!(pages.insert(addr, data).is_none());
             }
             (0x304, 20) => {
-                assert!(!tdx && vp.len() < 64 && addr == 0xffff_ffff_f000);
+                assert!(!tdx && vp.len() < 64);
+                if addr != 0xffff_ffff_f000 {
+                    return Err(DirectiveReject::VpContextGpa {
+                        context: vp.len(),
+                        gpa: addr,
+                    });
+                }
                 assert_eq!(dword(h, 24) as usize, vp.len()); // index + zero reserved
                 assert_eq!(dword(h, 28), 0);
                 vp.push(data.unwrap());
             }
-            other => panic!("unexpected directive {other:?}"),
+            (id, len) => {
+                return Err(DirectiveReject::UnexpectedId {
+                    context: vp.len(),
+                    id,
+                    len,
+                });
+            }
         }
     }
     assert_eq!(vp.is_empty(), tdx);
@@ -85,7 +109,7 @@ fn parse_all(b: &[u8], tdx: bool) -> (Pages<'_>, Vec<&[u8]>) {
             .into_iter()
             .eq((end.next_multiple_of(4096)..b.len()).step_by(4096))
     );
-    (pages, vp)
+    Ok((pages, vp))
 }
 
 #[derive(Default)]

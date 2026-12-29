@@ -2,7 +2,7 @@
 
 > Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
 
-**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.14.0`)
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.15.0`)
 
 The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
 
@@ -17,10 +17,20 @@ Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use th
 - [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
 - [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
 - [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
-- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.14.0`.
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.15.0`.
 - [Flagship Standalone Proof (`examples/silex-shell/`)](examples/silex-shell/README.md) — End-to-end capability-isolated proxy, kernel-confined worker, and pure-Silex RFC 8032 Ed25519 receipt signer.
 
 ## Highlights
+
+Silex `v2.15.0` adds SEV-SNP trapping MMIO, Intel TDX Quote v5 verification and multi-vCPU IGVM images (M132–M135).
+
+- Freestanding x86-64 SEV-SNP guests can use `tee_snp_mmio_{read,write}_{u8,u16,u32,u64}` under `cap Unsafe`. The Silex IGVM linker supplies the GHCB page. Only the bootstrap processor can use it.
+- `std.tee::verify_tdx_quote_v5_with_pcs` checks TD 1.0 and TD 1.5 quotes against signed Intel collateral that you supply. Set `require_td15` to reject a TD 1.0 quote. The call chain uses at most 84,464 B of stack.
+- `--boot-vcpus=<1..64>` adds parked application processors to an IGVM image. Silex does not schedule work on them.
+- Tests interpret the emitted guest code with hostile host replies, and named mutants must fail specific checks. CI has no physical SEV-SNP or TDX hardware. See the [security architecture](docs/SECURITY_ARCHITECTURE.md) for the limits of each feature.
+- The [release measurements](docs/BENCHMARKS.md) show no change in the three private boot images, `par_q4_matmul` (70,392 B on macOS Arm64), `TlsWireBuf` (108,416 B) or the GPU verifier stack (57,728 B). All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
+
+### Earlier releases
 
 Silex `v2.14.0` adds strict enclave reads and guest operations for confidential VMs (M128–M131).
 
@@ -28,9 +38,7 @@ Silex `v2.14.0` adds strict enclave reads and guest operations for confidential 
 - With IGVM `--boot-dma-shared`, the guest requests SEV-SNP PSC or TDX MapGPA before `silex_main`. The host can still change every byte. Shared-window images terminate on `#VC` or `#VE`.
 - Freestanding x86-64 TDX guests can use `tee_tdx_mmio_{read,write}_{u8,u16,u32,u64}` under `cap Unsafe` for trapping MMIO. See the [language guide](docs/LANGUAGE_GUIDE.md) for checked examples.
 - Tests interpret the emitted guest code with hostile VMM replies. CI has no physical SEV-SNP or TDX hardware. See the [security architecture](docs/SECURITY_ARCHITECTURE.md) for the limits of each feature.
-- The [release measurements](docs/BENCHMARKS.md) are 70,392 B for `par_q4_matmul` on macOS Arm64, 108,416 B for `TlsWireBuf` and 57,728 B of verifier stack. The three private boot images are byte-identical to v2.13.0. All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
-
-### Earlier releases
+- The `v2.14.0` measurements are 70,392 B for `par_q4_matmul` on macOS Arm64, 108,416 B for `TlsWireBuf` and 57,728 B of verifier stack. The three private boot images are byte-identical to v2.13.0. All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
 
 Silex `v2.13.0` adds confidential CUDA activation, IGVM shared-memory windows and an AVX-512 VNNI profile (`M124–M127`). The compiler crates still forbid unsafe Rust, and the lockfile still has 44 external packages.
 

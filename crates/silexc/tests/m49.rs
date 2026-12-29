@@ -215,7 +215,7 @@ fn external_lock_digest() {
         let name = field("name").unwrap();
         let version = field("version").unwrap();
         if local.remove(name) {
-            assert_eq!(version, "2.14.0");
+            assert_eq!(version, "2.15.0");
             assert!(field("source").is_none() && field("checksum").is_none());
         } else {
             let source = field("source").unwrap();
@@ -240,6 +240,22 @@ fn external_lock_digest() {
 }
 
 #[test]
+fn diagnostic_code_count() {
+    // A new code needs an explicit change here as well as in the public list.
+    let codes = silex_diag::ErrorCode::ALL;
+    let unique: BTreeSet<_> = codes.iter().map(|code| code.as_str()).collect();
+    let (errors, warnings): (Vec<&str>, Vec<&str>) =
+        unique.into_iter().partition(|name| name.starts_with('E'));
+    assert_eq!((errors.len(), warnings.len()), (109, 2));
+    assert_eq!(
+        warnings,
+        ["W0601_LARGE_HOST_STACK", "W0701_VACUOUS_REQUIRES"]
+    );
+    assert_eq!(codes.len(), 111);
+    assert_eq!(codes.iter().filter(|code| code.is_warning()).count(), 2);
+}
+
+#[test]
 fn report_versions() {
     // Use the same standard-library JSON parser as the CI inspection step.
     let status = Command::new("python3").current_dir(root()).args(["-c", r"
@@ -247,11 +263,11 @@ import json, subprocess, sys
 def report(*args):
     return json.loads(subprocess.check_output([sys.argv[1], *args, 'benchmarks/systems/verified_slice_parser.sx']))
 for doc in (report('check', '--no-cache', '--diag=json'), report('inspect', '--json')):
-    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.14.0'
+    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.15.0'
 sarif = report('check', '--no-cache', '--diag=sarif')
 assert sarif['version'] == '2.1.0'
 run, = sarif['runs']
-assert run['tool']['driver']['version'] == '2.14.0'
+assert run['tool']['driver']['version'] == '2.15.0'
 ", env!("CARGO_BIN_EXE_silexc")]).status().unwrap();
     assert!(status.success());
 }
@@ -294,9 +310,160 @@ fn runs(line: &str, gate: &str) -> bool {
             .windows(2)
             .any(|args| args == ["--test", gate])
 }
+/// The GPU list has 20 entries. Each general list has more than twice as many.
 fn general_list(line: &str) -> bool {
     let line = strip_shell_comment(line);
-    line.contains("cargo test ") && line.split_whitespace().filter(|w| *w == "--test").count() >= 20
+    line.contains("cargo test ") && line.split_whitespace().filter(|w| *w == "--test").count() >= 30
+}
+
+const SNP_SMOKE: [&str; 7] = [
+    r#"./target/release/silexc build --no-cache "$tmp/tee/mmio_snp_smoke.sx" --release --freestanding --target x86_64-unknown-none-elf --emit=mlir --out "$tmp/out_mmio_snp" --name mmio_snp_smoke"#,
+    r#"grep -Fq '.byte 0xf3, 0x0f, 0x01, 0xd9' "$tmp/out_mmio_snp/mmio_snp_smoke.mlir""#,
+    r#"grep -Fq 'llvm.mlir.global external @__silex_snp_ghcb() {alignment = 4096 : i64, dso_local}' "$tmp/out_mmio_snp/mmio_snp_smoke.mlir""#,
+    "for value in 2147483649 2147483650 1022 60; do",
+    r#"grep -Fqw "$value" "$tmp/out_mmio_snp/mmio_snp_smoke.mlir""#,
+    "done",
+    r#"mlir-opt --verify-diagnostics "$tmp/out_mmio_snp/mmio_snp_smoke.mlir" >/dev/null"#,
+];
+
+/// Complete commands of a `run: |` block, with continuations joined. Comments
+/// and here-document bodies are data, so they are left out.
+fn commands(step: &[&str]) -> Vec<String> {
+    let mut lines = step
+        .iter()
+        .skip_while(|line| **line != "        run: |")
+        .skip(1)
+        .map(|line| line.trim());
+    let mut out = Vec::new();
+    while let Some(line) = lines.next() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut command = line.to_owned();
+        while let Some(head) = command.strip_suffix('\\') {
+            command = format!("{} {}", head.trim_end(), lines.next().unwrap());
+        }
+        if command.ends_with("<<'EOF'") {
+            assert!(lines.any(|line| line == "EOF"), "open here-document");
+        }
+        out.push(command);
+    }
+    out
+}
+
+/// The SNP smoke must run unconditionally, in order, and any failure must fail
+/// the step. Whole-command equality leaves no room for a suppressed status.
+fn check_snp_smoke(ci: &str) -> Result<(), String> {
+    let strict = job(ci, "gpu-strict-validation");
+    let found: Vec<_> = steps(&strict)
+        .into_iter()
+        .filter(|step| step.iter().any(|line| line.contains("mmio_snp_smoke")))
+        .collect();
+    let [step] = &found[..] else {
+        return Err(format!("{} SNP smoke steps", found.len()));
+    };
+    for key in ["if:", "continue-on-error:", "shell:"] {
+        if step
+            .iter()
+            .any(|line| line.starts_with(&format!("        {key}")))
+        {
+            return Err(format!("step has {key}"));
+        }
+    }
+    let commands = commands(step);
+    if commands.first().map(String::as_str) != Some("set -euo pipefail") {
+        return Err("no strict shell mode".into());
+    }
+    let source = r#"cat > "$tmp/tee/mmio_snp_smoke.sx" <<'EOF'"#;
+    let Some(at) = commands.iter().position(|c| c == source) else {
+        return Err("no SNP smoke source".into());
+    };
+    let active = commands.get(at + 1..=at + SNP_SMOKE.len()).unwrap_or(&[]);
+    if active != SNP_SMOKE {
+        return Err(format!("SNP smoke commands: {active:#?}"));
+    }
+    for command in active {
+        for suppressed in ["||", "; true", "; :", "&", "#"] {
+            if command.contains(suppressed) {
+                return Err(format!("{suppressed} in {command}"));
+            }
+        }
+    }
+    let mut depth = 0;
+    for command in &commands[..at] {
+        match command.split([' ', ';']).next().unwrap() {
+            "if" | "for" | "while" | "until" | "case" => depth += 1,
+            "fi" | "done" | "esac" => depth -= 1,
+            "set" if command != "set -euo pipefail" => return Err(command.clone()),
+            "exit"
+                if depth == 0
+                    || command
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .is_none_or(|code| code == 0) =>
+            {
+                return Err("early exit".into())
+            }
+            _ if command.ends_with('{') || command.ends_with('(') => return Err(command.clone()),
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        Ok(())
+    } else {
+        Err("conditional SNP smoke".into())
+    }
+}
+
+#[test]
+fn snp_smoke_rejects_suppressed_failures() {
+    let ci = include_str!("../../../.github/workflows/ci.yml");
+    check_snp_smoke(ci).unwrap();
+    let start = ci
+        .find("./target/release/silexc build --no-cache \"$tmp/tee/mmio_snp_smoke.sx\"")
+        .unwrap();
+    let last = SNP_SMOKE[SNP_SMOKE.len() - 1];
+    let end = start + ci[start..].find(last).unwrap() + last.len();
+    let block = &ci[start..end];
+    let rejected = |label: &str, block: &str| {
+        let bad = [&ci[..start], block, &ci[end..]].concat();
+        assert_ne!(bad, ci, "{label}");
+        assert!(check_snp_smoke(&bad).is_err(), "accepted: {label}");
+    };
+    let lines: Vec<_> = block.lines().collect();
+    for i in 0..lines.len() {
+        let with = |line: String| {
+            let mut lines = lines.clone();
+            lines[i] = &line;
+            lines.join("\n")
+        };
+        for suffix in [" || true", " || :", "; true", " &"] {
+            rejected(suffix, &with(format!("{}{suffix}", lines[i])));
+        }
+        let command = lines[i].trim_start();
+        let indent = &lines[i][..lines[i].len() - command.len()];
+        rejected("comment", &with(format!("{indent}# {command}")));
+        rejected("removed", &with(String::new()));
+    }
+    rejected("subset", &block.replace(" 1022 60;", " 1022;"));
+    rejected("set +e", &format!("set +e\n          {block}"));
+    let bad = ci.replacen(
+        "set -euo pipefail",
+        "set -uo pipefail",
+        ci.matches("set -euo pipefail").count(),
+    );
+    assert!(check_snp_smoke(&bad).is_err(), "strict shell mode");
+    let at = "          cat > \"$tmp/tee/mmio_snp_smoke.sx\"";
+    for text in [
+        "          if false; then\n",
+        "          exit 0\n",
+        "          set +e\n",
+    ] {
+        let bad = ci.replacen(at, &format!("{text}{at}"), 1);
+        assert_ne!(bad, ci);
+        assert!(check_snp_smoke(&bad).is_err(), "accepted: {text}");
+    }
 }
 
 #[test]
@@ -388,12 +555,16 @@ fn ci_contract() {
                 "m129_igvm_guest_psc_mapgpa",
                 "m130_tee_guest_ops",
                 "m131_v214_fuzz_gate",
+                "m132_snp_ghcb_mmio",
+                "m133_tdx_quote_v5",
+                "m134_igvm_multi_vcpu",
+                "m135_v215_fuzz_gate",
             ] {
                 assert!(runs(line, gate), "missing {gate} in {name}: {line}");
             }
         }
     }
-    // Every explicit list, including the GPU and WASM lists, runs the v2.14 gates.
+    // Every explicit list, including the GPU and WASM lists, runs the v2.14 and v2.15 gates.
     for (workflow, expected) in [(ci, 5), (release, 3)] {
         let lists: Vec<_> = workflow
             .lines()
@@ -409,12 +580,20 @@ fn ci_contract() {
                 "m129_igvm_guest_psc_mapgpa",
                 "m130_tee_guest_ops",
                 "m131_v214_fuzz_gate",
+                "m132_snp_ghcb_mmio",
+                "m133_tdx_quote_v5",
+                "m134_igvm_multi_vcpu",
+                "m135_v215_fuzz_gate",
             ] {
                 assert!(runs(line, gate), "missing {gate}: {line}");
             }
         }
     }
-    for smoke in ["out_rtmr/rtmr_smoke", "out_mmio/mmio_smoke"] {
+    for smoke in [
+        "out_rtmr/rtmr_smoke",
+        "out_mmio/mmio_smoke",
+        "out_mmio_snp/mmio_snp_smoke",
+    ] {
         let cmd = format!(r#"mlir-opt --verify-diagnostics "$tmp/{smoke}.mlir""#);
         assert!(
             ci.lines()
@@ -458,6 +637,33 @@ fn ci_contract() {
         ] {
             assert!(install.contains(&package), "missing {package}");
         }
+    }
+    // The SNP smoke must stay in this job. It checks the exit sequence, the
+    // linker-owned page and the exact GHCB constants before MLIR validation.
+    let active = |text: &str| {
+        strict
+            .iter()
+            .position(|line| strip_shell_comment(line).contains(text))
+            .unwrap_or_else(|| panic!("gpu-strict-validation: no active {text}"))
+    };
+    check_snp_smoke(ci).unwrap();
+    let output = r#""$tmp/out_mmio_snp/mmio_snp_smoke.mlir""#;
+    let build = active(r#"--emit=mlir --out "$tmp/out_mmio_snp" --name mmio_snp_smoke"#);
+    let validate = active(&format!(
+        "mlir-opt --verify-diagnostics {output} >/dev/null"
+    ));
+    assert!(active(r#"mlir-opt --verify-diagnostics "$tmp/out_mmio/mmio_smoke.mlir""#) < build);
+    for check in [
+        &format!("grep -Fq '.byte 0xf3, 0x0f, 0x01, 0xd9' {output}"),
+        &format!(
+            "grep -Fq 'llvm.mlir.global external @__silex_snp_ghcb() {{alignment = 4096 : i64, dso_local}}' {output}"
+        ),
+        "for value in 2147483649 2147483650 1022 60; do",
+        &format!(r#"grep -Fqw "$value" {output}"#),
+        "= tee_snp_mmio_read_u32(",
+        "return tee_snp_mmio_write_u32(",
+    ] {
+        assert!(active(check) < validate, "{check}");
     }
     // The variable must be set on the step that runs the suites.
     let suites: Vec<_> = steps(&strict)
@@ -527,6 +733,10 @@ fn ci_contract() {
         "m129_igvm_guest_psc_mapgpa",
         "m130_tee_guest_ops",
         "m131_v214_fuzz_gate",
+        "m132_snp_ghcb_mmio",
+        "m133_tdx_quote_v5",
+        "m134_igvm_multi_vcpu",
+        "m135_v215_fuzz_gate",
     ] {
         assert!(
             tests.windows(2).any(|args| args == ["--test", gate]),
@@ -534,8 +744,8 @@ fn ci_contract() {
         );
     }
     for expected in [
-        r#"doc["compiler_version"] == "2.14.0""#,
-        r#"run["tool"]["driver"]["version"] == "2.14.0""#,
+        r#"doc["compiler_version"] == "2.15.0""#,
+        r#"run["tool"]["driver"]["version"] == "2.15.0""#,
     ] {
         assert!(ci.contains(expected), "{expected}");
     }

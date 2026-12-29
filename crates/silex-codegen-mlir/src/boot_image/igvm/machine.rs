@@ -299,6 +299,13 @@ pub mod snp {
         Trap,
         Park,
     }
+    /// A `VMGEXIT` that the modelled host refuses. `run` panics on it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum GhcbReject {
+        UnknownRequest { msr: u64 },
+        UnregisteredPage { registered: Option<u64>, used: u64 },
+        ValidBitmap { found: u64, expected: u64 },
+    }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Claim {
         pub has_lock_prefix: bool,
@@ -476,7 +483,7 @@ pub mod snp {
                 let (vp, stop) = &mut vps[live[slot]];
                 std::mem::swap(&mut vp.mem, &mut mem);
                 std::mem::swap(&mut vp.rmp, &mut rmp);
-                *stop = vp.execute(1);
+                *stop = vp.execute(1).unwrap_or_else(|e| panic!("{e:x?}"));
                 std::mem::swap(&mut vp.mem, &mut mem);
                 std::mem::swap(&mut vp.rmp, &mut rmp);
                 if stop.is_some() {
@@ -569,7 +576,7 @@ pub mod snp {
                 self.mem.get_mut(&(pa & MASK)).unwrap()[(pa % P) as usize] = *b;
             }
         }
-        fn exit(&mut self) {
+        fn exit(&mut self) -> Result<(), GhcbReject> {
             let req = self.msr;
             self.requests.push(req);
             let g = req & !(P - 1);
@@ -594,12 +601,20 @@ pub mod snp {
                 }
                 0x100 => req,
                 0 => {
-                    assert_eq!(self.registered, Some(g));
+                    if self.registered != Some(g) {
+                        return Err(GhcbReject::UnregisteredPage {
+                            registered: self.registered,
+                            used: g,
+                        });
+                    }
                     let call = [0x390, 0x398, 0x3a0, 0x3a8, 0x800].map(|off| self.load(g + off, 8));
                     assert!(matches!(call[0], 0x8000_0001 | 0x8000_0002));
                     self.calls.push(call);
                     assert_eq!(self.load(g + 0x3f0, 8), 0);
-                    assert_eq!(self.load(g + 0x3f8, 8), 0x3c << 48);
+                    let (found, expected) = (self.load(g + 0x3f8, 8), 0x3c << 48);
+                    if found != expected {
+                        return Err(GhcbReject::ValidBitmap { found, expected });
+                    }
                     assert_eq!(self.load(g + 0xffa, 2), 2);
                     assert_eq!(self.load(g + 0xffc, 4), 0);
                     let page = self.mem.get_mut(&g).unwrap();
@@ -609,8 +624,9 @@ pub mod snp {
                     page[0x3f0..0x400].fill(0xff);
                     g
                 }
-                _ => panic!("unknown GHCB request {req:x}"),
+                _ => return Err(GhcbReject::UnknownRequest { msr: req }),
             };
+            Ok(())
         }
         fn tdcall(&mut self) {
             let info = self.tdx.unwrap();
@@ -685,9 +701,13 @@ pub mod snp {
             self.load(a, 8)
         }
         pub fn run(&mut self) -> Stop {
-            self.execute(250_000).expect("SNP instruction limit")
+            self.try_run().unwrap_or_else(|e| panic!("{e:x?}"))
         }
-        fn execute(&mut self, limit: usize) -> Option<Stop> {
+        /// Return a refused GHCB exit as a value. Any other fault still panics.
+        pub fn try_run(&mut self) -> Result<Stop, GhcbReject> {
+            Ok(self.execute(250_000)?.expect("SNP instruction limit"))
+        }
+        fn execute(&mut self, limit: usize) -> Result<Option<Stop>, GhcbReject> {
             for _ in 0..limit {
                 let start = self.ip;
                 let mut op = self.next();
@@ -835,12 +855,12 @@ pub mod snp {
                                 assert_eq!(self.byte(self.ip + 1, true), 0xfc);
                                 self.pauses += 1;
                                 if self.pauses == 2 {
-                                    return Some(Stop::Park);
+                                    return Ok(Some(Stop::Park));
                                 }
                             }
                             15 => {
                                 assert_eq!(self.take(2), 0xd901);
-                                self.exit();
+                                self.exit()?;
                             }
                             0x48 => {
                                 assert_eq!(self.next(), 0xab);
@@ -870,7 +890,7 @@ pub mod snp {
                         }
                         continue;
                     }
-                    (true, 0x0b) => return Some(Stop::Trap),
+                    (true, 0x0b) => return Ok(Some(Stop::Trap)),
                     (false, 0x50..=0x57) => {
                         self.push(self.r[ext + usize::from(op & 7)]);
                         continue;
@@ -885,7 +905,7 @@ pub mod snp {
                         self.ip = self.ip.wrapping_add(disp);
                         self.depth += 1;
                         if self.depth == 1 {
-                            return Some(Stop::Main);
+                            return Ok(Some(Stop::Main));
                         }
                         continue;
                     }
@@ -893,7 +913,7 @@ pub mod snp {
                         self.ip = self.pop();
                         self.depth -= 1;
                         if self.depth == 0 {
-                            return Some(Stop::Returned);
+                            return Ok(Some(Stop::Returned));
                         }
                         continue;
                     }
@@ -903,7 +923,7 @@ pub mod snp {
                             self.ip = self.ip.wrapping_add(delta);
                         }
                         if self.ip == start {
-                            return Some(Stop::Park);
+                            return Ok(Some(Stop::Park));
                         }
                         continue;
                     }
@@ -1039,13 +1059,14 @@ pub mod snp {
                     0x39 => (7, y),
                     0x85 | 0x84 => (8, y),
                     0xf6 | 0xf7 if group == 0 => (8, imm),
+                    0xff if group == 0 => (12, 1), // INC preserves CF
                     0xff if group == 1 => (9, 1),
                     0xc1 if group == 5 => (10, imm),
                     0xc1 if group == 4 => (11, imm),
                     _ => panic!("unknown {op:02x} {modrm:02x} at {start:x}"),
                 };
                 let v = match kind {
-                    0 => x.wrapping_add(rhs),
+                    0 | 12 => x.wrapping_add(rhs),
                     1 => x | rhs,
                     4 | 8 => x & rhs,
                     5 | 7 | 9 => x.wrapping_sub(rhs),
@@ -1057,7 +1078,7 @@ pub mod snp {
                 self.cf = match kind {
                     0 => v < x,
                     5 | 7 => x < rhs,
-                    9 => self.cf,
+                    9 | 12 => self.cf,
                     10 => x >> (rhs - 1) & 1 != 0,
                     11 => x >> (8 * width as u64 - rhs) & 1 != 0,
                     _ => false,
@@ -1068,7 +1089,7 @@ pub mod snp {
                     self.reg(dst, width, v);
                 }
             }
-            None
+            Ok(None)
         }
     }
 }

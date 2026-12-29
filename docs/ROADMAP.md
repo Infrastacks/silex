@@ -191,12 +191,20 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 - **M130** shipped eight capability-gated TDX MMIO intrinsics for freestanding x86-64.
 - **M131** shipped the three-lane seeded release gate, CI and release parity, version update, CLI help and documentation.
 
-## Release 17 — `v2.15.0+` planned
+## Release 17 — `v2.15.0` shipped (M132–M135)
 
-These items are deferred from `v2.14.0`:
+- **M132** shipped eight capability-gated SEV-SNP MMIO intrinsics and a linker-owned GHCB page.
+- **M133** shipped the TDX Quote v5 parser and the sealed verifier for TD 1.0 and TD 1.5 quotes.
+- **M134** shipped `--boot-vcpus=<1..64>` for IGVM images with a one-shot BSP claim and parked APs.
+- **M135** shipped the three-lane seeded release gate with named mutants, CI and release parity, version update, CLI help and documentation.
+
+## Release 18 — `v2.16.0+` planned
+
+These items are deferred from `v2.15.0`:
 
 - **Physical silicon CI:** KVM AMD SEV-SNP and Intel TDX boot tests, NVIDIA H100/B200 CUDA, NVML and Vulkan tests, and execution on AVX-VNNI-INT8 and AVX-512 VNNI CPUs.
 - **Device fault emulation:** Recovery from arbitrary trapping loads and stores remains out of scope for the fatal handlers.
-- **Multiple vCPUs:** Startup of application processors in IGVM images.
+- **SMP execution:** Dispatch of user code to application processors, and a GHCB page for each AP. In `v2.15.0` the APs only park.
+- **TDX updates across module versions:** TD 1.5 quotes whose launch and current SVNs name different TDX module versions, and the 885-byte TD 1.5 extended body (`body_type = 4`).
 - **Blackwell multi-FWID evidence and SPDM 1.2:** `MultiTcbInfo` (`2.23.133.5.4.5`), SPDM 1.2 with the VCA transcript, and `NVDAOD` opaque v2, after checks against real hardware captures.
 - **Newer AMD reports:** SEV-SNP report v4 and v6, and AMD Venice.
