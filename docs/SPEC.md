@@ -1,8 +1,8 @@
-# Silex language specification v2.15.0
+# Silex language specification v2.16.0
 
-## v2.15 Implementation Parity Matrix
+## v2.16 Implementation Parity Matrix
 
-The compiler and all ten Cargo workspace packages share version `2.15.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
+The compiler and all ten Cargo workspace packages share version `2.16.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
 
 | Area | Implemented in silexc | Deferred or limited |
 |---|---|---|
@@ -48,8 +48,8 @@ The compiler and all ten Cargo workspace packages share version `2.15.0`. The CL
 | Embedded standard library (M64, M70–M72, M76, M79, M84, M88, M92) | Fixed collections, byte streams, bounded JSON, deterministic CBOR, streaming HTTP/1.1 & SSE, pure-Silex `std.crypto.*` (`sha256_wipe`/`sha384_wipe`/`sha512_wipe`, `x509_parse_cert`, SPIFFE URI SANs, `X509EkuPolicy`, offline RFC 5280 DER CRL `x509_verify_crl`/`x509_verify_crl_with_meta`/`x509_verify_crl_issuer`/`X509CrlMetadata`/`x509_crl_number_cmp`), and sans-I/O RFC 8446 TLS 1.3 (`tls_client_init_pinned`, P-256/mTLS, `tls_server_init_mtls_strict`, `tls_peer_leaf_sha256`, `tls_peer_spiffe_id`, `tls_peer_anchor_index`, immediate fail-closed `tls_close`) | Caller storage and no ambient authority |
 | Floating-point & portable SIMD (M74, M78, M83, M86, M90) | `f32`/`f64`, storage-only `f16`/`bf16` (with portable `uint16_t*` C-ABI for `Slice[bf16]`/`MutSlice[bf16]`/`inout bf16`/`#[repr(C)]` fields; `let`/`copy`/`-> bf16` and `@enclave` `bf16` C params rejected with `E0601`), `v4f32`/`v8f32`/`v8f16`/`v8bf16`/`v16i8`/`v4i32`, zero-`libm` deterministic activations, unfused `simd_mul_add_*`, `simd_dot_i8x16`/`simd_dot_q4x16`, `simd_dot_acc_*` (register-only `V8I8` + `SIMD_UNPACK_Q4X16`), `simd_load`/`store_bf16x8`, register-only `SIMD_BF16X8_TO_F32X8`, `simd_f32x8_to_bf16x8`, `simd_load`/`store`/`add_i32x4`, strictly non-wrapping scaled-loop bounds/overflow elision, NaN-safe refinements, DMA SIMD taint, enclave temp wiping | `riscv32imac` and `thumbv7em` `f64`/math and unsupported SPIR-V packed `v8bf16`/`v4i32` ops reject upfront with `E0604` |
 | GPU `@gpu_shared` & race checking (M75) | Workgroup `@gpu_shared` SRAM (`E0238`, entry/exit zeroing), `gpu_barrier()`, `gpu_warp_shuffle_xor_f32`, `gpu_mma_f16_f32`, IR divergence analysis (`E0237`), static race checking (`E0219`), lockstep `--gpu=sim` race detection | Driver/runtime must clear residual SRAM on hardware fault or host cancellation |
-| Freestanding micro-VM & TEE boot harness (M76, M102, M111, M116, M125, M129, M130, M132, M134) | Pure-Rust ELF64 PVH/Multiboot2 image builder (`--boot-format=pvh\|multiboot2`, `E0609`) with 4 KiB hardware `W^X` paging, stack guard page, and optional uncached MMIO/DMA windows, plus pure-Rust IGVM v1 guest emitters for SEV-SNP (`--boot-format=igvm --boot-tee=sev-snp`, C-bit 51 W^X paging, GHCB MSR zero-`hlt` termination stub, 4 KiB SEV-SNP VMSA at `0xFFFFFFFFF000`) and Intel TDX (`--boot-tee=tdx`), both with one BSP, up to 63 parked APs (`--boot-vcpus=<1..64>`), optional shared MMIO/DMA windows, guest `PSC`/`MapGPA` conversion of the DMA window and fatal `#VC`/`#VE` handlers. Eight `tee_tdx_mmio_*` and eight `tee_snp_mmio_*` intrinsics request trapping MMIO from a TDX or SEV-SNP guest | `x86_64-unknown-none-elf` `--freestanding --release --emit=exe` only; IGVM rejects `pio_*` with `E0604`. IGVM DMA memory has untrusted, host-controlled initial contents. APs run no user code, and only the BSP can use the GHCB. No live KVM SEV-SNP or TDX boot |
-| Intel TDX Quote v5 (M133) | `core.tee::parse_tdx_quote_v5` and the sealed `std.tee::verify_tdx_quote_v5_with_pcs` for TD 1.0 (584-byte) and TD 1.5 (648-byte) bodies, with signed Intel PCS collateral, checks on both TCB SVNs, a service TD policy and an anti-downgrade option | Rejects `body_type = 4`, migratable TDs and different TDX module versions in the two SVNs. The caller supplies current collateral, the root and the time |
+| Freestanding micro-VM & TEE boot harness (M76, M102, M111, M116, M125, M129, M130, M132, M134, M136, M137) | Pure-Rust ELF64 PVH/Multiboot2 image builder (`--boot-format=pvh\|multiboot2`, `E0609`) with 4 KiB hardware `W^X` paging, stack guard page, and optional uncached MMIO/DMA windows, plus pure-Rust IGVM v1 guest emitters for SEV-SNP (`--boot-format=igvm --boot-tee=sev-snp`, C-bit 51 W^X paging, GHCB MSR zero-`hlt` termination stub, 4 KiB SEV-SNP VMSA at `0xFFFFFFFFF000`) and Intel TDX (`--boot-tee=tdx`), both with one BSP, up to 63 APs (`--boot-vcpus=<1..64>`), `tee_smp_run` work dispatch to all vCPUs, optional shared MMIO/DMA windows, guest `PSC`/`MapGPA` conversion of the DMA window and fatal `#VC`/`#VE` handlers. Eight `tee_tdx_mmio_*` and eight `tee_snp_mmio_*` intrinsics request trapping MMIO from a TDX or SEV-SNP guest. Each SEV-SNP vCPU uses its own guarded GHCB page | `x86_64-unknown-none-elf` `--freestanding --release --emit=exe` only; IGVM rejects `pio_*` with `E0604`. IGVM DMA memory has untrusted, host-controlled initial contents. APs run only `tee_smp_run` workers, and the host can stop any vCPU. Interrupt and exception handlers must not use the GHCB. No live KVM SEV-SNP or TDX boot |
+| Intel TDX Quote v5 (M133, M138) | `core.tee::parse_tdx_quote_v5` and the sealed `std.tee::verify_tdx_quote_v5_with_pcs` for TD 1.0 (584-byte) and TD 1.5 (648-byte) bodies, with signed Intel PCS collateral, checks on both TCB SVNs, updates to a newer TDX module version, a service TD policy and an anti-downgrade option | Rejects `body_type = 4`, migratable TDs, module downgrades and an `OutOfDate` launch module (`TD_RELAUNCH_ADVISED`). The caller supplies current collateral, the root and the time |
 
 ### Virtual workspaces (M80, M82, M91)
 
@@ -610,7 +610,7 @@ Check the return value and `out[0]` before you use `out[1]`. The VMM controls th
 
 `mmio_region` does not prove that its base lies in a `--boot-mmio` window. The caller of the `cap Unsafe` operation must ensure that. The intrinsics assume `GPAW == 48`. The Silex TDX entry stub checks this value, and another boot environment must do the same. `core.tee` remains capability-free and does not wrap these intrinsics. A missing capability gives `E0502`, a missing manifest grant gives `E0503`, an output slice outside `@host` gives `E0401`, and any other target or mode gives `E0604`.
 
-#### Trapping MMIO from an SEV-SNP guest (M132)
+#### Trapping MMIO from an SEV-SNP guest (M132, M137)
 
 An SEV-SNP guest can ask the hypervisor to perform an MMIO access with these intrinsics, where `uN` is `u8`, `u16`, `u32` or `u64`:
 
@@ -621,31 +621,32 @@ tee_snp_mmio_write_uN(let r: MmioRegion, copy off: usize, copy v: uN, inout out:
 
 The capability, target and region rules match `tee_tdx_mmio_*`. The code exchanges data through the linker symbol `__silex_snp_ghcb` and never reads the page address from the GHCB MSR. `--emit=obj` and `--emit=lib` leave this symbol undefined, and only Silex's IGVM linker is supported. The linker defines the page only for `--boot-tee=sev-snp` with at least one `--boot-mmio` window and an object that refers to it. Any other image gives `E0609` with `undefined external symbol`. Images that do not use the intrinsics have no GHCB page and keep their previous bytes.
 
-The page is shared, not executable and not measured. Unmapped pages lie on both sides. Before `silex_main`, the boot stub does these steps in order:
+Each vCPU has its own page. The symbol names the first one, and an unmapped guard page lies before, between and after the pages. A read-only, measured descriptor gives each vCPU its offset. The processor finds the descriptor through `GS.base`, which the measured VMSA sets. The pages are shared, not executable and not measured. The BSP before `silex_main`, and each AP before its first worker, do these steps in order for their own page:
 
 1. It requires GHCB protocol version 2 in the range that the hypervisor offers, and C-bit position 51.
 2. It requires the SEV-SNP hypervisor feature.
 3. It converts the page to shared memory. The response must be exactly `0x015` with a zero error code.
 4. It clears the page, and then registers its address. The response must return the same address.
 
-An unexpected reply terminates the guest with `0x001e_2100`. A failed conversion terminates before the first write to the page.
+After an unexpected reply, the vCPU requests termination with `0x001e_2100` and never continues. An AP that fails does not run a worker or report completion. A failed conversion stops before the first write to the page.
 
-Each call checks `out` first. If its byte range overflows or overlaps the GHCB page, the call stores nothing. After those checks, each access writes the page address to the GHCB MSR again before `VMGEXIT`, so a value left by `tee_vmgexit` has no effect. The results are:
+Each call checks `out` first. The reserved range contains all GHCB pages and all guard pages. If the byte range of `out` overflows, or its two result words or any other word overlap the reserved range, the call stores nothing. After those checks, each access writes the page address to the GHCB MSR again before `VMGEXIT`, so a value left by `tee_vmgexit` has no effect. The results are:
 
 | Return value | `out[0]` | `out[1]` | Meaning |
 |---|---|---|---|
-| `u64::MAX` | 0, or unchanged | 0, or unchanged | No exit was made. `out` is unsuitable, the access ends above `1 << 51`, or it overlaps the GHCB page. If `out` overflows or overlaps the GHCB page, its words are unchanged. |
+| `u64::MAX` | 0, or unchanged | 0, or unchanged | No exit was made. `out` is unsuitable, the access ends above `1 << 51`, or it overlaps the reserved range. If `out` overflows or overlaps the reserved range, its words are unchanged. |
 | 0 | Nonzero status | Error detail | The hypervisor rejected the access. `out[1]` is not read data. |
 | 0 | 0 | Read data, or 0 for a write | The hypervisor reports success. |
 
 The limits are:
 
-- Only the BSP can own the GHCB. APs, interrupt handlers and exception handlers must not call these intrinsics. The compiler does not check this rule.
+- The BSP and `tee_smp_run` workers can call these intrinsics. Interrupt handlers and exception handlers must not, because they would share the page with the code that they interrupt. The compiler does not check this rule.
+- Silex does not order accesses to one device from several vCPUs. The holder of `cap Unsafe` must do so.
 - `mmio_region` does not prove that its base lies in a `--boot-mmio` window.
 - The hypervisor controls the status and the data. A success status does not authenticate a value or prove that a device completed a write.
 - The guest clears its data from the page after each exit. The host can keep a copy.
 
-#### Intel TDX Quote v5 (M133)
+#### Intel TDX Quote v5 (M133, M138)
 
 `parse_tdx_quote_v5` returns `Option[UnverifiedTdxQuoteV5]`. It accepts version 5, ECDSA P-256 quotes with one of two body descriptors: type 2 with 584 bytes (TD 1.0) or type 3 with 648 bytes (TD 1.5). All other pairs are rejected, including `body_type = 4`. Each length must match exactly, so one trailing byte is an error. A debug TD is rejected. `tee_tcb_svn_2` and `mrservicetd` are `Option::None` for a TD 1.0 body.
 
@@ -656,24 +657,48 @@ The limits are:
 - `expected_mrservicetd` must have 0 or 48 bytes. With 48 bytes, the quote must have a TD 1.5 body with an equal value. An empty slice rejects a nonzero TD 1.5 value. It accepts a TD 1.0 quote, which cannot report a service TD. To prove that there is no service TD, also set `require_td15 = true`.
 - `MIGRATABLE` (bit 29 of the TD attributes) must be clear. SEAM attributes and the low eight TD attribute bits must also be zero.
 - For TD 1.5, the signed TCB levels must give `UpToDate` for the launch SVN and for the current SVN. One stale SVN is enough to reject the quote.
-- Both SVNs must name the same TDX module version. A TD that has been preserved across an update to a different module version therefore fails closed.
+- The second byte of each SVN is the TDX module version. The two versions can differ after a TD-preserving update. The current version must not be lower than the launch version. For equal versions, the current module SVN must not be lower. A newer version can restart its SVN at 0, so `(1, 5)` to `(2, 0)` is valid.
+- Each nonzero version is checked against the entry with the same uppercase `TDX_XX` ID in the signed `tdxModuleIdentities`. The entry must occur exactly once, and must match the signer and the attributes. Version 0 is checked only against `tdxModule`. A `TDX_00` entry is ignored.
+- Intel's verification library reports `TD_RELAUNCH_ADVISED` for an `OutOfDate` launch module and an `UpToDate` current module. Silex rejects that quote.
+
+`launch_tdx_module_version()`, `current_tdx_module_version()` and `tdx_module_updated()` on the verified identity report the two versions and whether either of the first two SVN bytes changed. For TD 1.0, the versions are equal and the last result is `false`.
 
 The caller must supply an authentic root, current collateral and CRLs, a correct time and a minimum evaluation number. The verifier does not use the network. Tests use synthetic signed fixtures, not quotes from Intel hardware.
 
-#### Multiple vCPUs in an IGVM image (M134)
+#### Multiple vCPUs in an IGVM image (M134, M136)
 
 `--boot-vcpus=<1..64>` sets the vCPU count for `--boot-format=igvm`. The default is 1, which gives the same bytes as an image built without the option. An invalid value gives `E0604`. A layout that exceeds the memory or page-table limits gives `E0609` and writes no image.
 
 The count is a measured constant. The image has no host parameter page. For more than one vCPU:
 
 - The BSP claims a private word with `lock bts` before it uses shared memory. If a second BSP enters, it terminates with `0x001f_2100` under SEV-SNP or `R12 = 31 << 32` under TDX.
-- Each AP has a private 16 KiB stack above an unmapped guard page. It executes a `pause` loop and does not use the GHCB, the DMA window or `silex_main`.
+- Each AP has a private 16 KiB stack above an unmapped guard page. It never runs `silex_main`. In an image without `tee_smp_run` it parks in a `pause` loop. In an SEV-SNP image that calls `tee_snp_mmio_*`, it first initializes its own GHCB page.
 - Under SEV-SNP, the image has one measured `VP_CONTEXT` for each vCPU. Each one uses `gpa = 0xFFFF_FFFF_F000`, which QEMU/KVM requires.
 - Under TDX, every vCPU checks `TDG.VP.INFO`. A `NUM_VCPUS` value different from the measured count, or an index outside the range, ends in `ReportFatalError`.
 
-The image format targets the QEMU/KVM IGVM loader. Other loaders can reject several contexts at one address. The BSP does not wait for APs, and Silex has no API to run code on them.
+The image format targets the QEMU/KVM IGVM loader. Other loaders can reject several contexts at one address.
 
-The checks for M132 and M134 parse the images and interpret the emitted instructions with synthetic host replies and vCPU interleavings. The interpreter models only the instructions, memory states and calls that these images use. This is not a hardware test, and CI does not boot SEV-SNP or TDX guests.
+Private IGVM images, and images with shared windows, keep their `v2.15.0` bytes if they use neither `tee_smp_run` nor `tee_snp_mmio_*`. SEV-SNP images that call `tee_snp_mmio_*` have different bytes and a different launch measurement in `v2.16.0`, because M137 adds a GHCB descriptor for each vCPU and the `ghcb_init` boot routine.
+
+`tee_smp_run` runs a worker on every vCPU:
+
+```text
+tee_smp_run(let u: cap Unsafe, let input: Slice[u8]@host, inout output: MutSlice[u8]@host, worker)
+fn worker(let u: cap Unsafe, copy id: u32, copy n: u32, let input: Slice[u8]@host, inout chunk: MutSlice[u8]@host)
+```
+
+- `worker` names a module function with exactly this signature. It cannot be generic, exported, external or refined (`E0202`).
+- For `n` vCPUs and an output of `L` bytes, each vCPU gets `L / n` bytes, and the first `L % n` vCPUs get one more. The parts are adjacent, in vCPU order, and do not overlap. Every vCPU runs the worker once for each call, even if its part is empty. All workers read the same `input`.
+- The BSP runs part 0 and then waits for every AP. The call has no time limit. If the host stops an AP, or the AP ends in an error, the BSP waits forever and does not use an incomplete result.
+- A dispatch has no rollback. If an AP fails GHCB initialization, it requests termination, never runs its worker and never continues, even if the host ignores the request. The host can also leave an AP unscheduled. In both cases, the BSP and the healthy APs can still finish their parts, including all memory and MMIO writes, before the BSP stalls at the join. Devices and shared memory can therefore show a partial dispatch. Do not treat a visible worker effect as proof that the dispatch completed.
+- At run time, a call on a vCPU other than the BSP or during another dispatch executes `ud2`.
+- A worker and the functions that it calls cannot dispatch again or use DMA, atomics, port I/O, or external functions (`E0604`). `E0606` applies above 12,288 bytes of stack for that call chain, whatever `--max-stack-bytes` says. It also applies if the object has no stack record for one of these functions.
+- `input` and `output` must be separate `@host` memory (`E0401`, `E0203`). DMA taint passes from the input through the worker to the output. A dispatch under a secret condition gives `E0412`.
+- The feature needs `x86_64-unknown-none-elf`, `--freestanding` and `--release` (`E0604`). The linker provides the private `__silex_smp_state` page only in an IGVM image.
+
+The BSP publishes each dispatch with a release store and reads each completion with an acquire load. When `silex_main` returns, the APs park. An error or a fault never publishes this normal shutdown.
+
+The checks for M132, M134, M136 and M137 parse the images and interpret the emitted instructions with synthetic host replies and vCPU interleavings. The interpreter models only the instructions, memory states and calls that these images use. It runs vCPUs one instruction at a time and does not model weak memory ordering, so a separate check compares the atomic orderings in the LLVM IR and MLIR. This is not a hardware test, and CI does not boot SEV-SNP or TDX guests.
 
 #### Confidential CUDA activation (M124)
 

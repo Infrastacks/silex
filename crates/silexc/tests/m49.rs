@@ -215,7 +215,7 @@ fn external_lock_digest() {
         let name = field("name").unwrap();
         let version = field("version").unwrap();
         if local.remove(name) {
-            assert_eq!(version, "2.15.0");
+            assert_eq!(version, "2.16.0");
             assert!(field("source").is_none() && field("checksum").is_none());
         } else {
             let source = field("source").unwrap();
@@ -263,11 +263,11 @@ import json, subprocess, sys
 def report(*args):
     return json.loads(subprocess.check_output([sys.argv[1], *args, 'benchmarks/systems/verified_slice_parser.sx']))
 for doc in (report('check', '--no-cache', '--diag=json'), report('inspect', '--json')):
-    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.15.0'
+    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.16.0'
 sarif = report('check', '--no-cache', '--diag=sarif')
 assert sarif['version'] == '2.1.0'
 run, = sarif['runs']
-assert run['tool']['driver']['version'] == '2.15.0'
+assert run['tool']['driver']['version'] == '2.16.0'
 ", env!("CARGO_BIN_EXE_silexc")]).status().unwrap();
     assert!(status.success());
 }
@@ -310,7 +310,7 @@ fn runs(line: &str, gate: &str) -> bool {
             .windows(2)
             .any(|args| args == ["--test", gate])
 }
-/// The GPU list has 20 entries. Each general list has more than twice as many.
+/// The GPU list has 24 entries. Each general list has more than twice as many.
 fn general_list(line: &str) -> bool {
     let line = strip_shell_comment(line);
     line.contains("cargo test ") && line.split_whitespace().filter(|w| *w == "--test").count() >= 30
@@ -559,12 +559,17 @@ fn ci_contract() {
                 "m133_tdx_quote_v5",
                 "m134_igvm_multi_vcpu",
                 "m135_v215_fuzz_gate",
+                "m136_igvm_smp_dispatch",
+                "m137_snp_per_ap_ghcb",
+                "m138_tdx_v5_cross_module",
+                "m139_v216_fuzz_gate",
             ] {
                 assert!(runs(line, gate), "missing {gate} in {name}: {line}");
             }
         }
     }
-    // Every explicit list, including the GPU and WASM lists, runs the v2.14 and v2.15 gates.
+    // Every explicit list, including the GPU and WASM lists, runs the gates from
+    // v2.14 onwards.
     for (workflow, expected) in [(ci, 5), (release, 3)] {
         let lists: Vec<_> = workflow
             .lines()
@@ -584,6 +589,10 @@ fn ci_contract() {
                 "m133_tdx_quote_v5",
                 "m134_igvm_multi_vcpu",
                 "m135_v215_fuzz_gate",
+                "m136_igvm_smp_dispatch",
+                "m137_snp_per_ap_ghcb",
+                "m138_tdx_v5_cross_module",
+                "m139_v216_fuzz_gate",
             ] {
                 assert!(runs(line, gate), "missing {gate}: {line}");
             }
@@ -593,6 +602,7 @@ fn ci_contract() {
         "out_rtmr/rtmr_smoke",
         "out_mmio/mmio_smoke",
         "out_mmio_snp/mmio_snp_smoke",
+        "out_smp_snp/smp_snp_smoke",
     ] {
         let cmd = format!(r#"mlir-opt --verify-diagnostics "$tmp/{smoke}.mlir""#);
         assert!(
@@ -664,6 +674,38 @@ fn ci_contract() {
         "return tee_snp_mmio_write_u32(",
     ] {
         assert!(active(check) < validate, "{check}");
+    }
+    // The dispatch smoke follows. Its worker needs both linker-owned pages.
+    let output = r#""$tmp/out_smp_snp/smp_snp_smoke.mlir""#;
+    let source = active(r#"cat > "$tmp/tee/smp_snp_smoke.sx" <<'EOF'"#);
+    let build = active(r#"--emit=mlir --out "$tmp/out_smp_snp" --name smp_snp_smoke"#);
+    let compile = active(r#"silexc build --no-cache "$tmp/tee/smp_snp_smoke.sx""#);
+    assert!(validate < source && source < compile && compile < build);
+    assert!(
+        strict[compile + 1].contains("--release --freestanding --target x86_64-unknown-none-elf")
+    );
+    for call in [
+        "= tee_snp_mmio_read_u32(r, 0usize, inout dst);",
+        "tee_smp_run(u, ",
+    ] {
+        let found = strict[source..compile]
+            .iter()
+            .any(|line| strip_shell_comment(line).contains(call));
+        assert!(found, "{call}");
+    }
+    let verify = active(&format!(
+        "mlir-opt --verify-diagnostics {output} >/dev/null"
+    ));
+    for symbol in ["__silex_smp_state", "__silex_snp_ghcb"] {
+        let check = format!(
+            "grep -Fq 'llvm.mlir.global external @{symbol}() {{alignment = 4096 : i64, dso_local}}' {output}"
+        );
+        assert!((build..verify).contains(&active(&check)), "{check}");
+    }
+    for line in &strict[compile..=verify] {
+        for suppressed in ["||", ";", " & ", "set +e"] {
+            assert!(!line.contains(suppressed), "{suppressed} in {line}");
+        }
     }
     // The variable must be set on the step that runs the suites.
     let suites: Vec<_> = steps(&strict)
@@ -737,6 +779,10 @@ fn ci_contract() {
         "m133_tdx_quote_v5",
         "m134_igvm_multi_vcpu",
         "m135_v215_fuzz_gate",
+        "m136_igvm_smp_dispatch",
+        "m137_snp_per_ap_ghcb",
+        "m138_tdx_v5_cross_module",
+        "m139_v216_fuzz_gate",
     ] {
         assert!(
             tests.windows(2).any(|args| args == ["--test", gate]),
@@ -744,8 +790,8 @@ fn ci_contract() {
         );
     }
     for expected in [
-        r#"doc["compiler_version"] == "2.15.0""#,
-        r#"run["tool"]["driver"]["version"] == "2.15.0""#,
+        r#"doc["compiler_version"] == "2.16.0""#,
+        r#"run["tool"]["driver"]["version"] == "2.16.0""#,
     ] {
         assert!(ci.contains(expected), "{expected}");
     }

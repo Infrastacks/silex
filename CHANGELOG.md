@@ -2,6 +2,13 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.16.0] - 2026-12-29
+
+- **M136** adds `tee_smp_run` for freestanding IGVM guests under `cap Unsafe`. It runs one worker on every vCPU, gives each vCPU a separate part of the output, and returns after all of them finish. Workers have a hard 12,288-byte stack limit. Nested dispatch, DMA, atomics, port I/O and external calls in a worker give `E0604`. Private IGVM images and shared-window images are byte-identical to `v2.15.0` if they use neither `tee_smp_run` nor `tee_snp_mmio_*`.
+- **M137** gives each vCPU its own guarded GHCB page, so `tee_snp_mmio_*` works in `tee_smp_run` workers. Each AP negotiates, converts and registers its own page before its first worker. The intrinsics reject an output or a device address that overlaps any GHCB or guard page. SEV-SNP images that call `tee_snp_mmio_*` have different bytes from `v2.15.0`, because of the per-vCPU GHCB descriptors and `ghcb_init`.
+- **M138** accepts TD 1.5 quotes whose launch and current SVNs name different TDX module versions. Each version is appraised against its own signed identity, and both must be `UpToDate`. Downgrades are rejected. New methods on `VerifiedTdxPcsIdentityV5` report both versions and whether the module changed.
+- **M139** adds a three-lane `SILEX_SIM_SEED` release gate with 13 named mutants, CI and release coverage, an SMP MLIR smoke check and updated CLI help. The gate interprets emitted guest instructions and checks synthetic signed quotes without physical TEE hardware. There are no new diagnostic codes or dependencies.
+
 ## [2.15.0] - 2026-12-29
 
 - **M132** adds eight `tee_snp_mmio_{read,write}_{u8,u16,u32,u64}` intrinsics for freestanding x86-64 SEV-SNP guests under `cap Unsafe`. The IGVM linker reserves one shared GHCB page only for an image that uses them. The boot stub negotiates the GHCB protocol, converts and registers the page, and terminates the guest on any unexpected reply.

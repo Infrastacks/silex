@@ -2,7 +2,7 @@
 
 > Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
 
-**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.15.0`)
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.16.0`)
 
 The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
 
@@ -17,20 +17,28 @@ Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use th
 - [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
 - [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
 - [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
-- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.15.0`.
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.16.0`.
 - [Flagship Standalone Proof (`examples/silex-shell/`)](examples/silex-shell/README.md) — End-to-end capability-isolated proxy, kernel-confined worker, and pure-Silex RFC 8032 Ed25519 receipt signer.
 
 ## Highlights
 
-Silex `v2.15.0` adds SEV-SNP trapping MMIO, Intel TDX Quote v5 verification and multi-vCPU IGVM images (M132–M135).
+Silex `v2.16.0` runs guest code on every vCPU of a confidential VM, gives each SEV-SNP vCPU its own GHCB page, and verifies TDX quotes across a module update (M136–M139).
 
-- Freestanding x86-64 SEV-SNP guests can use `tee_snp_mmio_{read,write}_{u8,u16,u32,u64}` under `cap Unsafe`. The Silex IGVM linker supplies the GHCB page. Only the bootstrap processor can use it.
-- `std.tee::verify_tdx_quote_v5_with_pcs` checks TD 1.0 and TD 1.5 quotes against signed Intel collateral that you supply. Set `require_td15` to reject a TD 1.0 quote. The call chain uses at most 84,464 B of stack.
-- `--boot-vcpus=<1..64>` adds parked application processors to an IGVM image. Silex does not schedule work on them.
-- Tests interpret the emitted guest code with hostile host replies, and named mutants must fail specific checks. CI has no physical SEV-SNP or TDX hardware. See the [security architecture](docs/SECURITY_ARCHITECTURE.md) for the limits of each feature.
-- The [release measurements](docs/BENCHMARKS.md) show no change in the three private boot images, `par_q4_matmul` (70,392 B on macOS Arm64), `TlsWireBuf` (108,416 B) or the GPU verifier stack (57,728 B). All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
+- `tee_smp_run` runs one worker on all 1 to 64 vCPUs of a freestanding SEV-SNP or TDX guest under `cap Unsafe`. Each vCPU gets a separate part of the output slice, and the call returns after every worker finishes.
+- `tee_snp_mmio_{read,write}_{u8,u16,u32,u64}` now also works in those workers. Each vCPU has its own GHCB page between unmapped guard pages.
+- `std.tee::verify_tdx_quote_v5_with_pcs` accepts a TD 1.5 quote after an update to a newer TDX module version. Both the launch module and the current module must be `UpToDate`. The call chain uses at most 83,984 B of stack.
+- Tests interpret the emitted guest code with seeded vCPU schedules and hostile host replies, and 13 named mutants must fail specific checks. CI has no physical SEV-SNP or TDX hardware. See the [security architecture](docs/SECURITY_ARCHITECTURE.md) for the limits of each feature.
+- The [release measurements](docs/BENCHMARKS.md) show no change in the private boot images, `par_q4_matmul` (70,392 B on macOS Arm64), `TlsWireBuf` (108,416 B) or the GPU verifier stack (57,728 B). All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
 
 ### Earlier releases
+
+Silex `v2.15.0` adds SEV-SNP trapping MMIO, Intel TDX Quote v5 verification and multi-vCPU IGVM images (M132–M135).
+
+- Freestanding x86-64 SEV-SNP guests can use `tee_snp_mmio_{read,write}_{u8,u16,u32,u64}` under `cap Unsafe`. The Silex IGVM linker supplies the GHCB page. In that release only the bootstrap processor could use it.
+- `std.tee::verify_tdx_quote_v5_with_pcs` checks TD 1.0 and TD 1.5 quotes against signed Intel collateral that you supply. Set `require_td15` to reject a TD 1.0 quote. The call chain uses at most 84,464 B of stack.
+- `--boot-vcpus=<1..64>` adds parked application processors to an IGVM image. In that release they ran no user code.
+- Tests interpret the emitted guest code with hostile host replies, and named mutants must fail specific checks. CI has no physical SEV-SNP or TDX hardware. See the [security architecture](docs/SECURITY_ARCHITECTURE.md) for the limits of each feature.
+- The `v2.15.0` measurements show no change in the three private boot images, `par_q4_matmul` (70,392 B on macOS Arm64), `TlsWireBuf` (108,416 B) or the GPU verifier stack (57,728 B). All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
 
 Silex `v2.14.0` adds strict enclave reads and guest operations for confidential VMs (M128–M131).
 

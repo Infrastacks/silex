@@ -198,13 +198,20 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 - **M134** shipped `--boot-vcpus=<1..64>` for IGVM images with a one-shot BSP claim and parked APs.
 - **M135** shipped the three-lane seeded release gate with named mutants, CI and release parity, version update, CLI help and documentation.
 
-## Release 18 — `v2.16.0+` planned
+## Release 18 — `v2.16.0` shipped (M136–M139)
 
-These items are deferred from `v2.15.0`:
+- **M136** shipped `tee_smp_run`, which runs a worker on every vCPU of an SEV-SNP or TDX IGVM guest and waits for all of them.
+- **M137** shipped a guarded GHCB page for each vCPU and SEV-SNP MMIO from `tee_smp_run` workers.
+- **M138** shipped verification of TD 1.5 quotes whose launch and current SVNs name different TDX module versions.
+- **M139** shipped the three-lane seeded release gate with 13 named mutants, CI and release parity, version update, CLI help and documentation.
+
+## Release 19 — `v2.17.0+` planned
+
+These items are deferred from `v2.16.0`:
 
 - **Physical silicon CI:** KVM AMD SEV-SNP and Intel TDX boot tests, NVIDIA H100/B200 CUDA, NVML and Vulkan tests, and execution on AVX-VNNI-INT8 and AVX-512 VNNI CPUs.
 - **Device fault emulation:** Recovery from arbitrary trapping loads and stores remains out of scope for the fatal handlers.
-- **SMP execution:** Dispatch of user code to application processors, and a GHCB page for each AP. In `v2.15.0` the APs only park.
-- **TDX updates across module versions:** TD 1.5 quotes whose launch and current SVNs name different TDX module versions, and the 885-byte TD 1.5 extended body (`body_type = 4`).
+- **`TD_RELAUNCH_ADVISED`:** TD 1.5 quotes with an `OutOfDate` launch module and an `UpToDate` current module. `v2.16.0` rejects them.
+- **Extended TD 1.5 body:** The 885-byte quote body (`body_type = 4`), after its layout is confirmed against Intel DCAP.
 - **Blackwell multi-FWID evidence and SPDM 1.2:** `MultiTcbInfo` (`2.23.133.5.4.5`), SPDM 1.2 with the VCA transcript, and `NVDAOD` opaque v2, after checks against real hardware captures.
 - **Newer AMD reports:** SEV-SNP report v4 and v6, and AMD Venice.
