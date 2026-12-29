@@ -367,6 +367,7 @@ pub mod snp {
         df: bool,
         xmm0: Option<[u64; 2]>,
         depth: usize,
+        main_return: Option<u64>,
     }
     impl Guest {
         pub fn new(image: &[u8]) -> Self {
@@ -399,7 +400,10 @@ pub mod snp {
             let handler = self.load(self.idtr, 2)
                 | (self.load(self.idtr + 6, 2) << 16)
                 | (self.load(self.idtr + 8, 4) << 32);
-            let ret = if self.gs != 0 && self.load(self.gs + 24, 8) > 1 {
+            let ret = if handler >= 0x10_0000 + 11
+                && self.load(handler - 11, 3) == 0x05_c748
+                && self.load(handler - 4, 4) == 0xffff_ffff
+            {
                 handler - 11
             } else {
                 handler
@@ -446,6 +450,7 @@ pub mod snp {
                 xmm0: None,
                 df: false,
                 depth: 0,
+                main_return: None,
             };
             let mut contexts = vec![];
             let mut headers = &image[72..24 + d(image, 12)];
@@ -965,6 +970,7 @@ pub mod snp {
                         self.ip = self.ip.wrapping_add(disp);
                         self.depth += 1;
                         if self.ip == self.main_target() {
+                            self.main_return = Some(self.load(self.r[4], 8));
                             return Ok(Some(Stop::Main));
                         }
                         continue;
@@ -987,7 +993,8 @@ pub mod snp {
                     (false, 0xc3) => {
                         self.ip = self.pop();
                         self.depth -= 1;
-                        if self.depth == 0 && (self.gs == 0 || self.load(self.gs + 16, 8) == 0) {
+                        if self.depth == 0 && self.main_return == Some(self.ip) {
+                            self.main_return = None;
                             return Ok(Some(Stop::Returned));
                         }
                         continue;

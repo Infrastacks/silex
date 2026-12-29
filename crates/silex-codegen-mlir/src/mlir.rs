@@ -1183,24 +1183,37 @@ fn snp_mmio(
     } else {
         0x8000_0001
     };
+    // Pin both GS reads to registers before arithmetic. Check at least two
+    // words even for short slices, retaining the full M132 slice guard.
     writeln!(
         text,
-        "    {t}page = llvm.mlir.addressof @__silex_snp_ghcb : !llvm.ptr
-    {t}g = llvm.ptrtoint {t}page : !llvm.ptr to i64
+        "    {t}symbol = llvm.mlir.addressof @__silex_snp_ghcb : !llvm.ptr
+    {t}offp = llvm.mlir.zero : !llvm.ptr<256>
+    {t}off = llvm.load {t}offp {{alignment = 8 : i64}} : !llvm.ptr<256> -> i64
+    {t}eight = arith.constant 8 : i64
+    {t}spanp = llvm.inttoptr {t}eight : i64 to !llvm.ptr<256>
+    {t}span = llvm.load {t}spanp {{alignment = 8 : i64}} : !llvm.ptr<256> -> i64
+    llvm.inline_asm has_side_effects \"\", \"r,r,~{{memory}}\" {t}off, {t}span : (i64, i64) -> ()
+    {t}base = llvm.ptrtoint {t}symbol : !llvm.ptr to i64
+    {t}g = arith.addi {t}base, {t}off : i64
+    {t}page = llvm.getelementptr {t}symbol[{t}off] : (!llvm.ptr, i64) -> !llvm.ptr, i8
     {t}pageSize = arith.constant 4096 : i64
-    {t}end = arith.addi {t}g, {t}pageSize : i64
+    {t}lo = arith.subi {t}base, {t}pageSize : i64
+    {t}last = arith.addi {t}base, {t}span : i64
+    {t}end = arith.addi {t}last, {t}pageSize : i64
     {t}zero = arith.constant 0 : i64
     {t}two = arith.constant 2 : i64
-    {t}eight = arith.constant 8 : i64
     {t}err = arith.constant -1 : i64
     {t}max = arith.constant 2305843009213693951 : i64
     {t}large = arith.cmpi ugt, {len}, {t}max : i64
-    {t}bytes = arith.muli {len}, {t}eight : i64
+    {t}short = arith.cmpi ult, {len}, {t}two : i64
+    {t}words = arith.select {t}short, {t}two, {len} : i64
+    {t}bytes = arith.muli {t}words, {t}eight : i64
     {t}past = arith.addi {ptr}, {t}bytes : i64
     {t}wrap = arith.cmpi ult, {t}past, {ptr} : i64
     {t}overflow = arith.ori {t}large, {t}wrap : i1
     {t}left = arith.cmpi ult, {ptr}, {t}end : i64
-    {t}right = arith.cmpi ugt, {t}past, {t}g : i64
+    {t}right = arith.cmpi ugt, {t}past, {t}lo : i64
     {t}cross = arith.andi {t}left, {t}right : i1
     {t}any = arith.cmpi ne, {len}, {t}zero : i64
     {t}alias = arith.andi {t}cross, {t}any : i1
@@ -1215,7 +1228,7 @@ fn snp_mmio(
       {t}width = arith.constant {width} : i64
       {t}fits = arith.cmpi ule, {addr}, {t}limit : i64
       {t}next = arith.addi {addr}, {t}width : i64
-      {t}before = arith.cmpi ule, {t}next, {t}g : i64
+      {t}before = arith.cmpi ule, {t}next, {t}lo : i64
       {t}after = arith.cmpi uge, {addr}, {t}end : i64
       {t}apart = arith.ori {t}before, {t}after : i1
       {t}valid = arith.andi {t}fits, {t}apart : i1

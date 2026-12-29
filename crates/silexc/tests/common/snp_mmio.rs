@@ -116,9 +116,17 @@ fn boot(m: &mut Guest, dma: bool) -> u64 {
         }
     }
     assert_eq!(m.requests, expected);
-    assert_eq!(m.writes.len(), 513);
+    assert!(m.claims.is_empty() && m.reads.is_empty());
+    assert_eq!(m.gs, m.idtr + 1024);
+    assert_eq!([0, 8, 16, 24].map(|i| m.load(m.gs + i, 8)), [0, P, 0, 1]);
+    assert_eq!(m.writes.len(), 514);
+    assert_eq!(m.writes[0], (launch.r[4] - 8, 8, launch.ip + 10));
+    assert_eq!(m.writes[513].0, launch.r[4] - 8);
     for i in 0..512 {
-        assert_eq!(m.writes[i], (g + 8 * i as u64, 8, 0));
+        assert_eq!(m.writes[i + 1], (g + 8 * i as u64, 8, 0));
+    }
+    if dma {
+        expected.insert(4, g);
     }
     expected.push(g);
     assert_eq!(m.msr_writes, expected);
@@ -202,7 +210,7 @@ fn check_all_widths() {
                     assert_eq!(out.len(), 4);
                     let base = out[0].0;
                     assert_eq!(&out[2..], &[(base, 8, status), (base + 8, 8, second)]);
-                    let mut reads = vec![(g + 0x398, 8), (g + 0x3a0, 8)];
+                    let mut reads = vec![(m.gs, 8), (m.gs + 8, 8), (g + 0x398, 8), (g + 0x3a0, 8)];
                     if !write && status == 0 {
                         reads.push((g + 0x800, 8));
                     }
@@ -240,7 +248,9 @@ fn check_negotiation_fails_closed() {
         assert_eq!(m.run(), Stop::Park);
         assert!(m.pvalidates.is_empty());
         assert_eq!(m.msr, GHCB_TERM_BOOT_NEG);
-        assert_eq!(m.writes.len(), if echo == 0 { 0 } else { 512 });
+        assert_eq!(m.writes[0], (launch.r[4] - 8, 8, launch.ip + 10));
+        assert_eq!(m.writes.len(), if echo == 0 { 1 } else { 513 });
+        assert!(m.claims.is_empty() && m.reads.is_empty());
     }
 }
 
@@ -310,6 +320,12 @@ fn check_reject_hosted_ir() {
 // Export after lowering to exercise the intrinsic with malformed slices.
 // The normal C entry checks would reject them before the intrinsic executes.
 fn probe(bits: u32, write: bool, mutate: impl Fn(String) -> String) -> Guest {
+    let mut m = Guest::new(&probe_image(bits, write, mutate, 1));
+    boot(&mut m, false);
+    m
+}
+
+fn probe_image(bits: u32, write: bool, mutate: impl Fn(String) -> String, n: u8) -> Vec<u8> {
     use silex_codegen_mlir::{boot_image::*, native_verify::*};
     let d = wasi::temp();
     let mut diag = silex_diag::DiagBag::new();
@@ -358,10 +374,8 @@ fn probe(bits: u32, write: bool, mutate: impl Fn(String) -> String) -> Guest {
     assert!(verify_native_object(&obj, "aarch64-unknown-linux-gnu", &expected).is_err());
     let mut w = Windows::default();
     w.push(DEVICE, P).unwrap();
-    let image = build_with_windows(&[("probe".into(), obj)], Format::IgvmSevSnp, 16384, w).unwrap();
-    let mut m = Guest::new(&image);
-    boot(&mut m, false);
-    m
+    w.set_vcpus(n).unwrap();
+    build_with_windows(&[("probe".into(), obj)], Format::IgvmSevSnp, 16384, w).unwrap()
 }
 fn check_guards() {
     let entry = probe(32, false, |ir| ir);
@@ -407,7 +421,21 @@ fn check_guards() {
         assert!(m.requests.is_empty());
         assert!(m.msr_writes.is_empty());
         assert_eq!(m.msr, g);
+        // The two descriptor operands can require callee-saved registers.
+        // Only consecutive private stack pushes may precede output stores.
+        let mut sp = entry.r[4];
         m.writes
+            .into_iter()
+            .skip_while(|&(a, n, _)| {
+                if a == sp - 8 && n == 8 && a >= entry.r[4] - 64 {
+                    assert_eq!(entry.rmp[&(a & !(P - 1))], Rmp::PrivateValidated);
+                    sp = a;
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect::<Vec<_>>()
     };
     let valid = [DEVICE, 4096, 3, 1];
     for (ptr, len) in [

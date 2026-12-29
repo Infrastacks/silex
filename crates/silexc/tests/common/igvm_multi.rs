@@ -282,17 +282,23 @@ mod walk {
                 assert!(!walk.leaves.contains_key(&addr));
             }
             if !tdx {
-                let g = start - 3 * P;
-                assert!(g > TOP);
-                assert_eq!(walk.leaves[&g], g | NX | 3);
-                assert!(!pages.contains_key(&g));
-                expected_leaves.insert(g, g | NX | 3);
-                for addr in [g - P, g + P] {
-                    assert!(!walk.leaves.contains_key(&addr));
+                for i in 0..u64::from(n) {
+                    let g = start - (3 + 2 * i) * P;
+                    assert!(g > TOP);
+                    assert_eq!(walk.leaves[&g], g | NX | 3);
+                    assert!(!pages.contains_key(&g));
+                    expected_leaves.insert(g, g | NX | 3);
+                    for addr in [g - P, g + P] {
+                        assert!(!walk.leaves.contains_key(&addr));
+                    }
                 }
             }
             // Any BSS pages between TOP and first guard/state are private RW|NX measured.
-            let bss_end = if tdx { start - P } else { start - 4 * P };
+            let bss_end = if tdx {
+                start - P
+            } else {
+                start - (2 * u64::from(n) + 2) * P
+            };
             for addr in (TOP..bss_end).step_by(4096) {
                 expected_measured.insert(addr);
                 expected_leaves.insert(addr, addr | private | NX | 3);
@@ -327,13 +333,33 @@ mod walk {
         for (i, v) in contexts.iter().enumerate() {
             let bsp = contexts[0];
             assert_eq!(q(v, 0x3b0), 1);
+            assert_eq!(
+                q(v, 0x58),
+                if shared {
+                    idt + 1024 + 32 * i as u64
+                } else {
+                    0
+                }
+            );
             if i == 0 {
                 assert_eq!((q(v, 0x178), q(v, 0x1d8)), (BASE, TOP));
             } else {
-                let pos = usize::try_from(q(v, 0x178) - BASE).unwrap();
+                let mut pos = usize::try_from(q(v, 0x178) - BASE).unwrap();
+                if shared {
+                    assert_eq!(
+                        &code[pos..pos + 9],
+                        &[0x65, 0x48, 0x8b, 0x1c, 0x25, 0, 0, 0, 0]
+                    );
+                    assert_eq!(code[pos + 16], 0xe8);
+                    pos += 21;
+                }
                 assert_eq!(&code[pos..pos + 4], &[0xf3, 0x90, 0xeb, 0xfc]);
                 assert_eq!(q(v, 0x1d8), slots + i as u64 * 5 * P);
                 let mut expected = bsp.to_vec();
+                if shared {
+                    expected[0x58..0x60]
+                        .copy_from_slice(&(idt + 1024 + 32 * i as u64).to_le_bytes());
+                }
                 for off in [0x178, 0x1d8] {
                     expected[off..off + 8].copy_from_slice(&v[off..off + 8]);
                 }
@@ -342,7 +368,7 @@ mod walk {
         }
         let end = code[..1024].iter().rposition(|&x| x != 0).unwrap() + 1;
         if shared {
-            assert_eq!(end, if tdx { 540 } else { 523 });
+            assert_eq!(end, if tdx { 540 } else { 569 });
         }
         assert!(end <= 1024);
         assert!(code[..end].ends_with(&[0xeb, 0xfe]) || code[..end].ends_with(&[0xeb, 0xfc]));
@@ -433,13 +459,30 @@ fn check_launch(tdx: bool, n: u32, shared: bool, seeds: &[u64]) {
                     if tdx {
                         assert_eq!(g.maps, [(start, DMA)]);
                     } else {
-                        assert_eq!(g.registered, Some(start - 3 * P));
+                        assert_eq!(g.registered, Some(start - (2 * u64::from(n) + 1) * P));
                         assert_eq!(g.requests.len(), 516);
                     }
                 }
             } else {
                 assert_eq!((stop, g.pauses), (Stop::Park, 2));
                 assert_eq!(g.r[4], state + P + i as u64 * 5 * P);
+                if shared && !tdx {
+                    let page = state - DMA - (2 * u64::from(n) + 2 - 2 * i as u64) * P;
+                    assert_eq!(g.registered, Some(page));
+                    assert_eq!(g.requests, [2, 0x80, 2 << 52 | page | 0x14, page | 0x12]);
+                    assert_eq!(
+                        g.msr_writes,
+                        [2, 0x80, 2 << 52 | page | 0x14, page | 0x12, page]
+                    );
+                    assert_eq!(g.reads, [(g.gs, 8)]);
+                    assert_eq!(g.writes.len(), 513);
+                    assert_eq!(g.writes[0].0, g.r[4] - 8);
+                    for j in 0..512 {
+                        assert_eq!(g.writes[j + 1], (page + 8 * j as u64, 8, 0));
+                    }
+                    assert!(g.claims.is_empty() && g.maps.is_empty() && g.fatal.is_none());
+                    continue;
+                }
                 assert!(g.writes.is_empty() && g.reads.is_empty() && g.claims.is_empty());
                 assert!(
                     g.requests.is_empty()

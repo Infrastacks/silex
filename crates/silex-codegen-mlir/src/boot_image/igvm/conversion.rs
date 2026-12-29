@@ -1,4 +1,4 @@
-//! Stack-free shared-window entry code. Branch sites name the displacement,
+//! Shared-window entry code. Branch sites name the displacement,
 //! so the origin of each relative jump is always site + 4.
 use super::{PAGE, Result, imm};
 
@@ -21,6 +21,16 @@ fn cursor(c: &mut Vec<u8>, start: u64, count: u64) {
 }
 pub(super) fn psc(c: &mut Vec<u8>, start: u64, len: u64) -> Result<[usize; 2]> {
     cursor(c, start, len / PAGE);
+    psc_loop(c)
+}
+
+fn psc_reg(c: &mut Vec<u8>) -> Result<[usize; 2]> {
+    c.extend([0x49, 0x89, 0xd8]); // r8 = rbx
+    imm(c, &[0x41, 0xb9], 1);
+    psc_loop(c)
+}
+
+fn psc_loop(c: &mut Vec<u8>) -> Result<[usize; 2]> {
     let again = c.len();
     c.extend([0x44, 0x89, 0xc0]); // eax = r8d
     imm(c, &[0x0d], 0x014);
@@ -99,6 +109,10 @@ pub(super) fn map_gpa(c: &mut Vec<u8>, start: u64, len: u64) -> Result<Vec<usize
 // All linker-owned pages are below the 16 MiB boot ceiling.
 fn request(c: &mut Vec<u8>, value: u64) {
     imm(c, &[0xb8], value);
+    exchange(c);
+}
+
+fn exchange(c: &mut Vec<u8>) {
     c.extend([0x31, 0xd2]);
     imm(c, &[0xb9], 0xc001_0130);
     c.extend([15, 0x30, 0xf3, 15, 1, 0xd9]);
@@ -106,7 +120,8 @@ fn request(c: &mut Vec<u8>, value: u64) {
     c.extend([15, 0x32]);
 }
 
-pub(super) fn ghcb(c: &mut Vec<u8>, g: u64) -> Result<Vec<usize>> {
+// RBX holds the page GPA throughout. Clobbers RAX, RCX, RDX, RDI, R8 and R9.
+pub(super) fn ghcb_init(c: &mut Vec<u8>) -> Result<Vec<usize>> {
     let mut fail = Vec::new();
     request(c, 2);
     imm(c, &[0x25], 0xff00_0fff); // C-bit position and response code
@@ -121,20 +136,28 @@ pub(super) fn ghcb(c: &mut Vec<u8>, g: u64) -> Result<Vec<usize>> {
     imm(c, &[0x3d], 0x1081);
     fail.push(branch(c, &[15, 0x85]));
     // No PAGE_DATA means no validation to rescind. First touch follows PSC.
-    fail.extend(psc(c, g, PAGE)?);
-    imm(c, &[0xbf], g);
+    fail.extend(psc_reg(c)?);
+    c.extend([0x48, 0x89, 0xdf]); // rdi = rbx
     imm(c, &[0xb9], PAGE / 8);
     c.extend([0x31, 0xc0, 0xfc, 0xf3, 0x48, 0xab]); // cld; rep stosq
-    request(c, g | 0x12);
-    imm(c, &[0x3d], g | 0x13);
+    c.extend([0x89, 0xd8, 0x83, 0xc8, 0x12]); // eax = ebx | REG_GPA_REQ
+    exchange(c);
+    c.extend([0x89, 0xd9, 0x83, 0xc9, 0x13, 0x39, 0xc8]); // cmp eax, ebx | REG_GPA_RESP
     fail.push(branch(c, &[15, 0x85]));
     c.extend([0x85, 0xd2]);
     fail.push(branch(c, &[15, 0x85]));
+    c.extend([0x89, 0xd8]); // eax = ebx, never the advanced stosq cursor
+    arm(c);
+    c.push(0xc3);
     Ok(fail)
 }
 
 pub(super) fn restore(c: &mut Vec<u8>, g: u64) {
     imm(c, &[0xb8], g);
+    arm(c);
+}
+
+fn arm(c: &mut Vec<u8>) {
     imm(c, &[0xb9], 0xc001_0130);
     c.extend([0x31, 0xd2, 15, 0x30]);
     for reg in [0, 1, 2, 7] {

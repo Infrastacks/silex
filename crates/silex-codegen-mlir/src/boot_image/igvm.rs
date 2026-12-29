@@ -20,17 +20,17 @@ pub(super) struct Smp {
     pub state: u64,
     pub aps: u8,
 }
+// aps is bounded by 63. The span excludes the two outer guards.
+pub(super) fn ghcb_span(aps: u8) -> u64 {
+    (2 * u64::from(aps) + 1) * PAGE
+}
+
 impl Smp {
     // Index zero denotes the first guard. Each subsequent boundary is an AP's RSP.
     pub fn top(self, index: u8) -> Result<u64> {
         add(add(self.state, PAGE)?, mul(u64::from(index), SLOT)?)
     }
     fn claim(self, code: &mut Vec<u8>) -> Result<usize> {
-        if self.dispatch {
-            code.extend([
-                0x65, 0x48, 0x83, 0x3c, 0x25, 16, 0, 0, 0, 0, 0x74, 2, 15, 11,
-            ]); // cmp gs:[16],0; je claim; ud2
-        }
         // LOCK BTS qword [RIP + disp32], 0. RIP includes the trailing imm8.
         let next = add(BASE, code.len() as u64 + 10)?;
         let disp = i32::try_from(i128::from(self.state) - i128::from(next))
@@ -357,8 +357,11 @@ impl PhysicalMap {
         }
         if let Some(g) = l.ghcb {
             map.reserve(g - PAGE, PAGE, Role::Guard)?;
-            map.reserve(g, PAGE, Role::Ghcb)?;
-            map.reserve(g + PAGE, PAGE, Role::Guard)?;
+            for i in 0..=windows.aps {
+                let page = add(g, u64::from(i) * 2 * PAGE)?;
+                map.reserve(page, PAGE, Role::Ghcb)?;
+                map.reserve(add(page, PAGE)?, PAGE, Role::Guard)?;
+            }
         }
         if let Some((start, len)) = l.dma {
             map.reserve(start - PAGE, PAGE, Role::Guard)?;
@@ -527,6 +530,11 @@ fn tdx_start(l: &Layout, main: u64, idt: u64, shared: bool) -> Result<(Vec<u8>, 
         check(&mut code, 0x75)
     });
     imm(&mut code, &[0x48, 0xc7, 0xc4], l.data); // aligned RSP, BSP only
+    if l.smp.is_some_and(|v| v.dispatch) {
+        code.extend([
+            0x65, 0x48, 0x83, 0x3c, 0x25, 16, 0, 0, 0, 0, 0x74, 2, 15, 11,
+        ]); // cmp gs:[16],0; je claim; ud2
+    }
     let duplicate = l.smp.map(|v| v.claim(&mut code)).transpose()?;
     let failures = if let Some((start, len)) = l.dma {
         conversion::map_gpa(&mut code, start, len)?
@@ -613,20 +621,25 @@ pub(super) fn emit(
     let shared = windows.dma_bytes().is_some() || !windows.regions().is_empty();
     let idt = add(l.tables, plan.pages() * PAGE)?;
     let map = PhysicalMap::layout(l, idt, tdx, windows)?;
+    let mut init = None;
     let (mut stub, handler) = if tdx {
         tdx_start(l, main, idt, shared)?
     } else {
         let mut stub = Vec::new();
+        let wrong_id = l.smp.filter(|v| v.dispatch).map(|_| {
+            stub.extend([0x65, 0x48, 0x83, 0x3c, 0x25, 16, 0, 0, 0, 0]); // cmp gs:[16],0
+            branch(&mut stub, &[15, 0x85])
+        });
         let duplicate = l.smp.map(|v| v.claim(&mut stub)).transpose()?;
-        let mut failures = Vec::new();
-        if let Some(g) = l.ghcb {
-            failures = conversion::ghcb(&mut stub, g)?;
-        }
+        let bsp_call = l.ghcb.map(|g| {
+            imm(&mut stub, &[0xbb], g);
+            (g, branch(&mut stub, &[0xe8]))
+        });
         let dma_failures = l
             .dma
             .map(|(start, len)| conversion::psc(&mut stub, start, len))
             .transpose()?;
-        if let Some(g) = l.ghcb {
+        if let (Some(g), Some(_)) = (l.ghcb, l.dma) {
             conversion::restore(&mut stub, g);
         }
         let handler = call_main(&mut stub, l, main)?;
@@ -637,7 +650,11 @@ pub(super) fn emit(
             }
         }
         stub.extend(TERMINATE);
-        if !failures.is_empty() {
+        if let Some((g, site)) = bsp_call {
+            let entry = stub.len();
+            init = Some((g, entry));
+            patch(&mut stub, site, entry)?;
+            let failures = conversion::ghcb_init(&mut stub)?;
             let fatal = stub.len();
             for site in failures {
                 patch(&mut stub, site, fatal)?;
@@ -649,6 +666,9 @@ pub(super) fn emit(
         if let Some(site) = duplicate {
             let dup = stub.len();
             patch(&mut stub, site, dup)?;
+            if let Some(site) = wrong_id {
+                patch(&mut stub, site, dup)?;
+            }
             imm(&mut stub, &[0xb9], 0xc001_0130);
             imm(&mut stub, &[0xb8], 0x001f_2100);
             stub.extend([0x31, 0xd2, 15, 0x30, 0xf3, 15, 1, 0xd9, 0xfa, 0xeb, 0xfe]);
@@ -674,19 +694,28 @@ pub(super) fn emit(
         && let Some(v) = l.smp
         && v.aps > 0
     {
+        if let Some((g, entry)) = init {
+            imm(&mut stub, &[0x65, 0x48, 0x8b, 0x1c, 0x25], 0); // rbx = gs:[0]
+            imm(&mut stub, &[0x48, 0x81, 0xc3], g);
+            let call = branch(&mut stub, &[0xe8]);
+            patch(&mut stub, call, entry)?;
+        }
         ap_loop(&mut stub, v)?;
     }
     if stub.len() as u64 > super::STUB || main < BASE + super::STUB {
         return Err("IGVM stub too large".into());
     }
     let mut desc = descriptors(handler, special);
-    if let Some(v) = l.smp
-        && v.dispatch
-    {
-        for i in 0..=v.aps {
+    let per_vcpu = l.ghcb.is_some() || l.smp.is_some_and(|v| v.dispatch);
+    if per_vcpu {
+        for i in 0..=windows.aps {
             let off = 1024 + usize::from(i) * 32;
+            if l.ghcb.is_some() {
+                put(&mut desc, off, u64::from(i) * 2 * PAGE, 8);
+                put(&mut desc, off + 8, ghcb_span(windows.aps), 8);
+            }
             put(&mut desc, off + 16, u64::from(i), 8);
-            put(&mut desc, off + 24, u64::from(v.aps) + 1, 8);
+            put(&mut desc, off + 24, u64::from(windows.aps) + 1, 8);
         }
     }
     if tdx {
@@ -786,7 +815,7 @@ pub(super) fn emit(
             (ap_park, l.smp.ok_or("missing AP layout")?.top(index_vp)?)
         };
         let mut page = vmsa(l, idt, rip, rsp)?;
-        if l.smp.is_some_and(|v| v.dispatch) {
+        if per_vcpu {
             put(&mut page, 0x58, idt + 1024 + 32 * u64::from(index_vp), 8);
         }
         out.extend_from_slice(&page);

@@ -764,7 +764,17 @@ pub fn build_with_windows(
             }
         }
     }
-    let tail = ghcb.map_or(tail, |g| g + 2 * PAGE);
+    let tail = if let Some(g) = ghcb {
+        // [guard, GHCB, guard, ..., GHCB, guard]. The symbol names page zero.
+        let lo = g.checked_sub(PAGE).ok_or("GHCB guard underflow")?;
+        let hi = add(add(g, igvm::ghcb_span(windows.aps))?, PAGE)?;
+        if lo < BASE + PAGE || hi > LIMIT {
+            return Err("GHCB envelope outside boot memory".into());
+        }
+        hi
+    } else {
+        tail
+    };
     let dma = windows.dma.map(|len| (tail + PAGE, len));
     let tables = dma.map_or(tail, |(start, len)| start + len + PAGE);
     let mut dispatch = false;
@@ -776,9 +786,6 @@ pub fn build_with_windows(
             helpers.insert(super::native_verify::SMP, tables);
             dispatch = true;
         }
-    }
-    if dispatch && ghcb.is_some() && windows.aps > 0 {
-        return Err("multi-vCPU SEV-SNP GHCB MMIO requires per-AP GHCB".into());
     }
     let smp = (windows.aps != 0 || dispatch).then_some(igvm::Smp {
         dispatch,

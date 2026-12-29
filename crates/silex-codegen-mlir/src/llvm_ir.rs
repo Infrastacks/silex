@@ -1624,17 +1624,28 @@ fn snp_mmio(
         0x8000_0001
     };
     // Only the second rejection path owns a writable, disjoint output.
+    // Pin both GS reads to registers before arithmetic. Check at least two
+    // words even for short slices, retaining the full M132 slice guard.
     writeln!(
         text,
-        "  {t}g = ptrtoint ptr @__silex_snp_ghcb to i64
-  {t}end = add i64 {t}g, 4096
+        "  {t}off = load i64, ptr addrspace(256) null, align 8
+  {t}span = load i64, ptr addrspace(256) inttoptr (i64 8 to ptr addrspace(256)), align 8
+  call void asm sideeffect \"\", \"r,r,~{{memory}}\"(i64 {t}off, i64 {t}span)
+  {t}base = ptrtoint ptr @__silex_snp_ghcb to i64
+  {t}g = add i64 {t}base, {t}off
+  {t}page = getelementptr i8, ptr @__silex_snp_ghcb, i64 {t}off
+  {t}lo = sub i64 {t}base, 4096
+  {t}last = add i64 {t}base, {t}span
+  {t}end = add i64 {t}last, 4096
   {t}large = icmp ugt i64 {len}, 2305843009213693951
-  {t}bytes = shl i64 {len}, 3
+  {t}short = icmp ult i64 {len}, 2
+  {t}words = select i1 {t}short, i64 2, i64 {len}
+  {t}bytes = shl i64 {t}words, 3
   {t}past = add i64 {ptr}, {t}bytes
   {t}wrap = icmp ult i64 {t}past, {ptr}
   {t}overflow = or i1 {t}large, {t}wrap
   {t}left = icmp ult i64 {ptr}, {t}end
-  {t}right = icmp ugt i64 {t}past, {t}g
+  {t}right = icmp ugt i64 {t}past, {t}lo
   {t}cross = and i1 {t}left, {t}right
   {t}any = icmp ne i64 {len}, 0
   {t}alias = and i1 {t}cross, {t}any
@@ -1646,7 +1657,7 @@ fn snp_mmio(
   {t}enough = icmp uge i64 {len}, 2
   {t}fits = icmp ule i64 {addr}, {limit}
   {t}next = add i64 {addr}, {width}
-  {t}before = icmp ule i64 {t}next, {t}g
+  {t}before = icmp ule i64 {t}next, {t}lo
   {t}after = icmp uge i64 {addr}, {t}end
   {t}apart = or i1 {t}before, {t}after
   {t}valid = and i1 {t}fits, {t}apart
@@ -1668,7 +1679,7 @@ fn snp_mmio(
     for off in [1008, 1016, 2048, 4090, 4092, 912, 920, 928, 936, 1022] {
         writeln!(
             text,
-            "  {t}p{off} = getelementptr i8, ptr @__silex_snp_ghcb, i64 {off}"
+            "  {t}p{off} = getelementptr i8, ptr {t}page, i64 {off}"
         )
         .unwrap();
     }

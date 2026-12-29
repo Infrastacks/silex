@@ -164,7 +164,8 @@ mod snp {
             if !ok {
                 assert_eq!(m.msr, GHCB_TERM_BOOT_NEG, "{label}");
                 // Termination precedes REP STOSQ.
-                assert!(m.writes.is_empty() && m.registered.is_none(), "{label}");
+                assert_eq!(m.writes, [(launch.r[4] - 8, 8, launch.ip + 10)], "{label}");
+                assert!(m.registered.is_none(), "{label}");
             }
             outcomes[usize::from(ok)] += 1;
         }
