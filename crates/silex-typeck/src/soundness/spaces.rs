@@ -446,7 +446,10 @@ impl Context<'_> {
                     if a.is_inout {
                         self.storage(v);
                     }
-                    if matches!(callee, Callee::Intrinsic(k) if k.mmio()) && v.ty.space != Host {
+                    if matches!(callee, Callee::Intrinsic(k) if k.mmio())
+                        && !(i == 0 && matches!(callee, Callee::Intrinsic(K::TeeSnpGuestRequest)))
+                        && v.ty.space != Host
+                    {
                         self.d.push(
                             silex_diag::Diagnostic::error(
                                 E0401_SPACE_MISMATCH,
@@ -586,6 +589,13 @@ impl Context<'_> {
                             }
                             if matches!(callee, Callee::Intrinsic(K::DmaReadPod | K::DmaWritePod)) {
                                 self.flow(v, Host, true);
+                                continue;
+                            }
+                            Host
+                        }
+                        Callee::Intrinsic(K::TeeSnpGuestRequest) => {
+                            if i == 0 {
+                                self.flow(v, DmaShared, true);
                                 continue;
                             }
                             Host

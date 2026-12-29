@@ -320,6 +320,7 @@ pub fn compile(
                     | Op::TeeVmgexit(..)
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
+                    | Op::TeeSnpGuestRequest(..)
                     | Op::TeeTdxGetReport(..)
                     | Op::TeeTdcallRtmrExtend(..)
                     | Op::PioIn(..)

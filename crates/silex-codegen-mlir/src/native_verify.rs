@@ -143,6 +143,16 @@ fn par_symbol(name: &str) -> bool {
     name.strip_prefix("__silex_par_trampoline_")
         .is_some_and(|n| n.parse::<usize>().is_ok_and(|i| i.to_string() == n))
 }
+pub(super) const SNP_GUEST_REQ: &str = "__silex_snp_guest_req";
+pub(super) fn uses_snp_guest_req(ir: &IrProgram) -> bool {
+    ir.target_layout.triple == "x86_64-unknown-none-elf"
+        && ir
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.kind, silex_ir::IrInst::TeeSnpGuestRequest(..)))
+}
 pub(super) const TDX_REPORT: &str = "__silex_tdx_report";
 pub(super) fn uses_tdx_report(ir: &IrProgram) -> bool {
     ir.target_layout.triple == "x86_64-unknown-none-elf"
@@ -171,7 +181,7 @@ pub(super) fn uses_ghcb(ir: &IrProgram) -> bool {
 }
 
 fn check_symbol(name: &str, data_import: bool) -> Check<()> {
-    if data_import && matches!(name, GHCB | SMP | TDX_REPORT) {
+    if data_import && matches!(name, GHCB | SMP | SNP_GUEST_REQ | TDX_REPORT) {
         return Ok(());
     }
     if name.starts_with("__silex_") && !ct_helper(name) {
@@ -655,6 +665,10 @@ pub fn authorized_expected(
     }
     let mut trampolines = BTreeSet::new();
     for (index, f) in ir.functions.iter().enumerate() {
+        require(
+            f.source_name != SNP_GUEST_REQ,
+            "reserved SNP guest request symbol",
+        )?;
         require(f.source_name != TDX_REPORT, "reserved TDX report symbol")?;
         require(f.source_name != SMP, "reserved SMP state symbol")?;
         if par_symbol(&f.name) {
@@ -677,9 +691,10 @@ pub fn authorized_expected(
     )?;
     // The driver normalizes bare-metal triples to the Linux ELF container
     // format. Authorize the data import here, while the real target is known.
-    if uses_ghcb(ir) || uses_smp(ir) || uses_tdx_report(ir) {
+    if uses_ghcb(ir) || uses_smp(ir) || uses_snp_guest_req(ir) || uses_tdx_report(ir) {
         silex_ir::verify_ir(ir).map_err(|errors| errors.join("\n"))?;
         expected.ghcb = GhcbAuthorization(uses_ghcb(ir));
+        expected.snp_guest_req = SnpGuestReqAuthorization(uses_snp_guest_req(ir));
         expected.tdx_report = TdxReportAuthorization(uses_tdx_report(ir));
         expected.smp = SmpAuthorization(uses_smp(ir));
     }
@@ -1069,20 +1084,34 @@ pub struct GhcbAuthorization(bool);
 #[derive(Debug, Default)]
 pub struct SmpAuthorization(bool);
 #[derive(Debug, Default)]
+pub struct SnpGuestReqAuthorization(bool);
+#[derive(Debug, Default)]
 pub struct TdxReportAuthorization(bool);
 
 #[derive(Debug, Default)]
 pub struct NativeExpected {
     pub ghcb: GhcbAuthorization,
     pub smp: SmpAuthorization,
+    pub snp_guest_req: SnpGuestReqAuthorization,
     pub tdx_report: TdxReportAuthorization,
     pub exports: BTreeSet<String>,
     pub externs: BTreeSet<String>,
 }
 
 impl NativeExpected {
+    fn allows_data_import(&self, name: &str) -> bool {
+        match name {
+            GHCB => self.ghcb.0,
+            SNP_GUEST_REQ => self.snp_guest_req.0,
+            TDX_REPORT => self.tdx_report.0,
+            SMP => self.smp.0,
+            _ => false,
+        }
+    }
+
     pub fn merge(&mut self, other: Self) {
         self.ghcb.0 |= other.ghcb.0;
+        self.snp_guest_req.0 |= other.snp_guest_req.0;
         self.tdx_report.0 |= other.tdx_report.0;
         self.smp.0 |= other.smp.0;
         self.exports.extend(other.exports);
@@ -1163,9 +1192,7 @@ fn ascii(bytes: &[u8]) -> Check<&str> {
 
 #[derive(Default)]
 struct Symbols<'a> {
-    ghcb_import: bool,
-    smp_import: bool,
-    tdx_report_import: bool,
+    authorization: Option<&'a NativeExpected>,
     definitions: BTreeMap<&'a str, usize>,
     imports: BTreeSet<&'a str>,
 }
@@ -1199,9 +1226,7 @@ impl<'a> Symbols<'a> {
         }
         for &name in &self.imports {
             require(name != "syscall", "forbidden syscall import")?;
-            if !(name == GHCB && self.ghcb_import
-                || name == TDX_REPORT && self.tdx_report_import
-                || name == SMP && self.smp_import
+            if !(expected.allows_data_import(name)
                 || expected.externs.contains(name)
                 || archive && self.definitions.contains_key(name)
                 || silex_ast::compiler_runtime_helpers(target).any(|s| s == name))
@@ -1321,9 +1346,8 @@ impl<'a> Symbols<'a> {
                 if !par_symbol(name) {
                     check_symbol(
                         name,
-                        ((name == GHCB && self.ghcb_import)
-                            || (name == TDX_REPORT && self.tdx_report_import)
-                            || (name == SMP && self.smp_import))
+                        self.authorization
+                            .is_some_and(|auth| auth.allows_data_import(name))
                             && machine == 62
                             && b[4] == 16
                             && sym.short(6)? == 0,
@@ -1491,9 +1515,7 @@ pub fn verify_native_object(
     expected: &NativeExpected,
 ) -> Result<(), String> {
     let mut symbols = Symbols {
-        ghcb_import: expected.ghcb.0,
-        smp_import: expected.smp.0,
-        tdx_report_import: expected.tdx_report.0,
+        authorization: Some(expected),
         ..Default::default()
     };
     symbols.object(Reader(bytes), target, 0)?;
@@ -1563,9 +1585,7 @@ pub fn verify_native_archive(
     let mut r = Reader(bytes);
     require(r.take(8)?.0 == b"!<arch>\n", "bad archive magic")?;
     let mut symbols = Symbols {
-        ghcb_import: expected.ghcb.0,
-        smp_import: expected.smp.0,
-        tdx_report_import: expected.tdx_report.0,
+        authorization: Some(expected),
         ..Default::default()
     };
     let mut names = None;

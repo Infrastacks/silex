@@ -330,8 +330,13 @@ pub mod snp {
         Long,
     }
 
+    pub type GuestRequest = std::sync::Arc<
+        dyn Fn(&[u8; 4096]) -> ([u8; 4096], u64, u64) + Send + Sync + std::panic::RefUnwindSafe,
+    >;
+
     #[derive(Clone)]
     pub struct Guest {
+        pub on_request: Option<GuestRequest>,
         pub r: Registers,
         pub ip: u64,
         pub claims: Vec<Claim>,
@@ -444,6 +449,7 @@ pub mod snp {
                 psc_replies: VecDeque::new(),
                 pvalidates: vec![],
                 echo_xor: 0,
+                on_request: None,
                 response: [0, 0, 0],
                 calls: vec![],
                 leaves: BTreeMap::new(),
@@ -654,18 +660,53 @@ pub mod snp {
                             used: g,
                         });
                     }
-                    let call = [0x390, 0x398, 0x3a0, 0x3a8, 0x800].map(|off| self.load(g + off, 8));
-                    assert!(matches!(call[0], 0x8000_0001 | 0x8000_0002));
+                    let code = self.load(g + 0x390, 8);
+                    let bitmap = match code {
+                        0x8000_0001 | 0x8000_0002 => 0x3c,
+                        0x8000_0011 => 0x1c,
+                        _ => panic!("unexpected GHCB exit {code:x}"),
+                    };
+                    let mut call = [
+                        code,
+                        self.load(g + 0x398, 8),
+                        self.load(g + 0x3a0, 8),
+                        self.load(g + 0x3a8, 8),
+                        0,
+                    ];
+                    if code != 0x8000_0011 {
+                        call[4] = self.load(g + 0x800, 8);
+                    }
                     self.calls.push(call);
                     assert_eq!(self.load(g + 0x3f0, 8), 0);
-                    let (found, expected) = (self.load(g + 0x3f8, 8), 0x3c << 48);
+                    let (found, expected) = (self.load(g + 0x3f8, 8), bitmap << 48);
                     if found != expected {
                         return Err(GhcbReject::ValidBitmap { found, expected });
                     }
                     assert_eq!(self.load(g + 0xffa, 2), 2);
                     assert_eq!(self.load(g + 0xffc, 4), 0);
+                    let mut reply = self.response;
+                    let words = if code == 0x8000_0011 {
+                        let [_, req, resp, scratch, _] = call;
+                        assert_eq!(scratch, 0);
+                        assert_ne!(req, resp);
+                        let base = g - self.load(self.gs, 8);
+                        let end = base + self.load(self.gs + 8, 8) + P;
+                        for addr in [req, resp] {
+                            assert_eq!(addr % P, 0);
+                            assert_eq!(self.rmp[&addr], Rmp::Shared);
+                            assert!(addr < base - P || addr >= end);
+                        }
+                        if let Some(callback) = &self.on_request {
+                            let (response, info1, info2) = callback(&self.mem[&req]);
+                            **self.mem.get_mut(&resp).unwrap() = response;
+                            reply = [info1, info2, 0];
+                        }
+                        2
+                    } else {
+                        3
+                    };
                     let page = self.mem.get_mut(&g).unwrap();
-                    for (off, v) in [0x398, 0x3a0, 0x800].into_iter().zip(self.response) {
+                    for (off, v) in [0x398, 0x3a0, 0x800].into_iter().zip(reply).take(words) {
                         page[off..off + 8].copy_from_slice(&v.to_le_bytes());
                     }
                     page[0x3f0..0x400].fill(0xff);
@@ -795,6 +836,13 @@ pub mod snp {
                 }
                 let locked = op == 0xf0;
                 if locked {
+                    op = self.next();
+                }
+                // Scalar SSE moves use F3 as a mandatory prefix, not REP.
+                let movss = op == 0xf3
+                    && self.byte(self.ip, true) == 15
+                    && matches!(self.byte(self.ip + 1, true), 0x10 | 0x11);
+                if movss {
                     op = self.next();
                 }
                 let short = op == 0x66;
@@ -1120,6 +1168,7 @@ pub mod snp {
                 }
                 if gs {
                     assert_ne!(mode, 3);
+                    // Log the resolved GS address in the common load path below.
                     address = address.wrapping_add(self.gs);
                 }
                 if locked {
@@ -1172,6 +1221,15 @@ pub mod snp {
                         assert_eq!(mode, 3);
                         assert_eq!(src, dst);
                         self.xmm[src] = Some([0; 2]);
+                        continue;
+                    }
+                    (true, 0x10) if movss && mode != 3 => {
+                        self.reads.push((address, 4));
+                        self.xmm[src] = Some([self.load(address, 4), 0]);
+                        continue;
+                    }
+                    (true, 0x11) if movss && mode != 3 => {
+                        self.store(address, 4, self.xmm[src].unwrap()[0]);
                         continue;
                     }
                     (true, 0x10 | 0x28) if mode != 3 => {

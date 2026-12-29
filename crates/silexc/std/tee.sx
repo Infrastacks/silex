@@ -1,4 +1,9 @@
 module std.tee
+import std.crypto.aead {
+    aes256_gcm_open,
+    aes256_gcm_seal
+};
+
 import core.tee {
     parse_gpu_evidence_v1,
     UnverifiedGpuEvidence,
@@ -33,6 +38,7 @@ import std.crypto.x509 {
 };
 
 import std.crypto.hash {
+    ct_eq_enclave,
     sha384,
     sha256,
     ct_eq,
@@ -2342,4 +2348,248 @@ pub fn verify_tdx_quote_v5_with_pcs_ex(
         tcb_eval: reader.policy.tcb_eval,
         qe_eval: reader.policy.qe_eval
     }))
+}
+
+// One fresh VMPCK per channel. Never initialize another channel with the same key.
+// States: 0 uninitialized, 1 ready, 2 pending, 3 permanently retired.
+pub linear struct SnpGuestChannel {
+    key: [u8; 32],
+    state: [u8; 1],
+    vmpck_id: [u8; 1],
+    next_seqno: [u64; 1],
+    limit_seqno: [u64; 1],
+    pending_seqno: [u64; 1],
+    pending_vmpl: [u32; 1],
+    pending_report_data: [u8; 64]
+}
+
+const SNP_CHANNEL_MAX_REQUESTS: u32 = 8388608u32;
+
+pub fn snp_channel() -> SnpGuestChannel {
+    SnpGuestChannel {
+        key: [0u8; 32],
+        state: [0u8; 1],
+        vmpck_id: [0u8; 1],
+        next_seqno: [0u64; 1],
+        limit_seqno: [0u64; 1],
+        pending_seqno: [0u64; 1],
+        pending_vmpl: [0u32; 1],
+        pending_report_data: [0u8; 64]
+    }
+}
+
+fn snp_clear_pending(inout ch: SnpGuestChannel@enclave) {
+    secure_zero(inout ch.pending_seqno[..]);
+    secure_zero(inout ch.pending_vmpl[..]);
+    secure_zero(inout ch.pending_report_data[..]);
+}
+
+pub fn snp_channel_retire(inout ch: SnpGuestChannel@enclave) {
+    secure_zero(inout ch.key[..]);
+    secure_zero(inout ch.next_seqno[..]);
+    secure_zero(inout ch.limit_seqno[..]);
+    snp_clear_pending(inout ch);
+    ch.state[0] = 3u8;
+}
+
+pub fn snp_channel_drop(sink ch: SnpGuestChannel@enclave) {
+    var owned: SnpGuestChannel@enclave = sink ch;
+    snp_channel_retire(inout owned);
+    let SnpGuestChannel {
+        key,
+        state,
+        vmpck_id,
+        next_seqno,
+        limit_seqno,
+        pending_seqno,
+        pending_vmpl,
+        pending_report_data
+    }
+    = sink owned;
+}
+
+// Supply a fresh VMPCK that has never encrypted a message. The first sequence
+// number is always one. This function wipes the supplied slice on every return.
+pub fn snp_channel_init(
+    inout ch: SnpGuestChannel@enclave,
+    inout vmpck: MutSlice[u8]@enclave,
+    copy vmpck_id: u8,
+    copy max_requests: u32,
+    let d: cap Declassify
+) -> bool {
+    let fresh = declassify(ch.state[0], d) == 0u8;
+    let ok = fresh && declassify(vmpck.len == 32usize, d) && vmpck_id <= 3u8 && max_requests >= 1u32 && max_requests <= SNP_CHANNEL_MAX_REQUESTS;
+    if ok {
+        for i in 0..32 {
+            ch.key[i] = vmpck[i];
+        }
+        ch.vmpck_id[0] = vmpck_id;
+        ch.next_seqno[0] = 1u64;
+        ch.limit_seqno[0] = (max_requests as u64) * 2u64 - 1u64;
+        ch.pending_seqno[0] = 0u64;
+        ch.state[0] = 1u8;
+    } else if fresh {
+        snp_channel_retire(inout ch);
+    }
+    secure_zero(inout vmpck);
+    ok
+}
+
+pub fn snp_channel_is_retired(let ch: SnpGuestChannel@enclave, let d: cap Declassify) -> bool {
+    declassify(ch.state[0], d) == 3u8
+}
+
+pub fn snp_channel_has_pending(let ch: SnpGuestChannel@enclave, let d: cap Declassify) -> bool {
+    declassify(ch.state[0], d) == 2u8
+}
+
+// The full authenticated header suffix, including all reserved bytes.
+fn snp_aad(copy id: u8, copy kind: u8, copy size: u16) -> [u8; 48] {
+    var aad = [0u8; 48];
+    let n = to_le_bytes_u16(size);
+    aad[0] = 1u8;
+    aad[1] = 1u8;
+    aad[2] = 96u8;
+    aad[4] = kind;
+    aad[5] = 1u8;
+    aad[6] = n[0];
+    aad[7] = n[1];
+    aad[12] = id;
+    aad
+}
+
+// Keep the sealed page until the request completes. On BUSY, retry the exact
+// same bytes. On INVALID_LEN or any other terminal transport error, call
+// snp_channel_retire. The transport cannot update the channel itself.
+pub fn snp_channel_seal_report_request(
+    inout ch: SnpGuestChannel@enclave,
+    let report_data: Slice[u8]@host,
+    copy vmpl: u32,
+    inout req_page: MutSlice[u8]@host,
+    let d: cap Declassify
+) -> bool {
+    let state = declassify(ch.state[0], d);
+    // BUSY permits only a retry of the original sealed bytes.
+    if state == 2u8 {
+        return false;
+    }
+    let exhausted = state == 1u8 && declassify(ch.next_seqno[0] > ch.limit_seqno[0], d);
+    if exhausted {
+        snp_channel_retire(inout ch);
+    }
+    if state != 1u8 || exhausted || report_data.len != 64usize || vmpl > 3u32 || req_page.len != 4096usize {
+        if req_page.len == 4096usize {
+            secure_zero(inout req_page);
+        }
+        return false;
+    }
+    let seq = declassify(ch.next_seqno[0], d);
+    ch.next_seqno[0] = seq + 2u64;
+    ch.pending_seqno[0] = seq + 1u64;
+    ch.pending_vmpl[0] = vmpl;
+    for i in 0..64 {
+        ch.pending_report_data[i] = report_data[i];
+    }
+    ch.state[0] = 2u8;
+    secure_zero(inout req_page);
+    var aad = snp_aad(declassify(ch.vmpck_id[0], d), 5u8, 96u16);
+    var iv = [0u8; 12];
+    var plain = [0u8; 96];
+    var ct = [0u8; 96];
+    var tag = [0u8; 16];
+    let counter = to_le_bytes_u64(seq);
+    let level = to_le_bytes_u32(vmpl);
+    for i in 0..8 {
+        iv[i] = counter[i];
+        req_page[32 + i] = counter[i];
+    }
+    for i in 0..48 {
+        req_page[48 + i] = aad[i];
+    }
+    for i in 0..64 {
+        plain[i] = report_data[i];
+    }
+    for i in 0..4 {
+        plain[64 + i] = level[i];
+    }
+    plain[68] = 1u8;
+    // KEY_SEL = VCEK
+    let ok = aes256_gcm_seal(
+        ch.key[..],
+        iv[..],
+        aad[..],
+        plain[..],
+        inout ct[..],
+        inout tag[..],
+        d
+    );
+    if ok {
+        for i in 0..16 {
+            req_page[i] = tag[i];
+        }
+        for i in 0..96 {
+            req_page[96 + i] = ct[i];
+        }
+    } else {
+        snp_channel_retire(inout ch);
+        secure_zero(inout req_page);
+    }
+    secure_zero(inout plain[..]);
+    secure_zero(inout ct[..]);
+    secure_zero(inout tag[..]);
+    secure_zero(inout iv[..]);
+    secure_zero(inout aad[..]);
+    ok
+}
+
+// Pass a private snapshot of the response. This checks the message and its
+// binding to the request. Use verify_sev_snp_report_with_chain_ex to check
+// the report signature and identity before trusting the report.
+pub fn snp_channel_open_report_response(
+    inout ch: SnpGuestChannel@enclave,
+    let resp_page: Slice[u8]@host,
+    inout out_report: MutSlice[u8]@host,
+    let d: cap Declassify
+) -> bool {
+    var plain = [0u8; 1216];
+    var iv = [0u8; 12];
+    var ok = false;
+    if snp_channel_has_pending(ch, d) && resp_page.len == 4096usize && out_report.len == 1184usize {
+        let seq = declassify(ch.pending_seqno[0], d);
+        let counter = to_le_bytes_u64(seq);
+        let aad = snp_aad(declassify(ch.vmpck_id[0], d), 6u8, 1216u16);
+        let zeros = [0u8; 24];
+        for i in 0..8 {
+            iv[i] = counter[i];
+        }
+        let header = seq >= 2u64 && (seq & 1u64) == 0u64 && ct_eq(resp_page[16..32], zeros[..16]) && ct_eq(resp_page[32..40], counter[..]) && ct_eq(resp_page[40..48], zeros[..8]) && ct_eq(resp_page[48..96], aad[..]);
+        if header && aes256_gcm_open(
+            ch.key[..],
+            iv[..],
+            resp_page[48..96],
+            resp_page[96..1312],
+            resp_page[0..16],
+            inout plain[..],
+            d
+        ) {
+            let size = to_le_bytes_u32(1184u32);
+            let vmpl = from_le_bytes_u32([plain[80], plain[81], plain[82], plain[83]]);
+            ok = ct_eq(plain[..4], zeros[..4]) && ct_eq(plain[4..8], size[..]) && ct_eq(plain[8..32], zeros[..]) && vmpl == declassify(ch.pending_vmpl[0], d) && ct_eq_enclave(ch.pending_report_data[..], plain[112..176], d);
+        }
+    }
+    if ok {
+        ch.state[0] = 1u8;
+        snp_clear_pending(inout ch);
+        for i in 0..1184 {
+            out_report[i] = plain[32 + i];
+        }
+    } else {
+        snp_channel_retire(inout ch);
+        if out_report.len == 1184usize {
+            secure_zero(inout out_report);
+        }
+    }
+    secure_zero(inout plain[..]);
+    secure_zero(inout iv[..]);
+    ok
 }

@@ -187,6 +187,8 @@ pub enum IrInst {
     TeeTdcallRtmrExtend([Value; 3]),
     /// Host report-data address/len and host output address/len (TDG.MR.REPORT leaf 4; callers may retry when `(rax >> 32) == 0x8000_0200`).
     TeeTdxGetReport([Value; 4]),
+    /// SNP guest request: DMA pointer/length, request and response offsets, host output pointer/length.
+    TeeSnpGuestRequest([Value; 6]),
     /// Leaf, RCX, RDX, R8, R9, output address and element count.
     TeeTdcall([Value; 7]),
     PioIn(Value),

@@ -13,6 +13,7 @@ impl IrInst {
                 args.to_vec()
             }
             Self::TeeTdcall(args) => args.to_vec(),
+            Self::TeeSnpGuestRequest(args) => args.to_vec(),
             Self::TeeTdxGetReport(args) | Self::TeeSmpRun { args, .. } => args.to_vec(),
             Self::ParForChunks { args, .. } => args.to_vec(),
             Self::ThreadSpawn { arg_ptr, .. } => vec![*arg_ptr],
@@ -284,6 +285,11 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
             !kernel
                 && matches!(args.as_slice(),[fd,ptr,len,out] if fd.space==Host && ptr.space==Enclave && len.space==Enclave && out.space==Host)
                 && i.outputs.iter().all(|v| v.space == Host)
+        }
+        I::TeeSnpGuestRequest(args) => {
+            !kernel
+                && args[..2].iter().all(|v| v.space == MemorySpace::DmaShared)
+                && args[2..].iter().chain(&i.outputs).all(|v| v.space == Host)
         }
         I::TeeSmpRun { .. }
         | I::ParForChunks { .. }
@@ -741,6 +747,7 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::TeePvalidate(a, b, c) => {
             a.ty == I64 && b.ty == I8 && c.ty == I8 && results == [crate::I32]
         }
+        IrInst::TeeSnpGuestRequest(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::TeeTdxGetReport(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::TeeTdcallRtmrExtend(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::TeeTdcall(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
@@ -1344,6 +1351,7 @@ fn check(
                 | IrInst::TeeVmgexit(..)
                 | IrInst::TeePvalidate(..)
                 | IrInst::TeeTdcall(..)
+                | IrInst::TeeSnpGuestRequest(..)
                 | IrInst::TeeTdxGetReport(..)
                 | IrInst::TeeTdcallRtmrExtend(..)
                 | IrInst::PioIn(..)
@@ -1475,7 +1483,8 @@ fn verify_smp(p: &IrProgram) -> Result<(), Vec<String>> {
                 | I::TeeTdcall(..)
                 | I::TeeTdxGetReport(..)
                 | I::TeeTdcallRtmrExtend(..) => {}
-                I::TeeSmpRun { .. }
+                I::TeeSnpGuestRequest(..)
+                | I::TeeSmpRun { .. }
                 | I::ParForChunks { .. }
                 | I::ThreadSpawn { .. }
                 | I::ThreadJoin { .. }
@@ -1544,6 +1553,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     IrInst::TeeSnpMmioRead { .. } | IrInst::TeeSnpMmioWrite { .. } => {
                         Some("SNP MMIO")
                     }
+                    IrInst::TeeSnpGuestRequest(..) => Some("SNP guest request"),
                     IrInst::TeeTdxGetReport(..) => Some("TDX report"),
                     _ => None,
                 })
@@ -1563,6 +1573,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                         | IrInst::TeeVmgexit(..)
                         | IrInst::TeePvalidate(..)
                         | IrInst::TeeTdcall(..)
+                        | IrInst::TeeSnpGuestRequest(..)
                         | IrInst::TeeTdxGetReport(..)
                         | IrInst::TeeTdcallRtmrExtend(..)
                 )
@@ -1664,6 +1675,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     | IrInst::TeeVmgexit(..)
                     | IrInst::TeePvalidate(..)
                     | IrInst::TeeTdcall(..)
+                    | IrInst::TeeSnpGuestRequest(..)
                     | IrInst::TeeTdxGetReport(..)
                     | IrInst::TeeTdcallRtmrExtend(..)
                     | IrInst::PioIn(..)
@@ -1764,6 +1776,7 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::TeeVmgexit(..)
             | Op::TeePvalidate(..)
             | Op::TeeTdcall(..)
+            | Op::TeeSnpGuestRequest(..)
             | Op::TeeTdxGetReport(..)
             | Op::TeeTdcallRtmrExtend(..)
             | Op::PioIn(..)
@@ -1840,6 +1853,67 @@ mod tests {
     use super::*;
     use crate::AtomicOrdering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
     use crate::I32;
+
+    #[test]
+    fn snp_request_requires_shared_dma_and_private_status() {
+        use MemorySpace::{DmaShared, Enclave, Gpu, Host};
+        let mut d = silex_diag::DiagBag::new();
+        let m = silex_parser::parse_module(silex_diag::FileId(0),
+            "module m fn report(let u:cap Unsafe,inout dma:MutSlice[u8]@dma_shared,copy a:usize,copy b:usize,inout o:MutSlice[u64]){tee_snp_guest_request(inout dma,a,b,inout o);}",&mut d).unwrap();
+        let mut policy = silex_typeck::BuildPolicy::default();
+        policy.capabilities.insert(silex_ast::CapKind::Unsafe);
+        let layout = silex_ast::TargetLayout::from_triple(Some("x86_64-unknown-none-elf")).unwrap();
+        let typed = silex_typeck::check_package_with_core(
+            &[("m.sx".into(), m)],
+            &[],
+            policy,
+            false,
+            layout,
+            &mut d,
+        )
+        .unwrap_or_else(|| panic!("{:?}", d.items()));
+        let program = crate::lower_program(&typed[0], &mut d).unwrap();
+        verify_ir(&program).unwrap();
+        for index in 0..7 {
+            for space in [if index < 2 { Host } else { DmaShared }, Enclave, Gpu] {
+                let mut forged = program.clone();
+                let f = &mut forged.functions[0];
+                // Each operand has its own load. The result has no uses.
+                let insts = &mut f.blocks[0].insts;
+                let pos = insts
+                    .iter()
+                    .position(|i| matches!(i.kind, IrInst::TeeSnpGuestRequest(..)))
+                    .unwrap();
+                let (defs, rest) = insts.split_at_mut(pos);
+                let inst = &mut rest[0];
+                let IrInst::TeeSnpGuestRequest(args) = &mut inst.kind else {
+                    unreachable!()
+                };
+                if index == 6 {
+                    inst.outputs[0].space = space;
+                } else {
+                    let arg = &mut args[index];
+                    let def = defs
+                        .iter_mut()
+                        .flat_map(|i| &mut i.outputs)
+                        .find(|v| **v == *arg)
+                        .unwrap();
+                    def.space = space;
+                    *arg = *def;
+                    if space == Enclave {
+                        // Check the input alone before avoiding the earlier downgrade guard.
+                        assert!(!gpu_valid(&program, &program.functions[0], false, inst));
+                        inst.outputs[0].space = Enclave;
+                    }
+                }
+                let err = verify_ir(&forged).unwrap_err().join("\n");
+                assert!(
+                    err.contains("invalid GPU operation or memory space"),
+                    "index={index} space={space:?}: {err}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn tdx_report_requires_private_host_words() {

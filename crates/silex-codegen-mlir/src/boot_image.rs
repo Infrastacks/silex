@@ -757,13 +757,20 @@ pub fn build_with_windows(
     let bss = align(place(2, data)?, if is_igvm { PAGE } else { 4 })?;
     let tail = align(place(3, bss)?, PAGE)?;
     let mut ghcb = None;
-    if matches!(format, Format::IgvmSevSnp) && !windows.regions().is_empty() {
-        for obj in &objects {
-            if obj.references(super::native_verify::GHCB)? {
-                let page = add(tail, PAGE)?;
-                helpers.insert(super::native_verify::GHCB, page);
-                ghcb = Some(page);
-                break;
+    if matches!(format, Format::IgvmSevSnp) {
+        for (symbol, allowed) in [
+            (super::native_verify::GHCB, !windows.regions().is_empty()),
+            (super::native_verify::SNP_GUEST_REQ, windows.dma.is_some()),
+        ] {
+            if allowed {
+                for obj in &objects {
+                    if obj.references(symbol)? {
+                        let page = add(tail, PAGE)?;
+                        helpers.insert(symbol, page);
+                        ghcb = Some(page);
+                        break;
+                    }
+                }
             }
         }
     }

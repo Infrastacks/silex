@@ -386,6 +386,7 @@ pub enum IntrinsicKind {
     TeeSnpMmioWrite(IntPrim),
     TeeVmgexit,
     TeePvalidate,
+    TeeSnpGuestRequest,
     TeeTdxGetReport,
     TeeTdcallRtmrExtend,
     TeeTdcall,
@@ -512,6 +513,7 @@ impl IntrinsicKind {
             Self::TeeVmgexit
                 | Self::TeePvalidate
                 | Self::TeeTdcall
+                | Self::TeeSnpGuestRequest
                 | Self::TeeTdxGetReport
                 | Self::TeeTdcallRtmrExtend
                 | Self::TeeTdxMmioRead(_)
@@ -778,6 +780,7 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "tee_snp_mmio_write_u64" => return Some(IntrinsicKind::TeeSnpMmioWrite(IntPrim::U64)),
         "tee_vmgexit" => return Some(IntrinsicKind::TeeVmgexit),
         "tee_pvalidate" => return Some(IntrinsicKind::TeePvalidate),
+        "tee_snp_guest_request" => return Some(IntrinsicKind::TeeSnpGuestRequest),
         "tee_tdx_get_report" => return Some(IntrinsicKind::TeeTdxGetReport),
         "tee_tdcall_rtmr_extend" => return Some(IntrinsicKind::TeeTdcallRtmrExtend),
         "tee_tdcall" => return Some(IntrinsicKind::TeeTdcall),
@@ -1317,6 +1320,24 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
                 p_copy(Ty::Prim(PrimType::Bool)),
             ],
             int_ty(IntPrim::U32),
+        ),
+        K::TeeSnpGuestRequest => sig(
+            vec![
+                IntrinsicParam {
+                    mode: ParamMode::Inout,
+                    ty: SpacedTy::new(
+                        Ty::MutSlice(Box::new(int_ty(IntPrim::U8))),
+                        MemorySpace::DmaShared,
+                    ),
+                },
+                p_copy(int_ty(IntPrim::Usize)),
+                p_copy(int_ty(IntPrim::Usize)),
+                IntrinsicParam {
+                    mode: ParamMode::Inout,
+                    ty: SpacedTy::host(Ty::MutSlice(Box::new(int_ty(IntPrim::U64)))),
+                },
+            ],
+            int_ty(IntPrim::U64),
         ),
         K::TeeTdxGetReport => sig(
             vec![

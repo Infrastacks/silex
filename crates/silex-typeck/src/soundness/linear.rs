@@ -516,6 +516,7 @@ impl Graph<'_, '_> {
                 | K::TeeVmgexit
                 | K::TeePvalidate
                 | K::TeeTdcall
+                | K::TeeSnpGuestRequest
                 | K::TeeTdxGetReport
                 | K::TeeTdcallRtmrExtend
                 | K::PioIn(..)
@@ -623,6 +624,7 @@ impl Graph<'_, '_> {
                             | IntrinsicKind::DmaWritePod
                             | IntrinsicKind::DmaRead(_)
                             | IntrinsicKind::DmaWrite(_)
+                            | IntrinsicKind::TeeSnpGuestRequest
                             | IntrinsicKind::CopyFromDma
                     ),
                     0
