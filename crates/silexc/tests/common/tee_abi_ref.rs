@@ -170,3 +170,93 @@ pub const IGVM_VHT_HEADER_SIZE: usize = 8;
 pub const fn igvm_vht_aligned_size(payload_len: usize) -> usize {
     IGVM_VHT_HEADER_SIZE + ((payload_len + 7) & !7)
 }
+
+// ---- AMD SEV-SNP VMSA & Intel TDX MSR / SMP / Per-vCPU Descriptor ABI (v2.16.0) ----
+
+// AMD APM Vol. 2 Table B-4 / Linux struct sev_es_save_area segment layout
+// (ES=0x00, CS=0x10, SS=0x20, DS=0x30, FS=0x40, GS=0x50, GDTR=0x60, LDTR=0x70, IDTR=0x80).
+#[allow(dead_code)]
+pub const VMSA_OFF_GS: usize = 0x50;
+#[allow(dead_code)]
+pub const VMSA_OFF_GS_BASE: usize = 0x58;
+#[allow(dead_code)]
+pub const VMSA_OFF_LDTR: usize = 0x70;
+#[allow(dead_code)]
+pub const VMSA_OFF_LDTR_BASE: usize = 0x78;
+#[allow(dead_code)]
+pub const VMSA_OFF_LDTR_END: usize = 0x80;
+
+// Intel SDM / Intel TDX Module v1.5 msr_config_lookup.c entry 439 (MSR_BITMAP_FIXED_0).
+#[allow(dead_code)]
+pub const MSR_IA32_GS_BASE: u32 = 0xC000_0101;
+
+// Intel DCAP TDX Quote v4 module version selector & minimum quote length.
+#[allow(dead_code)]
+pub const TDX_QUOTE_V4_OFF_MODULE_VER: usize = 49;
+#[allow(dead_code)]
+pub const TDX_QUOTE_V4_MIN_LEN: usize = 1226;
+
+// Unified measured RO per-vCPU descriptor table in Role::Descriptors[1024..3072].
+#[allow(dead_code)]
+pub const DESCRIPTORS_VCPU_TABLE_OFF: usize = 1024;
+#[allow(dead_code)]
+pub const DESCRIPTORS_VCPU_STRIDE: usize = 32;
+#[allow(dead_code)]
+pub const VCPU_DESC_OFF_GHCB_OFFSET: usize = 0;
+#[allow(dead_code)]
+pub const VCPU_DESC_OFF_GHCB_REGION_SPAN: usize = 8;
+#[allow(dead_code)]
+pub const VCPU_DESC_OFF_VCPU_ID: usize = 16;
+#[allow(dead_code)]
+pub const VCPU_DESC_OFF_VCPU_COUNT: usize = 24;
+
+// Private measured __silex_smp_state (4,096 B, Role::Zero, RW | NX) layout.
+#[allow(dead_code)]
+pub const SMP_STATE_OFF_FLAGS: usize = 0;
+#[allow(dead_code)]
+pub const SMP_FLAG_BSP_CLAIMED: u64 = 1 << 0;
+#[allow(dead_code)]
+pub const SMP_FLAG_DISPATCH_ACTIVE: u64 = 1 << 1;
+#[allow(dead_code)]
+pub const SMP_STATE_OFF_EPOCH: usize = 8;
+#[allow(dead_code)]
+pub const SMP_STATE_OFF_FN_PTR: usize = 24;
+#[allow(dead_code)]
+pub const SMP_STATE_OFF_IN_PTR: usize = 32;
+#[allow(dead_code)]
+pub const SMP_STATE_OFF_IN_LEN: usize = 40;
+#[allow(dead_code)]
+pub const SMP_STATE_OFF_OUT_PTR: usize = 48;
+#[allow(dead_code)]
+pub const SMP_STATE_OFF_OUT_LEN: usize = 56;
+#[allow(dead_code)]
+pub const SMP_STATE_OFF_DONE_EPOCH: usize = 512;
+#[allow(dead_code)]
+pub const SMP_AP_STACK_BUDGET: u64 = 12_288;
+#[allow(dead_code)]
+pub const SMP_AP_STACK_SIZE: u64 = 16_384;
+
+// Frozen v2.15.0 (b51e18c) M134 multi-vCPU IGVM byte-identical baseline pins
+// for `module m fn main(sink root:RootCap){}` (non-SMP, non-GHCB).
+#[allow(dead_code)]
+pub const M134_BASELINE_SOURCE: &str = "fn main(sink root:RootCap){}";
+#[allow(dead_code)]
+pub const M134_BASELINE_SNP_V2_LEN: usize = 69_632;
+#[allow(dead_code)]
+pub const M134_BASELINE_SNP_V2_SHA256: &str =
+    "a799c0aa7d486d3fab0c43831f3dc0b21a7c08c28c38019e4aedc73d491747ae";
+#[allow(dead_code)]
+pub const M134_BASELINE_SNP_V64_LEN: usize = 331_776;
+#[allow(dead_code)]
+pub const M134_BASELINE_SNP_V64_SHA256: &str =
+    "7397ee498ec6caa944b707632bb240e0e6856e6259dc6cff52fc9eddf797d4f8";
+#[allow(dead_code)]
+pub const M134_BASELINE_TDX_V2_LEN: usize = 65_536;
+#[allow(dead_code)]
+pub const M134_BASELINE_TDX_V2_SHA256: &str =
+    "1ca5e3d2f2bd5421a9369ff8db62c30c53a8246f7381f521165d0d4271dbcf59";
+#[allow(dead_code)]
+pub const M134_BASELINE_TDX_V64_LEN: usize = 73_728;
+#[allow(dead_code)]
+pub const M134_BASELINE_TDX_V64_SHA256: &str =
+    "93371facded01579791cf948e01709b2cb89c4545c8429f12dbdf493ecc7d8ca";
