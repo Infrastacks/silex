@@ -1126,6 +1126,24 @@ pub struct VerifiedTdxPcsIdentityV5 {
     qe_isvsvn: u16
 }
 
+impl VerifiedTdxPcsIdentityV5 {
+    pub fn launch_tdx_module_version(let self) -> u8 {
+        self.body.base.tee_tcb_svn[1]
+    }
+    pub fn current_tdx_module_version(let self) -> u8 {
+        match self.body.tee_tcb_svn_2 {
+            Option::None => self.body.base.tee_tcb_svn[1],
+            Option::Some(current) => current[1]
+        }
+    }
+    pub fn tdx_module_updated(let self) -> bool {
+        match self.body.tee_tcb_svn_2 {
+            Option::None => false,
+            Option::Some(current) => current[0] != self.body.base.tee_tcb_svn[0] || current[1] != self.body.base.tee_tcb_svn[1]
+        }
+    }
+}
+
 pub fn verified_tdx_v5_tee_tcb_svn(let id: VerifiedTdxPcsIdentityV5) -> [u8; 16] {
     id.body.base.tee_tcb_svn
 }
@@ -1349,7 +1367,10 @@ struct PcsPolicy {
     fmspc: [u8; 6],
     pceid: [u8; 2],
     base: PcsModule,
-    selected: PcsModule,
+    launch_ver: u8,
+    current_ver: u8,
+    launch: PcsModule,
+    current: PcsModule,
     platform: [PlatformLevel; 64],
     count: usize
 }
@@ -1372,14 +1393,15 @@ struct PcsReader {
     policy: PcsPolicy,
     now: u64,
     floor: u32,
-    version: u8,
     qe: bool,
     signature: [u8; 64],
     kind: [u8; 33],
     seen: [usize; 33],
     candidate: PcsModule,
-    matches: usize,
-    wanted: bool,
+    launch_matches: u8,
+    current_matches: u8,
+    want_launch: bool,
+    want_current: bool,
     module_levels: bool,
     level: PcsLevel,
     platform: PlatformLevel,
@@ -1415,19 +1437,20 @@ fn empty_platform() -> PlatformLevel {
     }
 }
 
-fn pcs_reader(copy now: u64, copy floor: u32, copy version: u8) -> PcsReader {
+fn pcs_reader(copy now: u64, copy floor: u32, copy launch_ver: u8, copy current_ver: u8) -> PcsReader {
     let platform = empty_platform();
     PcsReader {
         now: now,
         floor: floor,
-        version: version,
         qe: true,
         signature: [0u8; 64],
         kind: [0u8; 33],
         seen: [0usize; 33],
         candidate: empty_module(),
-        matches: 0usize,
-        wanted: false,
+        launch_matches: 0u8,
+        current_matches: 0u8,
+        want_launch: false,
+        want_current: false,
         module_levels: false,
         level: PcsLevel {
             svn: 0u16,
@@ -1448,7 +1471,10 @@ fn pcs_reader(copy now: u64, copy floor: u32, copy version: u8) -> PcsReader {
             fmspc: [0u8; 6],
             pceid: [0u8; 2],
             base: empty_module(),
-            selected: empty_module(),
+            launch_ver: launch_ver,
+            current_ver: current_ver,
+            launch: empty_module(),
+            current: empty_module(),
             platform: [platform; 64],
             count: 0usize
         }
@@ -1465,16 +1491,20 @@ fn pcs_close(inout r: PcsReader, copy d: usize) -> bool {
         if r.qe {
             return n == 12usize;
         }
-        return n == 10usize && (r.version == 0u8 || r.matches == 1usize);
+        return n == 10usize && (r.policy.launch_ver == 0u8 || r.launch_matches == 1u8) && (r.policy.current_ver == 0u8 || r.current_matches == 1u8);
     }
     if kind == BASE {
         r.policy.base = r.candidate;
         return n == 3usize;
     }
     if kind == MODULE {
-        if r.wanted {
-            r.matches = r.matches + 1;
-            r.policy.selected = r.candidate;
+        if r.want_launch && r.launch_matches < 2u8 {
+            r.launch_matches = r.launch_matches + 1u8;
+            r.policy.launch = r.candidate;
+        }
+        if r.want_current && r.current_matches < 2u8 {
+            r.current_matches = r.current_matches + 1u8;
+            r.policy.current = r.candidate;
         }
         return n == 5usize;
     }
@@ -1626,6 +1656,15 @@ fn pcs_header(
     true
 }
 
+// Version zero is appraised only against tdxModule.
+fn pcs_module_id(let token: Slice[u8], copy version: u8) -> bool {
+    let hex = b"0123456789ABCDEF";
+    var expected = b"\"TDX_00\"";
+    expected[5] = hex[(version >> 4u8) as usize];
+    expected[6] = hex[(version & 15u8) as usize];
+    version != 0u8 && ct_eq(token, expected[..])
+}
+
 fn pcs_module_field(
     inout r: PcsReader,
     copy d: usize,
@@ -1649,11 +1688,8 @@ fn pcs_module_field(
     }
     if r.kind[d - 1] == MODULE {
         if ct_eq(k, id[..]) {
-            let hex = b"0123456789ABCDEF";
-            var expected = b"\"TDX_00\"";
-            expected[5] = hex[(r.version >> 4u8) as usize];
-            expected[6] = hex[(r.version & 15u8) as usize];
-            r.wanted = ct_eq(t, expected[..]);
+            r.want_launch = pcs_module_id(t, r.policy.launch_ver);
+            r.want_current = pcs_module_id(t, r.policy.current_ver);
             return t[0] == 34u8;
         }
         if ct_eq(k, levels[..]) {
@@ -1775,7 +1811,8 @@ impl JsonVisitor for PcsReader {
             if parent == MODULES {
                 self.kind[depth] = MODULE;
                 self.candidate = empty_module();
-                self.wanted = false;
+                self.want_launch = false;
+                self.want_current = false;
                 return self.seen[p] <= 32usize;
             }
             if parent == LEVELS {
@@ -1825,7 +1862,12 @@ fn pcs_mask(let actual: Slice[u8], let mask: Slice[u8], let required: Slice[u8])
     true
 }
 
-fn pcs_platform(let policy: PcsPolicy, let pck: IntelPck, let quote: UnverifiedTdxQuote) -> bool {
+fn pcs_platform(
+    let policy: PcsPolicy,
+    let identity: PcsModule,
+    let pck: IntelPck,
+    let quote: UnverifiedTdxQuote
+) -> bool {
     if !ct_eq(pck.fmspc[..], policy.fmspc[..]) || !ct_eq(pck.pceid[..], policy.pceid[..]) {
         return false;
     }
@@ -1836,11 +1878,7 @@ fn pcs_platform(let policy: PcsPolicy, let pck: IntelPck, let quote: UnverifiedT
             return false;
         }
     } else {
-        if !ct_eq(quote.mrsignerseam[..], policy.selected.signer[..]) || !pcs_mask(
-            attrs[..],
-            policy.selected.mask[..],
-            policy.selected.attributes[..]
-        ) || !pcs_svn(policy.selected.levels, quote.tee_tcb_svn[0] as u16) {
+        if !ct_eq(quote.mrsignerseam[..], identity.signer[..]) || !pcs_mask(attrs[..], identity.mask[..], identity.attributes[..]) || !pcs_svn(identity.levels, quote.tee_tcb_svn[0] as u16) {
             return false;
         }
         // TDX 1.5 checks module SVN and version separately.
@@ -1935,15 +1973,24 @@ fn pcs_quote(
         Option::None => return Option::None,
         Option::Some(cert) => cert
     };
-    if !verify_p256(pck.key[..], qe, sig[518..582]) || !pcs_platform(policy, pck, p) {
+    if !verify_p256(pck.key[..], qe, sig[518..582]) || p.tee_tcb_svn[1] != policy.launch_ver || !pcs_platform(policy, policy.launch, pck, p) {
         return Option::None;
     }
     match current {
-        Option::None => Option::Some(svn),
+        Option::None => {
+            if p.tee_tcb_svn[1] != policy.current_ver {
+                return Option::None;
+            }
+            Option::Some(svn)
+        },
         Option::Some(svn2) => {
+            // A new module version can restart its SVN at zero.
+            if svn2[1] != policy.current_ver || svn2[1] < p.tee_tcb_svn[1] || (svn2[1] == p.tee_tcb_svn[1] && svn2[0] < p.tee_tcb_svn[0]) {
+                return Option::None;
+            }
             var updated = p;
             updated.tee_tcb_svn = svn2;
-            if !pcs_platform(policy, pck, updated) {
+            if !pcs_platform(policy, policy.current, pck, updated) {
                 return Option::None;
             }
             Option::Some(svn)
@@ -1967,6 +2014,10 @@ pub fn verify_tdx_quote_v4_with_pcs(
     if expected_report_data.len != 64usize || expected_mrtd.len != 48usize || raw_quote.len < 1226usize || raw_quote.len > 24576usize || trusted_intel_root_ca_der.len == 0usize || trusted_intel_root_ca_der.len > 8192usize || pck_crl_der.len == 0usize || pck_crl_der.len > 65536usize || intermediate_crl_der.len == 0usize || intermediate_crl_der.len > 65536usize || tcb_signing_chain_pem.len == 0usize || tcb_signing_chain_pem.len > 8192usize || tcb_info_json.len == 0usize || tcb_info_json.len > 65536usize || qe_identity_json.len == 0usize || qe_identity_json.len > 32768usize || now_utc_secs > 253402300799u64 {
         return Option::None;
     }
+    let p = match parse_tdx_quote_v4(raw_quote) {
+        Option::None => return Option::None,
+        Option::Some(q) => q
+    };
     let key = match x509_attest_intel_tcb_signer_pem(
         tcb_signing_chain_pem,
         trusted_intel_root_ca_der,
@@ -1978,7 +2029,7 @@ pub fn verify_tdx_quote_v4_with_pcs(
     };
     // The untrusted version only selects the candidate to retain. The
     // signed quote below authenticates the same byte before acceptance.
-    var reader = pcs_reader(now_utc_secs, min_tcb_eval_data_number, raw_quote[49]);
+    var reader = pcs_reader(now_utc_secs, min_tcb_eval_data_number, raw_quote[49], raw_quote[49]);
     let qe = b"enclaveIdentity";
     if !pcs_signed(qe_identity_json, qe[..], key[..], inout reader) {
         return Option::None;
@@ -1988,10 +2039,6 @@ pub fn verify_tdx_quote_v4_with_pcs(
     if !pcs_signed(tcb_info_json, tcb[..], key[..], inout reader) {
         return Option::None;
     }
-    let p = match parse_tdx_quote_v4(raw_quote) {
-        Option::None => return Option::None,
-        Option::Some(q) => q
-    };
     let svn = match pcs_quote(
         p,
         632usize,
@@ -2050,9 +2097,6 @@ pub fn verify_tdx_quote_v5_with_pcs(
         return Option::None;
     }
     if q.body_type == TDX_QUOTE_BODY_TD15 {
-        if raw_quote[639] != raw_quote[55] {
-            return Option::None;
-        }
         let zeros = [0u8; 48];
         if expected_mrservicetd.len == 0usize {
             if !ct_eq(raw_quote[654..702], zeros[..]) {
@@ -2075,7 +2119,12 @@ pub fn verify_tdx_quote_v5_with_pcs(
     };
     // The untrusted version only selects the candidate to retain. The
     // signed quote below authenticates the same byte before acceptance.
-    var reader = pcs_reader(now_utc_secs, min_tcb_eval_data_number, raw_quote[55]);
+    let current_ver = if q.body_type == TDX_QUOTE_BODY_TD15 {
+        raw_quote[639]
+    } else {
+        raw_quote[55]
+    };
+    var reader = pcs_reader(now_utc_secs, min_tcb_eval_data_number, raw_quote[55], current_ver);
     let qe = b"enclaveIdentity";
     if !pcs_signed(qe_identity_json, qe[..], key[..], inout reader) {
         return Option::None;

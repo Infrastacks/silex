@@ -1,4 +1,4 @@
-// Shared TDX Quote v5 fixtures and policy matrix for the M133 and M135 suites.
+// Shared TDX Quote v5 fixtures and policy matrix for the M133, M135 and M138 suites.
 use std::{fs, path::PathBuf, process::Command};
 
 const MODES: [&str; 2] = ["--dev", "--release"];
@@ -135,7 +135,7 @@ export "C" fn parse(let raw:Slice[u8])->usize {
 const PROBE: &str = r#"module m
 import core.tee {parse_tdx_quote_v5,TDX_QUOTE_BODY_TD10,TDX_QUOTE_BODY_TD15}
 import std.tls {TlsWireBuf}
-import std.tee {verify_tdx_quote_v5_with_pcs,verified_tdx_v5_body_type,verified_tdx_v5_mrservicetd,
+import std.tee {verify_tdx_quote_v4_with_pcs,verify_tdx_quote_v5_with_pcs,verified_tdx_v5_body_type,verified_tdx_v5_mrservicetd,
  verified_tdx_v5_tee_tcb_svn_2,verified_tdx_v5_qe_mrsigner,verified_tdx_v5_qe_isvsvn,verified_tdx_v5_mrtd,
  verified_tdx_v5_report_data,verified_tdx_v5_tee_tcb_svn,verified_tdx_v5_mrseam,verified_tdx_v5_mrsignerseam,
  verified_tdx_v5_td_attributes,verified_tdx_v5_seam_attributes,verified_tdx_v5_xfam,verified_tdx_v5_mrconfigid,
@@ -160,10 +160,19 @@ export "C" fn probe(copy op:u32,let raw:Slice[u8],let root:Slice[u8],let crl:Sli
  }
  let data=[8u8;64];
  let measurement=[9u8;48];
+ if op==3u32 {
+  return match verify_tdx_quote_v4_with_pcs(raw,root,crl,ca,leaf,tcb,qe,1800000000u64,10u32,data[..],measurement[..]){
+   Option::None=>0u32,Option::Some(id)=>1u32
+  };
+ }
  let signer=[7u8;32];
  match verify_tdx_quote_v5_with_pcs(raw,root,crl,ca,leaf,tcb,qe,1800000000u64,10u32,data[..],measurement[..],op==1u32,expected){
   Option::None=>0u32,
   Option::Some(id)=>{
+   let td15=verified_tdx_v5_body_type(id)==TDX_QUOTE_BODY_TD15;
+   let current=if td15 {raw[639]}else{raw[55]};
+   let updated=td15 && (raw[638]!=raw[54] || current!=raw[55]);
+   if id.launch_tdx_module_version()!=raw[55] || id.current_tdx_module_version()!=current || id.tdx_module_updated()!=updated {return 2u32;}
    if !extensions(verified_tdx_v5_body_type(id),verified_tdx_v5_tee_tcb_svn_2(id),verified_tdx_v5_mrservicetd(id),raw){return 2u32;}
    let s=verified_tdx_v5_qe_mrsigner(id);
    let m=verified_tdx_v5_mrtd(id);
@@ -539,68 +548,19 @@ type Verify<'a> = &'a dyn Fn(&str, &[u8], bool, &[u8], bool);
 fn check_signed_evidence(extra: impl FnOnce(&Fixture, Verify, [&[u8]; 3])) {
     let f = Fixture::new();
     f.probes();
-    let pin = f.key("root");
-    let ca = f.key("platform");
-    let pck = f.key("pck");
-    let key = f.key("quote");
-    let signer = f.key("signer");
-    let root = f.cert("root", "root", &pin, int(1), &ca_ext(1));
-    let intermediate = f.cert("root", "platform", &ca, int(2), &ca_ext(0));
-    let usage = ext(&[85, 29, 15], true, &der(3, &[7, 128]));
-    let name = "Intel SGX TCB Signing";
-    let basic = ext(&[85, 29, 19], true, &seq(&[]));
-    let normal = [basic, usage.clone()];
-    let signing = [
-        f.pem(&f.cert("root", name, &signer, int(4), &normal)),
-        f.pem(&root),
-    ]
-    .concat();
-    let id = [42, 134, 72, 134, 248, 77, 1, 13, 1];
-    let pair = |suffix: &[u8], value| seq(&[oid(&[&id[..], suffix].concat()), value]);
-    let mut parts = (1..=16).map(|i| pair(&[2, i], int(5))).collect::<Vec<_>>();
-    parts.push(pair(&[2, 17], int(7)));
-    let fields = vec![
-        pair(&[1], der(4, &[1; 16])),
-        pair(&[2], seq(&parts)),
-        pair(&[3], der(4, &[0, 1])),
-        pair(&[4], der(4, &[1, 2, 3, 4, 5, 6])),
-    ];
-    let pck_chain = |extensions: &[Bytes]| {
-        [
-            f.pem(&f.cert("platform", "pck", &pck, int(3), extensions)),
-            f.pem(&intermediate),
-        ]
-        .concat()
-    };
-    let pem = |sgx: &[Bytes]| pck_chain(&[usage.clone(), ext(&id, false, &seq(sgx))]);
-    let certs = pem(&fields);
-    let pck_crl = f.crl("platform", int(9));
-    let crl = f.crl("root", int(9));
-    let envelope = |field: &str, body: &str| {
-        let sig = hex(&f.scalars("signer", body.as_bytes(), 32));
-        format!(r#"{{"{field}" : {body} , "signature":"{sig}"}}"#)
-    };
-    let dates = r#""issueDate":"2025-01-01T00:00:00Z","nextUpdate":"2030-01-01T00:00:00Z""#;
-    let qe_body = format!(
-        r#"{{"id":"TD_QE","version":2,{dates},"tcbEvaluationDataNumber":11,"mrsigner":"{}","isvprodid":2,"attributes":"{}","attributesMask":"{}","miscselect":"00000000","miscselectMask":"ffffffff","tcbLevels":{}}}"#,
-        "07".repeat(32),
-        "00".repeat(16),
-        "ff".repeat(16),
-        levels(6)
-    );
+    let Evidence {
+        root,
+        signing,
+        pck_crl,
+        crl,
+        key,
+        certs,
+        qe_body,
+    } = evidence(&f);
+    let envelope = |field: &str, body: &str| f.envelope(field, body);
     let qe = envelope("enclaveIdentity", &qe_body);
-    let identity = format!(
-        r#"{{"id":"TDX_01",{},"tcbLevels":{}}}"#,
-        module(),
-        levels(3)
-    );
-    let body = |v| {
-        format!(
-            r#"{{"id":"TDX", "version":3,{dates},"tcbEvaluationDataNumber":12,"tcbType":0,"fmspc":"010203040506","pceId":"0001","tdxModule":{{{}}},"tcbLevels":{},"tdxModuleIdentities":[{identity}]}}"#,
-            module(),
-            platform(v)
-        )
-    };
+    let identity = module_identity(1, &levels(3));
+    let body = |v| tcb_body(v, &identity);
     let info = envelope("tcbInfo", &body(1));
     let verify = |label: &str, q: &[u8], require: bool, expected: &[u8], ok| {
         f.check(
@@ -936,4 +896,103 @@ fn parser_cases(f: &Fixture, q: &[u8], end: usize, min: usize) {
         bad[off..off + 4].fill(255);
         parse("overflow length", &bad, false);
     }
+}
+
+struct Evidence {
+    root: Bytes,
+    signing: Bytes,
+    pck_crl: Bytes,
+    crl: Bytes,
+    key: Bytes,
+    certs: Bytes,
+    qe_body: String,
+}
+
+const DATES: &str = r#""issueDate":"2025-01-01T00:00:00Z","nextUpdate":"2030-01-01T00:00:00Z""#;
+
+fn evidence(f: &Fixture) -> Evidence {
+    let pin = f.key("root");
+    let ca = f.key("platform");
+    let pck = f.key("pck");
+    let key = f.key("quote");
+    let signer = f.key("signer");
+    let root = f.cert("root", "root", &pin, int(1), &ca_ext(1));
+    let intermediate = f.cert("root", "platform", &ca, int(2), &ca_ext(0));
+    let usage = ext(&[85, 29, 15], true, &der(3, &[7, 128]));
+    let name = "Intel SGX TCB Signing";
+    let basic = ext(&[85, 29, 19], true, &seq(&[]));
+    let normal = [basic, usage.clone()];
+    let signing = [
+        f.pem(&f.cert("root", name, &signer, int(4), &normal)),
+        f.pem(&root),
+    ]
+    .concat();
+    let id = [42, 134, 72, 134, 248, 77, 1, 13, 1];
+    let pair = |suffix: &[u8], value| seq(&[oid(&[&id[..], suffix].concat()), value]);
+    let mut parts = (1..=16).map(|i| pair(&[2, i], int(5))).collect::<Vec<_>>();
+    parts.push(pair(&[2, 17], int(7)));
+    let fields = vec![
+        pair(&[1], der(4, &[1; 16])),
+        pair(&[2], seq(&parts)),
+        pair(&[3], der(4, &[0, 1])),
+        pair(&[4], der(4, &[1, 2, 3, 4, 5, 6])),
+    ];
+    let pck_chain = |extensions: &[Bytes]| {
+        [
+            f.pem(&f.cert("platform", "pck", &pck, int(3), extensions)),
+            f.pem(&intermediate),
+        ]
+        .concat()
+    };
+    let pem = |sgx: &[Bytes]| pck_chain(&[usage.clone(), ext(&id, false, &seq(sgx))]);
+    let certs = pem(&fields);
+    let pck_crl = f.crl("platform", int(9));
+    let crl = f.crl("root", int(9));
+    let qe_body = format!(
+        r#"{{"id":"TD_QE","version":2,{DATES},"tcbEvaluationDataNumber":11,"mrsigner":"{}","isvprodid":2,"attributes":"{}","attributesMask":"{}","miscselect":"00000000","miscselectMask":"ffffffff","tcbLevels":{}}}"#,
+        "07".repeat(32),
+        "00".repeat(16),
+        "ff".repeat(16),
+        levels(6)
+    );
+    Evidence {
+        root,
+        signing,
+        pck_crl,
+        crl,
+        key,
+        certs,
+        qe_body,
+    }
+}
+
+impl Fixture {
+    fn envelope(&self, field: &str, body: &str) -> String {
+        let sig = hex(&self.scalars("signer", body.as_bytes(), 32));
+        format!(r#"{{"{field}" : {body} , "signature":"{sig}"}}"#)
+    }
+
+    #[allow(dead_code)]
+    fn update(&self, td15: &[u8], launch: (u8, u8), current: (u8, u8)) -> Bytes {
+        let mut q = td15.to_vec();
+        q[54..56].copy_from_slice(&[launch.1, launch.0]);
+        q[638..640].copy_from_slice(&[current.1, current.0]);
+        self.resign(&mut q, TDX_QUOTE_V5_TD15_SIGNED_LEN);
+        q
+    }
+}
+
+fn module_identity(version: u8, levels: &str) -> String {
+    format!(
+        r#"{{"id":"TDX_{version:02X}",{},"tcbLevels":{levels}}}"#,
+        module()
+    )
+}
+
+fn tcb_body(v: u8, identity: &str) -> String {
+    format!(
+        r#"{{"id":"TDX", "version":3,{DATES},"tcbEvaluationDataNumber":12,"tcbType":0,"fmspc":"010203040506","pceId":"0001","tdxModule":{{{}}},"tcbLevels":{},"tdxModuleIdentities":[{identity}]}}"#,
+        module(),
+        platform(v)
+    )
 }
