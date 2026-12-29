@@ -260,3 +260,86 @@ pub const M134_BASELINE_TDX_V64_LEN: usize = 73_728;
 #[allow(dead_code)]
 pub const M134_BASELINE_TDX_V64_SHA256: &str =
     "93371facded01579791cf948e01709b2cb89c4545c8429f12dbdf493ecc7d8ca";
+
+// ---- Intel TDX Module v1.0/v1.5 ABI (TDG.MR.REPORT, v2.17.0) ----
+// Transcribed from Intel TDX Module ABI Spec & Linux arch/x86/include/asm/shared/tdx_errno.h.
+
+#[allow(dead_code)]
+pub const TDCALL_LEAF_MR_REPORT: u64 = 4;
+#[allow(dead_code)]
+pub const TDX_SUCCESS: u64 = 0;
+#[allow(dead_code)]
+pub const TDX_OPERAND_BUSY_CLASS: u64 = 0x8000_0200_0000_0000;
+#[allow(dead_code)]
+pub const TDX_OPERAND_INVALID_CLASS: u64 = 0xC000_0100_0000_0000;
+#[allow(dead_code)]
+pub const TDREPORT_SIZE: usize = 1024;
+#[allow(dead_code)]
+pub const TDREPORT_ALIGN: u64 = 1024;
+#[allow(dead_code)]
+pub const TD_REPORTDATA_SIZE: usize = 64;
+#[allow(dead_code)]
+pub const TD_REPORTDATA_ALIGN: u64 = 64;
+#[allow(dead_code)]
+pub const TDREPORT_OFF_REPORTDATA: usize = 128;
+#[allow(dead_code)]
+pub const TDREPORT_OFF_MRTD: usize = 528;
+
+// ---- AMD SEV-SNP GHCB Spec Rev 2.02 & Firmware ABI Pub #56860 (SNP_GUEST_REQUEST, v2.17.0) ----
+// Transcribed from AMD GHCB Spec Rev 2.02, AMD SEV-SNP Firmware ABI Pub #56860,
+// Linux include/uapi/linux/sev-guest.h, arch/x86/include/asm/sev.h, and
+// drivers/virt/coco/sev-guest/sev-guest.c.
+
+#[allow(dead_code)]
+pub const GHCB_SW_EXITCODE_SNP_GUEST_REQUEST: u64 = 0x8000_0011;
+#[allow(dead_code)]
+pub const GHCB_VALID_BITMAP_SNP_GUEST_REQUEST_BYTE_3FE: u8 = 0x1C;
+#[allow(dead_code)]
+pub const GHCB_VALID_BITMAP_SNP_GUEST_REQUEST_QWORD_3F8: u64 = 0x1Cu64 << 48;
+#[allow(dead_code)]
+pub const SNP_GUEST_VMM_ERR_INVALID_LEN: u64 = 1u64 << 32;
+#[allow(dead_code)]
+pub const SNP_GUEST_VMM_ERR_BUSY: u64 = 2u64 << 32;
+
+#[allow(dead_code)]
+pub const SNP_GUEST_MSG_PAGE_SIZE: usize = 4096;
+#[allow(dead_code)]
+pub const SNP_GUEST_MSG_HDR_SIZE: usize = 96;
+#[allow(dead_code)]
+pub const SNP_GUEST_MSG_OFF_AUTHTAG: usize = 0;
+#[allow(dead_code)]
+pub const SNP_GUEST_MSG_OFF_SEQNO: usize = 32;
+#[allow(dead_code)]
+pub const SNP_GUEST_MSG_OFF_RSVD1: usize = 40;
+#[allow(dead_code)]
+pub const SNP_GUEST_MSG_OFF_ALGO: usize = 48;
+#[allow(dead_code)]
+pub const SNP_GUEST_MSG_AAD_LEN: usize = 48;
+#[allow(dead_code)]
+pub const SNP_AEAD_AES_256_GCM: u8 = 1;
+#[allow(dead_code)]
+pub const SNP_MSG_HDR_VER: u8 = 1;
+#[allow(dead_code)]
+pub const SNP_MSG_REPORT_REQ: u8 = 5;
+#[allow(dead_code)]
+pub const SNP_MSG_REPORT_RSP: u8 = 6;
+#[allow(dead_code)]
+pub const SNP_MSG_REPORT_VER: u8 = 1;
+#[allow(dead_code)]
+pub const SNP_MSG_REPORT_REQ_SIZE: usize = 96;
+#[allow(dead_code)]
+pub const SNP_MSG_REPORT_REQ_OFF_KEY_SEL: usize = 68;
+#[allow(dead_code)]
+pub const SNP_KEY_SEL_VCEK: u32 = 1;
+#[allow(dead_code)]
+pub const SNP_MSG_REPORT_RSP_HDR_SIZE: usize = 32;
+#[allow(dead_code)]
+pub const SNP_ATTESTATION_REPORT_SIZE: usize = 1184;
+#[allow(dead_code)]
+pub const SNP_MSG_REPORT_RSP_SIZE: usize = 1216;
+#[allow(dead_code)]
+pub const SNP_REPORT_OFF_VMPL: usize = 0x30;
+#[allow(dead_code)]
+pub const SNP_REPORT_OFF_REPORT_DATA: usize = 0x50;
+#[allow(dead_code)]
+pub const SNP_CHANNEL_MAX_REQUESTS: u32 = 8_388_608;
