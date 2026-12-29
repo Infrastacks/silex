@@ -52,6 +52,7 @@ pub enum CpuProfile {
     Baseline,
     X86_64V3,
     X86_64VnniInt8,
+    X86_64Avx512Vnni,
     Armv8Dotprod,
 }
 impl CpuProfile {
@@ -60,13 +61,16 @@ impl CpuProfile {
             Self::Baseline => "baseline",
             Self::X86_64V3 => "x86-64-v3",
             Self::X86_64VnniInt8 => "x86-64-vnni-int8",
+            Self::X86_64Avx512Vnni => "x86-64-avx512-vnni",
             Self::Armv8Dotprod => "armv8-dotprod",
         }
     }
     pub fn supports(self, target: &str) -> bool {
         match self {
             Self::Baseline => true,
-            Self::X86_64V3 | Self::X86_64VnniInt8 => target == "x86_64-unknown-linux-gnu",
+            Self::X86_64V3 | Self::X86_64VnniInt8 | Self::X86_64Avx512Vnni => {
+                target == "x86_64-unknown-linux-gnu"
+            }
             Self::Armv8Dotprod => {
                 matches!(target, "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin")
             }
@@ -85,6 +89,7 @@ impl std::str::FromStr for CpuProfile {
             Self::Baseline,
             Self::X86_64V3,
             Self::X86_64VnniInt8,
+            Self::X86_64Avx512Vnni,
             Self::Armv8Dotprod,
         ]
         .into_iter()

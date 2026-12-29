@@ -2,18 +2,23 @@
 // target-independent so tests can exercise every missing feature on any host.
 #include <stdint.h>
 #define BIT(n) (1u << (n))
-static __attribute__((unused)) int silex_cpu_x86_64_v3_features_ok(
-    uint32_t max_std, uint32_t max_ext, uint32_t l1_ecx, uint32_t l1_edx,
-    uint32_t l7_ebx, uint32_t ext1_ecx, uint64_t xcr0) {
+static int v3_leaf1_ok(uint32_t l1_ecx, uint32_t l1_edx) {
     const uint32_t ecx = BIT(0) | BIT(9) | BIT(12) | BIT(13) | BIT(19) |
                          BIT(20) | BIT(22) | BIT(23) | BIT(27) | BIT(28) | BIT(29);
     const uint32_t edx = BIT(15) | BIT(24) | BIT(25) | BIT(26);
-    const uint32_t ebx = BIT(3) | BIT(5) | BIT(8);
+    return (l1_ecx & ecx) == ecx && (l1_edx & edx) == edx;
+}
+static int v3_ext1_ok(uint32_t ext1_ecx) {
     const uint32_t ext = BIT(0) | BIT(5);
+    return (ext1_ecx & ext) == ext;
+}
+static __attribute__((unused)) int silex_cpu_x86_64_v3_features_ok(
+    uint32_t max_std, uint32_t max_ext, uint32_t l1_ecx, uint32_t l1_edx,
+    uint32_t l7_ebx, uint32_t ext1_ecx, uint64_t xcr0) {
+    const uint32_t ebx = BIT(3) | BIT(5) | BIT(8);
     return max_std >= 7 && max_ext >= 0x80000001u &&
-           (l1_ecx & ecx) == ecx && (l1_edx & edx) == edx &&
-           (l7_ebx & ebx) == ebx && (ext1_ecx & ext) == ext &&
-           (xcr0 & 6ULL) == 6ULL;
+           v3_leaf1_ok(l1_ecx, l1_edx) && (l7_ebx & ebx) == ebx &&
+           v3_ext1_ok(ext1_ecx) && (xcr0 & 6ULL) == 6ULL;
 }
 static __attribute__((unused)) int silex_cpu_armv8_dotprod_hwcap_ok(
     unsigned long hwcap) {
@@ -30,6 +35,40 @@ static __attribute__((unused)) int silex_cpu_x86_64_vnni_int8_features_ok(
 }
 
 typedef struct { unsigned eax, ebx, ecx, edx; } silex_cpuid_regs;
+
+#define AVX512_XCR0 0xE6ULL
+static __attribute__((unused)) int silex_cpu_x86_64_avx512_vnni_features_ok(
+    uint32_t max_std, uint32_t max_ext, uint32_t l1_ecx, uint32_t l1_edx,
+    uint32_t l7_ebx, uint32_t l7_ecx, uint32_t ext1_ecx, uint64_t xcr0) {
+    const uint32_t ebx = BIT(16) | BIT(17) | BIT(30) | BIT(31);
+    return silex_cpu_x86_64_v3_features_ok(max_std, max_ext, l1_ecx, l1_edx,
+                                           l7_ebx, ext1_ecx, xcr0) &&
+           (l7_ebx & ebx) == ebx && (l7_ecx & BIT(11)) != 0 &&
+           (xcr0 & AVX512_XCR0) == AVX512_XCR0;
+}
+
+static __attribute__((unused)) int silex_cpu_avx512_vnni_probe(
+    silex_cpuid_regs (*query)(unsigned, unsigned), uint64_t (*read_xcr0)(void)) {
+    const unsigned max_std = query(0, 0).eax;
+    if (max_std < 7)
+        return 0;
+    const unsigned max_ext = query(0x80000000u, 0).eax;
+    if (max_ext < 0x80000001u)
+        return 0;
+    const unsigned ext = query(0x80000001u, 0).ecx;
+    if (!v3_ext1_ok(ext))
+        return 0;
+    const silex_cpuid_regs l1 = query(1, 0);
+    if (!v3_leaf1_ok(l1.ecx, l1.edx))
+        return 0;
+    const silex_cpuid_regs l7 = query(7, 0);
+    // Check CPUID alone by supplying the required state mask. Only after
+    // all features (including OSXSAVE) pass is XGETBV safe to execute.
+    if (!silex_cpu_x86_64_avx512_vnni_features_ok(
+            max_std, max_ext, l1.ecx, l1.edx, l7.ebx, l7.ecx, ext, AVX512_XCR0))
+        return 0;
+    return (read_xcr0() & AVX512_XCR0) == AVX512_XCR0;
+}
 
 static __attribute__((unused)) int silex_cpu_vnni_probe(
     silex_cpuid_regs (*query)(unsigned, unsigned), uint64_t (*read_xcr0)(void)) {
@@ -56,7 +95,7 @@ static __attribute__((unused)) int silex_cpu_vnni_probe(
 // Linux LP64 declarations keep cross-compilation independent of a libc sysroot.
 extern long write(int, const void *, unsigned long);
 extern void _exit(int) __attribute__((noreturn));
-#ifdef SILEX_CPU_GUARD_X86_64_VNNI_INT8
+#if defined(SILEX_CPU_GUARD_X86_64_VNNI_INT8) || defined(SILEX_CPU_GUARD_X86_64_AVX512_VNNI)
 #include <cpuid.h>
 static silex_cpuid_regs cpu_query(unsigned leaf, unsigned subleaf) {
     silex_cpuid_regs r;
@@ -68,6 +107,19 @@ static uint64_t cpu_xcr0(void) {
     __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
     return ((uint64_t)hi << 32) | lo;
 }
+#endif
+
+#ifdef SILEX_CPU_GUARD_X86_64_AVX512_VNNI
+static const char avx512_vnni_msg[] = "Silex requires x86-64-v3 with AVX-512 VNNI and OS AVX-512 support.\n";
+void __silex_cpu_guard_x86_64_avx512_vnni(void) {
+    if (silex_cpu_avx512_vnni_probe(cpu_query, cpu_xcr0))
+        return;
+    (void)write(2, avx512_vnni_msg, sizeof avx512_vnni_msg - 1);
+    _exit(126);
+}
+#endif
+
+#ifdef SILEX_CPU_GUARD_X86_64_VNNI_INT8
 static const char x86_64_vnni_int8_msg[] = "Silex requires x86-64-v3 with AVX-VNNI-INT8 and OS AVX support.\n";
 void __silex_cpu_guard_x86_64_vnni_int8(void) {
     if (silex_cpu_vnni_probe(cpu_query, cpu_xcr0))

@@ -4,6 +4,7 @@ use silex_ir::{
 use silex_typeck::intrinsics::FsOp;
 use std::fmt::Write;
 
+const VPDPBUSD: &str = "llvm.x86.avx512.vpdpbusd.128";
 const VPDPBSSD: &str = "llvm.x86.avx2.vpdpbssd.128";
 
 fn vnni_dot(text: &mut String, tmp: &str, x: Value, y: Value, acc: Option<Value>) -> String {
@@ -16,6 +17,20 @@ fn vnni_dot(text: &mut String, tmp: &str, x: Value, y: Value, acc: Option<Value>
     }
     let acc = acc.map_or_else(|| "zeroinitializer".to_owned(), |v| v.to_string());
     format!("call <4 x i32> @{VPDPBSSD}(<4 x i32> {acc}, <4 x i32> {tmp}x, <4 x i32> {tmp}y)")
+}
+
+fn avx512_vnni_dot(text: &mut String, tmp: &str, x: Value, y: Value, acc: Option<Value>) -> String {
+    // Flip the sign bit to add 128 in each byte. Subtract the corresponding
+    // dot product with 128 so both dot products and the result wrap modulo 2^32.
+    let sign = ["i8 -128"; 16].join(", ");
+    let bias = ["i32 -2139062144"; 4].join(", ");
+    let acc = acc.map_or_else(|| "zeroinitializer".to_owned(), |v| v.to_string());
+    writeln!(text, "  {tmp}u = xor <16 x i8> {x}, <{sign}>").unwrap();
+    writeln!(text, "  {tmp}x = bitcast <16 x i8> {tmp}u to <4 x i32>").unwrap();
+    writeln!(text, "  {tmp}y = bitcast <16 x i8> {y} to <4 x i32>").unwrap();
+    writeln!(text, "  {tmp}prod = call <4 x i32> @{VPDPBUSD}(<4 x i32> {acc}, <4 x i32> {tmp}x, <4 x i32> {tmp}y)").unwrap();
+    writeln!(text, "  {tmp}bias = call <4 x i32> @{VPDPBUSD}(<4 x i32> zeroinitializer, <4 x i32> <{bias}>, <4 x i32> {tmp}y)").unwrap();
+    format!("sub <4 x i32> {tmp}prod, {tmp}bias")
 }
 
 fn result(function: &IrFunction, extend: bool) -> String {
@@ -344,7 +359,10 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
     }
     let arm_dot = triple == "aarch64-apple-darwin" || profile == crate::CpuProfile::Armv8Dotprod;
     let x86 = triple.starts_with("x86_64-");
-    let vnni = profile == crate::CpuProfile::X86_64VnniInt8;
+    let avx512 = profile == crate::CpuProfile::X86_64Avx512Vnni;
+    let vnni = avx512 || profile == crate::CpuProfile::X86_64VnniInt8;
+    let intrinsic = if avx512 { VPDPBUSD } else { VPDPBSSD };
+    let emit_dot = if avx512 { avx512_vnni_dot } else { vnni_dot };
     let avx = profile == crate::CpuProfile::X86_64V3;
     let madd = if avx {
         "llvm.x86.avx2.pmadd.wd"
@@ -361,11 +379,11 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
     {
         if vnni
             && matches!(inst.kind, Op::Binary(Op::SIMD_DOT_ACC_I8X16, ..))
-            && declared.insert(VPDPBSSD)
+            && declared.insert(intrinsic)
         {
             writeln!(
                 text,
-                "declare <4 x i32> @{VPDPBSSD}(<4 x i32>, <4 x i32>, <4 x i32>)"
+                "declare <4 x i32> @{intrinsic}(<4 x i32>, <4 x i32>, <4 x i32>)"
             )
             .unwrap();
         }
@@ -846,7 +864,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         {
                             continue;
                         }
-                        vnni_dot(&mut text, &tmp, *x, *y, None)
+                        emit_dot(&mut text, &tmp, *x, *y, None)
                     }
                     Op::Binary("add", dot, acc)
                         if (arm_dot || vnni)
@@ -856,7 +874,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                             && block.insts[ordinal - 1].outputs[0] == *dot =>
                     {
                         if vnni {
-                            vnni_dot(&mut text, &tmp, x, y, Some(*acc))
+                            emit_dot(&mut text, &tmp, x, y, Some(*acc))
                         } else {
                             format!(
                                 "call <4 x i32> @{sdot}(<4 x i32> {acc}, <16 x i8> {x}, <16 x i8> {y})"

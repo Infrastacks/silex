@@ -258,6 +258,7 @@ fn verify_image(
     }
     let index = image.sections.get("__sx_units").map(|entry| entry.2);
     let indexed = if let Some(data) = index {
+        const PROFILE_MASK: usize = 0xF << 10;
         require(data.0.len() == 40, "invalid runtime index")?;
         for (i, name) in STARTUP.iter().enumerate() {
             require(
@@ -267,10 +268,10 @@ fn verify_image(
         }
         let flags = data.word(0, true)?;
         require(
-            (flags & (7 << 10)) as u64 == super::profile_flags(profile),
+            (flags & PROFILE_MASK) as u64 == super::profile_flags(profile),
             "incorrect CPU profile",
         )?;
-        Some(RuntimeUnits::from_flags(flags & !(7 << 10))?)
+        Some(RuntimeUnits::from_flags(flags & !PROFILE_MASK)?)
     } else {
         None
     };

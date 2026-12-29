@@ -57,6 +57,13 @@ pub fn startup_flags(profile: CpuProfile) -> &'static [&'static str] {
             "-mno-avx512f",
             "-DSILEX_CPU_GUARD_X86_64_VNNI_INT8",
         ],
+        CpuProfile::X86_64Avx512Vnni => &[
+            "-march=x86-64",
+            "-mno-avx",
+            "-mno-avx2",
+            "-mno-avx512f",
+            "-DSILEX_CPU_GUARD_X86_64_AVX512_VNNI",
+        ],
         CpuProfile::Armv8Dotprod => &["-march=armv8-a", "-DSILEX_CPU_GUARD_ARMV8_DOTPROD"],
     }
 }
@@ -169,9 +176,14 @@ fn check_version(version: &str, arch: &str, profile: CpuProfile) -> std::io::Res
         .next()
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| std::io::Error::other("invalid clang version"))?;
-    if profile == CpuProfile::X86_64VnniInt8 && major < 16 {
+    let minimum = match profile {
+        CpuProfile::X86_64VnniInt8 => 16,
+        CpuProfile::X86_64Avx512Vnni => 18,
+        _ => 0,
+    };
+    if major < minimum {
         return Err(std::io::Error::other(format!(
-            "E0603_CODEGEN_ERROR: {profile} requires clang 16 or later, found {major}"
+            "E0603_CODEGEN_ERROR: {profile} requires clang {minimum} or later, found {major}"
         )));
     }
     let required = if vendor.trim() == "Apple" {
@@ -311,6 +323,16 @@ fn clang_with_cache(
         }
         CpuProfile::X86_64VnniInt8 => {
             cmd.args(["-march=x86-64-v3", "-mavxvnniint8"]);
+        }
+        CpuProfile::X86_64Avx512Vnni => {
+            cmd.args([
+                "-march=x86-64-v3",
+                "-mavx512f",
+                "-mavx512dq",
+                "-mavx512bw",
+                "-mavx512vl",
+                "-mavx512vnni",
+            ]);
         }
         CpuProfile::Armv8Dotprod => {
             cmd.arg("-march=armv8-a+dotprod");
@@ -619,6 +641,26 @@ fn vnni_clang_versions() {
             .starts_with("E0603_CODEGEN_ERROR")
     );
     for n in [16, 21] {
+        assert_eq!(check(n).unwrap(), n);
+    }
+}
+
+#[test]
+fn avx512_vnni_clang_versions() {
+    let check = |n| {
+        check_version(
+            &format!("clang version {n}.0.0"),
+            "x86_64",
+            CpuProfile::X86_64Avx512Vnni,
+        )
+    };
+    assert!(
+        check(17)
+            .unwrap_err()
+            .to_string()
+            .contains("requires clang 18")
+    );
+    for n in 18..=21 {
         assert_eq!(check(n).unwrap(), n);
     }
 }

@@ -1762,26 +1762,26 @@ fn print_usage() {
     );
     println!("  silexc --version");
     println!(
-        "  silexc verify <executable> --manifest <silex.toml> [-p <member>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|armv8-dotprod] [--expected-sha256 <hex>] [--json] [--diag=json]"
+        "  silexc verify <executable> --manifest <silex.toml> [-p <member>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|x86-64-avx512-vnni|armv8-dotprod] [--expected-sha256 <hex>] [--json] [--diag=json]"
     );
     println!("  silexc --explain <CODE>");
     println!(
-        "  silexc inspect --json <file.sx|dir|silex.toml> [-p <member>] [--locked] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|armv8-dotprod] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
+        "  silexc inspect --json <file.sx|dir|silex.toml> [-p <member>] [--locked] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|x86-64-avx512-vnni|armv8-dotprod] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!("  silexc lock <dir|silex.toml> [--locked] [--diag=human|json|sarif]");
     println!("  silexc fmt [--check] [--diag=human|json] <path...>");
     println!("  silexc parse <file.sx> [--ast=json|--emit=ast-json] [--diag=human|json]");
     println!(
-        "  silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|armv8-dotprod] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
+        "  silexc check <file.sx|dir|silex.toml> [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|x86-64-avx512-vnni|armv8-dotprod] [--freestanding] [--max-stack-bytes <N>] [--diag=human|json|sarif]"
     );
     println!(
-        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2|igvm] [--boot-tee=sev-snp|tdx] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared <size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,spv-bin,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
+        "  silexc build <file.sx|dir|silex.toml> [--verbose] [--cache-dir <path>] [--no-cache] [--stats] [--locked] [--out <dir>] [--name <pkg>|--pkg-name <pkg>] [--target <triple>] [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|x86-64-avx512-vnni|armv8-dotprod] [--freestanding] [--boot-format=pvh|multiboot2|igvm] [--boot-tee=sev-snp|tdx] [--boot-mmio <hex_base>:<size>]... [--boot-dma-shared <size>] [--max-stack-bytes <N>] [--dev|--release] [-g|--debug-info] [--emit=exe,obj,lib,header,caps,ir,llvm-ir,mlir,ptx,spv,spv-bin,wasm] [--require-wasm-tools] [--diag=human|json|sarif]"
     );
     println!(
         "  IGVM requires --boot-tee=sev-snp or --boot-tee=tdx and rejects port I/O."
     );
     println!(
-        "  silexc test <file.sx|dir|silex.toml> [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|armv8-dotprod] [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--diag=human|json]"
+        "  silexc test <file.sx|dir|silex.toml> [--cpu-profile=baseline|x86-64-v3|x86-64-vnni-int8|x86-64-avx512-vnni|armv8-dotprod] [--no-cache] [--locked] [--dev|--release] [--allow-caps=Thread,Clock,Rng] [--gpu=sim] [--diag=human|json]"
     );
     println!(
         "  build/test: --require-gpu-tools validates selected GPU outputs (default mlir,ptx,spv). spv-bin always requires mlir-translate and spirv-val"

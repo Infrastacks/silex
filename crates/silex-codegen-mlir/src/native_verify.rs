@@ -86,10 +86,36 @@ pub fn cpu_guard(profile: crate::CpuProfile, target: &str) -> Option<&'static st
         (crate::CpuProfile::X86_64VnniInt8, "x86_64-unknown-linux-gnu") => {
             Some("__silex_cpu_guard_x86_64_vnni_int8")
         }
+        (crate::CpuProfile::X86_64Avx512Vnni, "x86_64-unknown-linux-gnu") => {
+            Some("__silex_cpu_guard_x86_64_avx512_vnni")
+        }
         (crate::CpuProfile::Armv8Dotprod, "aarch64-unknown-linux-gnu") => {
             Some("__silex_cpu_guard_armv8_dotprod")
         }
-        _ => None,
+        (
+            crate::CpuProfile::Baseline
+            | crate::CpuProfile::X86_64V3
+            | crate::CpuProfile::X86_64VnniInt8
+            | crate::CpuProfile::X86_64Avx512Vnni
+            | crate::CpuProfile::Armv8Dotprod,
+            _,
+        ) => None,
+    }
+}
+#[test]
+fn linux_profiles_have_guards() {
+    use crate::CpuProfile::*;
+    for (profile, target) in [
+        (X86_64V3, "x86_64-unknown-linux-gnu"),
+        (X86_64VnniInt8, "x86_64-unknown-linux-gnu"),
+        (X86_64Avx512Vnni, "x86_64-unknown-linux-gnu"),
+        (Armv8Dotprod, "aarch64-unknown-linux-gnu"),
+    ] {
+        assert!(
+            cpu_guard(profile, target)
+                .and_then(|s| s.strip_prefix("__silex_cpu_guard_"))
+                .is_some_and(|s| !s.is_empty())
+        );
     }
 }
 pub fn guard_import(profile: crate::CpuProfile, target: &str, name: &str) -> bool {
@@ -104,6 +130,7 @@ pub fn profile_flags(profile: crate::CpuProfile) -> u64 {
         crate::CpuProfile::X86_64V3 => 1 << 10,
         crate::CpuProfile::Armv8Dotprod => 1 << 11,
         crate::CpuProfile::X86_64VnniInt8 => 1 << 12,
+        crate::CpuProfile::X86_64Avx512Vnni => 1 << 13,
     }
 }
 fn check_import(name: &str) -> Check<()> {
