@@ -339,6 +339,8 @@ pub mod snp {
         pub maps: Vec<(u64, u64)>,
         pub fatal: Option<u64>,
         pub info_calls: usize,
+        pub report_status: u64,
+        pub reports: Vec<(u64, u64)>,
         pub cr3: u64,
         pub gdtr: u64,
         pub gs: u64,
@@ -365,7 +367,7 @@ pub mod snp {
         cf: bool,
         zf: bool,
         df: bool,
-        xmm0: Option<[u64; 2]>,
+        xmm: [Option<[u64; 2]>; 16],
         depth: usize,
         main_return: Option<u64>,
     }
@@ -422,6 +424,8 @@ pub mod snp {
                 maps: vec![],
                 fatal: None,
                 info_calls: 0,
+                report_status: 0,
+                reports: vec![],
                 cr3: 0,
                 gdtr: 0,
                 gs: 0,
@@ -447,7 +451,7 @@ pub mod snp {
                 mem: BTreeMap::new(),
                 cf: false,
                 zf: false,
-                xmm0: None,
+                xmm: [None; 16],
                 df: false,
                 depth: 0,
                 main_return: None,
@@ -675,6 +679,37 @@ pub mod snp {
             let info = self.tdx.unwrap();
             assert!(self.mode == Mode::Long && self.idtr != 0 && self.gdtr == self.idtr + 512);
             match (self.r[0], self.r[1], self.r[10], self.r[11]) {
+                (4, report, _, _) => {
+                    let data = self.r[2];
+                    assert_eq!(report % 1024, 0);
+                    assert_eq!(data % 64, 0);
+                    assert_eq!(self.r[8..12], [0; 4]);
+                    let end = report.checked_add(1024).unwrap();
+                    let data_end = data.checked_add(64).unwrap();
+                    assert!(end <= data || data_end <= report);
+                    for a in (report..end).chain(data..data_end) {
+                        assert_eq!(self.translate(a, true, false), Some(a));
+                        assert_eq!(self.rmp[&(a & MASK)], Rmp::PrivateValidated);
+                    }
+                    self.reports.push((report, data));
+                    let mut bytes = [0u8; 1024];
+                    if self.report_status == 0 {
+                        bytes[0] = 0x81;
+                        for (a, b) in (data..data_end).zip(&mut bytes[128..192]) {
+                            *b = self.byte(a, false);
+                        }
+                        for (i, b) in (1u8..=48).zip(&mut bytes[528..576]) {
+                            *b = i;
+                        }
+                    } else {
+                        bytes.fill(0xa5);
+                    }
+                    for (a, b) in (report..end).zip(bytes) {
+                        assert_eq!(self.byte(a, false), 0);
+                        self.store(a, 1, b.into());
+                    }
+                    self.r[0] = self.report_status;
+                }
                 (1, 0, 0, 0) => {
                     assert_eq!(self.r[4], u64::MAX);
                     self.info_calls += 1;
@@ -893,8 +928,8 @@ pub mod snp {
                         continue;
                     }
                     (false, 0xfa | 0x90) => continue, // CLI or NOP
-                    (false, 0xfc) => {
-                        self.df = false;
+                    (false, 0xfc | 0xfd) => {
+                        self.df = op == 0xfd;
                         continue;
                     }
                     (false, 0xf2) => {
@@ -921,6 +956,23 @@ pub mod snp {
                             15 => {
                                 assert_eq!(self.take(2), 0xd901);
                                 self.exit()?;
+                            }
+                            op @ (0xaa | 0xa4) => {
+                                let step = if self.df { u64::MAX } else { 1 };
+                                assert!(self.r[1] <= 16 << 20);
+                                while self.r[1] != 0 {
+                                    let value = if op == 0xa4 {
+                                        self.reads.push((self.r[6], 1));
+                                        let b = self.load(self.r[6], 1);
+                                        self.r[6] = self.r[6].wrapping_add(step);
+                                        b
+                                    } else {
+                                        self.r[0] & 255
+                                    };
+                                    self.store(self.r[7], 1, value);
+                                    self.r[7] = self.r[7].wrapping_add(step);
+                                    self.r[1] -= 1;
+                                }
                             }
                             0x48 => {
                                 assert_eq!(self.next(), 0xab);
@@ -1063,7 +1115,7 @@ pub mod snp {
                         }
                     }
                 }
-                if !escape && matches!(op, 0xc6 | 0x84 | 0x20 | 0x08 | 0x88 | 0xf6 | 0x80) {
+                if !escape && matches!(op, 0x3a | 0xc6 | 0x84 | 0x20 | 0x08 | 0x88 | 0xf6 | 0x80) {
                     width = 1;
                 }
                 if gs {
@@ -1117,13 +1169,25 @@ pub mod snp {
                         continue;
                     }
                     (true, 0x57) => {
-                        assert_eq!(modrm, 0xc0);
-                        self.xmm0 = Some([0; 2]);
+                        assert_eq!(mode, 3);
+                        assert_eq!(src, dst);
+                        self.xmm[src] = Some([0; 2]);
                         continue;
                     }
-                    (true, 0x11) => {
-                        assert_eq!(src, 0);
-                        let [lo, hi] = self.xmm0.unwrap();
+                    (true, 0x10 | 0x28) if mode != 3 => {
+                        if op == 0x28 {
+                            assert_eq!(address % 16, 0);
+                        }
+                        self.reads.push((address, 8));
+                        self.reads.push((address + 8, 8));
+                        self.xmm[src] = Some([self.load(address, 8), self.load(address + 8, 8)]);
+                        continue;
+                    }
+                    (true, 0x11 | 0x29) if mode != 3 => {
+                        if op == 0x29 {
+                            assert_eq!(address % 16, 0);
+                        }
+                        let [lo, hi] = self.xmm[src].unwrap();
                         self.store(address, 8, lo);
                         self.store(address + 8, 8, hi);
                         continue;
@@ -1167,6 +1231,11 @@ pub mod snp {
                 assert!(!escape, "unknown 0f {op:x} at {start:x}");
                 let mask = u64::MAX >> (64 - 8 * width);
                 let y = self.r[src] & mask;
+                if op == 0x3a {
+                    self.cf = y < x;
+                    self.zf = y == x;
+                    continue;
+                }
                 let (kind, rhs) = match op {
                     0x81 | 0x83 | 0x80 => (group, imm & mask),
                     0x01 => (0, y),
@@ -1186,6 +1255,7 @@ pub mod snp {
                 let v = match kind {
                     0 | 12 => x.wrapping_add(rhs),
                     1 => x | rhs,
+                    3 => x.wrapping_sub(rhs).wrapping_sub(u64::from(self.cf)),
                     4 | 8 => x & rhs,
                     5 | 7 | 9 => x.wrapping_sub(rhs),
                     6 => x ^ rhs,
@@ -1195,6 +1265,7 @@ pub mod snp {
                 } & mask;
                 self.cf = match kind {
                     0 => v < x,
+                    3 => x < rhs || (x == rhs && self.cf),
                     5 | 7 => x < rhs,
                     9 | 12 => self.cf,
                     10 => x >> (rhs - 1) & 1 != 0,

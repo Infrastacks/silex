@@ -118,7 +118,10 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
         // Sequential checks share the largest frame. The name follows the
         // eight-byte, four-aligned prestat in a single aligned allocation.
         for inst in &block.insts {
-            // One entry-block scratch allocation per RTMR call site.
+            // Include worst-case padding from 16-byte alignment at each site.
+            if matches!(inst.kind, IrInst::TeeTdxGetReport(..)) {
+                base = base.checked_add(2032 + 112)?;
+            }
             if matches!(inst.kind, IrInst::TeeTdcallRtmrExtend(..)) {
                 base = base.checked_add(112)?;
             }
@@ -176,7 +179,7 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
             | IrInst::TeeTdxMmioWrite { .. } | IrInst::TeeSnpMmioWrite { .. }
             | IrInst::TeeVmgexit(..)
             | IrInst::TeePvalidate(..)
-            | IrInst::TeeTdcall(..) | IrInst::TeeTdcallRtmrExtend(..)
+            | IrInst::TeeTdcall(..) | IrInst::TeeTdxGetReport(..) | IrInst::TeeTdcallRtmrExtend(..)
             | IrInst::DmaCopyFrom { .. }
             | IrInst::DmaCopyTo { .. } => true,
             IrInst::Binary("udiv" | "sdiv" | "urem" | "srem", a, _) => {

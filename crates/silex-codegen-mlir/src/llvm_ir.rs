@@ -201,6 +201,9 @@ pub(crate) fn emit(
     if let Some(t) = target.map(super::llvm_triple) {
         writeln!(text, "target triple = \"{t}\"").unwrap();
     }
+    if super::native_verify::uses_tdx_report(ir) {
+        text.push_str("@__silex_tdx_report = external dso_local global i8\n");
+    }
     if super::native_verify::uses_smp(ir) {
         if !freestanding || sim.is_some() {
             return Err("E0604_UNSUPPORTED_TARGET: SMP requires freestanding release".into());
@@ -548,6 +551,15 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
             if id == 0 {
                 for (bid, b) in function.blocks.iter().enumerate() {
                     for (n, i) in b.insts.iter().enumerate() {
+                        if matches!(i.kind, Op::TeeTdxGetReport(..)) {
+                            for (slot, size) in [("r", 2032), ("d", 112)] {
+                                writeln!(
+                                    text,
+                                    "  %rep{bid}_{n}{slot}slot = alloca [{size} x i8], align 16"
+                                )
+                                .unwrap();
+                            }
+                        }
                         if matches!(i.kind, Op::TeeTdcallRtmrExtend(..)) {
                             // Keep LLVM from shrink-wrapping the stack adjustment into
                             // the valid branch. This touches only the private slot.
@@ -799,6 +811,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     | Op::TeeVmgexit(..)
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
+                    | Op::TeeTdxGetReport(..)
                     | Op::TeeTdcallRtmrExtend(..)
                         if !freestanding
                             || target.is_none()
@@ -829,6 +842,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         writeln!(text,r#"  {tmp} = call i64 asm sideeffect "{PVALIDATE}", "{PV_REGS}"(i64 {a}, i8 {b}, i8 {c})"#).unwrap();
                         format!("trunc i64 {tmp} to i32")
                     }
+                    Op::TeeTdxGetReport(args) => tdx_get_report(&mut text, &key, *args),
                     Op::TeeTdcallRtmrExtend(args) => rtmr_extend(&mut text, &key, *args),
                     Op::TeeTdcall(args) => tdcall(&mut text, &key, *args),
                     Op::PioIn(..) | Op::PioOut(..)
@@ -1822,6 +1836,113 @@ smp{key}advance:
   br i1 {t}all, label {t}release, label {t}join
 smp{key}release:
   {t}old = atomicrmw and ptr @__silex_smp_state, i64 -3 release, align 8"#).unwrap();
+}
+
+fn tdx_get_report(text: &mut String, key: &str, [data, dl, out, ol]: [Value; 4]) -> String {
+    let k = format!("rep{key}");
+    let t = format!("%{k}");
+    let regs = "{ i64, i64, i64, i64, i64, i64, i64 }";
+    // Keep the format relocation even when LLVM folds both length checks.
+    writeln!(
+        text,
+        r#"  call void asm sideeffect "", "r"(ptr @__silex_tdx_report)
+  {t}outok = icmp eq i64 {ol}, 1024
+  br i1 {t}outok, label {t}check, label {t}reject
+{k}reject:
+  br label {t}done
+{k}check:
+  {t}out = inttoptr i64 {out} to ptr
+  {t}dataok = icmp eq i64 {dl}, 64
+  br i1 {t}dataok, label {t}call, label {t}bad
+{k}bad:"#
+    )
+    .unwrap();
+    let clear = |text: &mut String, prefix: &str| {
+        for n in 0..128 {
+            writeln!(
+                text,
+                "  {t}{prefix}p{n} = getelementptr i64, ptr {t}out, i64 {n}
+  store volatile i64 0, ptr {t}{prefix}p{n}, align 1"
+            )
+            .unwrap();
+        }
+    };
+    clear(text, "bad");
+    writeln!(
+        text,
+        "  br label {t}done
+{k}call:
+  {t}src = inttoptr i64 {data} to ptr"
+    )
+    .unwrap();
+    for (slot, align, count) in [("r", 1024, 128), ("d", 64, 8)] {
+        writeln!(
+            text,
+            "  {t}{slot}base = ptrtoint ptr {t}{slot}slot to i64
+  {t}{slot}round = add i64 {t}{slot}base, {}
+  {t}{slot}addr = and i64 {t}{slot}round, -{align}
+  {t}{slot}buf = inttoptr i64 {t}{slot}addr to ptr",
+            align - 1
+        )
+        .unwrap();
+        for n in 0..count {
+            writeln!(
+                text,
+                "  {t}{slot}{n} = getelementptr i64, ptr {t}{slot}buf, i64 {n}"
+            )
+            .unwrap();
+            if slot == "r" {
+                writeln!(text, "  store i64 0, ptr {t}r{n}, align 8").unwrap();
+            } else {
+                writeln!(
+                    text,
+                    "  {t}src{n} = getelementptr i64, ptr {t}src, i64 {n}
+  {t}in{n} = load i64, ptr {t}src{n}, align 1
+  store i64 {t}in{n}, ptr {t}d{n}, align 8"
+                )
+                .unwrap();
+            }
+        }
+    }
+    writeln!(text,r#"  {t}regs = call {regs} asm sideeffect "{TDCALL}", "{TD_REGS}"(i64 4, i64 {t}raddr, i64 {t}daddr, i64 0, i64 0, i64 0, i64 0)
+  {t}rax = extractvalue {regs} {t}regs, 0
+  {t}ok = icmp eq i64 {t}rax, 0
+  br i1 {t}ok, label {t}copy, label {t}error
+{k}error:"#).unwrap();
+    clear(text, "err");
+    writeln!(
+        text,
+        "  br label {t}scrub
+{k}copy:"
+    )
+    .unwrap();
+    for n in 0..128 {
+        writeln!(
+            text,
+            "  {t}v{n} = load i64, ptr {t}r{n}, align 8
+  {t}dst{n} = getelementptr i64, ptr {t}out, i64 {n}
+  store i64 {t}v{n}, ptr {t}dst{n}, align 1"
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        "  br label {t}scrub
+{k}scrub:"
+    )
+    .unwrap();
+    for (slot, count) in [("d", 8), ("r", 128)] {
+        for n in 0..count {
+            writeln!(text, "  store volatile i64 0, ptr {t}{slot}{n}, align 8").unwrap();
+        }
+    }
+    writeln!(
+        text,
+        "  br label {t}done
+{k}done:"
+    )
+    .unwrap();
+    format!("phi i64 [ -1, {t}reject ], [ -1, {t}bad ], [ {t}rax, {t}scrub ]")
 }
 
 #[cfg(test)]

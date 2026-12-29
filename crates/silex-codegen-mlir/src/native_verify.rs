@@ -143,6 +143,16 @@ fn par_symbol(name: &str) -> bool {
     name.strip_prefix("__silex_par_trampoline_")
         .is_some_and(|n| n.parse::<usize>().is_ok_and(|i| i.to_string() == n))
 }
+pub(super) const TDX_REPORT: &str = "__silex_tdx_report";
+pub(super) fn uses_tdx_report(ir: &IrProgram) -> bool {
+    ir.target_layout.triple == "x86_64-unknown-none-elf"
+        && ir
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.kind, silex_ir::IrInst::TeeTdxGetReport(..)))
+}
 pub(super) const SMP: &str = "__silex_smp_state";
 pub(super) fn uses_smp(ir: &IrProgram) -> bool {
     ir.target_layout.triple == "x86_64-unknown-none-elf" && ir.smp_workers().next().is_some()
@@ -161,7 +171,7 @@ pub(super) fn uses_ghcb(ir: &IrProgram) -> bool {
 }
 
 fn check_symbol(name: &str, data_import: bool) -> Check<()> {
-    if data_import && matches!(name, GHCB | SMP) {
+    if data_import && matches!(name, GHCB | SMP | TDX_REPORT) {
         return Ok(());
     }
     if name.starts_with("__silex_") && !ct_helper(name) {
@@ -645,6 +655,7 @@ pub fn authorized_expected(
     }
     let mut trampolines = BTreeSet::new();
     for (index, f) in ir.functions.iter().enumerate() {
+        require(f.source_name != TDX_REPORT, "reserved TDX report symbol")?;
         require(f.source_name != SMP, "reserved SMP state symbol")?;
         if par_symbol(&f.name) {
             trampolines.insert(index);
@@ -666,9 +677,10 @@ pub fn authorized_expected(
     )?;
     // The driver normalizes bare-metal triples to the Linux ELF container
     // format. Authorize the data import here, while the real target is known.
-    if uses_ghcb(ir) || uses_smp(ir) {
+    if uses_ghcb(ir) || uses_smp(ir) || uses_tdx_report(ir) {
         silex_ir::verify_ir(ir).map_err(|errors| errors.join("\n"))?;
         expected.ghcb = GhcbAuthorization(uses_ghcb(ir));
+        expected.tdx_report = TdxReportAuthorization(uses_tdx_report(ir));
         expected.smp = SmpAuthorization(uses_smp(ir));
     }
     for (index, function) in ir.functions.iter().enumerate() {
@@ -1056,11 +1068,14 @@ pub struct GhcbAuthorization(bool);
 
 #[derive(Debug, Default)]
 pub struct SmpAuthorization(bool);
+#[derive(Debug, Default)]
+pub struct TdxReportAuthorization(bool);
 
 #[derive(Debug, Default)]
 pub struct NativeExpected {
     pub ghcb: GhcbAuthorization,
     pub smp: SmpAuthorization,
+    pub tdx_report: TdxReportAuthorization,
     pub exports: BTreeSet<String>,
     pub externs: BTreeSet<String>,
 }
@@ -1068,6 +1083,7 @@ pub struct NativeExpected {
 impl NativeExpected {
     pub fn merge(&mut self, other: Self) {
         self.ghcb.0 |= other.ghcb.0;
+        self.tdx_report.0 |= other.tdx_report.0;
         self.smp.0 |= other.smp.0;
         self.exports.extend(other.exports);
         self.externs.extend(other.externs);
@@ -1149,6 +1165,7 @@ fn ascii(bytes: &[u8]) -> Check<&str> {
 struct Symbols<'a> {
     ghcb_import: bool,
     smp_import: bool,
+    tdx_report_import: bool,
     definitions: BTreeMap<&'a str, usize>,
     imports: BTreeSet<&'a str>,
 }
@@ -1183,6 +1200,7 @@ impl<'a> Symbols<'a> {
         for &name in &self.imports {
             require(name != "syscall", "forbidden syscall import")?;
             if !(name == GHCB && self.ghcb_import
+                || name == TDX_REPORT && self.tdx_report_import
                 || name == SMP && self.smp_import
                 || expected.externs.contains(name)
                 || archive && self.definitions.contains_key(name)
@@ -1303,7 +1321,9 @@ impl<'a> Symbols<'a> {
                 if !par_symbol(name) {
                     check_symbol(
                         name,
-                        ((name == GHCB && self.ghcb_import) || (name == SMP && self.smp_import))
+                        ((name == GHCB && self.ghcb_import)
+                            || (name == TDX_REPORT && self.tdx_report_import)
+                            || (name == SMP && self.smp_import))
                             && machine == 62
                             && b[4] == 16
                             && sym.short(6)? == 0,
@@ -1473,6 +1493,7 @@ pub fn verify_native_object(
     let mut symbols = Symbols {
         ghcb_import: expected.ghcb.0,
         smp_import: expected.smp.0,
+        tdx_report_import: expected.tdx_report.0,
         ..Default::default()
     };
     symbols.object(Reader(bytes), target, 0)?;
@@ -1544,6 +1565,7 @@ pub fn verify_native_archive(
     let mut symbols = Symbols {
         ghcb_import: expected.ghcb.0,
         smp_import: expected.smp.0,
+        tdx_report_import: expected.tdx_report.0,
         ..Default::default()
     };
     let mut names = None;

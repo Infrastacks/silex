@@ -204,6 +204,9 @@ fn wasi_cap(cap: &silex_ast::CapKind) -> bool {
 }
 // Inspect declarations before expansion drops unused const templates.
 struct Restrictions<'a> {
+    // For a rejected embedded item, locate a target-specific call even
+    // when its capability parameter precedes the call in source order.
+    only_callee: Option<&'a str>,
     declassify: Option<&'a str>,
     wasi: bool,
     // Before template expansion, mirror the call resolver's user-function precedence.
@@ -212,6 +215,9 @@ struct Restrictions<'a> {
 impl Restrictions<'_> {
     fn ty(&self, ty: &silex_ast::BaseType) -> Option<Span> {
         use silex_ast::BaseTypeKind as K;
+        if self.only_callee.is_some() {
+            return None;
+        }
         match &ty.kind {
             K::WasiFd(_) if self.wasm_functions.is_none() => Some(ty.span),
             K::Cap(cap) if self.wasi && wasi_cap(cap) => None,
@@ -272,6 +278,9 @@ impl Restrictions<'_> {
             return self.expr(e);
         };
         let name = n.name.as_str();
+        if let Some(only) = self.only_callee {
+            return (name == only).then_some(n.span);
+        }
         let Some(functions) = self.wasm_functions else {
             return (matches!(
                 name,
@@ -454,7 +463,7 @@ impl Restrictions<'_> {
                 .find_map(|e| self.expr(e))
         };
         let function = |f: &silex_ast::FnDecl| {
-            f.is_kernel
+            (f.is_kernel && self.only_callee.is_none())
                 .then_some(f.span)
                 .or_else(|| bounds(&f.type_params))
                 .or_else(|| signature(&f.params, &f.ret))
@@ -534,6 +543,7 @@ fn forbidden_wasm_span(
         }
     }
     let restrictions = Restrictions {
+        only_callee: None,
         declassify: None,
         wasi,
         wasm_functions: Some(&functions),
@@ -560,6 +570,7 @@ fn forbidden_core_item(item: &TopItem, standard: bool) -> Option<Diagnostic> {
         _ => None,
     };
     let restrictions = Restrictions {
+        only_callee: None,
         declassify,
         wasi: false,
         wasm_functions: None,
@@ -568,6 +579,19 @@ fn forbidden_core_item(item: &TopItem, standard: bool) -> Option<Diagnostic> {
         TopItem::ExportFn(f) => f.span,
         _ => restrictions.item(item)?,
     };
+    if let Some(call) = (Restrictions {
+        only_callee: Some("tee_tdx_get_report"),
+        ..restrictions
+    })
+    .item(item)
+        && !matches!(item, TopItem::ExternBlock(_) | TopItem::ExportFn(_))
+    {
+        return Some(Diagnostic::error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            call,
+            "TDX reports are unavailable in embedded modules",
+        ));
+    }
     let (code, message) = if matches!(item, TopItem::ExternBlock(_) | TopItem::ExportFn(_)) {
         (
             ErrorCode::E0222_UNKNOWN_MODULE,
@@ -1024,6 +1048,7 @@ fn wasm_intrinsic(k: crate::intrinsics::IntrinsicKind) -> bool {
         | K::TeeVmgexit
         | K::TeePvalidate
         | K::TeeTdcall
+        | K::TeeTdxGetReport
         | K::TeeTdcallRtmrExtend
         | K::PioIn(..)
         | K::PioOut(..)

@@ -13,7 +13,7 @@ impl IrInst {
                 args.to_vec()
             }
             Self::TeeTdcall(args) => args.to_vec(),
-            Self::TeeSmpRun { args, .. } => args.to_vec(),
+            Self::TeeTdxGetReport(args) | Self::TeeSmpRun { args, .. } => args.to_vec(),
             Self::ParForChunks { args, .. } => args.to_vec(),
             Self::ThreadSpawn { arg_ptr, .. } => vec![*arg_ptr],
             Self::ThreadJoin {
@@ -317,6 +317,7 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
         | I::TeeVmgexit(..)
         | I::TeePvalidate(..)
         | I::TeeTdcall(..)
+        | I::TeeTdxGetReport(..)
         | I::TeeTdcallRtmrExtend(..)
         | I::PioIn(..)
         | I::PioOut(..)
@@ -740,6 +741,7 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::TeePvalidate(a, b, c) => {
             a.ty == I64 && b.ty == I8 && c.ty == I8 && results == [crate::I32]
         }
+        IrInst::TeeTdxGetReport(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::TeeTdcallRtmrExtend(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::TeeTdcall(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::PioIn(port) => {
@@ -1342,6 +1344,7 @@ fn check(
                 | IrInst::TeeVmgexit(..)
                 | IrInst::TeePvalidate(..)
                 | IrInst::TeeTdcall(..)
+                | IrInst::TeeTdxGetReport(..)
                 | IrInst::TeeTdcallRtmrExtend(..)
                 | IrInst::PioIn(..)
                 | IrInst::PioOut(..)
@@ -1470,6 +1473,7 @@ fn verify_smp(p: &IrProgram) -> Result<(), Vec<String>> {
                 | I::TeePvalidate(..)
                 | I::TeeVmgexit(..)
                 | I::TeeTdcall(..)
+                | I::TeeTdxGetReport(..)
                 | I::TeeTdcallRtmrExtend(..) => {}
                 I::TeeSmpRun { .. }
                 | I::ParForChunks { .. }
@@ -1534,13 +1538,18 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                 .iter()
                 .flat_map(|b| &b.insts)
                 .find_map(|i| match i.kind {
-                    IrInst::TeeTdxMmioRead { .. } | IrInst::TeeTdxMmioWrite { .. } => Some("TDX"),
-                    IrInst::TeeSnpMmioRead { .. } | IrInst::TeeSnpMmioWrite { .. } => Some("SNP"),
+                    IrInst::TeeTdxMmioRead { .. } | IrInst::TeeTdxMmioWrite { .. } => {
+                        Some("TDX MMIO")
+                    }
+                    IrInst::TeeSnpMmioRead { .. } | IrInst::TeeSnpMmioWrite { .. } => {
+                        Some("SNP MMIO")
+                    }
+                    IrInst::TeeTdxGetReport(..) => Some("TDX report"),
                     _ => None,
                 })
         {
             return Err(vec![format!(
-                "E0604_UNSUPPORTED_TARGET: {tee} MMIO requires x86_64-unknown-none-elf"
+                "E0604_UNSUPPORTED_TARGET: {tee} requires x86_64-unknown-none-elf"
             )]);
         }
         if (f.linkage == Linkage::GpuKernel || !program.target_layout.triple.starts_with("x86_64-"))
@@ -1554,6 +1563,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                         | IrInst::TeeVmgexit(..)
                         | IrInst::TeePvalidate(..)
                         | IrInst::TeeTdcall(..)
+                        | IrInst::TeeTdxGetReport(..)
                         | IrInst::TeeTdcallRtmrExtend(..)
                 )
             })
@@ -1654,6 +1664,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     | IrInst::TeeVmgexit(..)
                     | IrInst::TeePvalidate(..)
                     | IrInst::TeeTdcall(..)
+                    | IrInst::TeeTdxGetReport(..)
                     | IrInst::TeeTdcallRtmrExtend(..)
                     | IrInst::PioIn(..)
                     | IrInst::PioOut(..)
@@ -1753,6 +1764,7 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::TeeVmgexit(..)
             | Op::TeePvalidate(..)
             | Op::TeeTdcall(..)
+            | Op::TeeTdxGetReport(..)
             | Op::TeeTdcallRtmrExtend(..)
             | Op::PioIn(..)
             | Op::PioOut(..)
@@ -1828,6 +1840,53 @@ mod tests {
     use super::*;
     use crate::AtomicOrdering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
     use crate::I32;
+
+    #[test]
+    fn tdx_report_requires_private_host_words() {
+        let mut d = silex_diag::DiagBag::new();
+        let m = silex_parser::parse_module(silex_diag::FileId(0),
+            "module m fn report(let u:cap Unsafe,let d:Slice[u8],inout o:MutSlice[u8])->u64{tee_tdx_get_report(d,inout o)}",&mut d).unwrap();
+        let mut policy = silex_typeck::BuildPolicy::default();
+        policy.capabilities.insert(silex_ast::CapKind::Unsafe);
+        let layout = silex_ast::TargetLayout::from_triple(Some("x86_64-unknown-none-elf")).unwrap();
+        let typed = silex_typeck::check_package_with_core(
+            &[("m.sx".into(), m)],
+            &[],
+            policy,
+            false,
+            layout,
+            &mut d,
+        )
+        .unwrap();
+        let program = crate::lower_program(&typed[0], &mut d).unwrap();
+        verify_ir(&program).unwrap();
+        let function = &program.functions[0];
+        let inst = function
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|inst| matches!(inst.kind, IrInst::TeeTdxGetReport(..)))
+            .unwrap();
+        assert!(gpu_valid(&program, function, false, inst));
+        for space in [
+            MemorySpace::Enclave,
+            MemorySpace::DmaShared,
+            MemorySpace::Gpu,
+        ] {
+            for index in 0..5 {
+                let mut forged = inst.clone();
+                let IrInst::TeeTdxGetReport(args) = &mut forged.kind else {
+                    unreachable!()
+                };
+                if index == 4 {
+                    forged.outputs[0].space = space;
+                } else {
+                    args[index].space = space;
+                }
+                assert!(!gpu_valid(&program, function, false, &forged));
+            }
+        }
+    }
 
     #[test]
     fn reject_cross_block_vector() {

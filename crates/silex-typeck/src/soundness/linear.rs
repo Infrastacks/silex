@@ -516,6 +516,7 @@ impl Graph<'_, '_> {
                 | K::TeeVmgexit
                 | K::TeePvalidate
                 | K::TeeTdcall
+                | K::TeeTdxGetReport
                 | K::TeeTdcallRtmrExtend
                 | K::PioIn(..)
                 | K::PioOut(..)

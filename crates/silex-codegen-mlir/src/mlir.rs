@@ -162,6 +162,9 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
     }
     let mut inside = gpu;
     let mut globals = String::new();
+    if super::native_verify::uses_tdx_report(ir) {
+        globals.push_str("  llvm.mlir.global external @__silex_tdx_report() {dso_local} : i8\n");
+    }
     if super::native_verify::uses_smp(ir) {
         if !freestanding {
             return Err("E0604_UNSUPPORTED_TARGET: SMP requires freestanding release".into());
@@ -291,6 +294,11 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
         }
         for (bid, b) in fun.blocks.iter().enumerate() {
             for (n, i) in b.insts.iter().enumerate() {
+                if matches!(i.kind, Op::TeeTdxGetReport(..)) {
+                    for (slot, size) in [("r", 2032), ("d", 112)] {
+                        writeln!(text,"    %rep{bid}_{n}{slot}size = arith.constant {size} : i64\n    %rep{bid}_{n}{slot}slot = llvm.alloca %rep{bid}_{n}{slot}size x i8 {{alignment = 16 : i64}} : (i64) -> !llvm.ptr").unwrap();
+                    }
+                }
                 if matches!(i.kind, Op::TeeTdcallRtmrExtend(..)) {
                     writeln!(text,"    %rt{bid}_{n}size = arith.constant 112 : i64\n    %rt{bid}_{n}slot = llvm.alloca %rt{bid}_{n}size x i8 {{alignment = 16 : i64}} : (i64) -> !llvm.ptr\n    %rt{bid}_{n}init = arith.constant 0 : i8\n    llvm.store volatile %rt{bid}_{n}init, %rt{bid}_{n}slot : i8, !llvm.ptr").unwrap();
                 }
@@ -496,6 +504,7 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                     | Op::TeeVmgexit(..)
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
+                    | Op::TeeTdxGetReport(..)
                     | Op::TeeTdcallRtmrExtend(..)
                         if gpu || !freestanding || target != "x86_64-unknown-none-elf" =>
                     {
@@ -543,6 +552,10 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                     Op::TeePvalidate(a, b, c) => {
                         writeln!(text,r#"    {tmp} = llvm.inline_asm has_side_effects "{PVALIDATE}", "{PV_REGS}" {a}, {b}, {c} : (i64, i8, i8) -> i64"#).unwrap();
                         format!("arith.trunci {tmp} : i64 to i32")
+                    }
+                    Op::TeeTdxGetReport(args) => {
+                        tdx_get_report(&mut text, &key, inst.outputs[0], *args);
+                        continue;
                     }
                     Op::TeeTdcallRtmrExtend(args) => {
                         rtmr_extend(&mut text, &key, inst.outputs[0], *args);
@@ -1418,6 +1431,99 @@ fn smp_dispatch(text: &mut String, key: &str, worker: &str, [input, len, out, si
   {b}release:
     {t}mask = arith.constant -3 : i64
     {t}old = llvm.atomicrmw _and {t}state, {t}mask release : !llvm.ptr, i64"#
+    )
+    .unwrap();
+}
+
+fn tdx_get_report(text: &mut String, key: &str, result: Value, [data, dl, out, ol]: [Value; 4]) {
+    let t = format!("%rep{key}");
+    let regs = "!llvm.struct<(i64, i64, i64, i64, i64, i64, i64)>";
+    writeln!(
+        text,
+        r#"    {t}anchor = llvm.mlir.addressof @__silex_tdx_report : !llvm.ptr
+    llvm.inline_asm has_side_effects "", "r" {t}anchor : (!llvm.ptr) -> ()
+    {t}zero = arith.constant 0 : i64
+    {t}err = arith.constant -1 : i64
+    {t}olen = arith.constant 1024 : i64
+    {t}dlen = arith.constant 64 : i64
+    {t}outok = arith.cmpi eq, {ol}, {t}olen : i64
+    {result} = scf.if {t}outok -> (i64) {{
+      {t}out = llvm.inttoptr {out} : i64 to !llvm.ptr
+      {t}dataok = arith.cmpi eq, {dl}, {t}dlen : i64
+      {t}status = scf.if {t}dataok -> (i64) {{
+        {t}src = llvm.inttoptr {data} : i64 to !llvm.ptr
+        {t}leaf = arith.constant 4 : i64"#
+    )
+    .unwrap();
+    for (slot, align, count) in [("r", 1024, 128), ("d", 64, 8)] {
+        writeln!(
+            text,
+            "        {t}{slot}pad = arith.constant {} : i64
+        {t}{slot}mask = arith.constant -{align} : i64
+        {t}{slot}base = llvm.ptrtoint {t}{slot}slot : !llvm.ptr to i64
+        {t}{slot}round = arith.addi {t}{slot}base, {t}{slot}pad : i64
+        {t}{slot}addr = arith.andi {t}{slot}round, {t}{slot}mask : i64
+        {t}{slot}buf = llvm.inttoptr {t}{slot}addr : i64 to !llvm.ptr",
+            align - 1
+        )
+        .unwrap();
+        for n in 0..count {
+            writeln!(text,"        {t}{slot}{n} = llvm.getelementptr {t}{slot}buf[{n}] : (!llvm.ptr) -> !llvm.ptr, i64").unwrap();
+            if slot == "r" {
+                writeln!(
+                    text,
+                    "        llvm.store {t}zero, {t}r{n} {{alignment = 8 : i64}} : i64, !llvm.ptr"
+                )
+                .unwrap();
+            } else {
+                writeln!(text,"        {t}src{n} = llvm.getelementptr {t}src[{n}] : (!llvm.ptr) -> !llvm.ptr, i64
+        {t}in{n} = llvm.load {t}src{n} {{alignment = 1 : i64}} : !llvm.ptr -> i64
+        llvm.store {t}in{n}, {t}d{n} {{alignment = 8 : i64}} : i64, !llvm.ptr").unwrap();
+            }
+        }
+    }
+    writeln!(text,r#"        {t}regs = llvm.inline_asm has_side_effects "{TDCALL}", "{TD_REGS}" {t}leaf, {t}raddr, {t}daddr, {t}zero, {t}zero, {t}zero, {t}zero : (i64, i64, i64, i64, i64, i64, i64) -> {regs}
+        {t}rax = llvm.extractvalue {t}regs[0] : {regs}
+        {t}ok = arith.cmpi eq, {t}rax, {t}zero : i64
+        scf.if {t}ok {{"#).unwrap();
+    for n in 0..128 {
+        writeln!(
+            text,
+            "          {t}v{n} = llvm.load {t}r{n} {{alignment = 8 : i64}} : !llvm.ptr -> i64
+          {t}dst{n} = llvm.getelementptr {t}out[{n}] : (!llvm.ptr) -> !llvm.ptr, i64
+          llvm.store {t}v{n}, {t}dst{n} {{alignment = 1 : i64}} : i64, !llvm.ptr"
+        )
+        .unwrap();
+    }
+    let clear = |text: &mut String, prefix: &str| {
+        for n in 0..128 {
+            writeln!(text,"          {t}{prefix}p{n} = llvm.getelementptr {t}out[{n}] : (!llvm.ptr) -> !llvm.ptr, i64
+          llvm.store volatile {t}zero, {t}{prefix}p{n} {{alignment = 1 : i64}} : i64, !llvm.ptr").unwrap();
+        }
+    };
+    writeln!(text, "        }} else {{").unwrap();
+    clear(text, "err");
+    writeln!(text, "        }}").unwrap();
+    for (slot, count) in [("d", 8), ("r", 128)] {
+        for n in 0..count {
+            writeln!(text,"        llvm.store volatile {t}zero, {t}{slot}{n} {{alignment = 8 : i64}} : i64, !llvm.ptr").unwrap();
+        }
+    }
+    writeln!(
+        text,
+        "        scf.yield {t}rax : i64
+      }} else {{"
+    )
+    .unwrap();
+    clear(text, "bad");
+    writeln!(
+        text,
+        "        scf.yield {t}err : i64
+      }}
+      scf.yield {t}status : i64
+    }} else {{
+      scf.yield {t}err : i64
+    }}"
     )
     .unwrap();
 }

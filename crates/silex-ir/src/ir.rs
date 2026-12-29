@@ -185,6 +185,8 @@ pub enum IrInst {
     TeePvalidate(Value, Value, Value),
     /// RTMR index, host digest address and byte length (x86-64 words).
     TeeTdcallRtmrExtend([Value; 3]),
+    /// Host report-data address/len and host output address/len (TDG.MR.REPORT leaf 4; callers may retry when `(rax >> 32) == 0x8000_0200`).
+    TeeTdxGetReport([Value; 4]),
     /// Leaf, RCX, RDX, R8, R9, output address and element count.
     TeeTdcall([Value; 7]),
     PioIn(Value),

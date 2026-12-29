@@ -744,6 +744,9 @@ pub fn build_with_windows(
         Ok(pos)
     };
     let ro = align(place(0, cursor)?, PAGE)?;
+    if matches!(format, Format::IgvmTdx) {
+        helpers.insert(super::native_verify::TDX_REPORT, ro);
+    }
     let guard = align(place(1, ro)?.max(add(ro, 1)?), PAGE)?;
     let stack = add(guard, PAGE)?;
     // Allow a page for return addresses outside measured frame sizes.

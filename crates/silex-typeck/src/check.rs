@@ -4553,7 +4553,8 @@ impl FnChecker<'_, '_> {
                 | IntrinsicKind::TeeTdxMmioWrite(_)
                 | IntrinsicKind::TeeSnpMmioWrite(_)
         );
-        if tee_mmio && triple != "x86_64-unknown-none-elf"
+        if (tee_mmio || kind == IntrinsicKind::TeeTdxGetReport)
+            && triple != "x86_64-unknown-none-elf"
             || (kind.tee() || matches!(kind, IntrinsicKind::PioIn(_) | IntrinsicKind::PioOut(_)))
                 && (self.is_kernel || !triple.starts_with("x86_64-"))
         {
@@ -5197,6 +5198,7 @@ impl FnChecker<'_, '_> {
 
         // Preserve secrecy space for pure arithmetic/byte-order intrinsics.
         let out_space = match kind {
+            IntrinsicKind::TeeTdxGetReport => MemorySpace::Host,
             k if k.wasi()
                 || matches!(
                     k,
