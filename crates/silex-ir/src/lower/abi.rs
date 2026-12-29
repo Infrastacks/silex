@@ -284,6 +284,13 @@ impl Cx<'_, '_> {
             }
         }
         let id = match callee {
+            Callee::TeeSmpRun(id) => {
+                self.b.effect(IrInst::TeeSmpRun {
+                    worker_idx: self.p.extern_fns.len() + id.0 as usize,
+                    args: values.try_into().map_err(|_| "invalid SMP arguments")?,
+                });
+                return Ok(result);
+            }
             Callee::ParForChunks(id) => {
                 let worker = &self.p.mono_fns[id.0 as usize];
                 let packed = silex_typeck::layout::par_layout(self.p, worker)?;

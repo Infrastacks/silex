@@ -105,7 +105,11 @@ impl DmaFlow {
                 ..
             } if is_dma_source(*k) => self.edges.entry(Destination::Device).or_default().push(to),
             E::Call {
-                callee: Callee::MonoFn(id) | Callee::ParForChunks(id) | Callee::ThreadSpawn(id),
+                callee:
+                    Callee::MonoFn(id)
+                    | Callee::TeeSmpRun(id)
+                    | Callee::ParForChunks(id)
+                    | Callee::ThreadSpawn(id),
                 ..
             } => self
                 .edges
@@ -471,9 +475,14 @@ impl Context<'_> {
                             Host
                         }
                         Callee::ThreadSpawn(_) if i == 0 => Host,
-                        Callee::MonoFn(id) | Callee::ParForChunks(id) | Callee::ThreadSpawn(id) => {
-                            // The worker name is absent from HIR. Output at 3 maps to parameter 1.
+                        Callee::MonoFn(id)
+                        | Callee::TeeSmpRun(id)
+                        | Callee::ParForChunks(id)
+                        | Callee::ThreadSpawn(id) => {
+                            // Worker names are absent from HIR. SMP inserts id and
+                            // count after the token. Parallel chunks map output 3 to 1.
                             let i = match callee {
+                                Callee::TeeSmpRun(_) if i != 0 => i + 2,
                                 Callee::ParForChunks(_) => i - 2,
                                 Callee::ThreadSpawn(_) => i - 1,
                                 _ => i,
@@ -690,7 +699,7 @@ impl Context<'_> {
                     self.flow(
                         v,
                         to,
-                        matches!(callee, Callee::ParForChunks(_))
+                        matches!(callee, Callee::TeeSmpRun(_) | Callee::ParForChunks(_))
                             || a.is_inout
                             || v.ty.ty.has_mut_view(&self.env)
                             || matches!(v.ty.ty, Ty::Arena { .. }),

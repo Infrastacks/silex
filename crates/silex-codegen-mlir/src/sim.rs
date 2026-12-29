@@ -163,7 +163,9 @@ fn compile(
             b.insts.iter().any(|i| {
                 matches!(
                     i.kind,
-                    silex_ir::IrInst::ParForChunks { .. } | silex_ir::IrInst::ThreadSpawn { .. }
+                    silex_ir::IrInst::TeeSmpRun { .. }
+                        | silex_ir::IrInst::ParForChunks { .. }
+                        | silex_ir::IrInst::ThreadSpawn { .. }
                 )
             })
         })

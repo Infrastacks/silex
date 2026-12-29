@@ -3438,6 +3438,97 @@ impl FnChecker<'_, '_> {
             };
         };
 
+        if ident.name == "tee_smp_run" {
+            use crate::types::CapPolicyId;
+            if self.is_kernel || self.type_env().target_layout.triple != "x86_64-unknown-none-elf" {
+                diags.push(Diagnostic::error(
+                    ErrorCode::E0604_UNSUPPORTED_TARGET,
+                    span,
+                    "tee_smp_run requires freestanding x86-64",
+                ));
+            }
+            let byte = Ty::Prim(PrimType::Int(IntPrim::U8));
+            let id_ty = Ty::Prim(PrimType::Int(IntPrim::U32));
+            let token = Ty::Cap(CapPolicyId::UNSAFE);
+            let signature = [
+                (ParamMode::Let, token.clone()),
+                (ParamMode::Copy, id_ty.clone()),
+                (ParamMode::Copy, id_ty),
+                (ParamMode::Let, Ty::Slice(Box::new(byte.clone()))),
+                (ParamMode::Inout, Ty::MutSlice(Box::new(byte))),
+            ];
+            if let [cap, input, output, target] = args
+                && type_args.is_empty()
+                && !target.is_inout
+                && let ExprKind::Ident(name) = &target.expr.kind
+                && self.lookup_local(&name.name).is_none()
+                && let Some(&id) = self.scope.fn_map.get(&name.name)
+                && let sig = &self.prog.resolved.fn_sigs[id.0 as usize]
+                && !sig.is_kernel
+                && !sig.is_export_c
+                && sig.type_params.is_empty()
+                && !self.prog.resolved.generic_decls.contains_key(&id)
+                && sig.requires.is_empty()
+                && sig.ensures.is_empty()
+                && sig.decreases.is_none()
+                && sig.return_refinement.is_none()
+                && sig.refinement.is_none()
+                && sig.ret == SpacedTy::host(Ty::Unit)
+                && sig.params.len() == signature.len()
+                && sig.params.iter().zip(signature).all(|(p, (mode, ty))| {
+                    p.mode == mode && p.ty == SpacedTy::host(ty) && p.refinement.is_none()
+                })
+            {
+                // Check the complete call, then remove the two runtime-supplied indices.
+                let mut index = target.clone();
+                index.expr.kind = ExprKind::Literal(silex_ast::Literal::Int {
+                    value: 0,
+                    negative: false,
+                    suffix: Some(IntPrim::U32),
+                });
+                let full = [
+                    cap.clone(),
+                    index.clone(),
+                    index,
+                    input.clone(),
+                    output.clone(),
+                ];
+                let mut call =
+                    self.check_fn_call_inner(id, &full, None, &[], &[], None, false, span, diags);
+                if let HirExprKind::Call { callee, args } = &mut call.kind {
+                    if args[0].expr.ty.ty != token {
+                        diags.push(
+                            Diagnostic::error(
+                                ErrorCode::E0502_MISSING_CAP,
+                                cap.span,
+                                "tee_smp_run requires cap Unsafe",
+                            )
+                            .with_required_capability("Unsafe"),
+                        );
+                    }
+                    args.drain(1..3);
+                    if let Callee::MonoFn(mid) = callee {
+                        *callee = Callee::TeeSmpRun(*mid);
+                    }
+                }
+                return call;
+            }
+            let code = if args.len() < 4 {
+                ErrorCode::E0502_MISSING_CAP
+            } else {
+                ErrorCode::E0202_TYPE_MISMATCH
+            };
+            diags.push(Diagnostic::error(
+                code,
+                span,
+                "tee_smp_run requires cap Unsafe and a direct, monomorphic, unrefined host worker",
+            ));
+            return HirExpr {
+                kind: HirExprKind::Error,
+                ty: SpacedTy::error(),
+                span,
+            };
+        }
         if matches!(
             ident.name.as_str(),
             "par_for_chunks" | "thread_spawn" | "thread_join"

@@ -172,7 +172,60 @@ impl Effects {
         }
     }
 }
+// These effects can lower to ordinary loads, stores or MMIO instructions.
+// Reject them while their source identity is still available.
+fn check_smp_source(p: &TypedProgram, d: &mut DiagBag, mut work: Vec<MonoFnId>) {
+    use crate::{
+        hir::{Callee, HirExprKind as E},
+        intrinsics::IntrinsicKind as K,
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let f = &p.mono_fns[id.0 as usize];
+        let mut forbidden = f.is_export_c || f.is_kernel;
+        f.body.visit(&mut |e| {
+            if let E::Call { callee, .. } = &e.kind {
+                match callee {
+                    Callee::MonoFn(to) => work.push(*to),
+                    Callee::ExternFn(_)
+                    | Callee::Intrinsic(
+                        K::AtomicNew(..)
+                        | K::DmaReadPod
+                        | K::DmaWritePod
+                        | K::DmaFence
+                        | K::DmaRead(..)
+                        | K::DmaWrite(..)
+                        | K::ArenaNew
+                        | K::ArenaAlloc
+                        | K::ArenaReset
+                        | K::ArenaUsed
+                        | K::ArenaRemaining
+                        | K::MmapAsSlice
+                        | K::SpscNew
+                        | K::SpscSplit
+                        | K::SpscPush
+                        | K::SpscPop,
+                    ) => forbidden = true,
+                    _ => {}
+                }
+            }
+        });
+        if forbidden {
+            error(
+                d,
+                ErrorCode::E0604_UNSUPPORTED_TARGET,
+                f.span,
+                "unsupported SMP worker effect",
+            );
+        }
+    }
+}
+
 pub(super) fn check_program(p: &TypedProgram, d: &mut DiagBag) {
+    let mut smp_workers = Vec::new();
     caps_abi::declarations(p, d);
     let program_uses_confidential_gpu = p
         .gpu_capabilities()
@@ -185,6 +238,13 @@ pub(super) fn check_program(p: &TypedProgram, d: &mut DiagBag) {
     };
     for f in &p.mono_fns {
         f.body.visit(&mut |e| {
+            if let crate::hir::HirExprKind::Call {
+                callee: crate::hir::Callee::TeeSmpRun(id),
+                ..
+            } = e.kind
+            {
+                smp_workers.push(id);
+            }
             if let crate::hir::HirExprKind::Call {
                 callee: crate::hir::Callee::ParForChunks(id),
                 ..
@@ -213,6 +273,7 @@ pub(super) fn check_program(p: &TypedProgram, d: &mut DiagBag) {
             }
         });
     }
+    check_smp_source(p, d, smp_workers);
     for f in &p.mono_fns {
         let mut diagnostics = DiagBag::new();
         let mut cx = Context {

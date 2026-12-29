@@ -1,4 +1,4 @@
-//! IGVM v1, one active BSP and optional parked APs. The ownership map drives both leaf permissions
+//! IGVM v1, one BSP and optional application processors. The ownership map drives both leaf permissions
 //! and launch directives, including zero-backed and firmware-owned pages.
 mod conversion;
 #[cfg(test)]
@@ -16,6 +16,7 @@ const PARK: [u8; 4] = [0xf3, 0x90, 0xeb, 0xfc];
 
 #[derive(Clone, Copy)]
 pub(super) struct Smp {
+    pub dispatch: bool,
     pub state: u64,
     pub aps: u8,
 }
@@ -25,6 +26,11 @@ impl Smp {
         add(add(self.state, PAGE)?, mul(u64::from(index), SLOT)?)
     }
     fn claim(self, code: &mut Vec<u8>) -> Result<usize> {
+        if self.dispatch {
+            code.extend([
+                0x65, 0x48, 0x83, 0x3c, 0x25, 16, 0, 0, 0, 0, 0x74, 2, 15, 11,
+            ]); // cmp gs:[16],0; je claim; ud2
+        }
         // LOCK BTS qword [RIP + disp32], 0. RIP includes the trailing imm8.
         let next = add(BASE, code.len() as u64 + 10)?;
         let disp = i32::try_from(i128::from(self.state) - i128::from(next))
@@ -34,6 +40,46 @@ impl Smp {
         code.push(0);
         Ok(branch(code, &[15, 0x82])) // jc duplicate
     }
+}
+
+// All state fields are naturally aligned. x86 TSO supplies acquire on
+// the epoch read and release on the completion and shutdown stores.
+fn ap_loop(code: &mut Vec<u8>, smp: Smp) -> Result<()> {
+    if smp.dispatch && smp.aps > 0 {
+        for (reg, off) in [(0x24, 16), (0x3c, 24)] {
+            imm(code, &[0x65, 0x4c, 0x8b, reg, 0x25], off); // r12=id, r15=count
+        }
+        imm(code, &[0x41, 0xbe], smp.state);
+        code.extend([0x45, 0x31, 0xed]); // last epoch (r13)
+        let poll = code.len();
+        code.extend([0xf3, 0x90, 0x49, 0x8b, 0x46, 8, 0x4c, 0x39, 0xe8]); // pause; rax=epoch; cmp rax,r13
+        let same = branch(code, &[15, 0x84]);
+        patch(code, same, poll)?;
+        code.extend([0x48, 0x83, 0xf8, 0xff]);
+        let shutdown = branch(code, &[15, 0x84]);
+        code.extend([
+            0x49, 0x89, 0xc5, // r13=epoch
+            0x49, 0x8b, 0x46, 56, 0x31, 0xd2, 0x49, 0xf7, 0xf7, // rax=base, rdx=rem
+            0x4d, 0x89, 0xe0, 0x4c, 15, 0xaf, 0xc0, // r8=id*base
+            0x45, 0x31, 0xc9, 0x49, 0x39, 0xd4, // r9=0; cmp id,rem
+            0x49, 15, 0x42, 0xd4, 0x41, 15, 0x92, 0xc1, // rdx=min(id,rem); r9b=id<rem
+            0x49, 0x01, 0xd0, 0x49, 0x01, 0xc1, // r8=start; r9=len
+            0x49, 0x8b, 0x46, 48, 0x49, 0x01, 0xc0, // r8+=out
+            0xb8, 1, 0, 0, 0, 0x4d, 0x85, 0xc9, 0x4c, 15, 0x44, 0xc0, // empty sentinel
+            0x44, 0x89, 0xe7, 0x44, 0x89, 0xfe, // edi=id; esi=count
+            0x49, 0x8b, 0x56, 32, 0x49, 0x8b, 0x4e, 40, // input
+            0x49, 0x8b, 0x46, 24, 0xff, 0xd0, // call rax
+            0x31, 0xc0, 0x31, 0xc9, 0x31, 0xd2, 0x31, 0xf6, 0x31, 0xff, 0x45, 0x31, 0xc0, 0x45,
+            0x31, 0xc9, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xdb, 0x4f, 0x89, 0xac, 0xe6, 0, 2, 0,
+            0, // [r14+r12*8+512]=r13
+        ]);
+        let again = branch(code, &[0xe9]);
+        patch(code, again, poll)?;
+        let park = code.len();
+        patch(code, shutdown, park)?;
+    }
+    code.extend(PARK);
+    Ok(())
 }
 
 const C: u64 = 1 << 51;
@@ -406,7 +452,18 @@ fn call_main(code: &mut Vec<u8>, l: &Layout, main: u64) -> Result<u64> {
     let displacement = i32::try_from(main.checked_sub(handler).ok_or("invalid IGVM entry")?)
         .map_err(|_| "IGVM call out of range")?;
     code.extend(displacement.to_le_bytes());
-    Ok(handler)
+    if let Some(v) = l.smp
+        && v.dispatch
+        && v.aps > 0
+    {
+        code.extend([0x48, 0xc7, 0x05]);
+        let disp = i32::try_from(i128::from(add(v.state, 8)?) - i128::from(add(handler, 11)?))
+            .map_err(|_| "shutdown out of range")?;
+        code.extend(disp.to_le_bytes());
+        code.extend((-1i32).to_le_bytes());
+    }
+    // All fault paths enter after the normal-return shutdown publication.
+    add(BASE, code.len() as u64)
 }
 
 fn tdx_start(l: &Layout, main: u64, idt: u64, shared: bool) -> Result<(Vec<u8>, u64)> {
@@ -460,6 +517,12 @@ fn tdx_start(l: &Layout, main: u64, idt: u64, shared: bool) -> Result<(Vec<u8>, 
         checks.push(check(&mut code, 0x75));
         code.extend([0x41, 0x83, 0xf9, n]); // cmp r9d,N
         checks.push(check(&mut code, 0x73)); // jae fatal
+        if v.dispatch {
+            imm(&mut code, &[0x41, 0x69, 0xc1], 32);
+            imm(&mut code, &[0x05], idt + 1024);
+            imm(&mut code, &[0xb9], 0xc000_0101);
+            code.extend([0x31, 0xd2, 15, 0x30]); // EDX:EAX = descriptor GPA
+        }
         code.extend([0x45, 0x85, 0xc9]);
         check(&mut code, 0x75)
     });
@@ -486,7 +549,7 @@ fn tdx_start(l: &Layout, main: u64, idt: u64, shared: bool) -> Result<(Vec<u8>, 
         imm(&mut code, &[0x41, 0x69, 0xc1], SLOT); // imul eax,r9d,SLOT
         imm(&mut code, &[0x05], v.top(0)?); // add eax,slots
         code.extend([0x89, 0xc4]); // mov esp,eax
-        code.extend(PARK);
+        ap_loop(&mut code, v)?;
     }
     for pos in checks.into_iter().chain(legacy_ap) {
         let target = if Some(pos) == legacy_ap { park } else { fatal };
@@ -607,13 +670,25 @@ pub(super) fn emit(
         None
     };
     let ap_park = add(BASE, stub.len() as u64)?;
-    if !tdx && l.smp.is_some() {
-        stub.extend(PARK);
+    if !tdx
+        && let Some(v) = l.smp
+        && v.aps > 0
+    {
+        ap_loop(&mut stub, v)?;
     }
     if stub.len() as u64 > super::STUB || main < BASE + super::STUB {
         return Err("IGVM stub too large".into());
     }
     let mut desc = descriptors(handler, special);
+    if let Some(v) = l.smp
+        && v.dispatch
+    {
+        for i in 0..=v.aps {
+            let off = 1024 + usize::from(i) * 32;
+            put(&mut desc, off + 16, u64::from(i), 8);
+            put(&mut desc, off + 24, u64::from(v.aps) + 1, 8);
+        }
+    }
     if tdx {
         put(&mut desc, 536, 23, 2);
         put(&mut desc, 538, add(idt, 512)?, 4);
@@ -710,7 +785,11 @@ pub(super) fn emit(
         } else {
             (ap_park, l.smp.ok_or("missing AP layout")?.top(index_vp)?)
         };
-        out.extend_from_slice(&vmsa(l, idt, rip, rsp)?);
+        let mut page = vmsa(l, idt, rip, rsp)?;
+        if l.smp.is_some_and(|v| v.dispatch) {
+            put(&mut page, 0x58, idt + 1024 + 32 * u64::from(index_vp), 8);
+        }
+        out.extend_from_slice(&page);
     }
     let size = word(out.len() as u64)?;
     put(&mut out, 16, u64::from(size), 4);

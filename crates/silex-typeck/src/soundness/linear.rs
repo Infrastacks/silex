@@ -466,7 +466,11 @@ impl Graph<'_, '_> {
     }
     fn call(&mut self, c: &Callee, args: &[HirCallArg], s: Span) {
         use IntrinsicKind as K;
-        if let Callee::MonoFn(id) | Callee::ParForChunks(id) | Callee::ThreadSpawn(id) = c {
+        if let Callee::MonoFn(id)
+        | Callee::TeeSmpRun(id)
+        | Callee::ParForChunks(id)
+        | Callee::ThreadSpawn(id) = c
+        {
             self.cx
                 .effects
                 .callers
@@ -478,7 +482,8 @@ impl Graph<'_, '_> {
             }
         }
         if match c {
-            Callee::ParForChunks(_)
+            Callee::TeeSmpRun(_)
+            | Callee::ParForChunks(_)
             | Callee::ThreadSpawn(_)
             | Callee::ThreadJoin
             | Callee::ExternFn(_) => true,

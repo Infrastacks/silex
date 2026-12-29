@@ -201,6 +201,33 @@ pub(crate) fn emit(
     if let Some(t) = target.map(super::llvm_triple) {
         writeln!(text, "target triple = \"{t}\"").unwrap();
     }
+    if super::native_verify::uses_smp(ir) {
+        if !freestanding || sim.is_some() {
+            return Err("E0604_UNSUPPORTED_TARGET: SMP requires freestanding release".into());
+        }
+        // Retain address-taken workers even if an entire dispatch is optimized out.
+        let mut keep: std::collections::BTreeSet<_> = ir
+            .smp_workers()
+            .map(|id| format!("ptr @{}", ir.functions[id].name))
+            .collect();
+        for f in &ir.functions {
+            if f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i.kind, Op::TeeSmpRun { .. }))
+            {
+                keep.insert(format!("ptr @{}", f.name));
+            }
+        }
+        writeln!(
+            text,
+            r#"@llvm.compiler.used = appending global [{} x ptr] [{}], section "llvm.metadata""#,
+            keep.len(),
+            keep.into_iter().collect::<Vec<_>>().join(", ")
+        )
+        .unwrap();
+        text.push_str("@__silex_smp_state = external dso_local global [4096 x i8], align 4096\n");
+    }
     if super::native_verify::uses_ghcb(ir) {
         text.push_str("@__silex_snp_ghcb = external dso_local global [4096 x i8], align 4096\n");
     }
@@ -683,6 +710,10 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         )
                         .unwrap();
                         format!("extractvalue {{ {}, i1 }} {tmp}pair, 0", x.ty)
+                    }
+                    Op::TeeSmpRun { worker_idx, args } => {
+                        smp_dispatch(&mut text, &key, &ir.functions[*worker_idx].name, *args);
+                        continue;
                     }
                     Op::ParForChunks {
                         trampoline_idx,
@@ -1706,6 +1737,82 @@ fn snp_mmio(
     .unwrap();
     format!("phi i64 [ -1, %{k}fail ], [ 0, %{k}publish ]")
 }
+fn smp_dispatch(
+    text: &mut String,
+    key: &str,
+    worker: &str,
+    [input, len, out, size]: [silex_ir::Value; 4],
+) {
+    let t = format!("%smp{key}");
+    writeln!(text,r#"  {t}id = load volatile i64, ptr addrspace(256) inttoptr (i64 16 to ptr addrspace(256)), align 8
+  {t}bsp = icmp eq i64 {t}id, 0
+  br i1 {t}bsp, label {t}claim, label {t}trap
+smp{key}trap:
+  call void asm sideeffect "ud2", "~{{memory}}"()
+  unreachable
+smp{key}claim:
+  {t}prev = atomicrmw or ptr @__silex_smp_state, i64 2 acquire, align 8
+  {t}active = and i64 {t}prev, 2
+  {t}idle = icmp eq i64 {t}active, 0
+  br i1 {t}idle, label {t}count, label {t}trap
+smp{key}count:
+  {t}n = load volatile i64, ptr addrspace(256) inttoptr (i64 24 to ptr addrspace(256)), align 8
+  {t}last = sub i64 {t}n, 1
+  {t}valid = icmp ult i64 {t}last, 64
+  br i1 {t}valid, label {t}split, label {t}trap
+smp{key}split:
+  {t}base = udiv i64 {size}, {t}n
+  {t}rem = urem i64 {size}, {t}n
+  {t}extra = icmp ne i64 {t}rem, 0
+  {t}inc = zext i1 {t}extra to i64
+  {t}chunk = add i64 {t}base, {t}inc
+  {t}empty = icmp eq i64 {t}chunk, 0
+  {t}dst = select i1 {t}empty, i64 1, i64 {out}
+  {t}zero = icmp eq i64 {len}, 0
+  {t}src = select i1 {t}zero, i64 1, i64 {input}
+  {t}multi = icmp ugt i64 {t}n, 1
+  br i1 {t}multi, label {t}read, label {t}run
+smp{key}read:
+  {t}epoch = getelementptr i8, ptr @__silex_smp_state, i64 8
+  {t}cur = load atomic i64, ptr {t}epoch monotonic, align 8
+  {t}room = icmp ult i64 {t}cur, -2
+  br i1 {t}room, label {t}publish, label {t}trap
+smp{key}publish:
+  {t}next = add i64 {t}cur, 1
+  store ptr @{worker}, ptr getelementptr (i8, ptr @__silex_smp_state, i64 24), align 8
+  store i64 {t}src, ptr getelementptr (i8, ptr @__silex_smp_state, i64 32), align 8
+  store i64 {len}, ptr getelementptr (i8, ptr @__silex_smp_state, i64 40), align 8
+  store i64 {out}, ptr getelementptr (i8, ptr @__silex_smp_state, i64 48), align 8
+  store i64 {size}, ptr getelementptr (i8, ptr @__silex_smp_state, i64 56), align 8
+  store atomic i64 {t}next, ptr {t}epoch release, align 8
+  br label {t}run
+smp{key}run:
+  {t}expected = phi i64 [0, {t}split], [{t}next, {t}publish]
+  {t}count32 = trunc i64 {t}n to i32
+  {t}in = inttoptr i64 {t}src to ptr
+  {t}out = inttoptr i64 {t}dst to ptr
+  call ccc void @{worker}(i32 0, i32 {t}count32, ptr {t}in, i64 {len}, ptr {t}out, i64 {t}chunk)
+  br i1 {t}multi, label {t}join, label {t}release
+smp{key}join:
+  {t}i = phi i64 [1, {t}run], [{t}j, {t}advance]
+  {t}slot = add i64 {t}i, 64
+  {t}done = getelementptr i64, ptr @__silex_smp_state, i64 {t}slot
+  br label {t}poll
+smp{key}poll:
+  {t}seen = load atomic i64, ptr {t}done acquire, align 8
+  {t}ready = icmp eq i64 {t}seen, {t}expected
+  br i1 {t}ready, label {t}advance, label {t}wait
+smp{key}wait:
+  call void asm sideeffect "pause", "~{{dirflag}},~{{fpsr}},~{{flags}}"()
+  br label {t}poll
+smp{key}advance:
+  {t}j = add i64 {t}i, 1
+  {t}all = icmp eq i64 {t}j, {t}n
+  br i1 {t}all, label {t}release, label {t}join
+smp{key}release:
+  {t}old = atomicrmw and ptr @__silex_smp_state, i64 -3 release, align 8"#).unwrap();
+}
+
 #[cfg(test)]
 mod tdx_mmio_sim_tests {
     use super::*;

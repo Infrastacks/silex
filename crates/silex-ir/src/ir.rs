@@ -64,6 +64,10 @@ pub enum TrapReason {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrInst {
+    TeeSmpRun {
+        worker_idx: usize,
+        args: [Value; 4],
+    },
     ParForChunks {
         trampoline_idx: usize,
         worker_idx: usize,

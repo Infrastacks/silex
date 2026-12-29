@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const HELPER_BYTES: u64 = 256;
 
 fn call(i: &IrInst) -> Option<(usize, usize)> {
+    if let IrInst::TeeSmpRun { worker_idx, .. } = i {
+        return Some((*worker_idx, 6));
+    }
     if let IrInst::ParForChunks { trampoline_idx, .. } = i {
         Some((*trampoline_idx, 7))
     } else if let IrInst::Call(to, args) = i {
@@ -209,6 +212,7 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
             | IrInst::Load(..)
             | IrInst::Store(..)
             | IrInst::EndArena(..)
+            | IrInst::TeeSmpRun { .. }
             | IrInst::Call(..)
             | IrInst::DeclassifyBarrier { .. }
             | IrInst::BoundsCheck { .. }
@@ -318,6 +322,7 @@ pub fn verify_measured_stack_budget(
     }) {
         return fail(index, "cannot bound external native I/O frames".into());
     }
+    let mut ap_workers = BTreeSet::new();
     let mut parents = vec![vec![]; fs.len()];
     let mut pending = vec![0usize; fs.len()];
     let mut ready = vec![];
@@ -326,6 +331,9 @@ pub fn verify_measured_stack_budget(
             return fail(id, "unknown external stack usage".into());
         }
         for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let IrInst::TeeSmpRun { worker_idx, .. } = i.kind {
+                ap_workers.insert(worker_idx);
+            }
             if let Some((to, _)) = call(&i.kind) {
                 let Some(callee) = fs.get(to) else {
                     return fail(id, "unresolved call target".into());
@@ -367,6 +375,12 @@ pub fn verify_measured_stack_budget(
         else {
             return fail(id, "stack size overflow".into());
         };
+        if ap_workers.contains(&id) && total > 12_288 {
+            return fail(
+                id,
+                format!("AP call chain requires {total} bytes, exceeding 12288 bytes"),
+            );
+        }
         if total > budget {
             let chain = std::iter::successors(Some(id), |&n| next[n])
                 .map(|n| fs[n].source_name.as_str())

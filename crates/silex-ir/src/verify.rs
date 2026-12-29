@@ -13,6 +13,7 @@ impl IrInst {
                 args.to_vec()
             }
             Self::TeeTdcall(args) => args.to_vec(),
+            Self::TeeSmpRun { args, .. } => args.to_vec(),
             Self::ParForChunks { args, .. } => args.to_vec(),
             Self::ThreadSpawn { arg_ptr, .. } => vec![*arg_ptr],
             Self::ThreadJoin {
@@ -284,7 +285,8 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
                 && matches!(args.as_slice(),[fd,ptr,len,out] if fd.space==Host && ptr.space==Enclave && len.space==Enclave && out.space==Host)
                 && i.outputs.iter().all(|v| v.space == Host)
         }
-        I::ParForChunks { .. }
+        I::TeeSmpRun { .. }
+        | I::ParForChunks { .. }
         | I::ThreadSpawn { .. }
         | I::ThreadJoin { .. }
         | I::Host(..)
@@ -535,6 +537,17 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
             }
         }
 
+        IrInst::TeeSmpRun { worker_idx, args } => {
+            results.is_empty()
+                && args.iter().all(|v| v.ty == I64 && v.space == MemorySpace::Host)
+                && program.functions.get(*worker_idx).is_some_and(|f| {
+                    f.linkage == Linkage::InternalC
+                        && f.ret.is_none() && f.sret.is_none()
+                        && f.pointers == [false, false, true, false, true, false]
+                        && types(&f.params) == [crate::I32, crate::I32, I64, I64, I64, I64]
+                        && f.params.iter().all(|v| v.space == MemorySpace::Host)
+                })
+        }
         IrInst::ParForChunks {
             trampoline_idx,
             worker_idx,
@@ -1238,6 +1251,7 @@ fn check(
                 IrInst::Store(..)
                 | IrInst::AtomicStore(..)
                 | IrInst::AtomicFetchAdd(..)
+                | IrInst::TeeSmpRun { .. }
                 | IrInst::ParForChunks { .. }
                 | IrInst::ThreadJoin { .. }
                 | IrInst::Move(..)
@@ -1304,6 +1318,7 @@ fn check(
                 | IrInst::AtomicCas(..)
                 | IrInst::Host(..)
                 | IrInst::Fs(..)
+                | IrInst::TeeSmpRun { .. }
                 | IrInst::ParForChunks { .. }
                 | IrInst::ThreadSpawn { .. }
                 | IrInst::ThreadJoin { .. }
@@ -1375,11 +1390,140 @@ fn check(
     }
     Ok(())
 }
+impl IrProgram {
+    pub fn smp_workers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| {
+                if let IrInst::TeeSmpRun { worker_idx, .. } = i.kind {
+                    Some(worker_idx)
+                } else {
+                    None
+                }
+            })
+    }
+}
+
+// Iterative depth-first traversal. Gray edges are cycles, black nodes can
+// be shared by multiple workers. Classify every new instruction explicitly.
+fn verify_smp(p: &IrProgram) -> Result<(), Vec<String>> {
+    use IrInst as I;
+    let mut work: Vec<_> = p.smp_workers().map(|id| (id, false)).collect();
+    if work.is_empty() {
+        return Ok(());
+    }
+    let reject = || {
+        vec![
+            "E0604_UNSUPPORTED_TARGET: invalid tee_smp_run target, worker effect or recursion"
+                .into(),
+        ]
+    };
+    if p.source_triple != "x86_64-unknown-none-elf" {
+        return Err(reject());
+    }
+    let mut color = vec![0; p.functions.len()];
+    while let Some((id, exit)) = work.pop() {
+        let f = p.functions.get(id).ok_or_else(reject)?;
+        if exit {
+            color[id] = 2;
+            continue;
+        }
+        if color[id] == 2 {
+            continue;
+        }
+        if color[id] == 1 || !matches!(f.linkage, Linkage::InternalC | Linkage::InternalFast) {
+            return Err(reject());
+        }
+        color[id] = 1;
+        work.push((id, true));
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            match i.kind {
+                I::Call(to, _) => work.push((to, false)),
+                I::Const(..)
+                | I::Bytes(..)
+                | I::Binary(..)
+                | I::Compare(..)
+                | I::Checked(..)
+                | I::Cast(..)
+                | I::Swap(..)
+                | I::Select(..)
+                | I::Load(..)
+                | I::Store(..)
+                | I::Move(..)
+                | I::SecureZero { .. }
+                | I::VolatileZeroize { .. }
+                | I::BoundsCheck { .. }
+                | I::TrapIf { .. }
+                | I::CtEq(..)
+                | I::CtSelect(..)
+                | I::CtEqBytes(..)
+                | I::MmioRead(..)
+                | I::MmioWrite(..)
+                | I::MmioWidths(..)
+                | I::MmioFence
+                | I::TeeSnpMmioRead { .. }
+                | I::TeeSnpMmioWrite { .. }
+                | I::TeeTdxMmioRead { .. }
+                | I::TeeTdxMmioWrite { .. }
+                | I::TeePvalidate(..)
+                | I::TeeVmgexit(..)
+                | I::TeeTdcall(..)
+                | I::TeeTdcallRtmrExtend(..) => {}
+                I::TeeSmpRun { .. }
+                | I::ParForChunks { .. }
+                | I::ThreadSpawn { .. }
+                | I::ThreadJoin { .. }
+                | I::Proc(..)
+                | I::Net(..)
+                | I::Host(..)
+                | I::Fs(..)
+                | I::GpuBarrier
+                | I::GpuMmaStep(..)
+                | I::GpuWarpShuffleXor(..)
+                | I::GpuThreadIdX
+                | I::GpuBlockIdX
+                | I::GpuBlockDimX
+                | I::GpuGridDimX
+                | I::GpuCopyTo { .. }
+                | I::GpuCopyFrom { .. }
+                | I::GpuLaunch { .. }
+                | I::DmaAtomicLoad(..)
+                | I::DmaAtomicStore(..)
+                | I::DmaAtomicFetchAdd(..)
+                | I::DmaAtomicCas(..)
+                | I::AtomicLoad(..)
+                | I::AtomicStore(..)
+                | I::AtomicFetchAdd(..)
+                | I::AtomicCas(..)
+                | I::WasiClockTimeGet(..)
+                | I::WasiRandomGet(..)
+                | I::WasiFdRead(..)
+                | I::WasiFdWrite(..)
+                | I::WasiPathOpenRo(..)
+                | I::WasiPathOpenCreate(..)
+                | I::WasiFdReadHandle(..)
+                | I::WasiFdWriteHandle(..)
+                | I::WasiFdClose(..)
+                | I::PioIn(..)
+                | I::PioOut(..)
+                | I::InitArena(..)
+                | I::EndArena(..)
+                | I::DmaCopyFrom { .. }
+                | I::DmaCopyTo { .. }
+                | I::DeclassifyBarrier { .. } => return Err(reject()),
+            }
+        }
+    }
+    Ok(())
+}
 pub fn verify_ir(program: &IrProgram) -> Result<(), Vec<String>> {
     // Standalone device emitters can receive IR without a manifest.
     verify_with_limit(program, 96 * 1024)
 }
 pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), Vec<String>> {
+    verify_smp(program)?;
     if !program.target_layout.valid() || program.source_triple != program.target_layout.triple {
         return Err(vec!["E0604_UNSUPPORTED_TARGET: invalid IR layout".into()]);
     }
@@ -1488,6 +1632,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     | IrInst::CtEqBytes(..)
                     | IrInst::Host(..)
                     | IrInst::Fs(..)
+                    | IrInst::TeeSmpRun { .. }
                     | IrInst::ParForChunks { .. }
                     | IrInst::ThreadSpawn { .. }
                     | IrInst::ThreadJoin { .. }
@@ -1604,6 +1749,7 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::TeeSnpMmioRead { .. }
             | Op::TeeTdxMmioWrite { .. }
             | Op::TeeSnpMmioWrite { .. }
+            | Op::TeeSmpRun { .. }
             | Op::TeeVmgexit(..)
             | Op::TeePvalidate(..)
             | Op::TeeTdcall(..)

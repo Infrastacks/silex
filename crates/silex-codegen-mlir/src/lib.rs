@@ -517,6 +517,14 @@ pub fn emit_release_with_cache(
         return None;
     }
     let ir = silex_ir::lower_checked(p, proofs, d)?;
+    if native_verify::uses_smp(&ir) && !o.freestanding {
+        d.push(Diagnostic::error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            Span::dummy(),
+            "tee_smp_run requires freestanding release code",
+        ));
+        return None;
+    }
     let limit = o
         .max_stack_bytes
         .or_else(|| ir.target_layout.default_max_stack_bytes())
@@ -542,7 +550,35 @@ pub fn emit_release_with_cache(
         .ok()?;
     if measure_stack(o) {
         let frames = native_verify::stack_sizes::parse(&object)
-            .map_err(|e| fail(format!("invalid .stack_sizes: {e}")))
+            .and_then(|frames| {
+                // parse already requires a record for every defined function.
+                // Only eliminated helpers may disappear from both tables.
+                for id in ir.smp_workers() {
+                    let f = &ir.functions[id];
+                    if !frames.contains_key(f.name.as_str()) {
+                        return Err(format!(
+                            "missing .stack_sizes for SMP worker {}",
+                            f.source_name
+                        ));
+                    }
+                }
+                Ok(frames)
+            })
+            .map_err(|e| {
+                if native_verify::uses_smp(&ir) {
+                    d.push(Diagnostic::error(
+                        ErrorCode::E0606_STACK_BUDGET_EXCEEDED,
+                        Span::dummy(),
+                        e,
+                    ));
+                } else {
+                    d.push(Diagnostic::error(
+                        ErrorCode::E0603_CODEGEN_ERROR,
+                        Span::dummy(),
+                        format!("invalid .stack_sizes: {e}"),
+                    ));
+                }
+            })
             .ok()?;
         let budget = limit?;
         for (name, size) in &frames {
@@ -559,7 +595,11 @@ pub fn emit_release_with_cache(
         }
         for f in &ir.functions {
             if f.linkage == silex_ir::Linkage::ExportC && !frames.contains_key(f.name.as_str()) {
-                fail(format!("missing .stack_sizes for {}", f.name));
+                d.push(Diagnostic::error(
+                    ErrorCode::E0603_CODEGEN_ERROR,
+                    f.span,
+                    format!("missing .stack_sizes for {}", f.name),
+                ));
                 return None;
             }
         }

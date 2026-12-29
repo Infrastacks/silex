@@ -80,6 +80,16 @@ pub(super) fn check_boot_ops(
     ir: &silex_ir::IrProgram,
     d: &mut DiagBag,
 ) -> Option<()> {
+    if ir.smp_workers().next().is_some()
+        && (!mode.freestanding || !mode.release || mode.boot.is_some() && !mode.is_igvm())
+    {
+        d.push(Diagnostic::error(
+            ErrorCode::E0604_UNSUPPORTED_TARGET,
+            Span::dummy(),
+            "tee_smp_run requires freestanding release code and IGVM for boot images",
+        ));
+        return None;
+    }
     if mode.is_igvm()
         && let Some(op) = ir
             .functions
@@ -199,6 +209,18 @@ pub fn admit(
             let triple = p.target_layout.triple;
             if !cpu_io || triple != "x86_64-unknown-none-elf" {
                 f.body.visit(&mut |e| {
+                    if matches!(
+                        e.kind,
+                        HirExprKind::Call {
+                            callee: Callee::TeeSmpRun(_),
+                            ..
+                        }
+                    ) {
+                        error(
+                            ErrorCode::E0604_UNSUPPORTED_TARGET,
+                            "tee_smp_run requires freestanding x86-64 CPU emission",
+                        );
+                    }
                     if let HirExprKind::Call {
                         callee: Callee::Intrinsic(kind),
                         ..

@@ -316,6 +316,7 @@ pub fn compile(
                     | Op::TeeSnpMmioRead { .. }
                     | Op::TeeTdxMmioWrite { .. }
                     | Op::TeeSnpMmioWrite { .. }
+                    | Op::TeeSmpRun { .. }
                     | Op::TeeVmgexit(..)
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)

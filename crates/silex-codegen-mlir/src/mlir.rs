@@ -162,6 +162,12 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
     }
     let mut inside = gpu;
     let mut globals = String::new();
+    if super::native_verify::uses_smp(ir) {
+        if !freestanding {
+            return Err("E0604_UNSUPPORTED_TARGET: SMP requires freestanding release".into());
+        }
+        globals.push_str("  llvm.mlir.global external @__silex_smp_state() {alignment = 4096 : i64, dso_local} : !llvm.array<4096 x i8>\n");
+    }
     if super::native_verify::uses_ghcb(ir) {
         globals.push_str(
             "  llvm.mlir.global external @__silex_snp_ghcb() {alignment = 4096 : i64, dso_local} : !llvm.array<4096 x i8>\n",
@@ -827,6 +833,10 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                         "cf.cond_br {}, ^trap, ^ok{key}\n  ^ok{key}:",
                         predicate(&mut text, &key, *cond)
                     ),
+                    Op::TeeSmpRun { worker_idx, args } => {
+                        smp_dispatch(&mut text, &key, &ir.functions[*worker_idx].name, *args);
+                        continue;
+                    }
                     Op::ParForChunks {
                         trampoline_idx,
                         args: [n, len, out, count, ctx],
@@ -1303,6 +1313,98 @@ fn snp_mmio(
       }}
       scf.yield {t}ret : i64
     }}"
+    )
+    .unwrap();
+}
+
+fn smp_dispatch(text: &mut String, key: &str, worker: &str, [input, len, out, size]: [Value; 4]) {
+    let t = format!("%smp{key}");
+    let b = format!("^smp{key}");
+    let ty = "(i32, i32, i64, i64, i64, i64) -> ()";
+    writeln!(
+        text,
+        r"    {t}state = llvm.mlir.addressof @__silex_smp_state : !llvm.ptr
+    {t}zero = arith.constant 0 : i64
+    {t}one = arith.constant 1 : i64
+    {t}two = arith.constant 2 : i64
+    {t}limit = arith.constant 64 : i64
+    {t}gs16 = arith.constant 16 : i64
+    {t}idp = llvm.inttoptr {t}gs16 : i64 to !llvm.ptr<256>
+    {t}id = llvm.load volatile {t}idp {{alignment = 8 : i64}} : !llvm.ptr<256> -> i64
+    {t}bsp = arith.cmpi eq, {t}id, {t}zero : i64
+    cf.cond_br {t}bsp, {b}claim, ^trap
+  {b}claim:
+    {t}prev = llvm.atomicrmw _or {t}state, {t}two acquire : !llvm.ptr, i64
+    {t}active = arith.andi {t}prev, {t}two : i64
+    {t}idle = arith.cmpi eq, {t}active, {t}zero : i64
+    cf.cond_br {t}idle, {b}count, ^trap
+  {b}count:
+    {t}gs24 = arith.constant 24 : i64
+    {t}np = llvm.inttoptr {t}gs24 : i64 to !llvm.ptr<256>
+    {t}n = llvm.load volatile {t}np {{alignment = 8 : i64}} : !llvm.ptr<256> -> i64
+    {t}last = arith.subi {t}n, {t}one : i64
+    {t}valid = arith.cmpi ult, {t}last, {t}limit : i64
+    cf.cond_br {t}valid, {b}split, ^trap
+  {b}split:
+    {t}base = arith.divui {size}, {t}n : i64
+    {t}rem = arith.remui {size}, {t}n : i64
+    {t}extra = arith.cmpi ne, {t}rem, {t}zero : i64
+    {t}inc = arith.extui {t}extra : i1 to i64
+    {t}chunk = arith.addi {t}base, {t}inc : i64
+    {t}empty = arith.cmpi eq, {t}chunk, {t}zero : i64
+    {t}dst = arith.select {t}empty, {t}one, {out} : i64
+    {t}nil = arith.cmpi eq, {len}, {t}zero : i64
+    {t}src = arith.select {t}nil, {t}one, {input} : i64
+    {t}multi = arith.cmpi ugt, {t}n, {t}one : i64
+    cf.cond_br {t}multi, {b}read, {b}run({t}zero : i64)
+  {b}read:
+    {t}epoch = llvm.getelementptr {t}state[8] : (!llvm.ptr) -> !llvm.ptr, i8
+    {t}cur = llvm.load {t}epoch atomic monotonic {{alignment = 8 : i64}} : !llvm.ptr -> i64
+    {t}max = arith.constant -2 : i64
+    {t}room = arith.cmpi ult, {t}cur, {t}max : i64
+    cf.cond_br {t}room, {b}publish, ^trap
+  {b}publish:
+    {t}fn = func.constant @{worker} : {ty}
+    {t}addr = builtin.unrealized_conversion_cast {t}fn : {ty} to !llvm.ptr
+    {t}next = arith.addi {t}cur, {t}one : i64"
+    )
+    .unwrap();
+    for (off, v, kind) in [
+        (24, format!("{t}addr"), "!llvm.ptr"),
+        (32, format!("{t}src"), "i64"),
+        (40, len.to_string(), "i64"),
+        (48, out.to_string(), "i64"),
+        (56, size.to_string(), "i64"),
+    ] {
+        writeln!(text,"    {t}p{off} = llvm.getelementptr {t}state[{off}] : (!llvm.ptr) -> !llvm.ptr, i8\n    llvm.store {v}, {t}p{off} : {kind}, !llvm.ptr").unwrap();
+    }
+    writeln!(
+        text,
+        r#"    llvm.store {t}next, {t}epoch atomic release {{alignment = 8 : i64}} : i64, !llvm.ptr
+    cf.br {b}run({t}next : i64)
+  {b}run({t}expected : i64):
+    {t}count32 = arith.trunci {t}n : i64 to i32
+    {t}bspid = arith.constant 0 : i32
+    func.call @{worker}({t}bspid, {t}count32, {t}src, {len}, {t}dst, {t}chunk) : {ty}
+    cf.cond_br {t}multi, {b}join({t}one : i64), {b}release
+  {b}join({t}i : i64):
+    {t}slot = arith.addi {t}i, {t}limit : i64
+    {t}done = llvm.getelementptr {t}state[{t}slot] : (!llvm.ptr, i64) -> !llvm.ptr, i64
+    cf.br {b}poll
+  {b}poll:
+    {t}seen = llvm.load {t}done atomic acquire {{alignment = 8 : i64}} : !llvm.ptr -> i64
+    {t}ready = arith.cmpi eq, {t}seen, {t}expected : i64
+    cf.cond_br {t}ready, {b}advance, {b}wait
+  {b}wait:
+    llvm.inline_asm has_side_effects "pause", "~{{dirflag}},~{{fpsr}},~{{flags}}" : () -> ()
+    cf.br {b}poll
+  {b}advance:
+    {t}j = arith.addi {t}i, {t}one : i64
+    {t}all = arith.cmpi eq, {t}j, {t}n : i64
+    cf.cond_br {t}all, {b}release, {b}join({t}j : i64)
+  {b}release:
+    {t}mask = arith.constant -3 : i64
+    {t}old = llvm.atomicrmw _and {t}state, {t}mask release : !llvm.ptr, i64"#
     )
     .unwrap();
 }

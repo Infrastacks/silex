@@ -206,6 +206,7 @@ fn check_recursion_edges(p: &TypedProgram, d: &mut DiagBag) {
                     match callee {
                         Callee::ThreadSpawn(id) if *id == f.id => calls.push(None),
                         Callee::MonoFn(id)
+                        | Callee::TeeSmpRun(id)
                         | Callee::ParForChunks(id)
                         | Callee::ThreadSpawn(id)
                         | Callee::Intrinsic(silex_typeck::intrinsics::IntrinsicKind::GpuLaunch(
@@ -1029,7 +1030,8 @@ impl<'a> Verifier<'a, '_> {
                     }
                     // Check worker bodies separately. A chunk postcondition does
                     // not hold for the whole output, especially on invalid input.
-                    Callee::ParForChunks(_)
+                    Callee::TeeSmpRun(_)
+                    | Callee::ParForChunks(_)
                     | Callee::ThreadSpawn(_)
                     | Callee::ThreadJoin
                     | Callee::ExternFn(_)

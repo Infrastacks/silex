@@ -341,6 +341,8 @@ pub mod snp {
         pub info_calls: usize,
         pub cr3: u64,
         pub gdtr: u64,
+        pub gs: u64,
+        pub worker_calls: Vec<[u64; 6]>,
         pub idtr: u64,
         tdx: Option<VpInfo>,
         mode: Mode,
@@ -374,6 +376,39 @@ pub mod snp {
             guest
         }
 
+        pub fn vp(image: &[u8], info: VpInfo) -> Self {
+            let (mut vp, contexts) = Self::image(image);
+            if contexts.is_empty() {
+                vp.tdx = Some(info);
+                vp.ip = 0xffff_fff0;
+                vp.r[4] = u64::MAX;
+            } else {
+                vp.start_snp(contexts[info.index as usize]);
+            }
+            vp
+        }
+        pub fn step(&mut self) -> Option<Stop> {
+            self.execute(1).unwrap()
+        }
+        pub fn share_memory(&mut self, other: &mut Self) {
+            std::mem::swap(&mut self.mem, &mut other.mem);
+            std::mem::swap(&mut self.rmp, &mut other.rmp);
+        }
+        // The default IDT target follows the main call and optional shutdown store.
+        fn main_target(&self) -> u64 {
+            let handler = self.load(self.idtr, 2)
+                | (self.load(self.idtr + 6, 2) << 16)
+                | (self.load(self.idtr + 8, 4) << 32);
+            let ret = if self.gs != 0 && self.load(self.gs + 24, 8) > 1 {
+                handler - 11
+            } else {
+                handler
+            };
+            assert_eq!(self.load(ret - 5, 1), 0xe8);
+            ret.wrapping_add_signed(i64::from(
+                u32::try_from(self.load(ret - 4, 4)).unwrap().cast_signed(),
+            ))
+        }
         fn image(image: &[u8]) -> (Self, Vec<&[u8]>) {
             let mut g = Self {
                 r: [0; 16],
@@ -385,6 +420,8 @@ pub mod snp {
                 info_calls: 0,
                 cr3: 0,
                 gdtr: 0,
+                gs: 0,
+                worker_calls: vec![],
                 idtr: 0,
                 tdx: None,
                 mode: Mode::Reset,
@@ -434,6 +471,7 @@ pub mod snp {
             (g, contexts)
         }
         fn start_snp(&mut self, v: &[u8]) {
+            self.gs = q(v, 0x58);
             self.ip = q(v, 0x178);
             self.r[4] = q(v, 0x1d8);
             self.df = q(v, 0x170) & 1024 != 0;
@@ -711,12 +749,22 @@ pub mod snp {
             for _ in 0..limit {
                 let start = self.ip;
                 let mut op = self.next();
+                let gs = op == 0x65;
+                if gs {
+                    op = self.next();
+                }
                 let locked = op == 0xf0;
                 if locked {
                     op = self.next();
                 }
                 let short = op == 0x66;
-                if short {
+                while op == 0x66 {
+                    op = self.next();
+                }
+                // LLVM pads hot loop headers with long CS-prefixed NOPs.
+                if op == 0x2e {
+                    assert_eq!(self.byte(self.ip, true), 15);
+                    assert_eq!(self.byte(self.ip + 1, true), 0x1f);
                     op = self.next();
                 }
                 let rex = if (0x40..=0x4f).contains(&op) {
@@ -739,7 +787,10 @@ pub mod snp {
                     op = self.next();
                 }
                 if locked {
-                    assert_eq!((escape, op), (true, 0xba));
+                    assert!(matches!(
+                        (escape, op),
+                        (true, 0xba) | (false, 0x81 | 0x83 | 0x09 | 0x21)
+                    ));
                 }
                 match (escape, op) {
                     (false, 0xe9) if start == 0xffff_fff0 => {
@@ -819,9 +870,10 @@ pub mod snp {
                         let bit = self.next();
                         let target = self.ip.wrapping_add(disp);
                         assert!(
-                            self.maps.is_empty()
-                                && self.msr_writes.is_empty()
-                                && self.requests.is_empty()
+                            bit == 1
+                                || self.maps.is_empty()
+                                    && self.msr_writes.is_empty()
+                                    && self.requests.is_empty()
                         );
                         let old = self.load(target, 8);
                         let mask = 1u64 << (bit & 63);
@@ -851,8 +903,11 @@ pub mod snp {
                     (false, 0xf3) => {
                         match self.next() {
                             0x90 => {
-                                assert_eq!(self.byte(self.ip, true), 0xeb);
-                                assert_eq!(self.byte(self.ip + 1, true), 0xfc);
+                                if self.byte(self.ip, true) != 0xeb
+                                    || self.byte(self.ip + 1, true) != 0xfc
+                                {
+                                    continue;
+                                }
                                 self.pauses += 1;
                                 if self.pauses == 2 {
                                     return Ok(Some(Stop::Park));
@@ -880,6 +935,11 @@ pub mod snp {
                         continue;
                     }
                     (true, 0x30 | 0x32) => {
+                        if op == 0x30 && self.r[1] == 0xc000_0101 {
+                            assert!(self.tdx.is_some());
+                            self.gs = self.r[2] << 32 | self.r[0] & 0xffff_ffff;
+                            continue;
+                        }
                         assert_eq!(self.r[1] & 0xffff_ffff, 0xc001_0130);
                         if op == 0x30 {
                             self.msr = self.r[2] << 32 | self.r[0] & 0xffff_ffff;
@@ -904,15 +964,30 @@ pub mod snp {
                         self.push(self.ip);
                         self.ip = self.ip.wrapping_add(disp);
                         self.depth += 1;
-                        if self.depth == 1 {
+                        if self.ip == self.main_target() {
                             return Ok(Some(Stop::Main));
                         }
+                        continue;
+                    }
+                    (false, 0xff) if self.byte(self.ip, true) == 0xd0 => {
+                        self.next();
+                        assert_eq!(self.r[4] % 16, 0);
+                        self.worker_calls
+                            .push([7, 6, 2, 1, 8, 9].map(|i| self.r[i]));
+                        self.push(self.ip);
+                        self.ip = self.r[0];
+                        self.depth += 1;
+                        continue;
+                    }
+                    (false, 0xb0..=0xb7) => {
+                        let val = self.take(1);
+                        self.reg(ext + usize::from(op & 7), 1, val);
                         continue;
                     }
                     (false, 0xc3) => {
                         self.ip = self.pop();
                         self.depth -= 1;
-                        if self.depth == 0 {
+                        if self.depth == 0 && (self.gs == 0 || self.load(self.gs + 16, 8) == 0) {
                             return Ok(Some(Stop::Returned));
                         }
                         continue;
@@ -984,6 +1059,33 @@ pub mod snp {
                 if !escape && matches!(op, 0xc6 | 0x84 | 0x20 | 0x08 | 0x88 | 0xf6 | 0x80) {
                     width = 1;
                 }
+                if gs {
+                    assert_ne!(mode, 3);
+                    address = address.wrapping_add(self.gs);
+                }
+                if locked {
+                    assert!(mode != 3 && (matches!(op, 0x09 | 0x21) || matches!(group, 1 | 4)));
+                }
+                if !escape && matches!(op, 0xf6 | 0xf7) && group == 6 {
+                    assert_eq!(mode, 3);
+                    if op == 0xf6 {
+                        let dividend = self.r[0] & 65535;
+                        let divisor = self.r[dst] & 255;
+                        let q = dividend / divisor;
+                        assert!(q <= 255);
+                        self.reg(0, 2, q | ((dividend % divisor) << 8));
+                    } else {
+                        let mask = u64::MAX >> (64 - width * 8);
+                        let dividend = (u128::from(self.r[2] & mask) << (width * 8))
+                            | u128::from(self.r[0] & mask);
+                        let divisor = u128::from(self.r[dst] & mask);
+                        let quotient = u64::try_from(dividend / divisor).unwrap();
+                        assert!(quotient <= mask);
+                        self.reg(0, width, quotient);
+                        self.reg(2, width, u64::try_from(dividend % divisor).unwrap());
+                    }
+                    continue;
+                }
                 let imm = match (escape, op) {
                     (false, 0xc6 | 0xc7 | 0x81 | 0xf6 | 0xf7 | 0x80) => self.signed(width.min(4)),
                     (false, 0x83 | 0xc1) => self.signed(1),
@@ -993,6 +1095,15 @@ pub mod snp {
                     address = address.wrapping_add(self.ip);
                 }
                 match (escape, op) {
+                    (true, 0x1f) if group == 0 => continue,
+                    (true, 0xaf) if mode == 3 => {
+                        self.reg(src, width, self.r[src].wrapping_mul(self.r[dst]));
+                        continue;
+                    }
+                    (true, 0xb6) if mode == 3 && rex == 0 && dst >= 4 => {
+                        self.reg(src, width, (self.r[dst - 4] >> 8) & 255);
+                        continue;
+                    }
                     (true, 0x92..=0x97) => {
                         assert_eq!(mode, 3);
                         self.reg(dst, 1, u64::from(self.cond(op)));
@@ -1085,8 +1196,12 @@ pub mod snp {
                 };
                 self.zf = v == 0;
                 if !matches!(kind, 7 | 8) {
-                    assert_eq!(mode, 3);
-                    self.reg(dst, width, v);
+                    if mode == 3 {
+                        self.reg(dst, width, v);
+                    } else {
+                        assert!(locked);
+                        self.store(address, width, v);
+                    }
                 }
             }
             Ok(None)

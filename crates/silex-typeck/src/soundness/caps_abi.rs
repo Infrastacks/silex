@@ -32,6 +32,9 @@ pub(crate) fn check_block(p: &TypedProgram, caps: &[CapKind], s: Span, d: &mut D
 }
 impl Context<'_> {
     pub(super) fn authority(&mut self, c: &Callee, args: &[HirCallArg], s: Span) {
+        if matches!(c, Callee::TeeSmpRun(_)) {
+            self.grant(crate::types::CapPolicyId::UNSAFE, s);
+        }
         if matches!(
             c,
             Callee::ParForChunks(_) | Callee::ThreadSpawn(_) | Callee::ThreadJoin

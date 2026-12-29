@@ -143,6 +143,10 @@ fn par_symbol(name: &str) -> bool {
     name.strip_prefix("__silex_par_trampoline_")
         .is_some_and(|n| n.parse::<usize>().is_ok_and(|i| i.to_string() == n))
 }
+pub(super) const SMP: &str = "__silex_smp_state";
+pub(super) fn uses_smp(ir: &IrProgram) -> bool {
+    ir.target_layout.triple == "x86_64-unknown-none-elf" && ir.smp_workers().next().is_some()
+}
 pub(super) const GHCB: &str = "__silex_snp_ghcb";
 
 pub(super) fn uses_ghcb(ir: &IrProgram) -> bool {
@@ -156,8 +160,8 @@ pub(super) fn uses_ghcb(ir: &IrProgram) -> bool {
             .any(|i| matches!(i.kind, TeeSnpMmioRead { .. } | TeeSnpMmioWrite { .. }))
 }
 
-fn check_symbol(name: &str, ghcb_import: bool) -> Check<()> {
-    if ghcb_import && name == GHCB {
+fn check_symbol(name: &str, data_import: bool) -> Check<()> {
+    if data_import && matches!(name, GHCB | SMP) {
         return Ok(());
     }
     if name.starts_with("__silex_") && !ct_helper(name) {
@@ -641,6 +645,7 @@ pub fn authorized_expected(
     }
     let mut trampolines = BTreeSet::new();
     for (index, f) in ir.functions.iter().enumerate() {
+        require(f.source_name != SMP, "reserved SMP state symbol")?;
         if par_symbol(&f.name) {
             trampolines.insert(index);
         } else {
@@ -661,9 +666,10 @@ pub fn authorized_expected(
     )?;
     // The driver normalizes bare-metal triples to the Linux ELF container
     // format. Authorize the data import here, while the real target is known.
-    if uses_ghcb(ir) {
+    if uses_ghcb(ir) || uses_smp(ir) {
         silex_ir::verify_ir(ir).map_err(|errors| errors.join("\n"))?;
-        expected.ghcb = GhcbAuthorization(true);
+        expected.ghcb = GhcbAuthorization(uses_ghcb(ir));
+        expected.smp = SmpAuthorization(uses_smp(ir));
     }
     for (index, function) in ir.functions.iter().enumerate() {
         let insts = || function.blocks.iter().flat_map(|b| &b.insts);
@@ -671,7 +677,8 @@ pub fn authorized_expected(
             i.kind.native_call().is_some()
                 || matches!(
                     i.kind,
-                    IrInst::ParForChunks { .. }
+                    IrInst::TeeSmpRun { .. }
+                        | IrInst::ParForChunks { .. }
                         | IrInst::ThreadSpawn { .. }
                         | IrInst::ThreadJoin { .. }
                 )
@@ -686,6 +693,7 @@ pub fn authorized_expected(
             function.source_name == f.name && function.span == f.span,
             "native function mismatch",
         )?;
+        let mut smp = std::collections::HashSet::new();
         let mut parallel = std::collections::HashSet::new();
         let mut workers = std::collections::HashSet::new();
         let mut joins = std::collections::HashSet::new();
@@ -694,6 +702,14 @@ pub fn authorized_expected(
         let mut hosted = std::collections::HashSet::new();
         let mut admitted = std::collections::HashSet::new();
         f.body.visit(&mut |e| {
+            if let HirExprKind::Call { callee: Callee::TeeSmpRun(id), args } = &e.kind
+                && policy_granted(p, f, &silex_ast::CapKind::Unsafe)
+                && let [cap, input, output] = args.as_slice()
+                && cap.expr.ty.ty == Ty::Cap(silex_typeck::types::CapPolicyId::UNSAFE)
+                && !input.is_inout && output.is_inout
+            {
+                smp.insert((e.span, p.extern_fns.len() + id.0 as usize));
+            }
             if let HirExprKind::Call { callee, args } = &e.kind
                 && policy_granted(p, f, &silex_ast::CapKind::Thread)
             {
@@ -847,6 +863,13 @@ pub fn authorized_expected(
                 }
         };
         for inst in insts() {
+            if let IrInst::TeeSmpRun { worker_idx, .. } = inst.kind {
+                require(
+                    smp.contains(&(inst.span, worker_idx)),
+                    "unauthorized SMP worker",
+                )?;
+                continue;
+            }
             if let IrInst::ParForChunks {
                 trampoline_idx,
                 worker_idx,
@@ -1032,8 +1055,12 @@ pub fn authorized_expected(
 pub struct GhcbAuthorization(bool);
 
 #[derive(Debug, Default)]
+pub struct SmpAuthorization(bool);
+
+#[derive(Debug, Default)]
 pub struct NativeExpected {
     pub ghcb: GhcbAuthorization,
+    pub smp: SmpAuthorization,
     pub exports: BTreeSet<String>,
     pub externs: BTreeSet<String>,
 }
@@ -1041,6 +1068,7 @@ pub struct NativeExpected {
 impl NativeExpected {
     pub fn merge(&mut self, other: Self) {
         self.ghcb.0 |= other.ghcb.0;
+        self.smp.0 |= other.smp.0;
         self.exports.extend(other.exports);
         self.externs.extend(other.externs);
     }
@@ -1120,6 +1148,7 @@ fn ascii(bytes: &[u8]) -> Check<&str> {
 #[derive(Default)]
 struct Symbols<'a> {
     ghcb_import: bool,
+    smp_import: bool,
     definitions: BTreeMap<&'a str, usize>,
     imports: BTreeSet<&'a str>,
 }
@@ -1154,6 +1183,7 @@ impl<'a> Symbols<'a> {
         for &name in &self.imports {
             require(name != "syscall", "forbidden syscall import")?;
             if !(name == GHCB && self.ghcb_import
+                || name == SMP && self.smp_import
                 || expected.externs.contains(name)
                 || archive && self.definitions.contains_key(name)
                 || silex_ast::compiler_runtime_helpers(target).any(|s| s == name))
@@ -1273,7 +1303,10 @@ impl<'a> Symbols<'a> {
                 if !par_symbol(name) {
                     check_symbol(
                         name,
-                        self.ghcb_import && machine == 62 && b[4] == 16 && sym.short(6)? == 0,
+                        ((name == GHCB && self.ghcb_import) || (name == SMP && self.smp_import))
+                            && machine == 62
+                            && b[4] == 16
+                            && sym.short(6)? == 0,
                     )?;
                 }
                 let at = if wide { 4 } else { 12 };
@@ -1439,6 +1472,7 @@ pub fn verify_native_object(
 ) -> Result<(), String> {
     let mut symbols = Symbols {
         ghcb_import: expected.ghcb.0,
+        smp_import: expected.smp.0,
         ..Default::default()
     };
     symbols.object(Reader(bytes), target, 0)?;
@@ -1509,6 +1543,7 @@ pub fn verify_native_archive(
     require(r.take(8)?.0 == b"!<arch>\n", "bad archive magic")?;
     let mut symbols = Symbols {
         ghcb_import: expected.ghcb.0,
+        smp_import: expected.smp.0,
         ..Default::default()
     };
     let mut names = None;

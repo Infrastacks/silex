@@ -251,7 +251,7 @@ impl<'a> Object<'a> {
         }
         Ok(Self { sections, sym })
     }
-    fn references_ghcb(&self) -> Result<bool> {
+    fn references(&self, symbol: &str) -> Result<bool> {
         let sym = &self.sections[self.sym];
         let strings = self.sections[sym.link].data;
         for rela in self
@@ -263,7 +263,7 @@ impl<'a> Object<'a> {
                 let i = index(number(r, 12, 4)?)?;
                 if let Some(raw) = sym.data.chunks_exact(24).nth(i)
                     && number(raw, 6, 2)? == 0
-                    && string(strings, number(raw, 0, 4)?)? == super::native_verify::GHCB
+                    && string(strings, number(raw, 0, 4)?)? == symbol
                 {
                     return Ok(true);
                 }
@@ -756,7 +756,7 @@ pub fn build_with_windows(
     let mut ghcb = None;
     if matches!(format, Format::IgvmSevSnp) && !windows.regions().is_empty() {
         for obj in &objects {
-            if obj.references_ghcb()? {
+            if obj.references(super::native_verify::GHCB)? {
                 let page = add(tail, PAGE)?;
                 helpers.insert(super::native_verify::GHCB, page);
                 ghcb = Some(page);
@@ -767,7 +767,21 @@ pub fn build_with_windows(
     let tail = ghcb.map_or(tail, |g| g + 2 * PAGE);
     let dma = windows.dma.map(|len| (tail + PAGE, len));
     let tables = dma.map_or(tail, |(start, len)| start + len + PAGE);
-    let smp = (windows.aps != 0).then_some(igvm::Smp {
+    let mut dispatch = false;
+    for obj in &objects {
+        if obj.references(super::native_verify::SMP)? {
+            if !is_igvm {
+                return Err("__silex_smp_state: undefined external symbol outside IGVM".into());
+            }
+            helpers.insert(super::native_verify::SMP, tables);
+            dispatch = true;
+        }
+    }
+    if dispatch && ghcb.is_some() && windows.aps > 0 {
+        return Err("multi-vCPU SEV-SNP GHCB MMIO requires per-AP GHCB".into());
+    }
+    let smp = (windows.aps != 0 || dispatch).then_some(igvm::Smp {
+        dispatch,
         state: tables,
         aps: windows.aps,
     });

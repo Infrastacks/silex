@@ -281,6 +281,22 @@ fn compile_inner(
         secure_exits(&mut fun);
         functions.push(fun);
     }
+    // APs invoke the actual function with the System V calling convention.
+    let workers: Vec<_> = functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| {
+            if let IrInst::TeeSmpRun { worker_idx, .. } = i.kind {
+                Some(worker_idx)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for id in workers {
+        functions[id].linkage = Linkage::InternalC;
+    }
     let mut trampolines = std::collections::BTreeMap::new();
     let base = functions.len();
     let mut extra = vec![];

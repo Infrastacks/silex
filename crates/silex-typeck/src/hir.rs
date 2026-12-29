@@ -254,6 +254,7 @@ pub enum EnumCtorKind {
 
 #[derive(Debug, Clone)]
 pub enum Callee {
+    TeeSmpRun(MonoFnId),
     ParForChunks(MonoFnId),
     ThreadSpawn(MonoFnId),
     ThreadJoin,

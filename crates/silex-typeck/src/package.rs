@@ -73,7 +73,11 @@ pub(crate) fn is_reserved_symbol(name: &str) -> bool {
 fn reserved(name: &str, span: silex_diag::Span, diags: &mut DiagBag) {
     if is_reserved_symbol(name) {
         diags.push(Diagnostic::error(
-            ErrorCode::E0505_FFI_SYMBOL_COLLISION,
+            if name == "__silex_smp_state" {
+                ErrorCode::E0607_BINARY_VERIFY_FAILED
+            } else {
+                ErrorCode::E0505_FFI_SYMBOL_COLLISION
+            },
             span,
             format!("reserved compiler symbol `{name}`"),
         ));
@@ -271,7 +275,7 @@ impl Restrictions<'_> {
         let Some(functions) = self.wasm_functions else {
             return (matches!(
                 name,
-                "par_for_chunks" | "thread_spawn" | "thread_join" | "gpu_launch"
+                "tee_smp_run" | "par_for_chunks" | "thread_spawn" | "thread_join" | "gpu_launch"
             ) || name.starts_with("mmio_")
                 || name.starts_with("pio_")
                 || lookup_intrinsic(name).is_some_and(|k| {
@@ -310,6 +314,7 @@ impl Restrictions<'_> {
                 | "dma_atomic_fetch_add_u64"
                 | "dma_atomic_cas_u32"
                 | "dma_atomic_cas_u64"
+                | "tee_smp_run"
                 | "par_for_chunks"
                 | "thread_spawn"
                 | "thread_join"
