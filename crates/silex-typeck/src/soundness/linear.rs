@@ -584,14 +584,7 @@ impl Graph<'_, '_> {
                 if let Ty::Cap(k) = e.ty.ty {
                     self.cx.grant(k, s);
                 }
-                let expected = if i == 1
-                    && matches!(
-                        c,
-                        Callee::Intrinsic(
-                            K::Host(crate::intrinsics::HostOp::RngFillEnclave)
-                                | K::Fs(crate::intrinsics::FsOp::ReadEnclave)
-                        )
-                    ) {
+                let expected = if i == 1 && matches!(c, Callee::Intrinsic(k) if k.enclave_dst()) {
                     MemorySpace::Enclave
                 } else {
                     MemorySpace::Host

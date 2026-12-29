@@ -147,6 +147,7 @@ pub(super) fn runtime_symbols(units: RuntimeUnits) -> BTreeSet<&'static str> {
             silex_typeck::intrinsics::FsOp::MmapClose,
             Read,
             silex_typeck::intrinsics::FsOp::ReadEnclave,
+            silex_typeck::intrinsics::FsOp::ReadEnclaveStrict,
             Write,
             Pread,
             Pwrite,

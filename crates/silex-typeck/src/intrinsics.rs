@@ -79,6 +79,7 @@ pub enum FsOp {
     Open,
     Read,
     ReadEnclave,
+    ReadEnclaveStrict,
     Write,
     Pread,
     Pwrite,
@@ -89,10 +90,15 @@ pub enum FsOp {
     MmapClose,
 }
 impl FsOp {
+    pub const fn enclave_dst(self) -> bool {
+        matches!(self, Self::ReadEnclave | Self::ReadEnclaveStrict)
+    }
     pub fn allows_mode(self, mode: silex_ast::FsMode) -> bool {
         use silex_ast::FsMode::{ReadOnly, ReadWrite};
         match self {
-            Self::MmapRo | Self::MmapRoStrict | Self::MmapClose => mode == ReadOnly,
+            Self::ReadEnclaveStrict | Self::MmapRo | Self::MmapRoStrict | Self::MmapClose => {
+                mode == ReadOnly
+            }
             Self::Write | Self::Pwrite | Self::Sync => mode == ReadWrite,
             Self::Open | Self::Close | Self::Read | Self::Pread | Self::ReadEnclave => true,
         }
@@ -105,6 +111,7 @@ impl FsOp {
             Self::Open => "__silex_fs_open",
             Self::Read => "__silex_fs_read",
             Self::ReadEnclave => "__silex_fs_read_enclave",
+            Self::ReadEnclaveStrict => "__silex_fs_read_enclave_strict",
             Self::Write => "__silex_fs_write",
             Self::Pread => "__silex_fs_pread",
             Self::Pwrite => "__silex_fs_pwrite",
@@ -451,6 +458,11 @@ pub struct IntrinsicSig {
 }
 
 impl IntrinsicKind {
+    pub(crate) fn enclave_dst(self) -> bool {
+        matches!(self, Self::Host(HostOp::RngFillEnclave))
+            || matches!(self, Self::Fs(op) if op.enclave_dst())
+    }
+
     /// Handle signatures specify the minimum mode. Only raw stdio fixes the root.
     pub fn wasi_requirement(
         self,
@@ -713,6 +725,7 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "mmap_as_slice" => return Some(IntrinsicKind::MmapAsSlice),
         "fs_open" => return Some(IntrinsicKind::Fs(FsOp::Open)),
         "secure_zero" => return Some(IntrinsicKind::SecureZero),
+        "fs_read_enclave_strict" => return Some(IntrinsicKind::Fs(FsOp::ReadEnclaveStrict)),
         "fs_read_enclave" => return Some(IntrinsicKind::Fs(FsOp::ReadEnclave)),
         "fs_read" => return Some(IntrinsicKind::Fs(FsOp::Read)),
         "fs_write" => return Some(IntrinsicKind::Fs(FsOp::Write)),
@@ -1135,11 +1148,13 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
             }
             match op {
                 Open | Write | Pwrite => params.push(shared(Ty::Slice(Box::new(u8_ty)))),
-                FsOp::ReadEnclave => params.push(IntrinsicParam {
-                    mode: ParamMode::Inout,
-                    ty: SpacedTy::new(Ty::MutSlice(Box::new(u8_ty)), MemorySpace::Enclave),
-                }),
-                Read | Pread => params.push(exclusive(Ty::MutSlice(Box::new(u8_ty)))),
+                Read | Pread | FsOp::ReadEnclave | FsOp::ReadEnclaveStrict => {
+                    let mut dst = exclusive(Ty::MutSlice(Box::new(u8_ty)));
+                    if op.enclave_dst() {
+                        dst.ty.space = MemorySpace::Enclave;
+                    }
+                    params.push(dst);
+                }
                 FsOp::MmapRo | FsOp::MmapRoStrict => params.push(p_copy(int_ty(IntPrim::Usize))),
                 Sync | Close | FsOp::MmapClose => {}
             }

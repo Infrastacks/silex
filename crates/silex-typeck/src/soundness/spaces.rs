@@ -509,10 +509,7 @@ impl Context<'_> {
                             args[0].expr.ty.space
                         }
                         Callee::Intrinsic(K::SecureZero) => v.ty.space,
-                        Callee::Intrinsic(
-                            K::Host(crate::intrinsics::HostOp::RngFillEnclave)
-                            | K::Fs(crate::intrinsics::FsOp::ReadEnclave),
-                        ) if i == 1 => Enclave,
+                        Callee::Intrinsic(k) if i == 1 && k.enclave_dst() => Enclave,
                         Callee::Intrinsic(IntrinsicKind::Declassify) => {
                             if i == 0
                                 && !(matches!(v.ty.ty, Ty::Prim(_))

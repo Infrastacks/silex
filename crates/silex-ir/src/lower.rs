@@ -476,12 +476,7 @@ impl Builder<'_> {
     }
     fn one(&mut self, ty: Type, kind: IrInst) -> Value {
         let mut v = self.fresh(ty);
-        if matches!(
-            kind,
-            IrInst::DeclassifyBarrier { .. }
-                | IrInst::Host(silex_typeck::intrinsics::HostOp::RngFillEnclave, ..)
-                | IrInst::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, ..)
-        ) {
+        if matches!(kind, IrInst::DeclassifyBarrier { .. }) || kind.enclave_dst() {
             v.space = MemorySpace::Host;
         } else if !matches!(kind, IrInst::Call(..))
             && kind

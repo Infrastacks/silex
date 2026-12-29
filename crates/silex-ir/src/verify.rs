@@ -274,7 +274,7 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
                 && matches!(args.as_slice(),[ptr,len] if ptr.space==Enclave && len.space==Enclave)
                 && i.outputs.iter().all(|v| v.space == Host)
         }
-        I::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, _, args) => {
+        I::Fs(op, _, args) if op.enclave_dst() => {
             !kernel
                 && matches!(args.as_slice(),[fd,ptr,len,out] if fd.space==Host && ptr.space==Enclave && len.space==Enclave && out.space==Host)
                 && i.outputs.iter().all(|v| v.space == Host)
@@ -660,11 +660,11 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::Fs(op, policy, args) => {
             use crate::I32;
             use silex_typeck::intrinsics::FsOp::{
-                Close, MmapClose, MmapRo, MmapRoStrict, Open, Pread, Pwrite, Read, Sync, Write,
+                Close, MmapClose, MmapRo, MmapRoStrict, Open, Pread, Pwrite, Read, ReadEnclave, ReadEnclaveStrict, Sync, Write,
             };
             let abi: &[_] = match op {
                 Open => &[I32, I64, I64, I64, I64, I64, I64, I32, I64],
-                Read | silex_typeck::intrinsics::FsOp::ReadEnclave | Write | MmapRo | MmapRoStrict => {
+                Read | ReadEnclave | ReadEnclaveStrict | Write | MmapRo | MmapRoStrict => {
                     &[I32, I64, I64, I64]
                 }
                 Pread | Pwrite => &[I32, I64, I64, I64, I64],
@@ -981,13 +981,8 @@ fn check(
                 return Err("unknown kernel address provenance");
             }
             if !kernel
-                && !matches!(
-                    i.kind,
-                    IrInst::DeclassifyBarrier { .. }
-                        | IrInst::Call(..)
-                        | IrInst::Host(silex_typeck::intrinsics::HostOp::RngFillEnclave, ..)
-                        | IrInst::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, ..)
-                )
+                && !matches!(i.kind, IrInst::DeclassifyBarrier { .. } | IrInst::Call(..))
+                && !i.kind.enclave_dst()
                 && i.outputs.iter().any(|v| v.space != MemorySpace::Enclave)
                 && i.kind
                     .inputs()
@@ -1217,9 +1212,10 @@ fn check(
             available.extend(i.outputs.iter().map(|v| v.id));
             // A write through an alias or a call may repopulate a wiped slot.
             match i.kind {
-                IrInst::Host(silex_typeck::intrinsics::HostOp::RngFillEnclave, ..)
-                | IrInst::Fs(silex_typeck::intrinsics::FsOp::ReadEnclave, ..)
-                | IrInst::Store(..)
+                ref kind if dirty.len() != slots.len() && kind.enclave_dst() => {
+                    dirty.extend(slots.keys());
+                }
+                IrInst::Store(..)
                 | IrInst::AtomicStore(..)
                 | IrInst::AtomicFetchAdd(..)
                 | IrInst::ParForChunks { .. }

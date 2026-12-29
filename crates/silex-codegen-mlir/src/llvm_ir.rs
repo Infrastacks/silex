@@ -1,7 +1,6 @@
 use silex_ir::{
     IrFunction, IrInst as Op, IrProgram, IrTerminator as Term, IrType, Linkage, Value, verify_ir,
 };
-use silex_typeck::intrinsics::FsOp;
 use std::fmt::Write;
 
 const VPDPBUSD: &str = "llvm.x86.avx512.vpdpbusd.128";
@@ -711,23 +710,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     } => format!(
                         "call void @__silex_thread_join(i64 {handle}, i64 {ret_ptr}, i64 {ret_size}, i64 {ret_align})"
                     ),
-                    op @ (Op::Host(..)
-                    | Op::Fs(
-                        FsOp::MmapRo
-                        | FsOp::MmapRoStrict
-                        | FsOp::MmapClose
-                        | FsOp::Open
-                        | FsOp::Read
-                        | FsOp::ReadEnclave
-                        | FsOp::Write
-                        | FsOp::Pread
-                        | FsOp::Pwrite
-                        | FsOp::Sync
-                        | FsOp::Close,
-                        ..,
-                    )
-                    | Op::Proc(..)
-                    | Op::Net(..)) => {
+                    op @ (Op::Host(..) | Op::Fs(..) | Op::Proc(..) | Op::Net(..)) => {
                         let (symbol, args) = op.native_call().unwrap();
                         format!(
                             "call i32 @{}({})",

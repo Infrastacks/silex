@@ -337,6 +337,13 @@ impl std::fmt::Debug for Value {
 }
 
 impl IrInst {
+    pub(crate) fn enclave_dst(&self) -> bool {
+        matches!(
+            self,
+            Self::Host(silex_typeck::intrinsics::HostOp::RngFillEnclave, ..)
+        ) || matches!(self, Self::Fs(op, ..) if op.enclave_dst())
+    }
+
     /// Widen eight BF16 storage lanes to their exact F32 bit patterns.
     pub const SIMD_BF16X8_TO_F32X8: &'static str = "SimdBf16x8ToF32x8";
 

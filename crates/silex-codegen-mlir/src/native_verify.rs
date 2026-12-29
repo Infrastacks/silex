@@ -776,7 +776,7 @@ pub fn authorized_expected(
                 return;
             };
             if args.iter().enumerate().any(|(i, a)| {
-                let space = if *op == FsOp::ReadEnclave && i == 1 {
+                let space = if op.enclave_dst() && i == 1 {
                     silex_ast::MemorySpace::Enclave
                 } else {
                     silex_ast::MemorySpace::Host
@@ -796,7 +796,7 @@ pub fn authorized_expected(
                 (FsOp::MmapRo | FsOp::MmapRoStrict, Some(Ty::FileHandle(id)))
                     if matches!(&e.ty.ty, Ty::Result { ok, .. } if **ok == Ty::MmapRo(*id)) => *id,
                 (FsOp::MmapClose, Some(Ty::MmapRo(id))) |
-                (FsOp::Read | FsOp::ReadEnclave | FsOp::Write | FsOp::Pread
+                (FsOp::Read | FsOp::ReadEnclave | FsOp::ReadEnclaveStrict | FsOp::Write | FsOp::Pread
                     | FsOp::Pwrite | FsOp::Sync | FsOp::Close, Some(Ty::FileHandle(id))) => *id,
                 _ => return,
             };

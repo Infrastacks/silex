@@ -4974,8 +4974,10 @@ impl FnChecker<'_, '_> {
                             arg.span,
                             if read_only {
                                 "operation requires ReadWrite"
-                            } else {
+                            } else if matches!(op, FsOp::MmapRo | FsOp::MmapRoStrict) {
                                 "snapshot requires ReadOnly"
+                            } else {
+                                "operation requires ReadOnly"
                             },
                         ));
                     }

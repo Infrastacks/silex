@@ -1766,25 +1766,37 @@ fn entry(code: &[u8], vp: Option<&[u8]>, dma: u64) -> (u64, u64, usize) {
                 219, 102, 15, 1, 204
             ]
         );
-        let fatal = 133 + if dma == 0 { 0 } else { 15 };
+        let fatal = if dma == 0 { 153 } else { 394 };
         let mut at = 87;
         for (check, target) in [
-            (&[0x45, 0x85, 0xc9, 0x75][..], fatal + 23),
-            (&[0x48, 0x85, 0xc0, 0x75], fatal),
-            (&[0x83, 0xe1, 0x3f, 0x83, 0xf9, 48, 0x75], fatal),
-            (&[0xf7, 0xc2, 1, 0, 0, 0, 0x75], fatal),
-            (&[0xf7, 0xc2, 0, 0, 0, 16, 0x74], fatal),
+            (&[0x45, 0x85, 0xc9, 0x0f, 0x85][..], fatal + 23),
+            (&[0x48, 0x85, 0xc0, 0x0f, 0x85], fatal),
+            (&[0x83, 0xe1, 0x3f, 0x83, 0xf9, 48, 0x0f, 0x85], fatal),
+            (&[0xf7, 0xc2, 1, 0, 0, 0, 0x0f, 0x85], fatal),
+            (&[0xf7, 0xc2, 0, 0, 0, 16, 0x0f, 0x84], fatal),
         ] {
             assert_eq!(&code[at..at + check.len()], check);
             at += check.len();
-            assert_eq!(at + 1 + usize::from(code[at]), target);
-            at += 1;
+            assert_eq!(at + 4 + dword(code, at) as usize, target);
+            at += 4;
         }
         assert_eq!(&code[at..at + 3], &[72, 199, 196]);
         assert_eq!(u64::from(dword(code, at + 3)), TOP);
         (root, idt, at + 7)
     };
     if dma != 0 {
+        assert_eq!(&code[pos..pos + 2], &[0x49, 0xb8]);
+        assert_eq!(q(code, pos + 2), TOP + P);
+        assert_eq!(&code[pos + 10..pos + 12], &[0x49, 0xb9]);
+        if vp.is_some() {
+            assert_eq!(q(code, pos + 12), dma / P);
+            pos += 104; // PSC through register clearing
+        } else {
+            assert_eq!(q(code, pos + 12), dma);
+            assert_eq!(code[pos + 20], 0xbb);
+            assert_eq!(u64::from(dword(code, pos + 21)), dma / P * 4 + 16);
+            pos += 226; // MapGPA through register clearing
+        }
         for (op, val) in [(0xbf, TOP + P), (0xbe, dma), (0xba, TOP + P)] {
             assert_eq!(code[pos], op);
             assert_eq!(u64::from(dword(code, pos + 1)), val);
@@ -1829,9 +1841,14 @@ fn inspect(b: &[u8], tee: &str, dma: u64, mmio: &[(u64, u64)]) {
             BASE
         );
     }
-    for gate in desc[..512].chunks_exact(16) {
+    for (vector, gate) in desc[..512].chunks_exact(16).enumerate() {
         let target = (q(gate, 0) & 65535) | (q(gate, 0) >> 48) << 16 | q(gate, 8) << 32;
-        assert_eq!(target, BASE + handler as u64);
+        let offset = match (tdx, vector) {
+            (true, 20) => 26,
+            (false, 29) => 20,
+            _ => 0,
+        };
+        assert_eq!(target, BASE + handler as u64 + offset);
         assert_eq!(&gate[2..6], &[8, 0, 0, 0x8e]);
     }
     let mut walk = Walk::default();

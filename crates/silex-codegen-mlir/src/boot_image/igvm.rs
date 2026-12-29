@@ -1,7 +1,11 @@
 //! IGVM v1, one active SNP or TDX VP. The ownership map drives both leaf permissions
 //! and launch directives, including zero-backed and firmware-owned pages.
-use super::Windows;
+mod conversion;
+#[cfg(test)]
+mod machine;
 use super::{BASE, LIMIT, Layout, PAGE, Result, add, align, bytes, index, put};
+use super::{Windows, imm};
+use conversion::{branch, patch};
 use silex_diag::ErrorCode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -158,11 +162,15 @@ fn word(n: u64) -> Result<u32> {
     u32::try_from(n).map_err(|_| "IGVM offset overflow".into())
 }
 
-fn descriptors(handler: u64) -> [u8; 4096] {
+fn descriptors(default: u64, special: Option<(usize, u64)>) -> [u8; 4096] {
     let mut page = [0; 4096];
     // IST=0 uses the current stack. If it is exhausted, a fault during
     // exception delivery can shut down the VP before the handler runs.
-    for gate in page[..512].chunks_exact_mut(16) {
+    for (vector, gate) in page[..512].chunks_exact_mut(16).enumerate() {
+        let handler = match special {
+            Some((v, addr)) if v == vector => addr,
+            _ => default,
+        };
         put(gate, 0, handler, 2);
         put(gate, 2, 8, 2);
         gate[5] = 0x8e;
@@ -342,9 +350,14 @@ fn reset_page() -> [u8; 4096] {
 fn call_main(code: &mut Vec<u8>, l: &Layout, main: u64) -> Result<u64> {
     if let Some((start, len)) = l.dma {
         // The device receives the untagged GPA even on TDX.
-        super::imm(code, &[0xbf], start);
-        super::imm(code, &[0xbe], len);
-        super::imm(code, &[0xba], start);
+        for (op, value) in [(0xbf, start), (0xbe, len), (0xba, start)] {
+            if u32::try_from(value).is_ok() {
+                imm(code, &[op], value);
+            } else {
+                code.extend([0x48, op]);
+                code.extend(value.to_le_bytes());
+            }
+        }
     }
     code.push(0xe8);
     let handler = add(BASE, code.len() as u64 + 4)?;
@@ -354,8 +367,7 @@ fn call_main(code: &mut Vec<u8>, l: &Layout, main: u64) -> Result<u64> {
     Ok(handler)
 }
 
-fn tdx_start(l: &Layout, main: u64, idt: u64) -> Result<(Vec<u8>, u64)> {
-    use super::imm;
+fn tdx_start(l: &Layout, main: u64, idt: u64, shared: bool) -> Result<(Vec<u8>, u64)> {
     let mut code = Vec::new();
     imm(&mut code, &[0x0f, 1, 0x15], add(idt, 536)?); // lgdt [gdtr]
     code.extend([0x0f, 0x20, 0xe0]); // read CR4, preserve MCE
@@ -377,39 +389,80 @@ fn tdx_start(l: &Layout, main: u64, idt: u64) -> Result<(Vec<u8>, u64)> {
         0x45, 0x31, 0xd2, 0x45, 0x31, 0xdb, // r10d, r11d
         0x66, 0x0f, 1, 0xcc,
     ]);
-    // No VP may use the stack until all checks pass. Patch forward rel8
-    // branches once the fatal handler and permanent stop addresses are known.
-    let branch = |code: &mut Vec<u8>, op| {
-        code.extend([op, 0]);
-        code.len() - 1
+    // Preserve the original short branches only for private images.
+    let check = |code: &mut Vec<u8>, op: u8| {
+        if shared {
+            branch(code, &[15, op + 0x10])
+        } else {
+            code.extend([op, 0]);
+            code.len() - 1
+        }
     };
     code.extend([0x45, 0x85, 0xc9]); // test r9d,r9d
-    let ap = branch(&mut code, 0x75);
+    let ap = check(&mut code, 0x75);
     code.extend([0x48, 0x85, 0xc0]); // TDCALL status
-    let status = branch(&mut code, 0x75);
+    let status = check(&mut code, 0x75);
     code.extend([0x83, 0xe1, 0x3f, 0x83, 0xf9, 48]);
-    let gpaw = branch(&mut code, 0x75);
+    let gpaw = check(&mut code, 0x75);
     imm(&mut code, &[0xf7, 0xc2], 1); // DEBUG
-    let debug = branch(&mut code, 0x75);
+    let debug = check(&mut code, 0x75);
     imm(&mut code, &[0xf7, 0xc2], 1 << 28); // SEPT_VE_DISABLE
-    let ve = branch(&mut code, 0x74);
+    let ve = check(&mut code, 0x74);
     imm(&mut code, &[0x48, 0xc7, 0xc4], l.data); // aligned RSP, BSP only
+    let failures = if let Some((start, len)) = l.dma {
+        conversion::map_gpa(&mut code, start, len)?
+    } else {
+        Vec::new()
+    };
     let handler = call_main(&mut code, l, main)?;
     let fatal = code.len();
-    code.extend([0x31, 0xc0]); // TDG.VP.VMCALL ReportFatalError
-    imm(&mut code, &[0xb9], 0x1c00);
-    code.extend([0x45, 0x31, 0xd2]);
-    imm(&mut code, &[0x41, 0xbb], 0x10003);
-    code.extend([0x45, 0x31, 0xe4, 0x66, 0x0f, 1, 0xcc]);
-    let park = code.len();
-    code.extend([0xfa, 0xeb, 0xfe]); // cli; jmp .
+    let park = report_fatal(&mut code, 0);
+    for site in failures {
+        patch(&mut code, site, fatal)?;
+    }
     for pos in [ap, status, gpaw, debug, ve] {
         let target = if pos == ap { park } else { fatal };
+        if shared {
+            patch(&mut code, pos, target)?;
+            continue;
+        }
         code[pos] = i8::try_from(target - pos - 1)
             .map_err(|_| "TDX branch out of range")?
             .cast_unsigned();
     }
     Ok((code, handler))
+}
+
+fn report_fatal(code: &mut Vec<u8>, subcode: u64) -> usize {
+    code.extend([0x31, 0xc0]);
+    imm(code, &[0xb9], 0x1c00);
+    code.extend([0x45, 0x31, 0xd2]);
+    imm(code, &[0x41, 0xbb], 0x10003);
+    if subcode == 0 {
+        code.extend([0x45, 0x31, 0xe4]);
+    } else {
+        code.extend([0x49, 0xbc]);
+        code.extend((subcode << 32).to_le_bytes());
+    }
+    code.extend([0x66, 15, 1, 0xcc]);
+    let park = code.len();
+    code.extend([0xfa, 0xeb, 0xfe]);
+    park
+}
+
+fn validate_dma(start: u64, len: u64) -> Result<()> {
+    if start < PAGE
+        || !(start | len).is_multiple_of(PAGE)
+        || len == 0
+        || start >= 1 << 47
+        || len > (1 << 47) - start
+    {
+        return Err(format!(
+            "{:?}: invalid IGVM DMA range",
+            ErrorCode::E0609_BOOT_IMAGE_LINK_FAILED
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn emit(
@@ -420,20 +473,51 @@ pub(super) fn emit(
     windows: &Windows,
     plan: &IgvmPageTables,
 ) -> Result<Vec<u8>> {
+    if let Some((start, len)) = l.dma {
+        validate_dma(start, len)?;
+    }
+    if l.dma.map(|(_, len)| len) != windows.dma_bytes() {
+        return Err("inconsistent IGVM DMA layout".into());
+    }
+    let shared = windows.dma_bytes().is_some() || !windows.regions().is_empty();
     let idt = add(l.tables, plan.pages() * PAGE)?;
     let map = PhysicalMap::layout(l, idt, tdx, windows)?;
-    let (stub, handler) = if tdx {
-        tdx_start(l, main, idt)?
+    let (mut stub, handler) = if tdx {
+        tdx_start(l, main, idt, shared)?
     } else {
         let mut stub = Vec::new();
+        let failures = l
+            .dma
+            .map(|(start, len)| conversion::psc(&mut stub, start, len))
+            .transpose()?;
         let handler = call_main(&mut stub, l, main)?;
+        let terminate = stub.len();
+        if let Some(sites) = failures {
+            for site in sites {
+                patch(&mut stub, site, terminate)?;
+            }
+        }
         stub.extend(TERMINATE);
         (stub, handler)
     };
-    if stub.len() as u64 > super::STUB {
+    let special = if shared {
+        let addr = add(BASE, stub.len() as u64)?;
+        if tdx {
+            report_fatal(&mut stub, 20);
+            Some((20, addr))
+        } else {
+            imm(&mut stub, &[0xb9], 0xc001_0130);
+            imm(&mut stub, &[0xb8], 0x001d_2100);
+            stub.extend([0x31, 0xd2, 15, 0x30, 0xf3, 15, 1, 0xd9, 0xfa, 0xeb, 0xfe]);
+            Some((29, addr))
+        }
+    } else {
+        None
+    };
+    if stub.len() as u64 > super::STUB || main < BASE + super::STUB {
         return Err("IGVM stub too large".into());
     }
-    let mut desc = descriptors(handler);
+    let mut desc = descriptors(handler, special);
     if tdx {
         put(&mut desc, 536, 23, 2);
         put(&mut desc, 538, add(idt, 512)?, 4);
@@ -525,6 +609,104 @@ pub(super) fn emit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversion_limits() {
+        use machine::{MAIN, TAG, TOP, tdx};
+        for (start, len) in [
+            (PAGE, 0),
+            (PAGE + 1, PAGE),
+            (PAGE, PAGE + 1),
+            (TAG, PAGE),
+            (TAG - PAGE, 2 * PAGE),
+            (u64::MAX, PAGE),
+        ] {
+            assert!(validate_dma(start, len).is_err());
+        }
+        let stub = |start, len| {
+            validate_dma(start, len).unwrap();
+            let layout = Layout {
+                dma: Some((start, len)),
+                data: TOP,
+                tables: TOP + PAGE,
+                runs: vec![],
+                ro: 0,
+                guard: 0,
+                stack: 0,
+                bss: 0,
+                end: 0,
+            };
+            let (code, _) = tdx_start(&layout, BASE + MAIN as u64, TOP + 5 * PAGE, true).unwrap();
+            assert!(code.len() as u64 <= super::super::STUB);
+            machine::run(&code, None, |_, _| unreachable!());
+            code
+        };
+        let last = TAG - PAGE;
+        let ok = (0, 0, u64::MAX);
+        tdx(&stub(last, PAGE), last, PAGE, &[ok], true);
+        tdx(
+            &stub(last - PAGE, 2 * PAGE),
+            last - PAGE,
+            2 * PAGE,
+            &[(0, 1, TAG | last), ok],
+            true,
+        );
+        // Four calls per page cannot exhaust the uncapped formula. Use a
+        // synthetic window large enough to hit the hard limit with valid GPAs.
+        let start = TOP + PAGE;
+        let len = 1025 * PAGE;
+        let code = stub(start, len);
+        let mut responses: Vec<_> = (1..=4096)
+            .map(|n| (0, 1, TAG | (start + n / 4 * PAGE)))
+            .collect();
+        tdx(&code, start, len, &responses, false);
+        responses[4095] = ok;
+        tdx(&code, start, len, &responses, true);
+
+        // Verify SEV-SNP PSC high-address (> 4 GiB) EDX encoding.
+        let high_start = 0x1_0000_2000u64;
+        let high_len = 2 * PAGE;
+        validate_dma(high_start, high_len).unwrap();
+        let snp_layout = Layout {
+            dma: Some((high_start, high_len)),
+            data: TOP,
+            tables: TOP + PAGE,
+            runs: vec![],
+            ro: 0,
+            guard: 0,
+            stack: 0,
+            bss: 0,
+            end: 0,
+        };
+        let mut snp_code = Vec::new();
+        let failures = conversion::psc(&mut snp_code, high_start, high_len).unwrap();
+        call_main(&mut snp_code, &snp_layout, BASE + MAIN as u64).unwrap();
+        let terminate = snp_code.len();
+        for site in failures {
+            patch(&mut snp_code, site, terminate).unwrap();
+        }
+        snp_code.extend(TERMINATE);
+        assert!(snp_code.len() as u64 <= super::super::STUB);
+        let mut snp_pages = 0u64;
+        machine::run(&snp_code, Some(0), |e, r| match e {
+            machine::Event::Write => {
+                let cur = high_start + snp_pages * PAGE;
+                assert_eq!(r[1], 0xc001_0130);
+                assert_eq!(r[0], (cur & 0xffff_ffff) | 0x14);
+                assert_eq!(r[2], (cur >> 32) | (2 << 20));
+            }
+            machine::Event::Exit => r[1] = u64::MAX,
+            machine::Event::Read => {
+                assert_eq!(r[1], 0xc001_0130);
+                r[0] = 0x15;
+                r[2] = 0;
+                snp_pages += 1;
+            }
+            machine::Event::Args | machine::Event::Main => {}
+            other => panic!("unexpected SNP high-addr event {other:?}"),
+        });
+        assert_eq!(snp_pages, 2);
+    }
 
     #[test]
     fn checked_physical_intervals() {

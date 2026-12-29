@@ -1,4 +1,4 @@
-// Native filesystem ABI. All pointers and lengths come from checked host views.
+// Native filesystem ABI. Buffers come from checked host or enclave views.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -350,6 +350,87 @@ static int same_timestamp(struct timespec a, struct timespec b) {
     return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
 }
 
+static int same_file_metadata(const struct stat *pre, const struct stat *post) {
+    if (post->st_dev != pre->st_dev || post->st_ino != pre->st_ino ||
+        post->st_uid != pre->st_uid || post->st_gid != pre->st_gid || post->st_mode != pre->st_mode ||
+        post->st_nlink != 1 || post->st_size != pre->st_size ||
+#ifdef __APPLE__
+        !same_timestamp(post->st_mtimespec, pre->st_mtimespec) ||
+        !same_timestamp(post->st_ctimespec, pre->st_ctimespec)
+#else
+        !same_timestamp(post->st_mtim, pre->st_mtim) ||
+        !same_timestamp(post->st_ctim, pre->st_ctim)
+#endif
+    ) {
+        return 0;
+    }
+    return 1;
+}
+
+static void wipe_enclave_bytes(void *buf, size_t len) {
+    if (buf && len > 0) {
+        volatile unsigned char *p = (volatile unsigned char *)buf;
+        for (size_t i = 0; i < len; ++i) p[i] = 0;
+    }
+}
+
+static int silex_fs_secret_meta_ok(const struct stat *st, uid_t euid) {
+    mode_t mode = st->st_mode & 07777;
+    return S_ISREG(st->st_mode) && st->st_uid == euid && st->st_nlink == 1 &&
+           (mode == 0600 || mode == 0400);
+}
+
+int __silex_fs_read_enclave_strict(int fd, void *buf, size_t len, size_t *out) {
+    if (out) *out = 0;
+    int error = SX_EBADF;
+    if (fd < 3) goto fail;
+    error = SX_EINVAL;
+    if (!out || (len && !buf)) goto fail;
+
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0) {
+        error = portable(errno);
+        goto fail;
+    }
+    error = SX_EPERM;
+    if ((fl & O_ACCMODE) != O_RDONLY) goto fail;
+    struct stat pre, post;
+    if (fstat(fd, &pre)) {
+        error = portable(errno);
+        goto fail;
+    }
+    if (!S_ISREG(pre.st_mode) || pre.st_size <= 0) {
+        error = SX_EINVAL;
+        goto fail;
+    }
+    if (!silex_fs_secret_meta_ok(&pre, geteuid())) goto fail;
+    if ((uint64_t)pre.st_size > (uint64_t)len || (uint64_t)pre.st_size > (uint64_t)SIZE_MAX) {
+        error = SX_EFBIG;
+        goto fail;
+    }
+
+    // Read only into the destination. Check for growth via metadata, never a stack probe.
+    size_t total = (size_t)pre.st_size;
+    for (size_t off = 0; off < total;) {
+        size_t step = total - off > 0x7ffff000ULL ? 0x7ffff000ULL : total - off;
+        ssize_t n = pread(fd, (uint8_t *)buf + off, step, (off_t)off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            error = n < 0 ? portable(errno) : SX_EIO;
+            goto fail;
+        }
+        off += (size_t)n;
+    }
+    if (fstat(fd, &post) || !same_file_metadata(&pre, &post)) goto fail;
+    wipe_enclave_bytes((uint8_t *)buf + total, len - total);
+    *out = total;
+    return 0;
+
+fail:
+    wipe_enclave_bytes(buf, len);
+    return error;
+}
+
 // Compare two observations of the open file. They do not authenticate its bytes.
 int32_t __silex_fs_mmap_ro_strict(int32_t fd, size_t max_bytes, uint64_t *out_ptr, size_t *out_len) {
     if (out_ptr) *out_ptr = 0;
@@ -405,17 +486,7 @@ int32_t __silex_fs_mmap_ro_strict(int32_t fd, size_t max_bytes, uint64_t *out_pt
         error = SX_EIO;
         goto done;
     }
-    if (fstat(fd, &post) || post.st_dev != pre.st_dev || post.st_ino != pre.st_ino ||
-        post.st_uid != pre.st_uid || post.st_gid != pre.st_gid || post.st_mode != pre.st_mode ||
-        post.st_nlink != 1 || post.st_size != pre.st_size ||
-#ifdef __APPLE__
-        !same_timestamp(post.st_mtimespec, pre.st_mtimespec) ||
-        !same_timestamp(post.st_ctimespec, pre.st_ctimespec)
-#else
-        !same_timestamp(post.st_mtim, pre.st_mtim) ||
-        !same_timestamp(post.st_ctim, pre.st_ctim)
-#endif
-    ) {
+    if (fstat(fd, &post) || !same_file_metadata(&pre, &post)) {
         error = SX_EPERM;
         goto done;
     }
