@@ -4455,15 +4455,13 @@ impl FnChecker<'_, '_> {
         use crate::types::CapPolicyId;
         use silex_ast::CapPolicy;
         let triple = self.type_env().target_layout.triple;
-        if matches!(
+        let tdx_mmio = matches!(
             kind,
-            IntrinsicKind::TeeVmgexit
-                | IntrinsicKind::TeePvalidate
-                | IntrinsicKind::TeeTdcall
-                | IntrinsicKind::TeeTdcallRtmrExtend
-                | IntrinsicKind::PioIn(_)
-                | IntrinsicKind::PioOut(_)
-        ) && (self.is_kernel || !triple.starts_with("x86_64-"))
+            IntrinsicKind::TeeTdxMmioRead(_) | IntrinsicKind::TeeTdxMmioWrite(_)
+        );
+        if tdx_mmio && triple != "x86_64-unknown-none-elf"
+            || (kind.tee() || matches!(kind, IntrinsicKind::PioIn(_) | IntrinsicKind::PioOut(_)))
+                && (self.is_kernel || !triple.starts_with("x86_64-"))
         {
             diags.push(Diagnostic::error(
                 ErrorCode::E0604_UNSUPPORTED_TARGET,
@@ -4804,6 +4802,16 @@ impl FnChecker<'_, '_> {
             }
             Self::check_call_arg_mode(arg, param.mode, diags);
             let a_hir = self.check_expr(&arg.expr, Some(&param.ty.ty), diags);
+            if tdx_mmio && param.mode == ParamMode::Inout && a_hir.ty.space != MemorySpace::Host {
+                diags.push(
+                    Diagnostic::error(
+                        ErrorCode::E0401_SPACE_MISMATCH,
+                        arg.span,
+                        "TDX MMIO output requires @host storage",
+                    )
+                    .with_expected_actual("@host", format!("@{}", a_hir.ty.space.as_str())),
+                );
+            }
             if self.type_env().target_layout.is_32bit()
                 && (kind == IntrinsicKind::MmioRegion
                     || matches!(

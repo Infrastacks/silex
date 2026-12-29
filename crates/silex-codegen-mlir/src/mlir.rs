@@ -478,13 +478,33 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                     | Op::WasiFdClose(..) => {
                         return Err("unsupported WASI instruction in MLIR".into());
                     }
-                    Op::TeeVmgexit(..)
+                    Op::TeeTdxMmioRead { .. }
+                    | Op::TeeTdxMmioWrite { .. }
+                    | Op::TeeVmgexit(..)
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
                     | Op::TeeTdcallRtmrExtend(..)
                         if gpu || !freestanding || target != "x86_64-unknown-none-elf" =>
                     {
                         return Err("E0604_UNSUPPORTED_TARGET: TEE operations require freestanding x86_64-unknown-none-elf LLVM".into());
+                    }
+                    Op::TeeTdxMmioWrite {
+                        width,
+                        args: [addr, v, ptr, len],
+                    } => {
+                        tdx_mmio(
+                            &mut text,
+                            &key,
+                            inst.outputs[0],
+                            *width,
+                            [*addr, *ptr, *len],
+                            Some(*v),
+                        );
+                        continue;
+                    }
+                    Op::TeeTdxMmioRead { width, args } => {
+                        tdx_mmio(&mut text, &key, inst.outputs[0], *width, *args, None);
+                        continue;
                     }
                     Op::TeeVmgexit(a) => format!(
                         r#"llvm.inline_asm has_side_effects "{VMGEXIT}", "{VM_REGS}" {a} : (i64) -> i64"#
@@ -1007,6 +1027,106 @@ fn rtmr_extend(text: &mut String, key: &str, result: Value, [idx, addr, len]: [V
         text,
         "      {t}rax = llvm.extractvalue {t}regs[0] : {regs}
       scf.yield {t}rax : i64
+    }}"
+    )
+    .unwrap();
+}
+
+fn tdx_mmio(
+    text: &mut String,
+    key: &str,
+    result: Value,
+    width: u8,
+    [addr, ptr, len]: [Value; 3],
+    val: Option<Value>,
+) {
+    use super::llvm_ir::{SHARED_BIT, TDX_READ, TDX_WRITE};
+    let t = format!("%mm{key}");
+    let (constraints, mask, dir) = if val.is_some() {
+        (TDX_WRITE, 0xfc00, 1)
+    } else {
+        (TDX_READ, 0x7c00, 0)
+    };
+    let types = vec!["i64"; 7 + usize::from(val.is_some())].join(", ");
+    let regs = format!("!llvm.struct<({types})>");
+    writeln!(
+        text,
+        "    {t}zero = arith.constant 0 : i64
+    {t}two = arith.constant 2 : i64
+    {t}bit = arith.constant {SHARED_BIT} : i64
+    {t}width = arith.constant {width} : i64
+    {t}enough = arith.cmpi uge, {len}, {t}two : i64
+    {t}below = arith.cmpi ult, {addr}, {t}bit : i64
+    {t}room = arith.subi {t}bit, {addr} : i64
+    {t}fits = arith.cmpi uge, {t}room, {t}width : i64
+    {t}valid = arith.andi {t}below, {t}fits : i1
+    {t}ok = arith.andi {t}valid, {t}enough : i1
+    {t}base = llvm.inttoptr {ptr} : i64 to !llvm.ptr
+    {t}second = llvm.getelementptr {t}base[1] : (!llvm.ptr) -> !llvm.ptr, i64
+    {result} = scf.if {t}ok -> (i64) {{
+      {t}mask = arith.constant {mask} : i64
+      {t}op = arith.constant 48 : i64
+      {t}dir = arith.constant {dir} : i64
+      {t}shared = arith.ori {addr}, {t}bit : i64"
+    )
+    .unwrap();
+    let extra = match val {
+        Some(v) if width < 8 => {
+            writeln!(text, "      {t}payload = arith.extui {v} : {} to i64", v.ty).unwrap();
+            format!(", {t}payload")
+        }
+        Some(v) => format!(", {v}"),
+        None => String::new(),
+    };
+    writeln!(text,r#"      {t}regs = llvm.inline_asm has_side_effects "{TDCALL}", "{constraints}" {t}zero, {t}mask, {t}zero, {t}op, {t}width, {t}dir, {t}shared{extra} : ({types}) -> {regs}
+      {t}rax = llvm.extractvalue {t}regs[0] : {regs}
+      {t}r10 = llvm.extractvalue {t}regs[2] : {regs}
+      {t}success = arith.cmpi eq, {t}rax, {t}zero : i64
+      {t}status = arith.select {t}success, {t}r10, {t}zero : i64"#).unwrap();
+    let data = if val.is_some() {
+        format!("{t}zero")
+    } else {
+        writeln!(
+            text,
+            "      {t}r11 = llvm.extractvalue {t}regs[3] : {regs}
+      {t}ready = arith.cmpi eq, {t}r10, {t}zero : i64
+      {t}publish = arith.andi {t}success, {t}ready : i1"
+        )
+        .unwrap();
+        let value = if width == 8 {
+            format!("{t}r11")
+        } else {
+            writeln!(
+                text,
+                "      {t}bits = arith.constant {} : i64
+      {t}masked = arith.andi {t}r11, {t}bits : i64",
+                (1u64 << (8 * width)) - 1
+            )
+            .unwrap();
+            format!("{t}masked")
+        };
+        writeln!(
+            text,
+            "      {t}data = arith.select {t}publish, {value}, {t}zero : i64"
+        )
+        .unwrap();
+        format!("{t}data")
+    };
+    writeln!(
+        text,
+        "      llvm.store {t}status, {t}base : i64, !llvm.ptr
+      llvm.store {data}, {t}second : i64, !llvm.ptr
+      scf.yield {t}rax : i64
+    }} else {{
+      {t}any = arith.cmpi ne, {len}, {t}zero : i64
+      scf.if {t}any {{
+        llvm.store {t}zero, {t}base : i64, !llvm.ptr
+      }}
+      scf.if {t}enough {{
+        llvm.store {t}zero, {t}second : i64, !llvm.ptr
+      }}
+      {t}err = arith.constant -1 : i64
+      scf.yield {t}err : i64
     }}"
     )
     .unwrap();

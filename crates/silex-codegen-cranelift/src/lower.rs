@@ -312,7 +312,9 @@ pub fn compile(
                     | Op::WasiFdClose(..) => {
                         return Err("WASI requires LLVM wasm32-wasip1".into());
                     }
-                    Op::TeeVmgexit(..)
+                    Op::TeeTdxMmioRead { .. }
+                    | Op::TeeTdxMmioWrite { .. }
+                    | Op::TeeVmgexit(..)
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
                     | Op::TeeTdcallRtmrExtend(..)

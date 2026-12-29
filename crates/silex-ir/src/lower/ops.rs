@@ -692,8 +692,8 @@ impl Cx<'_, '_> {
                 self.b.effect(IrInst::PioOut(input[0], input[1]));
                 out
             }
-            K::MmioRead(i) | K::MmioWrite(i) => {
-                let write = matches!(kind, K::MmioWrite(_));
+            K::MmioRead(i) | K::MmioWrite(i) | K::TeeTdxMmioRead(i) | K::TeeTdxMmioWrite(i) => {
+                let write = matches!(kind, K::MmioWrite(_) | K::TeeTdxMmioWrite(_));
                 let (width, bit, ty) = match i {
                     IntPrim::U8 => (1, 4, I8),
                     IntPrim::U16 => (2, 8, Type::Int(16)),
@@ -714,7 +714,21 @@ impl Cx<'_, '_> {
                 let bad = self.b.icmp_imm("eq", allowed, 0);
                 self.trap(bad);
                 let addr = self.checked_device_address(base, len, offset, width, width);
-                if write {
+                if kind.tee() {
+                    let width = u8::try_from(width)?;
+                    let op = if write {
+                        IrInst::TeeTdxMmioWrite {
+                            width,
+                            args: [addr, input[2], input[3], input[4]],
+                        }
+                    } else {
+                        IrInst::TeeTdxMmioRead {
+                            width,
+                            args: [addr, input[2], input[3]],
+                        }
+                    };
+                    self.b.one(I64, op)
+                } else if write {
                     self.b.emit(IrInst::MmioWrite(addr, input[2]), vec![]);
                     out
                 } else {

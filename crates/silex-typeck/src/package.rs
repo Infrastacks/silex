@@ -276,6 +276,7 @@ impl Restrictions<'_> {
                 || name.starts_with("pio_")
                 || lookup_intrinsic(name).is_some_and(|k| {
                     k.wasi()
+                        || k.tee()
                         || matches!(
                             k,
                             K::CapExtract(_)
@@ -1011,6 +1012,8 @@ fn wasm_intrinsic(k: crate::intrinsics::IntrinsicKind) -> bool {
         | K::MmioRegion
         | K::MmioRead(..)
         | K::MmioWrite(..)
+        | K::TeeTdxMmioRead(_)
+        | K::TeeTdxMmioWrite(_)
         | K::TeeVmgexit
         | K::TeePvalidate
         | K::TeeTdcall

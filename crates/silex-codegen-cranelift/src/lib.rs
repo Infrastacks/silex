@@ -234,3 +234,122 @@ fn generate(
         caps_json,
     })
 }
+
+#[cfg(test)]
+mod tdx_mmio_tests {
+    use super::*;
+    use silex_ir::{
+        I8, I32, I64, Instruction, IrBlock, IrFunction, IrInst, IrProgram, IrTerminator, Linkage,
+        MemorySpace, Value,
+    };
+
+    #[test]
+    fn cranelift_rejects_tdx_mmio_directly() {
+        let triple: Triple = "x86_64-unknown-linux-gnu".parse().unwrap();
+        let mut flags = settings::builder();
+        flags.set("opt_level", "speed").unwrap();
+        let isa = isa::lookup(triple)
+            .unwrap()
+            .finish(settings::Flags::new(flags))
+            .unwrap();
+        for (width, val_ty) in [
+            (1u8, I8),
+            (2, silex_ir::IrType::Int(16)),
+            (4, I32),
+            (8, I64),
+        ] {
+            for write in [false, true] {
+                let addr = Value {
+                    id: 0,
+                    ty: I64,
+                    space: MemorySpace::Host,
+                };
+                let ptr = Value {
+                    id: 1,
+                    ty: I64,
+                    space: MemorySpace::Host,
+                };
+                let len = Value {
+                    id: 2,
+                    ty: I64,
+                    space: MemorySpace::Host,
+                };
+                let val = Value {
+                    id: 3,
+                    ty: val_ty,
+                    space: MemorySpace::Host,
+                };
+                let out = Value {
+                    id: 4,
+                    ty: I64,
+                    space: MemorySpace::Host,
+                };
+                let (params, kind) = if write {
+                    (
+                        vec![addr, ptr, len, val],
+                        IrInst::TeeTdxMmioWrite {
+                            width,
+                            args: [addr, val, ptr, len],
+                        },
+                    )
+                } else {
+                    (
+                        vec![addr, ptr, len],
+                        IrInst::TeeTdxMmioRead {
+                            width,
+                            args: [addr, ptr, len],
+                        },
+                    )
+                };
+                let count = params.len();
+                let ir = IrProgram {
+                    target_layout: silex_ast::TargetLayout::from_triple(Some(
+                        "x86_64-unknown-linux-gnu",
+                    ))
+                    .unwrap(),
+                    source_triple: "x86_64-unknown-linux-gnu",
+                    rodata: vec![],
+                    functions: vec![IrFunction {
+                        debug: silex_ir::FunctionDebug::default(),
+                        gpu_params: vec![],
+                        source_name: "probe".into(),
+                        name: "probe".into(),
+                        linkage: Linkage::ExportC,
+                        span: Span::dummy(),
+                        params,
+                        param_signed: vec![false; count],
+                        ret_signed: false,
+                        pointers: vec![false; count],
+                        ret: Some(I64),
+                        ret_space: MemorySpace::Host,
+                        sret: None,
+                        locals: vec![],
+                        blocks: vec![IrBlock {
+                            term_span: None,
+                            params: vec![],
+                            insts: vec![Instruction {
+                                span: Span::dummy(),
+                                outputs: vec![out],
+                                kind,
+                            }],
+                            term: Some(IrTerminator::Return(Some(out))),
+                        }],
+                        stack_probe: false,
+                    }],
+                    module_path: vec!["m".into()],
+                    source_file: Some("m.sx".into()),
+                };
+                let mut module = ObjectModule::new(
+                    ObjectBuilder::new(isa.clone(), "probe", default_libcall_names()).unwrap(),
+                );
+                let Err(err) = lower::compile(&ir, &mut module, false) else {
+                    panic!("expected Cranelift rejection for width={width} write={write}");
+                };
+                assert_eq!(
+                    err.to_string(),
+                    "E0604_UNSUPPORTED_TARGET: port I/O or TEE operations require freestanding x86_64"
+                );
+            }
+        }
+    }
+}

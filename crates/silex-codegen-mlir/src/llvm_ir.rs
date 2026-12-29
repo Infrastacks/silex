@@ -758,7 +758,9 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     Op::WasiRandomGet(ptr, len) => {
                         format!("call i32 @__silex_random_get(i32 {ptr}, i32 {len})")
                     }
-                    Op::TeeVmgexit(..)
+                    Op::TeeTdxMmioRead { .. }
+                    | Op::TeeTdxMmioWrite { .. }
+                    | Op::TeeVmgexit(..)
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
                     | Op::TeeTdcallRtmrExtend(..)
@@ -768,6 +770,13 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                             || triple != "x86_64-unknown-none-elf" =>
                     {
                         return Err("E0604_UNSUPPORTED_TARGET: TEE operations require freestanding x86_64-unknown-none-elf LLVM".into());
+                    }
+                    Op::TeeTdxMmioWrite {
+                        width,
+                        args: [addr, v, ptr, len],
+                    } => tdx_mmio(&mut text, &key, *width, [*addr, *ptr, *len], Some(*v)),
+                    Op::TeeTdxMmioRead { width, args } => {
+                        tdx_mmio(&mut text, &key, *width, *args, None)
                     }
                     Op::TeeVmgexit(a) => {
                         format!(r#"call i64 asm sideeffect "{VMGEXIT}", "{VM_REGS}"(i64 {a})"#)
@@ -1448,4 +1457,160 @@ fn unfused_vnni_dot_has_zero_accumulator() {
     );
     assert!(ir.contains("%tx = bitcast <16 x i8> %v1 to <4 x i32>"));
     assert!(ir.contains("%ty = bitcast <16 x i8> %v2 to <4 x i32>"));
+}
+
+// Every exposed register is an output, even when its returned value is discarded.
+pub(super) const TDX_READ: &str = "={rax},={rcx},={r10},={r11},={r12},={r13},={r14},0,1,2,3,4,5,6,~{dirflag},~{fpsr},~{flags},~{memory}";
+pub(super) const TDX_WRITE: &str = "={rax},={rcx},={r10},={r11},={r12},={r13},={r14},={r15},0,1,2,3,4,5,6,7,~{dirflag},~{fpsr},~{flags},~{memory}";
+pub(super) const SHARED_BIT: u64 = 1 << 47;
+
+fn tdx_mmio(
+    text: &mut String,
+    key: &str,
+    width: u8,
+    [addr, ptr, len]: [Value; 3],
+    val: Option<Value>,
+) -> String {
+    let k = format!("mm{key}");
+    let t = format!("%{k}");
+    writeln!(
+        text,
+        "  {t}base = inttoptr i64 {ptr} to ptr
+  {t}second = getelementptr i64, ptr {t}base, i64 1
+  {t}enough = icmp uge i64 {len}, 2
+  {t}below = icmp ult i64 {addr}, {SHARED_BIT}
+  {t}room = sub i64 {SHARED_BIT}, {addr}
+  {t}fits = icmp uge i64 {t}room, {width}
+  {t}valid = and i1 {t}below, {t}fits
+  {t}ok = and i1 {t}valid, {t}enough
+  br i1 {t}ok, label %{k}call, label %{k}reject
+{k}reject:
+  {t}empty = icmp eq i64 {len}, 0
+  br i1 {t}empty, label %{k}fail, label %{k}clear
+{k}clear:
+  store i64 0, ptr {t}base, align 8
+  br i1 {t}enough, label %{k}clear2, label %{k}fail
+{k}clear2:
+  store i64 0, ptr {t}second, align 8
+  br label %{k}fail
+{k}fail:
+  br label %{k}done
+{k}call:
+  {t}shared = or i64 {addr}, {SHARED_BIT}"
+    )
+    .unwrap();
+    let (regs, constraints, mask, dir, extra) = if let Some(v) = val {
+        let payload = if width == 8 {
+            v.to_string()
+        } else {
+            writeln!(text, "  {t}payload = zext {} {v} to i64", v.ty).unwrap();
+            format!("{t}payload")
+        };
+        (
+            "{ i64, i64, i64, i64, i64, i64, i64, i64 }",
+            TDX_WRITE,
+            0xfc00,
+            1,
+            format!(", i64 {payload}"),
+        )
+    } else {
+        (
+            "{ i64, i64, i64, i64, i64, i64, i64 }",
+            TDX_READ,
+            0x7c00,
+            0,
+            String::new(),
+        )
+    };
+    writeln!(text,r#"  {t}regs = call {regs} asm sideeffect "{TDCALL}", "{constraints}"(i64 0, i64 {mask}, i64 0, i64 48, i64 {width}, i64 {dir}, i64 {t}shared{extra})
+  {t}rax = extractvalue {regs} {t}regs, 0
+  {t}r10 = extractvalue {regs} {t}regs, 2
+  {t}success = icmp eq i64 {t}rax, 0
+  {t}status = select i1 {t}success, i64 {t}r10, i64 0"#).unwrap();
+    let data = if val.is_some() {
+        "0".to_string()
+    } else {
+        writeln!(
+            text,
+            "  {t}r11 = extractvalue {regs} {t}regs, 3
+  {t}ready = icmp eq i64 {t}r10, 0
+  {t}publish = and i1 {t}success, {t}ready"
+        )
+        .unwrap();
+        let value = if width == 8 {
+            format!("{t}r11")
+        } else {
+            writeln!(
+                text,
+                "  {t}masked = and i64 {t}r11, {}",
+                (1u64 << (8 * width)) - 1
+            )
+            .unwrap();
+            format!("{t}masked")
+        };
+        writeln!(text, "  {t}data = select i1 {t}publish, i64 {value}, i64 0").unwrap();
+        format!("{t}data")
+    };
+    writeln!(
+        text,
+        "  store i64 {t}status, ptr {t}base, align 8
+  store i64 {data}, ptr {t}second, align 8
+  br label %{k}done
+{k}done:"
+    )
+    .unwrap();
+    format!("phi i64 [ -1, %{k}fail ], [ {t}rax, %{k}call ]")
+}
+
+#[cfg(test)]
+mod tdx_mmio_sim_tests {
+    use super::*;
+
+    #[test]
+    fn llvm_ir_rejects_tdx_mmio_when_only_sim_is_set() {
+        let target = "x86_64-unknown-none-elf";
+        for bits in [8u32, 16, 32, 64] {
+            for write in [false, true] {
+                let (op, param, arg) = if write {
+                    ("write", format!("copy v:u{bits},"), "v,")
+                } else {
+                    ("read", String::new(), "")
+                };
+                let src = format!(
+                    "module m fn probe(let r:MmioRegion,copy off:usize,{param}inout dst:MutSlice[u64]@host,let u:cap Unsafe)->u64{{tee_tdx_mmio_{op}_u{bits}(r,off,{arg}inout dst)}}"
+                );
+                let mut d = silex_diag::DiagBag::new();
+                let m = silex_parser::parse_module(silex_diag::FileId(0), &src, &mut d).unwrap();
+                let mut policy = silex_typeck::BuildPolicy::default();
+                policy.capabilities.insert(silex_ast::CapKind::Unsafe);
+                let layout = silex_ast::TargetLayout::from_triple(Some(target)).unwrap();
+                let prog = silex_typeck::check_package_with_core(
+                    &[("m.sx".into(), m)],
+                    &[],
+                    policy,
+                    false,
+                    layout,
+                    &mut d,
+                )
+                .unwrap()
+                .remove(0);
+                let ir = silex_ir::lower_program(&prog, &mut d).unwrap();
+                // Keep freestanding=true, target=Some(x86_64-unknown-none-elf), and triple=x86_64-unknown-none-elf
+                // so ONLY `sim.is_some()` triggers the E0604 guard.
+                let err = emit(
+                    &ir,
+                    Some(target),
+                    Some(&prog),
+                    crate::CpuProfile::Baseline,
+                    None,
+                    true,
+                )
+                .unwrap_err();
+                assert_eq!(
+                    err,
+                    "E0604_UNSUPPORTED_TARGET: TEE operations require freestanding x86_64-unknown-none-elf LLVM"
+                );
+            }
+        }
+    }
 }

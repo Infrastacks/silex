@@ -158,6 +158,16 @@ pub enum IrInst {
     MmioRead(Value),
     MmioWrite(Value, Value),
     TeeVmgexit(Value),
+    /// Checked GPA, output pointer and length. Width is in bytes.
+    TeeTdxMmioRead {
+        width: u8,
+        args: [Value; 3],
+    },
+    /// Checked GPA, width-typed payload, output pointer and length.
+    TeeTdxMmioWrite {
+        width: u8,
+        args: [Value; 4],
+    },
     TeePvalidate(Value, Value, Value),
     /// RTMR index, host digest address and byte length (x86-64 words).
     TeeTdcallRtmrExtend([Value; 3]),

@@ -380,6 +380,8 @@ pub enum IntrinsicKind {
     WasiFdClose,
     MmioRead(IntPrim),
     MmioWrite(IntPrim),
+    TeeTdxMmioRead(IntPrim),
+    TeeTdxMmioWrite(IntPrim),
     TeeVmgexit,
     TeePvalidate,
     TeeTdcallRtmrExtend,
@@ -501,20 +503,28 @@ impl IntrinsicKind {
                 | Self::WasiFdClose
         )
     }
-    pub fn mmio(self) -> bool {
+    pub fn tee(self) -> bool {
         matches!(
             self,
-            Self::MmioRegion
-                | Self::MmioRead(_)
-                | Self::MmioWrite(_)
-                | Self::TeeVmgexit
+            Self::TeeVmgexit
                 | Self::TeePvalidate
                 | Self::TeeTdcall
                 | Self::TeeTdcallRtmrExtend
-                | Self::PioIn(_)
-                | Self::PioOut(_)
-                | Self::MmioFence
+                | Self::TeeTdxMmioRead(_)
+                | Self::TeeTdxMmioWrite(_)
         )
+    }
+    pub fn mmio(self) -> bool {
+        self.tee()
+            || matches!(
+                self,
+                Self::MmioRegion
+                    | Self::MmioRead(_)
+                    | Self::MmioWrite(_)
+                    | Self::PioIn(_)
+                    | Self::PioOut(_)
+                    | Self::MmioFence
+            )
     }
     pub fn atomic_access(self) -> bool {
         matches!(
@@ -744,6 +754,14 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "mmio_read_u16" => return Some(IntrinsicKind::MmioRead(IntPrim::U16)),
         "mmio_write_u8" => return Some(IntrinsicKind::MmioWrite(IntPrim::U8)),
         "mmio_write_u16" => return Some(IntrinsicKind::MmioWrite(IntPrim::U16)),
+        "tee_tdx_mmio_read_u8" => return Some(IntrinsicKind::TeeTdxMmioRead(IntPrim::U8)),
+        "tee_tdx_mmio_read_u16" => return Some(IntrinsicKind::TeeTdxMmioRead(IntPrim::U16)),
+        "tee_tdx_mmio_read_u32" => return Some(IntrinsicKind::TeeTdxMmioRead(IntPrim::U32)),
+        "tee_tdx_mmio_read_u64" => return Some(IntrinsicKind::TeeTdxMmioRead(IntPrim::U64)),
+        "tee_tdx_mmio_write_u8" => return Some(IntrinsicKind::TeeTdxMmioWrite(IntPrim::U8)),
+        "tee_tdx_mmio_write_u16" => return Some(IntrinsicKind::TeeTdxMmioWrite(IntPrim::U16)),
+        "tee_tdx_mmio_write_u32" => return Some(IntrinsicKind::TeeTdxMmioWrite(IntPrim::U32)),
+        "tee_tdx_mmio_write_u64" => return Some(IntrinsicKind::TeeTdxMmioWrite(IntPrim::U64)),
         "tee_vmgexit" => return Some(IntrinsicKind::TeeVmgexit),
         "tee_pvalidate" => return Some(IntrinsicKind::TeePvalidate),
         "tee_tdcall_rtmr_extend" => return Some(IntrinsicKind::TeeTdcallRtmrExtend),
@@ -1289,8 +1307,15 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
             vec![word(), shared(Ty::Slice(Box::new(int_ty(IntPrim::U8))))],
             int_ty(IntPrim::U64),
         ),
-        K::TeeTdcall => {
-            let mut params = vec![word(); 5];
+        K::TeeTdcall | K::TeeTdxMmioRead(_) | K::TeeTdxMmioWrite(_) => {
+            let mut params = if kind == K::TeeTdcall {
+                vec![word(); 5]
+            } else {
+                vec![shared(Ty::MmioRegion), p_copy(int_ty(IntPrim::Usize))]
+            };
+            if let K::TeeTdxMmioWrite(i) = kind {
+                params.push(p_copy(int_ty(i)));
+            }
             params.push(IntrinsicParam {
                 mode: ParamMode::Inout,
                 ty: SpacedTy::host(Ty::MutSlice(Box::new(int_ty(IntPrim::U64)))),

@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 impl IrInst {
     pub fn inputs(&self) -> Vec<Value> {
         match self {
-            Self::TeeTdcallRtmrExtend(args) => args.to_vec(),
+            Self::TeeTdcallRtmrExtend(args) | Self::TeeTdxMmioRead { args, .. } => args.to_vec(),
+            Self::TeeTdxMmioWrite { args, .. } => args.to_vec(),
             Self::TeeTdcall(args) => args.to_vec(),
             Self::ParForChunks { args, .. } => args.to_vec(),
             Self::ThreadSpawn { arg_ptr, .. } => vec![*arg_ptr],
@@ -303,6 +304,8 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
         | I::MmioRead(..)
         | I::MmioWrite(..)
         | I::MmioWidths(_)
+        | I::TeeTdxMmioRead { .. }
+        | I::TeeTdxMmioWrite { .. }
         | I::TeeVmgexit(..)
         | I::TeePvalidate(..)
         | I::TeeTdcall(..)
@@ -702,6 +705,17 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         }
         IrInst::DmaAtomicStore(a, v, _) | IrInst::AtomicStore(a, v, _) => {
             a.ty == program.word() && matches!(v.ty, IrType::Int(32 | 64)) && results.is_empty()
+        }
+        IrInst::TeeTdxMmioRead { width, args } => {
+            matches!(width, 1 | 2 | 4 | 8)
+                && args.iter().all(|a| a.ty == I64)
+                && results == [I64]
+        }
+        IrInst::TeeTdxMmioWrite { width, args: [addr, val, ptr, len] } => {
+            matches!(width, 1 | 2 | 4 | 8)
+                && val.ty == IrType::Int(*width * 8)
+                && [addr, ptr, len].iter().all(|a| a.ty == I64)
+                && results == [I64]
         }
         IrInst::TeeVmgexit(a) => a.ty == I64 && results == [I64],
         IrInst::TeePvalidate(a, b, c) => {
@@ -1300,6 +1314,8 @@ fn check(
                 | IrInst::WasiFdClose(..)
                 | IrInst::MmioRead(..)
                 | IrInst::MmioWrite(..)
+                | IrInst::TeeTdxMmioRead { .. }
+                | IrInst::TeeTdxMmioWrite { .. }
                 | IrInst::TeeVmgexit(..)
                 | IrInst::TeePvalidate(..)
                 | IrInst::TeeTdcall(..)
@@ -1360,11 +1376,25 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
         return Err(vec!["E0604_UNSUPPORTED_TARGET: invalid IR layout".into()]);
     }
     for f in &program.functions {
+        if program.source_triple != "x86_64-unknown-none-elf"
+            && f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                matches!(
+                    i.kind,
+                    IrInst::TeeTdxMmioRead { .. } | IrInst::TeeTdxMmioWrite { .. }
+                )
+            })
+        {
+            return Err(vec![
+                "E0604_UNSUPPORTED_TARGET: TDX MMIO requires x86_64-unknown-none-elf".into(),
+            ]);
+        }
         if (f.linkage == Linkage::GpuKernel || !program.target_layout.triple.starts_with("x86_64-"))
             && f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
                 matches!(
                     i.kind,
-                    IrInst::TeeVmgexit(..)
+                    IrInst::TeeTdxMmioRead { .. }
+                        | IrInst::TeeTdxMmioWrite { .. }
+                        | IrInst::TeeVmgexit(..)
                         | IrInst::TeePvalidate(..)
                         | IrInst::TeeTdcall(..)
                         | IrInst::TeeTdcallRtmrExtend(..)
@@ -1459,6 +1489,8 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     | IrInst::WasiFdReadHandle(..)
                     | IrInst::WasiFdWriteHandle(..)
                     | IrInst::WasiFdClose(..)
+                    | IrInst::TeeTdxMmioRead { .. }
+                    | IrInst::TeeTdxMmioWrite { .. }
                     | IrInst::TeeVmgexit(..)
                     | IrInst::TeePvalidate(..)
                     | IrInst::TeeTdcall(..)
@@ -1553,6 +1585,8 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::MmioRead(..)
             | Op::MmioWrite(..)
             | Op::MmioWidths(..)
+            | Op::TeeTdxMmioRead { .. }
+            | Op::TeeTdxMmioWrite { .. }
             | Op::TeeVmgexit(..)
             | Op::TeePvalidate(..)
             | Op::TeeTdcall(..)
