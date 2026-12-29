@@ -175,12 +175,22 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 
 ---
 
-## Release 15: `v2.13.0+` (Planned) — Physical Hardware CI, Confidential GPU Launches & IGVM Device I/O
+## Release 15: `v2.13.0` — Confidential CUDA Activation, IGVM Shared Windows & AVX-512 VNNI (M124–M127)
 
-These items are deferred from `v2.12.0`:
+- **M124 — Confidential CUDA Activation:** `silex_gpu_session_activate_confidential` creates a CUDA context only after the linked pure-Silex verifier accepts fresh Hopper or Blackwell evidence (`57,728 B` stack). It checks the device again after creation. Fatal errors and failed wipes quarantine all confidential sessions in the process. Tests use mock CUDA and NVML libraries.
+- **M125 — IGVM v1 Shared Windows:** `--boot-mmio` and `--boot-dma-shared` work under IGVM for SEV-SNP and TDX as shared, non-executable mappings. The host controls the initial DMA contents and converts the range before entry. Private images stay byte-identical.
+- **M126 — AVX-512 VNNI Profile:** `--cpu-profile=x86-64-avx512-vnni` lowers signed 8-bit and Q4 dot products to EVEX `vpdpbusd` behind a baseline guard that checks CPUID before `XGETBV` and requires XCR0 mask `0xE6`.
+- **M127 — Seeded Gate & `v2.13.0` General Availability:** `m127_v213_fuzz_gate` covers verifier parity, activation faults, IGVM page tables, and VNNI semantics, machine code and guard logic. The release includes the version bump, CI registration of M124–M127 and documentation parity, with 44 external packages.
 
-- **Physical silicon CI:** KVM AMD SEV-SNP and Intel TDX boot tests, NVIDIA H100/B200 CUDA, NVML and Vulkan tests, and execution on an AVX-VNNI-INT8 CPU.
-- **Verifier-in-runtime confidential GPU compute:** `REAL + CONFIDENTIAL` launches behind a trust boundary that the verifier enforces.
-- **IGVM device windows and multiple vCPUs:** `--boot-mmio` and `--boot-dma-shared` under IGVM, and startup of application processors.
+---
+
+## Release 16: `v2.14.0+` (Planned) — Physical Hardware CI, Guest Page Conversion & Newer Evidence
+
+These items are deferred from `v2.13.0`:
+
+- **Physical silicon CI:** KVM AMD SEV-SNP and Intel TDX boot tests, NVIDIA H100/B200 CUDA, NVML and Vulkan tests, and execution on AVX-VNNI-INT8 and AVX-512 VNNI CPUs.
+- **Strict enclave file reads (`F-032`):** `fs_read_enclave_strict`.
+- **Guest page conversion and exception handling:** `PSC` for SEV-SNP, `MapGPA` for TDX, and `#VC` and `#VE` handlers, so that a guest can convert its own shared memory and use MMIO that traps.
+- **Multiple vCPUs:** Startup of application processors in IGVM images.
 - **Blackwell multi-FWID evidence and SPDM 1.2:** `MultiTcbInfo` (`2.23.133.5.4.5`), SPDM 1.2 with the VCA transcript, and `NVDAOD` opaque v2, after checks against real hardware captures.
 - **Newer AMD reports:** SEV-SNP report v4 and v6, and AMD Venice.

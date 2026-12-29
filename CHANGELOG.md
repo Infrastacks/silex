@@ -2,6 +2,52 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.13.0] - 2026-12-28
+
+### Confidential CUDA Activation, IGVM Shared Windows & AVX-512 VNNI (M124–M127)
+
+- **Confidential CUDA activation (M124):**
+  - Added `silex_gpu_session_activate_confidential` and
+    `silex_gpu_cc_policy_t` to host ABI v2. Compile the CUDA runtime with
+    `SILEX_NVML_PATH` and `SILEX_GPU_CUDA_ENABLE_CONFIDENTIAL_COMPUTE`, and link
+    the object of `runtime/silex_gpu_cc_verifier.sx`. Other builds and the other
+    runtimes still refuse confidential compute.
+  - The runtime reads the system clock, generates a fresh nonce, collects the
+    evidence and calls the pure-Silex verifier. It creates the CUDA context only
+    for accepted evidence, then checks the device state, UUID and PCI address
+    again before it publishes the context.
+  - A context-fatal error, a failed context pop or destroy, or a failed wipe
+    quarantines every confidential session in the process. A healthy session can
+    still close, which wipes and frees its memory.
+- **IGVM shared windows (M125):**
+  - `--boot-mmio` and `--boot-dma-shared` now work with `--boot-format=igvm` for
+    SEV-SNP and TDX. Windows can lie anywhere from 16 MiB to 2^47. Leaf entries
+    are shared and never executable, and all page tables stay private.
+  - The image does not measure or initialize the windows. The host controls the
+    initial DMA contents, so treat them as untrusted. The host must convert the
+    DMA range to shared memory before entry. Port I/O still gives `E0604`.
+- **`--cpu-profile=x86-64-avx512-vnni` (M126):**
+  - The signed 8-bit and Q4 dot products lower to 128-bit EVEX `vpdpbusd` with a
+    bias correction on hosted Linux x86-64 release builds. Clang 18 or later is
+    required (`E0603`).
+  - The baseline startup guard checks every CPUID bit before it executes
+    `XGETBV`, then requires all bits of XCR0 mask `0xE6`. `silexc verify` binds
+    the profile to startup flag `1 << 13` (`E0607`).
+- **Seeded release gate (M127):**
+  - Added `m127_v213_fuzz_gate`. Lane 1 compares both backends of the verifier
+    with an explicit verdict for 404 evidence cases, and runs 384 activation
+    scenarios with injected faults over mock drivers. Lane 2 walks the page tables of 42 IGVM images and
+    checks 66 rejected configurations. Lane 3 runs the emitted VNNI IR with a
+    portable model of `vpdpbusd`, disassembles the code and simulates CPUID and
+    XCR0 values.
+  - CI and release workflows run M124–M127.
+- **Verification limits:** The CUDA runtime is tested with mock libcuda and mock
+  NVML. IGVM images are parsed, not booted. `vpdpbusd` is checked by a portable
+  model and cross-target disassembly. No physical GPU, SEV-SNP or TDX host, or
+  AVX-512 VNNI CPU was used.
+- All ten workspace packages are version `2.13.0`. The lockfile still has 44
+  external packages.
+
 ## [2.12.0] - 2026-12-28
 
 ### Strict Read-Only Snapshots, Full-Edge GPU CRLs, Vulkan 1.2 Host Runtime & AVX-VNNI-INT8 (M120–M123)

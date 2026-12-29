@@ -2,7 +2,7 @@
 
 > Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
 
-**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.12.0`)
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.13.0`)
 
 The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
 
@@ -17,10 +17,18 @@ Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use th
 - [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
 - [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
 - [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
-- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.12.0`.
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.13.0`.
 - [Flagship Standalone Proof (`examples/silex-shell/`)](examples/silex-shell/README.md) — End-to-end capability-isolated proxy, kernel-confined worker, and pure-Silex RFC 8032 Ed25519 receipt signer.
 
 ## Highlights
+
+Silex `v2.13.0` adds confidential CUDA activation, IGVM shared-memory windows and an AVX-512 VNNI profile (`M124–M127`). The compiler crates still forbid unsafe Rust, and the lockfile still has 44 external packages.
+
+- `silex_gpu_session_activate_confidential` creates a confidential CUDA context only after the pure-Silex verifier in [`runtime/silex_gpu_cc_verifier.sx`](runtime/silex_gpu_cc_verifier.sx) accepts fresh Hopper or Blackwell evidence (`57,728 B` max stack). It is an opt-in build of [`runtime/silex_gpu_rt_cuda.c`](runtime/silex_gpu_rt_cuda.c).
+- `--boot-mmio` and `--boot-dma-shared` work with `--boot-format=igvm` for SEV-SNP and TDX. The host controls the initial DMA contents and must convert the range to shared memory before entry.
+- `--cpu-profile=x86-64-avx512-vnni` lowers signed 8-bit and Q4 dot products to `vpdpbusd` behind a startup guard that checks CPUID and XCR0 mask `0xE6`.
+
+These features are tested with mock drivers, image parsers, disassembly and simulated CPUID values. This project has not run them on a physical GPU, a SEV-SNP or TDX host, or an AVX-512 VNNI CPU. See the [changelog](CHANGELOG.md) for details.
 
 Silex `v2.12.0` adds strict read-only snapshots, full-edge GPU revocation, a Vulkan 1.2 host runtime and an AVX-VNNI-INT8 profile (`M120–M123`). The compiler crates still forbid unsafe Rust, and the lockfile still has 44 external packages.
 

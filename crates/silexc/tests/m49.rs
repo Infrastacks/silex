@@ -215,7 +215,7 @@ fn external_lock_digest() {
         let name = field("name").unwrap();
         let version = field("version").unwrap();
         if local.remove(name) {
-            assert_eq!(version, "2.12.0");
+            assert_eq!(version, "2.13.0");
             assert!(field("source").is_none() && field("checksum").is_none());
         } else {
             let source = field("source").unwrap();
@@ -247,11 +247,11 @@ import json, subprocess, sys
 def report(*args):
     return json.loads(subprocess.check_output([sys.argv[1], *args, 'benchmarks/systems/verified_slice_parser.sx']))
 for doc in (report('check', '--no-cache', '--diag=json'), report('inspect', '--json')):
-    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.12.0'
+    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.13.0'
 sarif = report('check', '--no-cache', '--diag=sarif')
 assert sarif['version'] == '2.1.0'
 run, = sarif['runs']
-assert run['tool']['driver']['version'] == '2.12.0'
+assert run['tool']['driver']['version'] == '2.13.0'
 ", env!("CARGO_BIN_EXE_silexc")]).status().unwrap();
     assert!(status.success());
 }
@@ -380,6 +380,10 @@ fn ci_contract() {
                 "m121_gpu_rt_vk",
                 "m122_avx_vnni_int8",
                 "m123_v212_fuzz_gate",
+                "m124_gpu_cc_activate",
+                "m125_igvm_shared_windows",
+                "m126_avx512_vnni",
+                "m127_v213_fuzz_gate",
             ] {
                 assert!(runs(line, gate), "missing {gate} in {name}: {line}");
             }
@@ -482,6 +486,10 @@ fn ci_contract() {
         "m118_spv_bin_gpu_hardening",
         "m121_gpu_rt_vk",
         "m123_v212_fuzz_gate",
+        "m124_gpu_cc_activate",
+        "m125_igvm_shared_windows",
+        "m126_avx512_vnni",
+        "m127_v213_fuzz_gate",
     ] {
         assert!(
             tests.windows(2).any(|args| args == ["--test", gate]),
@@ -489,8 +497,8 @@ fn ci_contract() {
         );
     }
     for expected in [
-        r#"doc["compiler_version"] == "2.12.0""#,
-        r#"run["tool"]["driver"]["version"] == "2.12.0""#,
+        r#"doc["compiler_version"] == "2.13.0""#,
+        r#"run["tool"]["driver"]["version"] == "2.13.0""#,
     ] {
         assert!(ci.contains(expected), "{expected}");
     }
