@@ -195,6 +195,58 @@ mod fixtures {
             }
             assert!(rest.contains("~{memory}"));
         }
+        // Verify exact MLIR constants, predicates, operand wiring, and yields (not just SSA names).
+        for required in [
+            "no = arith.constant 0 : i8",
+            "yes = arith.constant 1 : i8",
+            "last = arith.constant 3 : i8",
+            "bytes = arith.constant 32 : i64",
+            "page = arith.constant 4096 : i64",
+            "size = arith.cmpi eq,",
+            "nowrap = arith.cmpi uge,",
+            "before = arith.cmpi ule,",
+            "after = arith.cmpi uge,",
+            "apart = arith.ori",
+            "range = arith.andi",
+            "safe = arith.andi",
+            "validid = arith.cmpi ule,",
+            "c2 = arith.constant 2 : i32",
+            "c5 = arith.constant 5 : i32",
+            "min = arith.cmpi uge,",
+            "max = arith.cmpi ule,",
+            "supported = arith.andi",
+            "bit = arith.andi",
+            "disabled = arith.cmpi eq,",
+            "allowed = arith.andi",
+            "valid = arith.andi",
+            "yes : i8",
+            "no : i8",
+            "status : i8",
+            "taken : i8",
+        ] {
+            assert!(ml.contains(required), "missing MLIR clause `{required}`:\n{ml}");
+        }
+        let probe = wasi::temp();
+        std::fs::write(probe.0.join("m144.mlir"), ml).unwrap();
+        for tool in [
+            "mlir-opt",
+            "mlir-opt-20",
+            "mlir-opt-19",
+            "mlir-opt-18",
+            "/opt/homebrew/opt/llvm/bin/mlir-opt",
+        ] {
+            match std::process::Command::new(tool)
+                .arg(probe.0.join("m144.mlir"))
+                .output()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("{tool}: {e}"),
+                Ok(o) => {
+                    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+                    break;
+                }
+            }
+        }
         check_ssa(ml);
     }
 
@@ -555,6 +607,36 @@ mod fixtures {
         };
         check(&unused, false);
         check(&probe_bytes(), true);
+        // Multi-vCPU + DMA + MMIO layout exercises dynamic page-table counts alongside Secrets RW.
+        d.source("fn main(sink root:RootCap,inout dma:MutSlice[u8]@dma_shared,copy dma_phys:u64){let u=cap_unsafe(root);var key:[u8;32]@enclave=[0u8;32];let ok=tee_snp_take_vmpck(1u8,inout key[..]);if !ok{trap();}}");
+        let windowed = image(
+            &d,
+            &[
+                "--boot-format=igvm",
+                "--boot-tee=sev-snp",
+                "--boot-vcpus=2",
+                "--boot-dma-shared=8192",
+                "--boot-mmio=0xfeb00000:4096",
+            ],
+        );
+        {
+            let m = Guest::vp(
+                &windowed,
+                machine::snp::VpInfo {
+                    status: 0,
+                    rcx: 0,
+                    rdx: 0,
+                    count: 2,
+                    index: 0,
+                },
+            );
+            let sec = m.secrets.unwrap();
+            let private = (1 << 63) | (1 << SEV_SNP_CBIT_POS);
+            assert_eq!(m.leaves[&sec], private | sec | 3);
+            assert_eq!(m.leaves[&(sec + P)], private | (sec + P) | 1);
+            assert_eq!(m.translate(sec, true, false), Some(sec));
+            assert_eq!(m.translate(sec + P, true, false), None);
+        }
         for branch in ["true", "false"] {
             d.source(&format!("fn main(sink root:RootCap){{let u=cap_unsafe(root);var key:[u8;32]@enclave=[0u8;32];if {branch}{{tee_snp_take_vmpck(0u8,inout key[..]);}}}}"));
             check(&image(&d, &SNP[..2]), true);

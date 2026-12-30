@@ -163,6 +163,16 @@ pub(super) fn uses_snp_guest_req(ir: &IrProgram) -> bool {
             .flat_map(|b| &b.insts)
             .any(|i| matches!(i.kind, silex_ir::IrInst::TeeSnpGuestRequest(..)))
 }
+pub const TDX_GET_QUOTE: &str = "__silex_tdx_get_quote";
+pub(super) fn uses_tdx_get_quote(ir: &IrProgram) -> bool {
+    ir.target_layout.triple == "x86_64-unknown-none-elf"
+        && ir
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.kind, silex_ir::IrInst::TeeTdxGetQuote(..)))
+}
 pub(super) const TDX_REPORT: &str = "__silex_tdx_report";
 pub(super) fn uses_tdx_report(ir: &IrProgram) -> bool {
     ir.target_layout.triple == "x86_64-unknown-none-elf"
@@ -191,7 +201,12 @@ pub(super) fn uses_ghcb(ir: &IrProgram) -> bool {
 }
 
 fn check_symbol(name: &str, data_import: bool) -> Check<()> {
-    if data_import && matches!(name, GHCB | SMP | SNP_SECRETS | SNP_GUEST_REQ | TDX_REPORT) {
+    if data_import
+        && matches!(
+            name,
+            GHCB | SMP | SNP_SECRETS | SNP_GUEST_REQ | TDX_REPORT | TDX_GET_QUOTE
+        )
+    {
         return Ok(());
     }
     if name.starts_with("__silex_") && !ct_helper(name) {
@@ -681,6 +696,10 @@ pub fn authorized_expected(
         )?;
         require(f.source_name != SNP_SECRETS, "reserved SNP secrets symbol")?;
         require(f.source_name != TDX_REPORT, "reserved TDX report symbol")?;
+        require(
+            f.source_name != TDX_GET_QUOTE,
+            "reserved TDX GetQuote symbol",
+        )?;
         require(f.source_name != SMP, "reserved SMP state symbol")?;
         if par_symbol(&f.name) {
             trampolines.insert(index);
@@ -707,12 +726,14 @@ pub fn authorized_expected(
         || uses_snp_guest_req(ir)
         || uses_snp_secrets(ir)
         || uses_tdx_report(ir)
+        || uses_tdx_get_quote(ir)
     {
         silex_ir::verify_ir(ir).map_err(|errors| errors.join("\n"))?;
         expected.ghcb = GhcbAuthorization(uses_ghcb(ir));
         expected.snp_guest_req = SnpGuestReqAuthorization(uses_snp_guest_req(ir));
         expected.snp_secrets = SnpSecretsAuthorization(uses_snp_secrets(ir));
         expected.tdx_report = TdxReportAuthorization(uses_tdx_report(ir));
+        expected.tdx_get_quote = TdxGetQuoteAuthorization(uses_tdx_get_quote(ir));
         expected.smp = SmpAuthorization(uses_smp(ir));
     }
     for (index, function) in ir.functions.iter().enumerate() {
@@ -1106,6 +1127,8 @@ pub struct SnpGuestReqAuthorization(bool);
 pub struct SnpSecretsAuthorization(bool);
 #[derive(Debug, Default)]
 pub struct TdxReportAuthorization(bool);
+#[derive(Debug, Default)]
+pub struct TdxGetQuoteAuthorization(bool);
 
 #[derive(Debug, Default)]
 pub struct NativeExpected {
@@ -1114,6 +1137,7 @@ pub struct NativeExpected {
     pub snp_guest_req: SnpGuestReqAuthorization,
     pub snp_secrets: SnpSecretsAuthorization,
     pub tdx_report: TdxReportAuthorization,
+    pub tdx_get_quote: TdxGetQuoteAuthorization,
     pub exports: BTreeSet<String>,
     pub externs: BTreeSet<String>,
 }
@@ -1125,6 +1149,7 @@ impl NativeExpected {
             SNP_GUEST_REQ => self.snp_guest_req.0,
             SNP_SECRETS => self.snp_secrets.0,
             TDX_REPORT => self.tdx_report.0,
+            TDX_GET_QUOTE => self.tdx_get_quote.0,
             SMP => self.smp.0,
             _ => false,
         }
@@ -1135,6 +1160,7 @@ impl NativeExpected {
         self.snp_guest_req.0 |= other.snp_guest_req.0;
         self.snp_secrets.0 |= other.snp_secrets.0;
         self.tdx_report.0 |= other.tdx_report.0;
+        self.tdx_get_quote.0 |= other.tdx_get_quote.0;
         self.smp.0 |= other.smp.0;
         self.exports.extend(other.exports);
         self.externs.extend(other.externs);

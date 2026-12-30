@@ -314,7 +314,63 @@ pub fn admit(
                         "requires contract forbidden on native main entry point",
                     );
                 }
-                if !valid {
+                // Without a DMA window, entry validation runs before the linker.
+                // Preserve the GetQuote link diagnostic only on TDX when the
+                // signature would otherwise be valid with a DMA window.
+                let mut missing_quote_window = false;
+                if !valid
+                    && matches!(
+                        mode.boot,
+                        Some(silex_codegen_mlir::boot_image::Format::IgvmTdx)
+                    )
+                    && mode.windows.dma_bytes().is_none()
+                    && !f.is_kernel
+                    && !f.is_export_c
+                    && f.type_args.is_empty()
+                    && f.ret.space == silex_ast::MemorySpace::Host
+                    && matches!(
+                        f.ret.ty,
+                        Ty::Unit | Ty::Prim(silex_ast::PrimType::Int(silex_ast::IntPrim::I32))
+                    )
+                {
+                    let dma_expected = [
+                        (ParamMode::Sink, SpacedTy::host(Ty::RootCap)),
+                        (
+                            ParamMode::Inout,
+                            SpacedTy {
+                                ty: Ty::MutSlice(Box::new(int(IntPrim::U8))),
+                                space: MemorySpace::DmaShared,
+                            },
+                        ),
+                        (ParamMode::Copy, SpacedTy::host(int(IntPrim::U64))),
+                    ];
+                    let dma_root = f.params.len() == dma_expected.len()
+                        && f.params.iter().zip(dma_expected).all(|(id, (mode, ty))| {
+                            let param = &f.locals[id.0 as usize];
+                            param.refinement.is_none()
+                                && param.ty == ty
+                                && param.param_mode == Some(mode)
+                        });
+                    if dma_root {
+                        for function in &p.mono_fns {
+                            function.body.visit(&mut |e| {
+                                missing_quote_window |= matches!(
+                                    e.kind,
+                                    HirExprKind::Call {
+                                        callee: Callee::Intrinsic(IntrinsicKind::TeeTdxGetQuote),
+                                        ..
+                                    }
+                                );
+                            });
+                        }
+                    }
+                }
+                if missing_quote_window {
+                    error(
+                        ErrorCode::E0609_BOOT_IMAGE_LINK_FAILED,
+                        "__silex_tdx_get_quote: undefined external symbol without --boot-dma-shared",
+                    );
+                } else if !valid {
                     error(
                         ErrorCode::E0607_BINARY_VERIFY_FAILED,
                         if mode.windows.dma_bytes().is_some() {

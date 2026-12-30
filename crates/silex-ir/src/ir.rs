@@ -189,6 +189,8 @@ pub enum IrInst {
     TeeTdxGetReport([Value; 4]),
     /// Host VMPCK index, enclave destination address and byte length.
     TeeSnpTakeVmpck([Value; 3]),
+    /// `GetQuote`: DMA pointer/length, buffer offset/size, host status pointer/length.
+    TeeTdxGetQuote([Value; 6]),
     /// SNP guest request: DMA pointer/length, request and response offsets, host output pointer/length.
     TeeSnpGuestRequest([Value; 6]),
     /// Leaf, RCX, RDX, R8, R9, output address and element count.

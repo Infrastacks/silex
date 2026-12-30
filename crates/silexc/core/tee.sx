@@ -397,3 +397,64 @@ pub fn parse_spdm_measurement_report_v1(let raw: Slice[u8]) -> Option[Unverified
         signature_offset: sig
     })
 }
+
+// Intel TDX GHCI GetQuote. All integers in the 24-byte header are little-endian.
+pub const TDX_GET_QUOTE_VERSION: u64 = 1u64;
+
+pub const TDX_GET_QUOTE_STATUS_SUCCESS: u64 = 0u64;
+
+pub const TDX_GET_QUOTE_STATUS_IN_FLIGHT: u64 = 18446744073709551615u64;
+
+pub struct TdxGetQuoteHeader {
+    pub status: u64,
+    pub in_len: u32,
+    pub out_len: u32
+}
+
+pub fn encode_tdx_get_quote_header(copy in_len: u32, inout hdr: MutSlice[u8]) -> bool {
+    if hdr.len < 24usize {
+        return false;
+    }
+    for i in 0..24 {
+        hdr[i] = 0u8;
+    }
+    if in_len < 1024u32 || in_len > 2097128u32 {
+        return false;
+    }
+    let version = to_le_bytes_u64(TDX_GET_QUOTE_VERSION);
+    let size = to_le_bytes_u32(in_len);
+    for i in 0..8 {
+        hdr[i] = version[i];
+    }
+    for i in 0..4 {
+        hdr[16 + i] = size[i];
+    }
+    true
+}
+
+// Reserve the whole range when both submission results are zero. Poll a private
+// 24-byte header with a fixed limit. Repeat only for Some(IN_FLIGHT). For every
+// other result, including None (success cannot fit in 24 bytes), copy the full
+// buffer once. Parse, slice and verify against fresh report data from that same
+// private snapshot. Only a valid success or terminal error 0x8000000000000000
+// or 0x8000000000000001 releases the range. On timeout, malformed completion,
+// unknown status or a still-pending snapshot, quarantine it until teardown.
+pub fn parse_tdx_get_quote_header(let buf: Slice[u8]) -> Option[TdxGetQuoteHeader] {
+    if buf.len < 24usize || buf.len > 2097152usize || from_le_bytes_u64(block[8](buf, 0)) != TDX_GET_QUOTE_VERSION {
+        return Option::None;
+    }
+    let status = from_le_bytes_u64(block[8](buf, 8));
+    let in_len = from_le_bytes_u32(block[4](buf, 16));
+    var out_len = 0u32;
+    if status == TDX_GET_QUOTE_STATUS_SUCCESS {
+        out_len = from_le_bytes_u32(block[4](buf, 20));
+        if out_len == 0u32 || (out_len as usize) > buf.len - 24usize {
+            return Option::None;
+        }
+    }
+    Option::Some(TdxGetQuoteHeader {
+        status: status,
+        in_len: in_len,
+        out_len: out_len
+    })
+}

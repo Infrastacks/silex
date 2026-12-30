@@ -334,9 +334,19 @@ pub mod snp {
         dyn Fn(&[u8; 4096]) -> ([u8; 4096], u64, u64) + Send + Sync + std::panic::RefUnwindSafe,
     >;
 
+    pub type QuoteRequest = std::sync::Arc<
+        dyn Fn(&[u8]) -> (u64, u64, Option<Vec<u8>>) + Send + Sync + std::panic::RefUnwindSafe,
+    >;
+
     #[derive(Clone)]
     pub struct Guest {
         pub secrets: Option<u64>,
+        pub on_quote: Option<QuoteRequest>,
+        pub quotes: Vec<(u64, u64)>,
+        // Each subsequent read starting at the header can advance the VMM script.
+        pub quote_polls: std::collections::VecDeque<Vec<u8>>,
+        pub quote_reads: usize,
+        dma_window: Option<(u64, u64)>,
         pub on_request: Option<GuestRequest>,
         pub r: Registers,
         pub ip: u64,
@@ -438,6 +448,11 @@ pub mod snp {
                 maps: vec![],
                 fatal: None,
                 info_calls: 0,
+                on_quote: None,
+                quotes: vec![],
+                quote_polls: std::collections::VecDeque::new(),
+                quote_reads: 0,
+                dma_window: None,
                 report_status: 0,
                 reports: vec![],
                 cr3: 0,
@@ -729,6 +744,27 @@ pub mod snp {
             };
             Ok(())
         }
+        fn replace_quote(&mut self, start: u64, len: u64, bytes: &[u8]) {
+            assert!(bytes.len() as u64 <= len);
+            for (a, &b) in (start..).zip(bytes) {
+                // VMM writes are separate from the guest write trace.
+                self.mem.get_mut(&(a & MASK)).unwrap()[(a % P) as usize] = b;
+            }
+        }
+        fn guest_load(&mut self, address: u64, n: usize) -> u64 {
+            if let Some(&(start, len)) = self.quotes.last()
+                && address == start
+            {
+                if self.quote_reads != 0
+                    && let Some(bytes) = self.quote_polls.pop_front()
+                {
+                    self.replace_quote(start, len, &bytes);
+                }
+                self.quote_reads += 1;
+            }
+            self.reads.push((address, n));
+            self.load(address, n)
+        }
         fn tdcall(&mut self) {
             let info = self.tdx.unwrap();
             assert!(self.mode == Mode::Long && self.idtr != 0 && self.gdtr == self.idtr + 512);
@@ -772,6 +808,37 @@ pub mod snp {
                     self.r[2] = info.rdx;
                     self.r[8] = 0xfeed_0000_0000_0000 | u64::from(info.count);
                     self.r[9] = 0xbeef_0000_0000_0000 | u64::from(info.index);
+                }
+                (0, 0x3c00, 0, 0x10002) => {
+                    assert_eq!(self.r[14], 0);
+                    assert_eq!(self.r[12] & super::TAG, super::TAG);
+                    let start = self.r[12] ^ super::TAG;
+                    let len = self.r[13];
+                    assert_eq!(start % P, 0);
+                    assert!((P..=2_097_152).contains(&len) && len.is_multiple_of(P));
+                    let end = start.checked_add(len).unwrap();
+                    let (base, size) = self.dma_window.expect("GetQuote needs shared DMA");
+                    assert!(
+                        end < super::TAG && start >= base && end <= base.checked_add(size).unwrap()
+                    );
+                    for pa in (start..end).step_by(4096) {
+                        assert_eq!(self.rmp[&pa], Rmp::Shared);
+                        assert_eq!(self.leaves[&pa], pa | super::TAG | NX | 3);
+                    }
+                    self.quotes.push((start, len));
+                    self.quote_reads = 0;
+                    let request: Vec<_> = (start..end).map(|a| self.byte(a, false)).collect();
+                    let (rax, r10, reply) =
+                        self.on_quote.as_ref().expect("unexpected GetQuote")(&request);
+                    if let Some(bytes) = reply {
+                        self.replace_quote(start, len, &bytes);
+                    }
+                    self.r[0] = rax;
+                    self.r[10] = r10;
+                    // Clobber VMM-exposed scratch registers R11-R13 so guests cannot rely on preservation.
+                    self.r[11] = 0xdead_beef_cafe_0011;
+                    self.r[12] = 0xdead_beef_cafe_0012;
+                    self.r[13] = 0xdead_beef_cafe_0013;
                 }
                 (0, 0x3c00, 0, 0x10001) => {
                     let start = self.r[12] ^ super::TAG;
@@ -1023,8 +1090,7 @@ pub mod snp {
                                 assert!(self.r[1] <= 16 << 20);
                                 while self.r[1] != 0 {
                                     let value = if op == 0xa4 {
-                                        self.reads.push((self.r[6], 1));
-                                        let b = self.load(self.r[6], 1);
+                                        let b = self.guest_load(self.r[6], 1);
                                         self.r[6] = self.r[6].wrapping_add(step);
                                         b
                                     } else {
@@ -1083,6 +1149,9 @@ pub mod snp {
                         self.ip = self.ip.wrapping_add(disp);
                         self.depth += 1;
                         if self.ip == self.main_target() {
+                            if self.tdx.is_some() && self.maps.contains(&(self.r[7], self.r[6])) {
+                                self.dma_window = Some((self.r[7], self.r[6]));
+                            }
                             self.main_return = Some(self.load(self.r[4], 8));
                             return Ok(Some(Stop::Main));
                         }
@@ -1207,6 +1276,14 @@ pub mod snp {
                     }
                     continue;
                 }
+                if !escape && op == 0xf7 && group == 3 {
+                    assert_eq!(mode, 3);
+                    let x = self.r[dst] & (u64::MAX >> (64 - width * 8));
+                    self.reg(dst, width, x.wrapping_neg());
+                    self.cf = x != 0;
+                    self.zf = x == 0;
+                    continue;
+                }
                 let imm = match (escape, op) {
                     (false, 0xc6 | 0xc7 | 0x81 | 0xf6 | 0xf7 | 0x80) => self.signed(width.min(4)),
                     (false, 0x83 | 0xc1) => self.signed(1),
@@ -1286,8 +1363,7 @@ pub mod snp {
                 let x = if mode == 3 {
                     self.r[dst]
                 } else {
-                    self.reads.push((address, load_n));
-                    self.load(address, load_n)
+                    self.guest_load(address, load_n)
                 } & (u64::MAX >> (64 - 8 * load_n));
                 if matches!((escape, op), (true, 0xb6 | 0xb7) | (false, 0x8b)) {
                     self.reg(src, width, x);
@@ -1311,6 +1387,7 @@ pub mod snp {
                     0x81 | 0x83 | 0x80 => (group, imm & mask),
                     0x01 => (0, y),
                     0x09 | 0x08 => (1, y),
+                    0x19 => (3, y),
                     0x20 | 0x21 => (4, y),
                     0x29 => (5, y),
                     0x31 => (6, y),

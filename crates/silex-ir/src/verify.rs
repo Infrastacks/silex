@@ -14,7 +14,7 @@ impl IrInst {
                 args.to_vec()
             }
             Self::TeeTdcall(args) => args.to_vec(),
-            Self::TeeSnpGuestRequest(args) => args.to_vec(),
+            Self::TeeSnpGuestRequest(args) | Self::TeeTdxGetQuote(args) => args.to_vec(),
             Self::TeeTdxGetReport(args) | Self::TeeSmpRun { args, .. } => args.to_vec(),
             Self::ParForChunks { args, .. } => args.to_vec(),
             Self::ThreadSpawn { arg_ptr, .. } => vec![*arg_ptr],
@@ -294,7 +294,7 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
                 && len.space == Enclave
                 && i.outputs.iter().all(|v| v.space == Host)
         }
-        I::TeeSnpGuestRequest(args) => {
+        I::TeeSnpGuestRequest(args) | I::TeeTdxGetQuote(args) => {
             !kernel
                 && args[..2].iter().all(|v| v.space == MemorySpace::DmaShared)
                 && args[2..].iter().chain(&i.outputs).all(|v| v.space == Host)
@@ -756,7 +756,9 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
             a.ty == I64 && b.ty == I8 && c.ty == I8 && results == [crate::I32]
         }
         IrInst::TeeSnpTakeVmpck(args) => types(args) == [I8, I64, I64] && results == [I8],
-        IrInst::TeeSnpGuestRequest(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
+        IrInst::TeeSnpGuestRequest(args) | IrInst::TeeTdxGetQuote(args) => {
+            args.iter().all(|a| a.ty == I64) && results == [I64]
+        }
         IrInst::TeeTdxGetReport(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::TeeTdcallRtmrExtend(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::TeeTdcall(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
@@ -1362,6 +1364,7 @@ fn check(
                 | IrInst::TeeTdcall(..)
                 | IrInst::TeeSnpTakeVmpck(..)
                 | IrInst::TeeSnpGuestRequest(..)
+                | IrInst::TeeTdxGetQuote(..)
                 | IrInst::TeeTdxGetReport(..)
                 | IrInst::TeeTdcallRtmrExtend(..)
                 | IrInst::PioIn(..)
@@ -1495,6 +1498,7 @@ fn verify_smp(p: &IrProgram) -> Result<(), Vec<String>> {
                 | I::TeeTdcallRtmrExtend(..) => {}
                 I::TeeSnpTakeVmpck(..)
                 | I::TeeSnpGuestRequest(..)
+                | I::TeeTdxGetQuote(..)
                 | I::TeeSmpRun { .. }
                 | I::ParForChunks { .. }
                 | I::ThreadSpawn { .. }
@@ -1566,6 +1570,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     }
                     IrInst::TeeSnpTakeVmpck(..) => Some("SNP VMPCK extraction"),
                     IrInst::TeeSnpGuestRequest(..) => Some("SNP guest request"),
+                    IrInst::TeeTdxGetQuote(..) => Some("TDX GetQuote"),
                     IrInst::TeeTdxGetReport(..) => Some("TDX report"),
                     _ => None,
                 })
@@ -1587,6 +1592,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                         | IrInst::TeeTdcall(..)
                         | IrInst::TeeSnpTakeVmpck(..)
                         | IrInst::TeeSnpGuestRequest(..)
+                        | IrInst::TeeTdxGetQuote(..)
                         | IrInst::TeeTdxGetReport(..)
                         | IrInst::TeeTdcallRtmrExtend(..)
                 )
@@ -1690,6 +1696,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     | IrInst::TeeTdcall(..)
                     | IrInst::TeeSnpTakeVmpck(..)
                     | IrInst::TeeSnpGuestRequest(..)
+                    | IrInst::TeeTdxGetQuote(..)
                     | IrInst::TeeTdxGetReport(..)
                     | IrInst::TeeTdcallRtmrExtend(..)
                     | IrInst::PioIn(..)
@@ -1792,6 +1799,7 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::TeeTdcall(..)
             | Op::TeeSnpTakeVmpck(..)
             | Op::TeeSnpGuestRequest(..)
+            | Op::TeeTdxGetQuote(..)
             | Op::TeeTdxGetReport(..)
             | Op::TeeTdcallRtmrExtend(..)
             | Op::PioIn(..)
@@ -1871,10 +1879,19 @@ mod tests {
 
     #[test]
     fn snp_request_requires_shared_dma_and_private_status() {
+        check_request_spaces("tee_snp_guest_request");
+    }
+
+    #[test]
+    fn tdx_quote_requires_shared_dma_and_private_status() {
+        check_request_spaces("tee_tdx_get_quote");
+    }
+
+    fn check_request_spaces(name: &str) {
         use MemorySpace::{DmaShared, Enclave, Gpu, Host};
         let mut d = silex_diag::DiagBag::new();
         let m = silex_parser::parse_module(silex_diag::FileId(0),
-            "module m fn report(let u:cap Unsafe,inout dma:MutSlice[u8]@dma_shared,copy a:usize,copy b:usize,inout o:MutSlice[u64]){tee_snp_guest_request(inout dma,a,b,inout o);}",&mut d).unwrap();
+            &format!("module m fn report(let u:cap Unsafe,inout dma:MutSlice[u8]@dma_shared,copy a:usize,copy b:usize,inout o:MutSlice[u64]){{{name}(inout dma,a,b,inout o);}}"),&mut d).unwrap();
         let mut policy = silex_typeck::BuildPolicy::default();
         policy.capabilities.insert(silex_ast::CapKind::Unsafe);
         let layout = silex_ast::TargetLayout::from_triple(Some("x86_64-unknown-none-elf")).unwrap();
@@ -1897,11 +1914,18 @@ mod tests {
                 let insts = &mut f.blocks[0].insts;
                 let pos = insts
                     .iter()
-                    .position(|i| matches!(i.kind, IrInst::TeeSnpGuestRequest(..)))
+                    .position(|i| {
+                        matches!(
+                            i.kind,
+                            IrInst::TeeSnpGuestRequest(..) | IrInst::TeeTdxGetQuote(..)
+                        )
+                    })
                     .unwrap();
                 let (defs, rest) = insts.split_at_mut(pos);
                 let inst = &mut rest[0];
-                let IrInst::TeeSnpGuestRequest(args) = &mut inst.kind else {
+                let (IrInst::TeeSnpGuestRequest(args) | IrInst::TeeTdxGetQuote(args)) =
+                    &mut inst.kind
+                else {
                     unreachable!()
                 };
                 if index == 6 {
