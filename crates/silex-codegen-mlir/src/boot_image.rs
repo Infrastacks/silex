@@ -746,6 +746,9 @@ pub fn build_with_windows(
     let ro = align(place(0, cursor)?, PAGE)?;
     if matches!(format, Format::IgvmTdx) {
         helpers.insert(super::native_verify::TDX_REPORT, ro);
+        if windows.dma.is_some() {
+            helpers.insert(super::native_verify::TDX_GET_QUOTE, ro);
+        }
     }
     let guard = align(place(1, ro)?.max(add(ro, 1)?), PAGE)?;
     let stack = add(guard, PAGE)?;

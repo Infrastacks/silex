@@ -314,7 +314,34 @@ pub fn admit(
                         "requires contract forbidden on native main entry point",
                     );
                 }
-                if !valid {
+                // Without a DMA window, entry validation runs before the linker.
+                // Preserve the GetQuote link diagnostic for a DMA entry point.
+                let mut missing_quote_window = false;
+                if !valid
+                    && mode.boot.is_some()
+                    && mode.windows.dma_bytes().is_none()
+                    && f.params
+                        .iter()
+                        .any(|id| f.locals[id.0 as usize].ty.space == MemorySpace::DmaShared)
+                {
+                    for function in &p.mono_fns {
+                        function.body.visit(&mut |e| {
+                            missing_quote_window |= matches!(
+                                e.kind,
+                                HirExprKind::Call {
+                                    callee: Callee::Intrinsic(IntrinsicKind::TeeTdxGetQuote),
+                                    ..
+                                }
+                            );
+                        });
+                    }
+                }
+                if missing_quote_window {
+                    error(
+                        ErrorCode::E0609_BOOT_IMAGE_LINK_FAILED,
+                        "__silex_tdx_get_quote: undefined external symbol without --boot-dma-shared",
+                    );
+                } else if !valid {
                     error(
                         ErrorCode::E0607_BINARY_VERIFY_FAILED,
                         if mode.windows.dma_bytes().is_some() {

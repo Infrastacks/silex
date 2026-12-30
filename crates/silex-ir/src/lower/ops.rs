@@ -675,6 +675,7 @@ impl Cx<'_, '_> {
             K::TeePvalidate => self
                 .b
                 .one(I32, IrInst::TeePvalidate(input[0], input[1], input[2])),
+            K::TeeTdxGetQuote => self.b.one(I64, IrInst::TeeTdxGetQuote(input.try_into()?)),
             K::TeeSnpGuestRequest => self
                 .b
                 .one(I64, IrInst::TeeSnpGuestRequest(input.try_into()?)),

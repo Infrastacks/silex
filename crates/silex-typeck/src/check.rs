@@ -4556,7 +4556,9 @@ impl FnChecker<'_, '_> {
         if (tee_mmio
             || matches!(
                 kind,
-                IntrinsicKind::TeeTdxGetReport | IntrinsicKind::TeeSnpGuestRequest
+                IntrinsicKind::TeeTdxGetReport
+                    | IntrinsicKind::TeeSnpGuestRequest
+                    | IntrinsicKind::TeeTdxGetQuote
             ))
             && triple != "x86_64-unknown-none-elf"
             || (kind.tee() || matches!(kind, IntrinsicKind::PioIn(_) | IntrinsicKind::PioOut(_)))
@@ -5236,6 +5238,7 @@ impl FnChecker<'_, '_> {
             | IntrinsicKind::CopyFromDma
             | IntrinsicKind::CopyToDma
             | IntrinsicKind::TeeSnpGuestRequest
+            | IntrinsicKind::TeeTdxGetQuote
             | IntrinsicKind::Declassify => sig.ret.space,
             IntrinsicKind::ArenaAlloc => hir_args[0].expr.ty.space,
             _ => join_space(sig.ret.space, arg_space),

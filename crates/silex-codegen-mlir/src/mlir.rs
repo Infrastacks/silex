@@ -162,6 +162,9 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
     }
     let mut inside = gpu;
     let mut globals = String::new();
+    if super::native_verify::uses_tdx_get_quote(ir) {
+        globals.push_str("  llvm.mlir.global external @__silex_tdx_get_quote() {dso_local} : i8\n");
+    }
     if super::native_verify::uses_tdx_report(ir) {
         globals.push_str("  llvm.mlir.global external @__silex_tdx_report() {dso_local} : i8\n");
     }
@@ -296,6 +299,20 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                 .flat_map(|b| &b.insts)
                 .any(|i| matches!(i.kind, Op::GpuWarpShuffleXor(..)));
             launch_guard(&mut text, cmp, limit, shuffle);
+        }
+        // Keep the relocation outside any conditional GetQuote block.
+        if fun
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.kind, Op::TeeTdxGetQuote(..)))
+        {
+            writeln!(
+                text,
+                r#"    %quote_anchor = llvm.mlir.addressof @__silex_tdx_get_quote : !llvm.ptr
+    llvm.inline_asm has_side_effects "", "r" %quote_anchor : (!llvm.ptr) -> ()"#
+            )
+            .unwrap();
         }
         for (bid, b) in fun.blocks.iter().enumerate() {
             for (n, i) in b.insts.iter().enumerate() {
@@ -510,6 +527,7 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
                     | Op::TeeSnpGuestRequest(..)
+                    | Op::TeeTdxGetQuote(..)
                     | Op::TeeTdxGetReport(..)
                     | Op::TeeTdcallRtmrExtend(..)
                         if gpu || !freestanding || target != "x86_64-unknown-none-elf" =>
@@ -561,6 +579,10 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                     }
                     Op::TeeSnpGuestRequest(args) => {
                         snp_guest_request(&mut text, &key, inst.outputs[0], *args);
+                        continue;
+                    }
+                    Op::TeeTdxGetQuote(args) => {
+                        tdx_get_quote(&mut text, &key, inst.outputs[0], *args);
                         continue;
                     }
                     Op::TeeTdxGetReport(args) => {
@@ -1582,6 +1604,82 @@ fn smp_dispatch(text: &mut String, key: &str, worker: &str, [input, len, out, si
     {t}old = llvm.atomicrmw _and {t}state, {t}mask release : !llvm.ptr, i64"#
     )
     .unwrap();
+}
+
+fn tdx_get_quote(
+    text: &mut String,
+    key: &str,
+    result: Value,
+    [dma, size, offset, count, ptr, len]: [Value; 6],
+) {
+    use super::llvm_ir::{SHARED_BIT, TDX_READ};
+    let t = format!("%quote{key}");
+    let regs = "!llvm.struct<(i64, i64, i64, i64, i64, i64, i64)>";
+    writeln!(text, r#"    {t}err = arith.constant -1 : i64
+    {t}bit = arith.constant {SHARED_BIT} : i64
+    {t}c0 = arith.constant 0 : i64
+    {t}c3 = arith.constant 3 : i64
+    {t}c2305843009213693951 = arith.constant 2305843009213693951 : i64
+    {t}c4096 = arith.constant 4096 : i64
+    {t}c2097152 = arith.constant 2097152 : i64
+    {t}c4095 = arith.constant 4095 : i64
+    {t}short = arith.cmpi eq, {len}, {t}c0 : i64
+    {t}large = arith.cmpi ugt, {len}, {t}c2305843009213693951 : i64
+    {t}badlen = arith.ori {t}short, {t}large : i1
+    {t}bytes = arith.shli {len}, {t}c3 : i64
+    {t}past = arith.addi {ptr}, {t}bytes : i64
+    {t}wrap = arith.cmpi ult, {t}past, {ptr} : i64
+    {t}dend = arith.addi {dma}, {size} : i64
+    {t}dwrap = arith.cmpi ult, {t}dend, {dma} : i64
+    {t}below = arith.cmpi ult, {ptr}, {t}dend : i64
+    {t}above = arith.cmpi ugt, {t}past, {dma} : i64
+    {t}cross = arith.andi {t}below, {t}above : i1
+    {t}nonempty = arith.cmpi ne, {size}, {t}c0 : i64
+    {t}overlap = arith.andi {t}cross, {t}nonempty : i1
+    {t}wrapped = arith.ori {t}wrap, {t}dwrap : i1
+    {t}invalid = arith.ori {t}wrapped, {t}badlen : i1
+    {t}reject = arith.ori {t}invalid, {t}overlap : i1
+    {result} = scf.if {t}reject -> (i64) {{
+      scf.yield {t}err : i64
+    }} else {{
+      {t}out = llvm.inttoptr {ptr} : i64 to !llvm.ptr
+      {t}minimum = arith.cmpi uge, {count}, {t}c4096 : i64
+      {t}maximum = arith.cmpi ule, {count}, {t}c2097152 : i64
+      {t}bits = arith.andi {count}, {t}c4095 : i64
+      {t}multiple = arith.cmpi eq, {t}bits, {t}c0 : i64
+      {t}range = arith.andi {t}minimum, {t}maximum : i1
+      {t}pages = arith.andi {t}range, {t}multiple : i1
+      {t}enough = arith.cmpi uge, {size}, {count} : i64
+      {t}limit = arith.subi {size}, {count} : i64
+      {t}fits = arith.cmpi ule, {offset}, {t}limit : i64
+      {t}inside = arith.andi {t}enough, {t}fits : i1
+      {t}addr = arith.addi {dma}, {offset} : i64
+      {t}lowbits = arith.andi {t}addr, {t}c4095 : i64
+      {t}aligned = arith.cmpi eq, {t}lowbits, {t}c0 : i64
+      {t}low = arith.cmpi ult, {t}addr, {t}bit : i64
+      {t}room = arith.subi {t}bit, {t}addr : i64
+      {t}bounded = arith.cmpi ule, {count}, {t}room : i64
+      {t}gpa = arith.andi {t}low, {t}bounded : i1
+      {t}address = arith.andi {t}aligned, {t}gpa : i1
+      {t}buffer = arith.andi {t}pages, {t}inside : i1
+      {t}valid = arith.andi {t}buffer, {t}address : i1
+      {t}status = scf.if {t}valid -> (i64) {{
+        {t}shared = arith.ori {t}addr, {t}bit : i64
+        {t}mask = arith.constant 15360 : i64
+        {t}op = arith.constant 65538 : i64
+        {t}regs = llvm.inline_asm has_side_effects "{TDCALL}", "{TDX_READ}" {t}c0, {t}mask, {t}c0, {t}op, {t}shared, {count}, {t}c0 : (i64, i64, i64, i64, i64, i64, i64) -> {regs}
+        {t}rax = llvm.extractvalue {t}regs[0] : {regs}
+        {t}r10 = llvm.extractvalue {t}regs[2] : {regs}
+        {t}ok = arith.cmpi eq, {t}rax, {t}c0 : i64
+        {t}vmm = arith.select {t}ok, {t}r10, {t}err : i64
+        llvm.store volatile {t}vmm, {t}out {{alignment = 8 : i64}} : i64, !llvm.ptr
+        scf.yield {t}rax : i64
+      }} else {{
+        llvm.store volatile {t}err, {t}out {{alignment = 8 : i64}} : i64, !llvm.ptr
+        scf.yield {t}err : i64
+      }}
+      scf.yield {t}status : i64
+    }}"#).unwrap();
 }
 
 fn tdx_get_report(text: &mut String, key: &str, result: Value, [data, dl, out, ol]: [Value; 4]) {

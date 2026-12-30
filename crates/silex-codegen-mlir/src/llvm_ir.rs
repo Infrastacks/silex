@@ -201,6 +201,9 @@ pub(crate) fn emit(
     if let Some(t) = target.map(super::llvm_triple) {
         writeln!(text, "target triple = \"{t}\"").unwrap();
     }
+    if super::native_verify::uses_tdx_get_quote(ir) {
+        text.push_str("@__silex_tdx_get_quote = external dso_local global i8\n");
+    }
     if super::native_verify::uses_tdx_report(ir) {
         text.push_str("@__silex_tdx_report = external dso_local global i8\n");
     }
@@ -554,6 +557,19 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
             }
             writeln!(text, "b{id}:").unwrap();
             if id == 0 {
+                // Anchor in the entry block even if LLVM folds away the calling branch.
+                if function
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .any(|i| matches!(i.kind, Op::TeeTdxGetQuote(..)))
+                {
+                    writeln!(
+                        text,
+                        r#"  call void asm sideeffect "", "r"(ptr @__silex_tdx_get_quote)"#
+                    )
+                    .unwrap();
+                }
                 for (bid, b) in function.blocks.iter().enumerate() {
                     for (n, i) in b.insts.iter().enumerate() {
                         if matches!(i.kind, Op::TeeTdxGetReport(..)) {
@@ -817,6 +833,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
                     | Op::TeeSnpGuestRequest(..)
+                    | Op::TeeTdxGetQuote(..)
                     | Op::TeeTdxGetReport(..)
                     | Op::TeeTdcallRtmrExtend(..)
                         if !freestanding
@@ -849,6 +866,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         format!("trunc i64 {tmp} to i32")
                     }
                     Op::TeeSnpGuestRequest(args) => snp_guest_request(&mut text, &key, *args),
+                    Op::TeeTdxGetQuote(args) => tdx_get_quote(&mut text, &key, *args),
                     Op::TeeTdxGetReport(args) => tdx_get_report(&mut text, &key, *args),
                     Op::TeeTdcallRtmrExtend(args) => rtmr_extend(&mut text, &key, *args),
                     Op::TeeTdcall(args) => tdcall(&mut text, &key, *args),
@@ -1968,6 +1986,72 @@ smp{key}advance:
   br i1 {t}all, label {t}release, label {t}join
 smp{key}release:
   {t}old = atomicrmw and ptr @__silex_smp_state, i64 -3 release, align 8"#).unwrap();
+}
+
+fn tdx_get_quote(
+    text: &mut String,
+    key: &str,
+    [dma, size, offset, count, ptr, len]: [Value; 6],
+) -> String {
+    let k = format!("quote{key}");
+    let t = format!("%{k}");
+    let regs = "{ i64, i64, i64, i64, i64, i64, i64 }";
+    writeln!(text,r#"  {t}short = icmp eq i64 {len}, 0
+  {t}large = icmp ugt i64 {len}, 2305843009213693951
+  {t}badlen = or i1 {t}short, {t}large
+  {t}bytes = shl i64 {len}, 3
+  {t}past = add i64 {ptr}, {t}bytes
+  {t}wrap = icmp ult i64 {t}past, {ptr}
+  {t}dend = add i64 {dma}, {size}
+  {t}dwrap = icmp ult i64 {t}dend, {dma}
+  {t}below = icmp ult i64 {ptr}, {t}dend
+  {t}above = icmp ugt i64 {t}past, {dma}
+  {t}cross = and i1 {t}below, {t}above
+  {t}nonempty = icmp ne i64 {size}, 0
+  {t}overlap = and i1 {t}cross, {t}nonempty
+  {t}wrapped = or i1 {t}wrap, {t}dwrap
+  {t}invalid = or i1 {t}wrapped, {t}badlen
+  {t}reject = or i1 {t}invalid, {t}overlap
+  br i1 {t}reject, label {t}fail, label {t}check
+{k}fail:
+  br label {t}done
+{k}check:
+  {t}out = inttoptr i64 {ptr} to ptr
+  {t}minimum = icmp uge i64 {count}, 4096
+  {t}maximum = icmp ule i64 {count}, 2097152
+  {t}bits = and i64 {count}, 4095
+  {t}multiple = icmp eq i64 {t}bits, 0
+  {t}range = and i1 {t}minimum, {t}maximum
+  {t}pages = and i1 {t}range, {t}multiple
+  {t}enough = icmp uge i64 {size}, {count}
+  {t}limit = sub i64 {size}, {count}
+  {t}fits = icmp ule i64 {offset}, {t}limit
+  {t}inside = and i1 {t}enough, {t}fits
+  {t}addr = add i64 {dma}, {offset}
+  {t}lowbits = and i64 {t}addr, 4095
+  {t}aligned = icmp eq i64 {t}lowbits, 0
+  {t}low = icmp ult i64 {t}addr, {SHARED_BIT}
+  {t}room = sub i64 {SHARED_BIT}, {t}addr
+  {t}bounded = icmp ule i64 {count}, {t}room
+  {t}gpa = and i1 {t}low, {t}bounded
+  {t}address = and i1 {t}aligned, {t}gpa
+  {t}buffer = and i1 {t}pages, {t}inside
+  {t}valid = and i1 {t}buffer, {t}address
+  br i1 {t}valid, label {t}call, label {t}bad
+{k}bad:
+  store volatile i64 -1, ptr {t}out, align 8
+  br label {t}done
+{k}call:
+  {t}shared = or i64 {t}addr, {SHARED_BIT}
+  {t}regs = call {regs} asm sideeffect "{TDCALL}", "{TDX_READ}"(i64 0, i64 15360, i64 0, i64 65538, i64 {t}shared, i64 {count}, i64 0)
+  {t}rax = extractvalue {regs} {t}regs, 0
+  {t}r10 = extractvalue {regs} {t}regs, 2
+  {t}ok = icmp eq i64 {t}rax, 0
+  {t}vmm = select i1 {t}ok, i64 {t}r10, i64 -1
+  store volatile i64 {t}vmm, ptr {t}out, align 8
+  br label {t}done
+{k}done:"#).unwrap();
+    format!("phi i64 [ -1, {t}fail ], [ -1, {t}bad ], [ {t}rax, {t}call ]")
 }
 
 fn tdx_get_report(text: &mut String, key: &str, [data, dl, out, ol]: [Value; 4]) -> String {

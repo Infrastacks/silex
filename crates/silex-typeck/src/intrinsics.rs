@@ -387,6 +387,7 @@ pub enum IntrinsicKind {
     TeeVmgexit,
     TeePvalidate,
     TeeSnpGuestRequest,
+    TeeTdxGetQuote,
     TeeTdxGetReport,
     TeeTdcallRtmrExtend,
     TeeTdcall,
@@ -514,6 +515,7 @@ impl IntrinsicKind {
                 | Self::TeePvalidate
                 | Self::TeeTdcall
                 | Self::TeeSnpGuestRequest
+                | Self::TeeTdxGetQuote
                 | Self::TeeTdxGetReport
                 | Self::TeeTdcallRtmrExtend
                 | Self::TeeTdxMmioRead(_)
@@ -780,6 +782,7 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "tee_snp_mmio_write_u64" => return Some(IntrinsicKind::TeeSnpMmioWrite(IntPrim::U64)),
         "tee_vmgexit" => return Some(IntrinsicKind::TeeVmgexit),
         "tee_pvalidate" => return Some(IntrinsicKind::TeePvalidate),
+        "tee_tdx_get_quote" => return Some(IntrinsicKind::TeeTdxGetQuote),
         "tee_snp_guest_request" => return Some(IntrinsicKind::TeeSnpGuestRequest),
         "tee_tdx_get_report" => return Some(IntrinsicKind::TeeTdxGetReport),
         "tee_tdcall_rtmr_extend" => return Some(IntrinsicKind::TeeTdcallRtmrExtend),
@@ -1321,7 +1324,7 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
             ],
             int_ty(IntPrim::U32),
         ),
-        K::TeeSnpGuestRequest => sig(
+        K::TeeSnpGuestRequest | K::TeeTdxGetQuote => sig(
             vec![
                 IntrinsicParam {
                     mode: ParamMode::Inout,
