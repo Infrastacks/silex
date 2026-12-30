@@ -1,8 +1,8 @@
-# Silex language specification v2.17.0
+# Silex language specification v2.18.0
 
-## v2.17 Implementation Parity Matrix
+## v2.18 Implementation Parity Matrix
 
-The compiler and all ten Cargo workspace packages share version `2.17.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
+The compiler and all ten Cargo workspace packages share version `2.18.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
 
 | Area | Implemented in silexc | Deferred or limited |
 |---|---|---|
@@ -49,7 +49,8 @@ The compiler and all ten Cargo workspace packages share version `2.17.0`. The CL
 | Floating-point & portable SIMD (M74, M78, M83, M86, M90) | `f32`/`f64`, storage-only `f16`/`bf16` (with portable `uint16_t*` C-ABI for `Slice[bf16]`/`MutSlice[bf16]`/`inout bf16`/`#[repr(C)]` fields; `let`/`copy`/`-> bf16` and `@enclave` `bf16` C params rejected with `E0601`), `v4f32`/`v8f32`/`v8f16`/`v8bf16`/`v16i8`/`v4i32`, zero-`libm` deterministic activations, unfused `simd_mul_add_*`, `simd_dot_i8x16`/`simd_dot_q4x16`, `simd_dot_acc_*` (register-only `V8I8` + `SIMD_UNPACK_Q4X16`), `simd_load`/`store_bf16x8`, register-only `SIMD_BF16X8_TO_F32X8`, `simd_f32x8_to_bf16x8`, `simd_load`/`store`/`add_i32x4`, strictly non-wrapping scaled-loop bounds/overflow elision, NaN-safe refinements, DMA SIMD taint, enclave temp wiping | `riscv32imac` and `thumbv7em` `f64`/math and unsupported SPIR-V packed `v8bf16`/`v4i32` ops reject upfront with `E0604` |
 | GPU `@gpu_shared` & race checking (M75) | Workgroup `@gpu_shared` SRAM (`E0238`, entry/exit zeroing), `gpu_barrier()`, `gpu_warp_shuffle_xor_f32`, `gpu_mma_f16_f32`, IR divergence analysis (`E0237`), static race checking (`E0219`), lockstep `--gpu=sim` race detection | Driver/runtime must clear residual SRAM on hardware fault or host cancellation |
 | Freestanding micro-VM & TEE boot harness (M76, M102, M111, M116, M125, M129, M130, M132, M134, M136, M137) | Pure-Rust ELF64 PVH/Multiboot2 image builder (`--boot-format=pvh\|multiboot2`, `E0609`) with 4 KiB hardware `W^X` paging, stack guard page, and optional uncached MMIO/DMA windows, plus pure-Rust IGVM v1 guest emitters for SEV-SNP (`--boot-format=igvm --boot-tee=sev-snp`, C-bit 51 W^X paging, GHCB MSR zero-`hlt` termination stub, 4 KiB SEV-SNP VMSA at `0xFFFFFFFFF000`) and Intel TDX (`--boot-tee=tdx`), both with one BSP, up to 63 APs (`--boot-vcpus=<1..64>`), `tee_smp_run` work dispatch to all vCPUs, optional shared MMIO/DMA windows, guest `PSC`/`MapGPA` conversion of the DMA window and fatal `#VC`/`#VE` handlers. Eight `tee_tdx_mmio_*` and eight `tee_snp_mmio_*` intrinsics request trapping MMIO from a TDX or SEV-SNP guest. Each SEV-SNP vCPU uses its own guarded GHCB page | `x86_64-unknown-none-elf` `--freestanding --release --emit=exe` only; IGVM rejects `pio_*` with `E0604`. IGVM DMA memory has untrusted, host-controlled initial contents. APs run only `tee_smp_run` workers, and the host can stop any vCPU. Interrupt and exception handlers must not use the GHCB. No live KVM SEV-SNP or TDX boot |
-| Guest attestation requests (M140, M141) | `tee_tdx_get_report` requests a local `TDREPORT_STRUCT` in a TDX guest. `tee_snp_guest_request` sends one SEV-SNP guest message. The linear `std.tee::SnpGuestChannel` seals report requests and opens responses with AES-256-GCM | `x86_64-unknown-none-elf` `--freestanding --release` only for the two intrinsics. The caller supplies each VMPCK once. Extraction from the secrets page, `KEY_SEL` values other than 1, certificates (`0x8000_0012`) and TDX `GetQuote` are deferred |
+| Guest attestation requests (M140, M141, M144–M146) | `tee_tdx_get_report` requests a local `TDREPORT_STRUCT` in a TDX guest. `tee_snp_guest_request` sends one SEV-SNP guest message. The linear `std.tee::SnpGuestChannel` seals report requests and opens responses with AES-256-GCM. `tee_snp_take_vmpck` moves a VMPCK out of the secrets page. `tee_snp_extended_guest_request` also returns certificates, which `core.tee::parse_snp_cert_table` locates. `tee_tdx_get_quote` submits a TDX `GetQuote` request | `x86_64-unknown-none-elf` `--freestanding --release` only for the five intrinsics. Only the boot vCPU can call the three new intrinsics and `tee_snp_guest_request`. No interrupt-driven `GetQuote` completion. No test on physical hardware |
+| SEV-SNP VLEK reports (M145) | `snp_channel_seal_report_request_ex` with `SNP_KEY_SEL_VLEK`, and the sealed `std.tee::verify_sev_snp_report_with_vlek_chain` with a mandatory ASVK CRL and an exact `csp_id` | Milan and Genoa only. Turin is rejected until AMD publishes its VLEK profile. The caller supplies the ARK, the CRL and the time |
 | Intel TDX Quote v5 (M133, M138, M142) | `core.tee::parse_tdx_quote_v5` and the sealed `std.tee::verify_tdx_quote_v5_with_pcs` for TD 1.0 (584-byte) and TD 1.5 (648-byte) bodies, with signed Intel PCS collateral, checks on both TCB SVNs, updates to a newer TDX module version, a service TD policy, an anti-downgrade option and an opt-in `TD_RELAUNCH_ADVISED` result (`verify_tdx_quote_v5_with_pcs_ex`) | Rejects `body_type = 4`, migratable TDs, module downgrades and, by default, an `OutOfDate` launch module (`TD_RELAUNCH_ADVISED`). The caller supplies current collateral, the root and the time |
 
 ### Virtual workspaces (M80, M82, M91)
@@ -667,7 +668,7 @@ The call executes `TDG.MR.REPORT` (leaf 4). It needs `cap Unsafe` and the `x86_6
 - The stack must be private memory where the virtual address equals the guest physical address. The Silex TDX entry stub provides this. Another boot environment must do the same.
 - A `tee_smp_run` worker can call the intrinsic. Its 2,144 bytes of buffer space and a 256-byte reserve count toward the 12,288-byte limit of the worker.
 - An object that contains the call refers to `__silex_tdx_report`. Only an image with `--boot-format=igvm --boot-tee=tdx` provides this symbol. Every other image gives `E0609`.
-- `core.tee::parse_tdx_tdreport` reads the fields without verification. A remote party cannot check the MAC of a local report. The conversion to a quote is outside Silex.
+- `core.tee::parse_tdx_tdreport` reads the fields without verification. A remote party cannot check the MAC of a local report. To request a quote for the report, see `tee_tdx_get_quote` below.
 
 #### SEV-SNP guest requests and report channel (M141)
 
@@ -686,7 +687,7 @@ The call sends the GHCB exit `SNP_GUEST_REQUEST` (`0x8000_0011`) with a request 
 |---|---|---|
 | 0 | No error, if `out[0]` is also 0 | Copy the response page to private memory, and open that copy. |
 | `2 << 32` (`BUSY`) | The hypervisor asks for a later attempt | Send the identical request page again, with a limit on the number of attempts. |
-| `1 << 32` (`INVALID_LEN`) | The hypervisor rejects the length | Do not retry. Call `snp_channel_retire`. |
+| `1 << 32` (`INVALID_LEN`) | The hypervisor rejects the length | Do not retry. Call `snp_channel_retire`. Only the extended request below gives this value another meaning. |
 | Any other value | Firmware or hypervisor error | Do not retry. Call `snp_channel_retire`. |
 
 An object that contains the call refers to `__silex_snp_guest_req`. The linker provides it only for `--boot-format=igvm --boot-tee=sev-snp` with `--boot-dma-shared` (`E0609` otherwise). A `--boot-mmio` window is not needed. The call uses the GHCB page of the calling vCPU, and shares that page with `tee_snp_mmio_*`. `tee_smp_run` workers cannot use DMA memory and therefore cannot make this call.
@@ -697,6 +698,7 @@ An object that contains the call refers to `__silex_snp_guest_req`. The linker p
 snp_channel() -> SnpGuestChannel
 snp_channel_init(inout ch: SnpGuestChannel@enclave, inout vmpck: MutSlice[u8]@enclave, copy vmpck_id: u8, copy max_requests: u32, let d: cap Declassify) -> bool
 snp_channel_seal_report_request(inout ch: SnpGuestChannel@enclave, let report_data: Slice[u8]@host, copy vmpl: u32, inout req_page: MutSlice[u8]@host, let d: cap Declassify) -> bool
+snp_channel_seal_report_request_ex(inout ch: SnpGuestChannel@enclave, let report_data: Slice[u8]@host, copy vmpl: u32, copy key_sel: u8, inout req_page: MutSlice[u8]@host, let d: cap Declassify) -> bool
 snp_channel_open_report_response(inout ch: SnpGuestChannel@enclave, let resp_page: Slice[u8]@host, inout out_report: MutSlice[u8]@host, let d: cap Declassify) -> bool
 snp_channel_has_pending(let ch: SnpGuestChannel@enclave, let d: cap Declassify) -> bool
 snp_channel_is_retired(let ch: SnpGuestChannel@enclave, let d: cap Declassify) -> bool
@@ -704,16 +706,135 @@ snp_channel_retire(inout ch: SnpGuestChannel@enclave)
 snp_channel_drop(sink ch: SnpGuestChannel@enclave)
 ```
 
-- **Single handoff.** `snp_channel_init` needs a 32-byte VMPCK that has never encrypted a message, because every channel starts at sequence number 1. It wipes `vmpck` on every return. Until `v2.18.0+`, Silex does not extract the key from the secrets page, so the caller must ensure that each key reaches exactly one channel and that no other copy is used. The compiler cannot check this rule.
+- **Single handoff.** `snp_channel_init` needs a 32-byte VMPCK that has never encrypted a message, because every channel starts at sequence number 1. It wipes `vmpck` on every return. Take the key with `tee_snp_take_vmpck` (see below), and call `snp_channel_init` only if that call returned `true`. `snp_channel_init` does not reject an all-zero key. The caller must ensure that each key reaches exactly one channel and that no other copy is used. The compiler cannot check this rule.
 - `vmpck_id` is 0 to 3. `max_requests` is 1 to 8,388,608. Later requests retire the channel. An invalid argument also retires a new channel.
-- A sealed request has type 5, an odd sequence number, the 64 bytes of `report_data`, the VMPL (0 to 3) and `KEY_SEL = 1`, which selects a VCEK signature.
+- A sealed request has type 5, an odd sequence number, the 64 bytes of `report_data`, the VMPL (0 to 3) and `KEY_SEL`. `snp_channel_seal_report_request` always uses `SNP_KEY_SEL_VCEK` (1). `snp_channel_seal_report_request_ex` also accepts `SNP_KEY_SEL_VLEK` (2). Any other value returns `false`, clears the page and leaves a ready channel ready.
 - Only one request can be pending. A second seal returns `false` and changes neither the page nor the channel. Other failures clear a page of 4,096 bytes.
-- `snp_channel_open_report_response` needs a 4,096-byte page and a 1,184-byte output. It checks the header, the next even sequence number, the authentication tag, the firmware status, the report size, the VMPL and the report data. On any failure it retires the channel and clears a 1,184-byte output.
-- A successful open does not verify the signature of the report. Use `verify_sev_snp_report_with_chain_ex`. Both this function and `core.tee::parse_sev_snp_report` accept only `VMPL == 0`, so request VMPL 0 if Silex must verify the report.
+- `snp_channel_open_report_response` needs a 4,096-byte page and a 1,184-byte output. It checks the header, the next even sequence number, the authentication tag, the firmware status, the report size, the VMPL, the report data and the `SIGNING_KEY` field of the report. That field must be 0 for a VCEK request and 1 for a VLEK request. On any failure it retires the channel and clears a 1,184-byte output.
+- A successful open does not verify the signature of the report. Use `verify_sev_snp_report_with_chain_ex` for a VCEK report and `verify_sev_snp_report_with_vlek_chain` for a VLEK report. Both functions and `core.tee::parse_sev_snp_report` accept only `VMPL == 0`, so request VMPL 0 if Silex must verify the report.
 
 The seal and open calls fit the default 16,384-byte stack limit only with a small caller. For a complete exchange in a guest, set a larger `--max-stack-bytes`, which also sets the size of the boot stack.
 
 The checks interpret emitted guest instructions, compare the messages with OpenSSL 3, and use synthetic reports and certificates. No SEV-SNP or TDX hardware produced a report in these tests.
+
+#### SEV-SNP message key from the secrets page (M144)
+
+```text
+tee_snp_take_vmpck(copy vmpck_id: u8, inout dst: MutSlice[u8]@enclave) -> bool
+```
+
+The call moves the 32-byte VMPCK `vmpck_id` (0 to 3) from the SEV-SNP secrets page to `dst`. It needs `cap Unsafe` and the same target as `tee_tdx_get_report`.
+
+| Condition | Result | `dst` | Secrets page |
+|---|---|---|---|
+| `dst.len` is not 32, or `dst` wraps or overlaps the secrets page | `false` | Unchanged | Not read |
+| `vmpck_id` is above 3, the page version is not 2 to 5, or `IMI_EN` is set | `false` | Zero | Unchanged |
+| The slot is all zero, for example after an earlier call | `false` | Zero | Unchanged |
+| Otherwise | `true` | The key | The slot is zero. The other slots are unchanged. |
+
+- **Use it at startup.** Call it on the boot vCPU before the program starts other work, and pass the key directly to `snp_channel_init`. The compiler rejects the call in a `tee_smp_run` worker, also through a helper function (`E0604`).
+- **`cap Unsafe` is the boundary.** The holder can still build an `mmio_region` that covers the secrets page. Such code can read or restore a key, and Silex does not prevent it.
+- **Register residue.** The key passes through CPU registers. The call wipes the slot, but it does not clear registers, and the compiler can spill a register to the private stack. Private guest memory and the VMSA are encrypted, but later code in the guest could read such a copy.
+- An object that contains the call refers to `__silex_snp_secrets`, even if the call is in a function or branch that never runs. Only `--boot-format=igvm --boot-tee=sev-snp` provides the symbol (`E0609` otherwise). The reference also makes the secrets page writable in the page tables. In every other image the page stays read-only. It is never executable.
+
+#### Extended SEV-SNP guest request and certificates (M145)
+
+```text
+tee_snp_extended_guest_request(inout dma: MutSlice[u8]@dma_shared, copy req_offset: usize, copy resp_offset: usize, copy certs_offset: usize, copy certs_pages: usize, inout out: MutSlice[u64]@host) -> u64
+```
+
+The call sends the GHCB exit `SNP_EXTENDED_GUEST_REQUEST` (`0x8000_0012`). It follows the rules of `tee_snp_guest_request`, with these differences:
+
+- `out` needs at least three words.
+- `certs_offset` selects 1 to 512 complete pages for the certificate table. This range must be 4 KiB-aligned, inside `dma`, and separate from the request page, the response page and the GHCB pages. Ranges can touch.
+- A return value of `u64::MAX` means that no exit was made. If `out` is valid but a page is not, the first three words are 0.
+- After a return value of 0, `out[0]` is `SW_EXITINFO1`, which holds the address of the request page. It is not a status. `out[1]` is `SW_EXITINFO2`. `out[2]` is the required page count, or 0 unless `out[1]` is exactly `1 << 32`.
+
+| `out[1]` | Meaning | Action |
+|---|---|---|
+| 0 | No error | Copy the response and the certificates to private memory once, and use only that copy. |
+| `1 << 32` (`ENOSPC`) | The certificate range is too small | Send the identical request page again with more certificate pages. |
+| `2 << 32` (`BUSY`) | The hypervisor asks for a later attempt | Send the identical request page again, with a limit on the number of attempts. |
+| Any other value | Firmware or hypervisor error | Do not retry. Call `snp_channel_retire`. |
+
+The `ENOSPC` rule applies only to `0x8000_0012`. The channel stays pending, and the following rules apply:
+
+- Never seal the request again. A new seal would use another sequence number.
+- The host supplies `out[2]`. Accept it only if it is larger than the previous `certs_pages`, at most 512, and fits in the DMA window.
+- Limit the number of attempts. You can also send the same page with `tee_snp_guest_request`, and get the certificates another way.
+- For `tee_snp_guest_request` (`0x8000_0011`), `1 << 32` still means `INVALID_LEN` and is final.
+
+The linker symbol is `__silex_snp_guest_req`, with the same conditions as for `tee_snp_guest_request`. `tee_smp_run` workers cannot make this call.
+
+```text
+struct SnpCertSpan { offset: usize, len: usize }
+struct UnverifiedSnpCertTable { vcek, vlek, ask, ark, crl: Option[SnpCertSpan], entry_count: usize }
+parse_snp_cert_table(let raw: Slice[u8]) -> Option[UnverifiedSnpCertTable]
+```
+
+`core.tee::parse_snp_cert_table` needs no capability. Clear the certificate range before the request, because the host can write only a 24-byte terminator. Then parse a private copy.
+
+- `raw` has 24 to 2,097,152 bytes. The table has at most 15 entries of 24 bytes and then an all-zero entry.
+- GUIDs use the RFC 4122 byte order. The mixed-endian form of a known GUID counts as unknown.
+- Each entry needs a nonzero length and a range after the table and inside `raw`. Two entries must not overlap or have the same GUID. These rules also apply to unknown GUIDs, which are then ignored.
+- The spans are unverified. The `ark` span comes from the host. Never pass it as the trusted root. Pin the ARK in the caller.
+
+#### SEV-SNP reports signed with a VLEK (M145)
+
+```text
+verify_sev_snp_report_with_vlek_chain(let raw_report: Slice[u8], let vlek_der: Slice[u8], let asvk_der: Slice[u8], let trusted_ark_der: Slice[u8], let asvk_crl_der: Slice[u8], copy now_utc_secs: u64, copy expected_generation: u8, let expected_csp_id: Slice[u8], let expected_report_data: Slice[u8], let expected_measurement: Slice[u8], copy min_tcb: u64) -> Option[VerifiedSevSnpVlekIdentity]
+```
+
+`std.tee` verifies the ARK, ASVK and VLEK chain, the report signature and the policy offline:
+
+- `expected_generation` must be `SEV_SNP_GEN_MILAN_GENOA`. Turin and unknown values are rejected.
+- `asvk_crl_der` is mandatory. It must be a complete CRL that the ARK signed, be current at `now_utc_secs`, and not list the ASVK.
+- The report must name the VLEK in `SIGNING_KEY`. The VLEK certificate must match the reported TCB. It must have exactly one `csp_id` (OID `1.3.6.1.4.1.3704.1.5`) that equals `expected_csp_id`, which has 1 to 64 printable ASCII characters. It must not have a `hwID`.
+- `expected_report_data` has 64 bytes and `expected_measurement` has 48 bytes. Both must match. An empty value is rejected.
+- The rules of `parse_sev_snp_report` also apply, including `VMPL == 0`.
+
+`VerifiedSevSnpVlekIdentity` is sealed and is a different type from `VerifiedSevSnpIdentity`. It has no chip ID, because a VLEK identifies a cloud provider and not a chip. Read it with the `verified_snp_vlek_*` accessors: `version`, `guest_svn`, `policy`, `reported_tcb`, `launch_mit_vector`, `current_mit_vector`, `measurement` and `report_data`.
+
+The VCEK chain functions reject a VLEK report and a certificate with a `csp_id`. `verify_sev_snp_report_with_vcek` takes a pinned key and does not check `SIGNING_KEY`.
+
+#### TDX GetQuote (M146)
+
+```text
+tee_tdx_get_quote(inout dma: MutSlice[u8]@dma_shared, copy buf_offset: usize, copy buf_size: usize, inout out: MutSlice[u64]@host) -> u64
+```
+
+The call submits `TDG.VP.VMCALL<GetQuote>` (`0x10002`) for a buffer in shared memory. It needs `cap Unsafe` and the same target as `tee_tdx_get_report`. The buffer must be 4 KiB-aligned and lie in `dma`. `buf_size` is a multiple of 4,096 from 4,096 to 2,097,152. QEMU's quote bridge currently accepts at most 128 KiB, so use a smaller buffer there. `out` needs at least one word and must not overlap `dma`.
+
+| Return value | `out[0]` | Meaning |
+|---|---|---|
+| `u64::MAX` | Unchanged | `out` is empty, wraps or overlaps `dma`. No call was made. |
+| `u64::MAX` | `u64::MAX` | The buffer is invalid. No call was made. |
+| Other nonzero value | `u64::MAX` | The TDX module rejected the call. |
+| 0 | Host status | The host answered. Only 0 means that it accepted the request. |
+
+An object that contains the call refers to `__silex_tdx_get_quote`. The linker provides it only for `--boot-format=igvm --boot-tee=tdx` with `--boot-dma-shared` (`E0609` otherwise). `tee_smp_run` workers cannot make this call.
+
+```text
+struct TdxGetQuoteHeader { status: u64, in_len: u32, out_len: u32 }
+encode_tdx_get_quote_header(copy in_len: u32, inout hdr: MutSlice[u8]) -> bool
+parse_tdx_get_quote_header(let buf: Slice[u8]) -> Option[TdxGetQuoteHeader]
+```
+
+The two `core.tee` functions need no capability. The buffer starts with a 24-byte little-endian header. The request data follows it, and the quote later replaces the request data.
+
+- `encode_tdx_get_quote_header` needs `hdr.len >= 24` and an `in_len` from 1,024 to 2,097,128. If only `in_len` is invalid, it clears the header.
+- `parse_tdx_get_quote_header` takes the header with the rest of the buffer, 24 to 2,097,152 bytes, and requires version 1. For status 0, `out_len` must be nonzero and fit after the header. For any other status, the returned `out_len` is 0.
+
+The host can complete the request after the call returns, so poll in two stages:
+
+1. If the return value and `out[0]` are both 0, the host owns the buffer. Do not write to it.
+2. Copy the 24-byte header to private memory and parse it, with a limit on the number of attempts. Continue only while the result is `Some` with `TDX_GET_QUOTE_STATUS_IN_FLIGHT`. `None` ends this stage, because a successful quote does not fit in 24 bytes.
+3. Copy the complete buffer to private memory once, and parse that copy. Use `buf[24..24 + out_len]` of the copy only if the status is 0.
+4. Reuse the buffer only after a valid success, or after status `0x8000_0000_0000_0000` or `0x8000_0000_0000_0001`. After a timeout, `None`, an unknown status or a status that is still in flight, do not use the buffer again until the guest stops. The host could still write to it.
+
+The quote is unverified. Pass it to `verify_tdx_quote_v5_with_pcs` or the v4 function with the report data that you requested.
+
+The tests for M144 to M146 run the emitted guest code on an instruction interpreter and use synthetic certificates and reports that OpenSSL 3 signed. They did not run on SEV-SNP or TDX hardware.
 
 #### Intel TDX Quote v5 (M133, M138, M142)
 

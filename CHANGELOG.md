@@ -2,6 +2,15 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.18.0] - 2026-12-30
+
+- **M144** adds `tee_snp_take_vmpck` for freestanding SEV-SNP guests under `cap Unsafe`. It moves one VMPCK from the SEV-SNP secrets page into `@enclave` memory and wipes the slot, so a second call for the same key fails. The linker maps the secrets page as writable only for images that use the intrinsic. The pinned test images do not change: the default PVH image, the private SEV-SNP and TDX IGVM images with 1, 2 and 64 vCPUs, and the `v2.15.0` SEV-SNP shared-window image have the same SHA-256 digests as before.
+- **M145** adds `tee_snp_extended_guest_request` (`0x8000_0012`), which also returns the host's certificate table, and the capability-free `core.tee::parse_snp_cert_table`. `snp_channel_seal_report_request_ex` can request a VLEK signature. `verify_sev_snp_report_with_vlek_chain` verifies a VLEK report offline for Milan and Genoa, with a pinned ARK, a mandatory ASVK CRL and an exact `csp_id`. It returns a separate identity type without a chip ID.
+- **M145 compatibility:** `snp_channel_open_report_response` now rejects a report whose `SIGNING_KEY` field does not match the requested key. This also applies to `snp_channel_seal_report_request`, which requests a VCEK signature. The VCEK chain verifiers now reject a certificate with a `csp_id`.
+- **M146** adds `tee_tdx_get_quote` for freestanding TDX guests under `cap Unsafe`. It submits a TDX `GetQuote` request in shared memory. The capability-free `core.tee::encode_tdx_get_quote_header` and `core.tee::parse_tdx_get_quote_header` handle the 24-byte header.
+- **M147** adds a three-lane `SILEX_SIM_SEED` release gate with 125 named mutants in 16 groups, CI and release coverage, and three mandatory MLIR smoke checks that also run `mlir-translate`. There are no new diagnostic codes or dependencies.
+- **Verification limits:** Tests ran the guest code on a deterministic instruction interpreter and checked synthetic evidence that OpenSSL 3 signed. CI verifies the MLIR with `mlir-opt` and `mlir-translate`. Nothing in this release was tested on physical AMD SEV-SNP, Intel TDX or NVIDIA GPU hardware.
+
 ## [2.17.0] - 2026-12-29
 
 - **M140** adds `tee_tdx_get_report` for freestanding TDX guests under `cap Unsafe`. It requests a local 1,024-byte `TDREPORT_STRUCT` for 64 bytes of report data. The compiler aligns the private buffers, clears the output on an error and wipes the buffers after each call. The object needs the linker symbol `__silex_tdx_report`, which only a TDX IGVM image provides.

@@ -55,12 +55,14 @@ silexc test [-p <name>|--package <name>] <file.sx|dir|silex.toml> [--no-cache] [
 
 Objects and archives from `--emit=obj` and `--emit=lib` that contain a `tee_snp_mmio_*` call leave the symbol `__silex_snp_ghcb` undefined. Only the Silex IGVM linker supports this symbol. It defines the page for `--boot-format=igvm --boot-tee=sev-snp` with at least one `--boot-mmio` window. Any other image gives `E0609` with `undefined external symbol`. Do not define the symbol yourself: the page must also be converted, registered and mapped as shared.
 
-Two other calls also leave a reserved symbol undefined. An image that does not meet the condition gives `E0609` with `undefined external symbol`:
+Five other calls also leave a reserved symbol undefined. An image that does not meet the condition gives `E0609` with `undefined external symbol`:
 
 | Call | Symbol | Image that provides it |
 |---|---|---|
-| `tee_snp_guest_request` | `__silex_snp_guest_req` | `--boot-format=igvm --boot-tee=sev-snp` with `--boot-dma-shared`. A `--boot-mmio` window is not needed. |
+| `tee_snp_guest_request`, `tee_snp_extended_guest_request` | `__silex_snp_guest_req` | `--boot-format=igvm --boot-tee=sev-snp` with `--boot-dma-shared`. A `--boot-mmio` window is not needed. |
+| `tee_snp_take_vmpck` | `__silex_snp_secrets` | `--boot-format=igvm --boot-tee=sev-snp`. The image then maps the secrets page as writable. |
 | `tee_tdx_get_report` | `__silex_tdx_report` | `--boot-format=igvm --boot-tee=tdx` |
+| `tee_tdx_get_quote` | `__silex_tdx_get_quote` | `--boot-format=igvm --boot-tee=tdx` with `--boot-dma-shared` |
 
 The requirement applies even if the length check of a call always fails.
 

@@ -215,7 +215,7 @@ fn external_lock_digest() {
         let name = field("name").unwrap();
         let version = field("version").unwrap();
         if local.remove(name) {
-            assert_eq!(version, "2.17.0");
+            assert_eq!(version, "2.18.0");
             assert!(field("source").is_none() && field("checksum").is_none());
         } else {
             let source = field("source").unwrap();
@@ -263,11 +263,11 @@ import json, subprocess, sys
 def report(*args):
     return json.loads(subprocess.check_output([sys.argv[1], *args, 'benchmarks/systems/verified_slice_parser.sx']))
 for doc in (report('check', '--no-cache', '--diag=json'), report('inspect', '--json')):
-    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.17.0'
+    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.18.0'
 sarif = report('check', '--no-cache', '--diag=sarif')
 assert sarif['version'] == '2.1.0'
 run, = sarif['runs']
-assert run['tool']['driver']['version'] == '2.17.0'
+assert run['tool']['driver']['version'] == '2.18.0'
 ", env!("CARGO_BIN_EXE_silexc")]).status().unwrap();
     assert!(status.success());
 }
@@ -301,19 +301,596 @@ fn steps<'a>(job: &[&'a str]) -> Vec<Vec<&'a str>> {
 fn strip_shell_comment(line: &str) -> &str {
     line.split('#').next().unwrap_or("").trim_start()
 }
-fn runs(line: &str, gate: &str) -> bool {
-    let line = strip_shell_comment(line);
-    line.contains("cargo test ")
-        && line
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .windows(2)
-            .any(|args| args == ["--test", gate])
+/// One `cargo test` command with explicit `--test` names. Its workflow, job, step
+/// and branch identify it, and never its length or the tests that it names.
+struct TestList {
+    release: bool,
+    job: &'static str,
+    step: &'static str,
+    /// The first and the last line around the commands in the step.
+    section: Option<(&'static str, &'static str)>,
+    /// Everything before the first `--test`.
+    command: &'static str,
+    /// Run every integration test from M64 onwards.
+    general: bool,
+    /// More tests that the list must run.
+    tests: &'static [&'static str],
 }
-/// The GPU list has 24 entries. Each general list has more than twice as many.
-fn general_list(line: &str) -> bool {
-    let line = strip_shell_comment(line);
-    line.contains("cargo test ") && line.split_whitespace().filter(|w| *w == "--test").count() >= 30
+const LINUX: Option<(&str, &str)> = Some((r#"if [ "$(uname -s)" = "Linux" ]; then"#, "else"));
+const MACOS: Option<(&str, &str)> = Some(("else", "fi"));
+const DEV: &str = "cargo test --offline --locked -p silexc --bin silexc";
+const RELEASE: &str = "cargo test --offline --locked --release -p silexc";
+const MACHO_STEP: &str = "Verify ARM64 Mach-O object and archive on both backends";
+const RELEASE_STEP: &str = "Run platform release gate tests (offline, locked)";
+const TEST_LISTS: [TestList; 8] = [
+    TestList {
+        release: false,
+        job: "check-and-test",
+        step: "Verify embedded std, native executables, FIFO workers, and silex-shell in release mode",
+        section: None,
+        command: RELEASE,
+        general: true,
+        tests: &[],
+    },
+    TestList {
+        release: false,
+        job: "native-macho",
+        step: MACHO_STEP,
+        section: None,
+        command: DEV,
+        general: true,
+        tests: &[
+            "m26", "m29", "m30", "m31", "m33", "m37", "m38", "m39", "m40", "m41", "m42", "m43",
+            "m44", "m45", "m46", "m47", "m48", "m49", "m50", "m51", "m52", "m56", "m57", "m58",
+            "m60", "m61", "m62", "m63",
+        ],
+    },
+    TestList {
+        release: false,
+        job: "native-macho",
+        step: MACHO_STEP,
+        section: None,
+        command: RELEASE,
+        general: true,
+        tests: &[],
+    },
+    TestList {
+        release: false,
+        job: "gpu-strict-validation",
+        step: "Verify binary SPIR-V and GPU suites with live Vulkan 1.2 validation",
+        section: None,
+        command: RELEASE,
+        general: false,
+        tests: &[
+            "m10_gpu",
+            "m75_gpu_shared",
+            "m78_simd_perf",
+            "m83_simd_bf16_blocked",
+            "m106_gpu_cc_spirv",
+            "m118_spv_bin_gpu_hardening",
+            "m121_gpu_rt_vk",
+            "m123_v212_fuzz_gate",
+            "m124_gpu_cc_activate",
+            "m125_igvm_shared_windows",
+            "m126_avx512_vnni",
+            "m127_v213_fuzz_gate",
+        ],
+    },
+    TestList {
+        release: false,
+        job: "wasm-strict-validation",
+        step: "Run M23, M28, M29, M32, M33, M40, M44, M45 and M48 (wasi_entropy, stream I/O, WasiFd path_open, exact imports, Node digest and rejection controls)",
+        section: None,
+        command: "SILEX_REQUIRE_WASM_TOOLS=1 cargo test --offline --locked -p silexc",
+        general: false,
+        tests: &[
+            "m23", "m28", "m29", "m32", "m33", "m40", "m44", "m45", "m48",
+        ],
+    },
+    TestList {
+        release: true,
+        job: "test",
+        step: RELEASE_STEP,
+        section: LINUX,
+        command: RELEASE,
+        general: true,
+        tests: &[],
+    },
+    TestList {
+        release: true,
+        job: "test",
+        step: RELEASE_STEP,
+        section: MACOS,
+        command: DEV,
+        general: true,
+        tests: &["m49", "m51", "m60", "m61", "m62", "m63"],
+    },
+    TestList {
+        release: true,
+        job: "test",
+        step: RELEASE_STEP,
+        section: MACOS,
+        command: RELEASE,
+        general: true,
+        tests: &[],
+    },
+];
+/// Every list runs these gates, whatever its size. They are named here so that
+/// the removal of a test file cannot remove the requirement.
+const REQUIRED: [&str; 20] = [
+    "m128_fs_read_enclave_strict",
+    "m129_igvm_guest_psc_mapgpa",
+    "m130_tee_guest_ops",
+    "m131_v214_fuzz_gate",
+    "m132_snp_ghcb_mmio",
+    "m133_tdx_quote_v5",
+    "m134_igvm_multi_vcpu",
+    "m135_v215_fuzz_gate",
+    "m136_igvm_smp_dispatch",
+    "m137_snp_per_ap_ghcb",
+    "m138_tdx_v5_cross_module",
+    "m139_v216_fuzz_gate",
+    "m140_tdx_get_report",
+    "m141_snp_guest_request",
+    "m142_tdx_v5_relaunch_advised",
+    "m143_v217_fuzz_gate",
+    "m144_snp_take_vmpck",
+    "m145_snp_ext_vlek",
+    "m146_tdx_get_quote",
+    "m147_v218_fuzz_gate",
+];
+/// The general lists also run these gates.
+const REQUIRED_GENERAL: [&str; 10] = [
+    "m119_v211_fuzz_gate",
+    "m119b_f031_budget",
+    "m120_fs_strict_gpu_crls",
+    "m121_gpu_rt_vk",
+    "m122_avx_vnni_int8",
+    "m123_v212_fuzz_gate",
+    "m124_gpu_cc_activate",
+    "m125_igvm_shared_windows",
+    "m126_avx512_vnni",
+    "m127_v213_fuzz_gate",
+];
+
+/// The names of all integration tests.
+fn test_files() -> BTreeSet<String> {
+    fs::read_dir(root().join("crates/silexc/tests"))
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            name.strip_suffix(".rs").map(str::to_owned)
+        })
+        .collect()
+}
+fn milestone(test: &str) -> Option<u32> {
+    let digits = test.strip_prefix('m')?;
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    digits[..end].parse().ok()
+}
+/// The only step of a job with this name. Neither the job nor the step may be
+/// conditional or allowed to fail.
+fn named_step<'a>(workflow: &'a str, job_name: &str, name: &str) -> Result<Vec<&'a str>, String> {
+    let job = job(workflow, job_name);
+    for key in ["    if:", "    continue-on-error:"] {
+        if job.iter().any(|line| line.starts_with(key)) {
+            return Err(format!("{job_name} has {key}"));
+        }
+    }
+    let title = format!("      - name: {name}");
+    let mut found = steps(&job);
+    found.retain(|step| step[0] == title);
+    let [step] = &found[..] else {
+        return Err(format!("{} steps {name} in {job_name}", found.len()));
+    };
+    for key in ["if:", "continue-on-error:", "shell:"] {
+        let key = format!("        {key}");
+        if step.iter().any(|line| line.starts_with(&key)) {
+            return Err(format!("step {name} has {key}"));
+        }
+    }
+    Ok(step.clone())
+}
+/// The active lines of a step, without the `run:` key.
+fn active_lines<'a>(step: &[&'a str]) -> Vec<&'a str> {
+    step.iter()
+        .map(|line| strip_shell_comment(line).trim())
+        .map(|line| line.strip_prefix("run: ").unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+/// The lines between the only `first` line and the `last` line at the same `if`
+/// depth.
+fn section<'a, 'b>(lines: &'b [&'a str], first: &str, last: &str) -> Result<&'b [&'a str], String> {
+    if lines.iter().filter(|line| **line == first).count() != 1 {
+        return Err(format!("no single section {first}"));
+    }
+    let start = lines.iter().position(|line| *line == first).unwrap() + 1;
+    let mut depth = 0;
+    let len = lines[start..].iter().position(|line| {
+        if depth == 0 && *line == last {
+            return true;
+        }
+        match *line {
+            "fi" => depth -= 1,
+            line if line.starts_with("if ") => depth += 1,
+            _ => {}
+        }
+        false
+    });
+    let len = len.ok_or_else(|| format!("section {first} has no {last}"))?;
+    Ok(&lines[start..start + len])
+}
+fn explicit_list(line: &str) -> bool {
+    line.contains("cargo test ") && line.contains(" --test ")
+}
+
+/// Every list is in its place and runs every test that it must run.
+fn check_test_lists(ci: &str, release: &str) -> Result<(), String> {
+    let files = test_files();
+    for list in &TEST_LISTS {
+        let at = format!("{} / {} / {}", list.job, list.step, list.command);
+        let step = named_step(if list.release { release } else { ci }, list.job, list.step)?;
+        let lines = active_lines(&step);
+        let lines = match list.section {
+            Some((first, last)) => section(&lines, first, last)?,
+            None => &lines[..],
+        };
+        let prefix = format!("{} --test ", list.command);
+        let found: Vec<_> = lines.iter().filter(|l| l.starts_with(&prefix)).collect();
+        let [line] = found[..] else {
+            return Err(format!("{} commands: {at}", found.len()));
+        };
+        // Only `--test name` pairs may follow, so nothing can filter the tests
+        // or hide a failure.
+        let words: Vec<_> = line[list.command.len()..].split_whitespace().collect();
+        let mut tests = BTreeSet::new();
+        for pair in words.chunks(2) {
+            let ["--test", test] = pair else {
+                return Err(format!("{pair:?} in {at}"));
+            };
+            if !files.contains(*test) || !tests.insert(*test) {
+                return Err(format!("unknown or repeated {test} in {at}"));
+            }
+        }
+        let general = list.general.then_some(&REQUIRED_GENERAL[..]);
+        let mut required: BTreeSet<&str> = REQUIRED.iter().copied().collect();
+        required.extend(list.tests);
+        required.extend(general.into_iter().flatten());
+        if list.general {
+            let recent = files.iter().filter(|f| milestone(f) >= Some(64));
+            required.extend(recent.map(String::as_str));
+        }
+        if let Some(test) = required.difference(&tests).next() {
+            return Err(format!("missing {test} in {at}"));
+        }
+    }
+    // No other step has a list that this table does not describe.
+    for (workflow, release) in [(ci, false), (release, true)] {
+        let found = workflow
+            .lines()
+            .filter(|line| explicit_list(strip_shell_comment(line)))
+            .count();
+        let expected = TEST_LISTS.iter().filter(|l| l.release == release).count();
+        if found != expected {
+            return Err(format!("{found} test lists, not {expected}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_lists_reject_missing_tests() {
+    let ci = include_str!("../../../.github/workflows/ci.yml");
+    let release = include_str!("../../../.github/workflows/release.yml");
+    assert_eq!(check_test_lists(ci, release), Ok(()));
+    let mut lists = 0;
+    for (workflow, is_release) in [(ci, false), (release, true)] {
+        let lines: Vec<_> = workflow.lines().collect();
+        let error = |changed: &[&str]| {
+            let bad = changed.join("\n") + "\n";
+            assert_ne!(bad, workflow);
+            let result = if is_release {
+                check_test_lists(ci, &bad)
+            } else {
+                check_test_lists(&bad, release)
+            };
+            result.expect_err("accepted a changed list")
+        };
+        let with = |at: usize, line: &str| {
+            let mut changed = lines.clone();
+            changed[at] = line;
+            error(&changed)
+        };
+        for (at, line) in lines.iter().enumerate() {
+            if !explicit_list(strip_shell_comment(line)) {
+                continue;
+            }
+            lists += 1;
+            // Drop each required gate alone.
+            for gate in REQUIRED {
+                let bad = line.replace(&format!(" --test {gate}"), "");
+                let text = with(at, &bad);
+                assert!(text.starts_with(&format!("missing {gate} ")), "{text}");
+            }
+            // A short list is still the same list, so its size hides nothing.
+            let starts: Vec<_> = line.match_indices(" --test ").map(|(i, _)| i).collect();
+            for keep in [1, 10, starts.len() / 2, starts.len() - 1] {
+                let text = with(at, &line[..starts[keep]]);
+                assert!(text.starts_with("missing "), "{keep}: {text}");
+            }
+            with(at, "");
+            with(at, &line[..starts[0]]);
+            for suffix in [" || true", " -- --skip m147", " --no-run", " &"] {
+                with(at, &format!("{line}{suffix}"));
+            }
+            let start = line.len() - line.trim_start().len();
+            with(at, &format!("{}# {}", &line[..start], &line[start..]));
+            // The same command in another step does not count.
+            let step = (0..at)
+                .rfind(|&i| lines[i].starts_with("      - "))
+                .unwrap();
+            with(step, "      - name: Another step");
+            for key in ["        if: false", "        continue-on-error: true"] {
+                let mut changed = lines.clone();
+                changed.insert(step + 1, key);
+                error(&changed);
+            }
+        }
+    }
+    assert_eq!(lists, TEST_LISTS.len());
+    // Each other test of a general list is required too.
+    let line = ci
+        .lines()
+        .find(|line| line.contains(DEV) && explicit_list(line))
+        .unwrap();
+    for test in ["m26", "m64", "m103_tee_attest", "m119b_f031_budget"] {
+        let short = line.replacen(&format!(" --test {test} "), " ", 1);
+        let error = check_test_lists(&ci.replace(line, &short), release).unwrap_err();
+        assert!(error.starts_with(&format!("missing {test} ")), "{error}");
+    }
+}
+
+/// The unversioned tools that the tests use must be MLIR 18.
+const MLIR_18: [&str; 4] = [
+    "for tool in mlir-opt mlir-translate; do",
+    r#"sudo ln -sf "$(command -v "${tool}-18")" "/usr/local/bin/$tool""#,
+    r#""$tool" --version | grep -F 'LLVM version 18.'"#,
+    "done",
+];
+const MLIR_SCRIPT: &str = "scripts/mlir18-smoke.sh";
+const MLIR_BUILD: &str = "cargo build --offline --locked --release -p silexc";
+const MLIR_RUN: &str = "bash scripts/mlir18-smoke.sh ./target/release/silexc";
+
+/// Both workflows bind the tools to MLIR 18 before the first test, and run the
+/// shared smoke script with the compiler that they built.
+fn check_mlir_18(ci: &str, release: &str) -> Result<(), String> {
+    let strict = "gpu-strict-validation";
+    let install = "Install MLIR, SPIR-V validator, Vulkan header and disassembler tools";
+    let build = "Fetch locked Cargo dependencies & build silexc";
+    let smoke = "Validate and lower the v2.18 TEE intrinsics with MLIR 18";
+    let tests = "Verify binary SPIR-V and GPU suites with live Vulkan 1.2 validation";
+    let mut linux = vec![];
+    for step in [install, build, tests, smoke] {
+        let step = named_step(ci, strict, step)?;
+        linux.extend(active_lines(&step).into_iter().skip(1));
+    }
+    let order: Vec<_> = steps(&job(ci, strict))
+        .iter()
+        .filter_map(|step| step[0].strip_prefix("      - name: "))
+        .filter(|name| [install, build, smoke, tests].contains(name))
+        .map(str::to_owned)
+        .collect();
+    if order != [install, build, tests, smoke] {
+        return Err(format!("step order {order:?}"));
+    }
+    if !named_step(ci, strict, smoke)?.contains(&format!("        run: {MLIR_RUN}").as_str()) {
+        return Err("the CI smoke step has another command".into());
+    }
+    let step = named_step(release, "test", RELEASE_STEP)?;
+    let step = active_lines(&step);
+    let (first, last) = LINUX.unwrap();
+    for (name, lines, shell) in [
+        ("ci.yml", &linux[..], &linux[..]),
+        ("release.yml", section(&step, first, last)?, &step[1..]),
+    ] {
+        if shell.get(..2) != Some(&["|", "set -euo pipefail"][..]) {
+            return Err(format!("{name}: no strict shell mode"));
+        }
+        if lines.iter().any(|line| line.starts_with("set +")) {
+            return Err(format!("{name}: relaxed shell mode"));
+        }
+        let one = |what: &str| {
+            let found: Vec<_> = (0..lines.len()).filter(|&i| lines[i] == what).collect();
+            match found[..] {
+                [at] => Ok(at),
+                _ => Err(format!("{name}: {} of {what}", found.len())),
+            }
+        };
+        let tools = one(MLIR_18[0])?;
+        if lines.get(tools..tools + MLIR_18.len()) != Some(&MLIR_18[..]) {
+            return Err(format!("{name}: the MLIR tools are not pinned to 18"));
+        }
+        let test = lines.iter().position(|l| l.starts_with("cargo test "));
+        let (build, run) = (one(MLIR_BUILD)?, one(MLIR_RUN)?);
+        if !(test.is_some_and(|test| tools < test) && tools < build && build < run) {
+            return Err(format!("{name}: MLIR step order"));
+        }
+    }
+    Ok(())
+}
+
+/// A smoke program: its name, its output directory, the call that it must make
+/// and the text that its MLIR must contain.
+type Smoke = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+);
+const MLIR_SMOKES: [Smoke; 3] = [
+    (
+        "snp_take_vmpck_smoke",
+        "out_snp_take_vmpck",
+        "= tee_snp_take_vmpck(0u8, inout key[..]);",
+        &[
+            "llvm.mlir.global external @__silex_snp_secrets() {alignment = 4096 : i64, dso_local}",
+            "llvm.store volatile",
+        ],
+    ),
+    (
+        "snp_ext_guest_req_smoke",
+        "out_snp_ext_guest_req",
+        "= tee_snp_extended_guest_request(inout dma, 0usize, 4096usize, 8192usize, 2usize, inout words[..]);",
+        &[
+            ".byte 0xf3, 0x0f, 0x01, 0xd9",
+            "llvm.mlir.global external @__silex_snp_guest_req() {alignment = 4096 : i64, dso_local}",
+            "arith.constant 2147483666 : i64",
+            "arith.constant 128 : i8",
+            "arith.constant 8 : i8",
+            "arith.constant 28 : i8",
+        ],
+    ),
+    (
+        "tdx_get_quote_smoke",
+        "out_tdx_get_quote",
+        "= tee_tdx_get_quote(inout dma, 0usize, 8192usize, inout words[..]);",
+        &[
+            ".byte 0x66, 0x0f, 0x01, 0xcc",
+            "llvm.mlir.global external @__silex_tdx_get_quote() {dso_local} : i8",
+            "arith.constant 15360 : i64",
+            "arith.constant 65538 : i64",
+            "arith.constant 140737488355328 : i64",
+        ],
+    ),
+];
+/// The script must have exactly these commands, so none of them can be missing,
+/// conditional or allowed to fail.
+fn check_mlir_script(script: &str) -> Result<(), String> {
+    let mut expected: Vec<String> = [
+        "set -euo pipefail",
+        r#"silexc="${1:?usage: scripts/mlir18-smoke.sh <silexc>}""#,
+        r#"mlir_opt="$(command -v mlir-opt-18)""#,
+        r#"mlir_translate="$(command -v mlir-translate-18)""#,
+        r#""$mlir_opt" --version | grep -F 'LLVM version 18.'"#,
+        r#""$mlir_translate" --version | grep -F 'LLVM version 18.'"#,
+        r#"tmp="$(mktemp -d)""#,
+        r#"trap 'rm -rf "$tmp"' EXIT"#,
+        r#"cat > "$tmp/silex.toml" <<'EOF'"#,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    for (name, dir, call, checks) in MLIR_SMOKES {
+        let source = format!(r#"cat > "$tmp/{name}.sx" <<'EOF'"#);
+        let body = script.split_once(&format!("{source}\n"));
+        let body = body.and_then(|(_, rest)| rest.split_once("\nEOF\n"));
+        let calls = |(body, _): (&str, &str)| {
+            body.lines()
+                .any(|line| line.split("//").next().unwrap().contains(call))
+        };
+        if !body.is_some_and(calls) {
+            return Err(format!("{name} does not call {call}"));
+        }
+        let mlir = format!(r#""$tmp/{dir}/{name}.mlir""#);
+        let low = format!(r#""$tmp/{dir}/{name}.llvm.mlir""#);
+        expected.push(source);
+        expected.push(format!(
+            r#""$silexc" build --no-cache "$tmp/{name}.sx" --release --freestanding --target x86_64-unknown-none-elf --emit=mlir --out "$tmp/{dir}" --name {name}"#
+        ));
+        expected.extend(
+            checks
+                .iter()
+                .map(|text| format!("grep -Fq '{text}' {mlir}")),
+        );
+        expected.push(format!(
+            r#""$mlir_opt" --verify-diagnostics {mlir} >/dev/null"#
+        ));
+        expected.push(format!(
+            r#""$mlir_opt" --convert-scf-to-cf --canonicalize --convert-cf-to-llvm --convert-arith-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts {mlir} -o {low}"#
+        ));
+        expected.push(format!(
+            r#""$mlir_translate" --mlir-to-llvmir {low} >/dev/null"#
+        ));
+    }
+    let found = shell_commands(script.lines());
+    if found == expected {
+        return Ok(());
+    }
+    let at = found.iter().zip(&expected).position(|(a, b)| a != b);
+    let at = at.unwrap_or_else(|| found.len().min(expected.len()));
+    Err(format!(
+        "command {at}: {:?}, not {:?}",
+        found.get(at),
+        expected.get(at)
+    ))
+}
+
+#[test]
+fn mlir_18_smokes_run_in_both_workflows() {
+    let ci = include_str!("../../../.github/workflows/ci.yml");
+    let release = include_str!("../../../.github/workflows/release.yml");
+    let script = fs::read_to_string(root().join(MLIR_SCRIPT)).unwrap();
+    assert_eq!(check_mlir_18(ci, release), Ok(()));
+    assert_eq!(check_mlir_script(&script), Ok(()));
+    // The same change in either workflow must fail.
+    for (from, to) in [
+        (MLIR_RUN, "true"),
+        (MLIR_RUN, &format!("{MLIR_RUN} || true")),
+        (MLIR_RUN, &format!("# {MLIR_RUN}")),
+        (MLIR_18[0], "for tool in mlir-opt; do"),
+        ("${tool}-18", "${tool}"),
+        ("${tool}-18", "${tool}-19"),
+        (MLIR_18[2], r#""$tool" --version"#),
+        (MLIR_18[2], &format!("{} || true", MLIR_18[2])),
+        ("LLVM version 18.", "LLVM version 1"),
+    ] {
+        for (workflow, is_release) in [(ci, false), (release, true)] {
+            let bad = workflow.replace(from, to);
+            assert_ne!(bad, workflow, "{from}");
+            let result = if is_release {
+                check_mlir_18(ci, &bad)
+            } else {
+                check_mlir_18(&bad, release)
+            };
+            assert!(result.is_err(), "accepted {to}, release={is_release}");
+        }
+    }
+    let relaxed = release.replacen("set -euo pipefail", "set -u", 1);
+    assert!(check_mlir_18(ci, &relaxed).is_err());
+    // Every command of the script is required.
+    let lines: Vec<_> = script.lines().collect();
+    let mut heredoc = false;
+    for (i, line) in lines.iter().enumerate() {
+        let data = heredoc;
+        heredoc = line.ends_with("<<'EOF'") || (heredoc && *line != "EOF");
+        if data || line.is_empty() || line.starts_with('#') || line.ends_with('\\') {
+            continue;
+        }
+        for new in [
+            String::new(),
+            format!("{line} || true"),
+            format!("# {line}"),
+        ] {
+            let mut bad = lines.clone();
+            bad[i] = &new;
+            // A removed line can also leave an open here-document.
+            let bad = bad.join("\n") + "\n";
+            let result = std::panic::catch_unwind(|| check_mlir_script(&bad));
+            assert!(!matches!(result, Ok(Ok(()))), "accepted {new:?} for {line}");
+        }
+    }
+    for (from, to) in [
+        ("mlir-opt-18", "mlir-opt"),
+        ("mlir-translate-18", "mlir-translate"),
+        ("LLVM version 18.", "LLVM version"),
+        ("= tee_tdx_get_quote(", "= tee_tdx_get_report("),
+    ] {
+        let bad = script.replace(from, to);
+        assert_ne!(bad, script);
+        assert!(check_mlir_script(&bad).is_err(), "accepted {to}");
+    }
 }
 
 const SNP_SMOKE: [&str; 7] = [
@@ -326,14 +903,15 @@ const SNP_SMOKE: [&str; 7] = [
     r#"mlir-opt --verify-diagnostics "$tmp/out_mmio_snp/mmio_snp_smoke.mlir" >/dev/null"#,
 ];
 
-/// Complete commands of a `run: |` block, with continuations joined. Comments
-/// and here-document bodies are data, so they are left out.
+/// The complete commands of a `run: |` block.
 fn commands(step: &[&str]) -> Vec<String> {
-    let mut lines = step
-        .iter()
-        .skip_while(|line| **line != "        run: |")
-        .skip(1)
-        .map(|line| line.trim());
+    let run = step.iter().skip_while(|line| **line != "        run: |");
+    shell_commands(run.skip(1).copied())
+}
+/// Complete shell commands, with continuations joined. Comments and
+/// here-document bodies are data, so they are left out.
+fn shell_commands<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut lines = lines.map(str::trim);
     let mut out = Vec::new();
     while let Some(line) = lines.next() {
         if line.is_empty() || line.starts_with('#') {
@@ -527,85 +1105,8 @@ fn ci_contract() {
         "push:\n    branches:\n      - main\n      - dev\n  pull_request:\n  workflow_dispatch:"
     );
     ci::check(ci);
-    // Locate the general lists by job and size, not by a gate that they contain,
-    // so that a shortened or removed list fails.
-    for (workflow, name, expected) in [
-        (ci, "check-and-test", 1),
-        (ci, "native-macho", 2),
-        (release, "test", 3),
-    ] {
-        let lists: Vec<_> = job(workflow, name)
-            .into_iter()
-            .filter(|line| general_list(line))
-            .collect();
-        assert_eq!(lists.len(), expected, "general test lists in {name}");
-        for line in lists {
-            for gate in [
-                "m119_v211_fuzz_gate",
-                "m119b_f031_budget",
-                "m120_fs_strict_gpu_crls",
-                "m121_gpu_rt_vk",
-                "m122_avx_vnni_int8",
-                "m123_v212_fuzz_gate",
-                "m124_gpu_cc_activate",
-                "m125_igvm_shared_windows",
-                "m126_avx512_vnni",
-                "m127_v213_fuzz_gate",
-                "m128_fs_read_enclave_strict",
-                "m129_igvm_guest_psc_mapgpa",
-                "m130_tee_guest_ops",
-                "m131_v214_fuzz_gate",
-                "m132_snp_ghcb_mmio",
-                "m133_tdx_quote_v5",
-                "m134_igvm_multi_vcpu",
-                "m135_v215_fuzz_gate",
-                "m136_igvm_smp_dispatch",
-                "m137_snp_per_ap_ghcb",
-                "m138_tdx_v5_cross_module",
-                "m139_v216_fuzz_gate",
-                "m140_tdx_get_report",
-                "m141_snp_guest_request",
-                "m142_tdx_v5_relaunch_advised",
-                "m143_v217_fuzz_gate",
-            ] {
-                assert!(runs(line, gate), "missing {gate} in {name}: {line}");
-            }
-        }
-    }
-    // Every explicit list, including the GPU and WASM lists, runs the gates from
-    // v2.14 onwards.
-    for (workflow, expected) in [(ci, 5), (release, 3)] {
-        let lists: Vec<_> = workflow
-            .lines()
-            .filter(|line| {
-                let line = strip_shell_comment(line);
-                line.contains("cargo test ") && line.contains(" --test ")
-            })
-            .collect();
-        assert_eq!(lists.len(), expected);
-        for line in lists {
-            for gate in [
-                "m128_fs_read_enclave_strict",
-                "m129_igvm_guest_psc_mapgpa",
-                "m130_tee_guest_ops",
-                "m131_v214_fuzz_gate",
-                "m132_snp_ghcb_mmio",
-                "m133_tdx_quote_v5",
-                "m134_igvm_multi_vcpu",
-                "m135_v215_fuzz_gate",
-                "m136_igvm_smp_dispatch",
-                "m137_snp_per_ap_ghcb",
-                "m138_tdx_v5_cross_module",
-                "m139_v216_fuzz_gate",
-                "m140_tdx_get_report",
-                "m141_snp_guest_request",
-                "m142_tdx_v5_relaunch_advised",
-                "m143_v217_fuzz_gate",
-            ] {
-                assert!(runs(line, gate), "missing {gate}: {line}");
-            }
-        }
-    }
+    check_test_lists(ci, release).unwrap();
+    check_mlir_18(ci, release).unwrap();
     for smoke in [
         "out_rtmr/rtmr_smoke",
         "out_mmio/mmio_smoke",
@@ -620,12 +1121,6 @@ fn ci_contract() {
                 .any(|line| strip_shell_comment(line).contains(&cmd)),
             "missing active MLIR smoke validation: {cmd}"
         );
-    }
-    // No general list, and no other line with the M119 gate, is outside them.
-    for workflow in [ci, release] {
-        let count = |f: &dyn Fn(&str) -> bool| workflow.lines().filter(|l| f(l)).count();
-        assert_eq!(count(&general_list), 3);
-        assert_eq!(count(&|l| runs(l, "m119_v211_fuzz_gate")), 3);
     }
     // The Vulkan header and the SPIR-V tools must be present wherever a missing
     // tool fails the suites.
@@ -719,6 +1214,7 @@ fn ci_contract() {
     }
     // The v2.17 smokes follow. Each one checks its intrinsic, its exit sequence
     // and its link symbol before MLIR validation, and no command hides a failure.
+    // `check_mlir_18` covers the v2.18 smokes.
     let mut previous = verify;
     for (name, dir, call, checks) in [
         (
@@ -819,71 +1315,10 @@ fn ci_contract() {
     let first = at("test", &|line| line.starts_with("cargo test "));
     assert!(install < first && export < first);
     assert_eq!(release.matches("SILEX_REQUIRE_SPIRV_TOOLS").count(), 1);
-    let tests = strict
-        .iter()
-        .map(|line| strip_shell_comment(line))
-        .find(|line| line.contains("cargo test "))
-        .unwrap()
-        .split_whitespace()
-        .collect::<Vec<_>>();
-    for gate in [
-        "m118_spv_bin_gpu_hardening",
-        "m121_gpu_rt_vk",
-        "m123_v212_fuzz_gate",
-        "m124_gpu_cc_activate",
-        "m125_igvm_shared_windows",
-        "m126_avx512_vnni",
-        "m127_v213_fuzz_gate",
-        "m128_fs_read_enclave_strict",
-        "m129_igvm_guest_psc_mapgpa",
-        "m130_tee_guest_ops",
-        "m131_v214_fuzz_gate",
-        "m132_snp_ghcb_mmio",
-        "m133_tdx_quote_v5",
-        "m134_igvm_multi_vcpu",
-        "m135_v215_fuzz_gate",
-        "m136_igvm_smp_dispatch",
-        "m137_snp_per_ap_ghcb",
-        "m138_tdx_v5_cross_module",
-        "m139_v216_fuzz_gate",
-        "m140_tdx_get_report",
-        "m141_snp_guest_request",
-        "m142_tdx_v5_relaunch_advised",
-        "m143_v217_fuzz_gate",
-    ] {
-        assert!(
-            tests.windows(2).any(|args| args == ["--test", gate]),
-            "gpu-strict-validation {gate}"
-        );
-    }
     for expected in [
-        r#"doc["compiler_version"] == "2.17.0""#,
-        r#"run["tool"]["driver"]["version"] == "2.17.0""#,
+        r#"doc["compiler_version"] == "2.18.0""#,
+        r#"run["tool"]["driver"]["version"] == "2.18.0""#,
     ] {
         assert!(ci.contains(expected), "{expected}");
-    }
-    for (job, required) in [
-        ("wasm-strict-validation", &[44, 48][..]),
-        (
-            "native-macho",
-            &[
-                42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 56, 57, 58, 60, 61, 62, 63, 64, 65, 66,
-            ][..],
-        ),
-    ] {
-        let body = ci.split_once(&format!("\n  {job}:\n")).unwrap().1;
-        let tests = body
-            .lines()
-            .take_while(|line| line.is_empty() || line.starts_with("    "))
-            .find(|line| line.contains("cargo test "))
-            .unwrap()
-            .split_whitespace()
-            .collect::<Vec<_>>();
-        for m in required {
-            assert!(
-                tests.windows(2).any(|w| w == ["--test", &format!("m{m}")]),
-                "{job} m{m}"
-            );
-        }
     }
 }

@@ -1,5 +1,43 @@
 # Silex benchmarks
 
+## Silex v2.18.0 Zero-Regression Verification (`silexc 2.18.0`)
+
+Verified on Apple Silicon with `silexc 2.18.0`, `SILEX_CACHE_DIR=""` and `--no-cache`.
+
+| Image or binary | Size | Change from `v2.17.0` | SHA-256 |
+|---|---:|---|---|
+| Default PVH (`--boot-format=pvh`) | **12,288 B** | Byte-identical | `304194708754f6ae23dba166382c177b8c0cfb1eee309933be50468ac46c3b6c` |
+| Private SEV-SNP IGVM (`--boot-tee=sev-snp`) | **65,536 B** | Byte-identical | `b5c7a46efa72458e1d978671403c1f61f679f87c956127f46824140613d7f6b4` |
+| Private Intel TDX IGVM (`--boot-tee=tdx`) | **65,536 B** | Byte-identical | `65d25bd318d74f17e3241e346dd97c52fde919eb40c5c57f43c4efa40cfb8aea` |
+| Private SEV-SNP IGVM, 2 vCPUs | **69,632 B** | Byte-identical | `a799c0aa7d486d3fab0c43831f3dc0b21a7c08c28c38019e4aedc73d491747ae` |
+| Private SEV-SNP IGVM, 64 vCPUs | **331,776 B** | Byte-identical | `7397ee498ec6caa944b707632bb240e0e6856e6259dc6cff52fc9eddf797d4f8` |
+| Private Intel TDX IGVM, 2 vCPUs | **65,536 B** | Byte-identical | `1ca5e3d2f2bd5421a9369ff8db62c30c53a8246f7381f521165d0d4271dbcf59` |
+| Private Intel TDX IGVM, 64 vCPUs | **73,728 B** | Byte-identical | `93371facded01579791cf948e01709b2cb89c4545c8429f12dbdf493ecc7d8ca` |
+| `par_q4_matmul` (`--release`, macOS Arm64) | **70,392 B** | Same size | Not pinned |
+
+The byte-identity result covers the pinned images in this table and the pinned shared-window images. Images that use `tee_smp_run`, `tee_snp_mmio_*` or one of the attestation intrinsics have no pinned digest, so this release makes no byte-identity claim for them.
+
+| Limit | Measured | Maximum |
+|---|---:|---:|
+| `verify_sev_snp_report_with_vlek_chain` stack (`--dev` and `--release`) | **43,792 B** | 48,128 B |
+| `verify_tdx_quote_v5_with_pcs` stack (`--dev` and `--release`) | **87,616 B** | 98,304 B |
+| `verify_tdx_quote_v5_with_pcs_ex` stack (`--dev` and `--release`) | **94,032 B** | 98,304 B |
+| `verify_tdx_quote_v4_with_pcs` stack (`--dev` and `--release`) | **79,264 B** | 81,472 B |
+| `snp_channel_seal_report_request` stack (`--dev` and `--release`) | **12,672 B** | 16,384 B |
+| `snp_channel_seal_report_request_ex` stack (`--dev` and `--release`) | **12,400 B** | 16,384 B |
+| `snp_channel_open_report_response` stack (`--dev` and `--release`) | **13,760 B** | 16,384 B |
+| `silex_cc_verify_gpu_evidence` stack (`--dev` and `--release`) | **57,728 B** | 73,728 B |
+| SEV-SNP boot stub, 64 vCPUs, `tee_snp_mmio_*`, `tee_snp_take_vmpck` and `tee_snp_extended_guest_request` | **569 B** | 1,024 B |
+| Intel TDX boot stub, 64 vCPUs, `tee_tdx_get_report` and `tee_tdx_get_quote` | **540 B** | 1,024 B |
+| SEV-SNP page tables, 64 vCPUs | **30** | 64 |
+| SEV-SNP guest RAM, 64 vCPUs | **4,096,000 B** | Below the 16 MiB address limit |
+
+- Stack rows give the call chain of a small `main` that makes one call. The SEV-SNP image uses eight MMIO windows in separate 512 GiB regions. Both images use a 2 MiB DMA window. The `v2.17.0` TDX row had no DMA window, so do not compare the two TDX stub sizes.
+- Compared with `v2.17.0`, the v4 and v5 verifiers use 192 B more stack. `snp_channel_seal_report_request` uses 304 B more and `snp_channel_open_report_response` uses 48 B more.
+- **`TlsWireBuf`:** Unchanged at **108,416 B**.
+- No throughput or physical TEE measurements were taken for this release.
+- Replay the checks with `SILEX_CACHE_DIR="" SILEX_SIM_SEED=0x511e_7218 cargo test --offline --locked -p silexc --test m147_v218_fuzz_gate`. OpenSSL 3 must be first in `PATH`. The lockfile has 44 external packages and 54 packages in total.
+
 ## Silex v2.17.0 Zero-Regression Verification (`silexc 2.17.0`)
 
 Verified on Apple Silicon with `silexc 2.17.0`, `SILEX_CACHE_DIR=""` and `--no-cache`.

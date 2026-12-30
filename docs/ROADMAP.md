@@ -212,14 +212,20 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 - **M142** shipped `verify_tdx_quote_v5_with_pcs_ex` with an opt-in `TD_RELAUNCH_ADVISED` result and a separate identity type.
 - **M143** shipped the three-lane seeded release gate with 15 named mutants, CI and release parity, version update and documentation.
 
-## Release 20 — `v2.18.0+` planned
+## Release 20 — `v2.18.0` shipped (M144–M147)
 
-These items are deferred from `v2.17.0`:
+- **M144** shipped `tee_snp_take_vmpck`, which moves a VMPCK from the SEV-SNP secrets page into `@enclave` memory and wipes the source.
+- **M145** shipped `tee_snp_extended_guest_request`, `parse_snp_cert_table`, VLEK report requests and `verify_sev_snp_report_with_vlek_chain`.
+- **M146** shipped `tee_tdx_get_quote` and the `core.tee` functions for its header.
+- **M147** shipped the three-lane seeded release gate with 125 named mutants in 16 groups, mandatory MLIR lowering checks, CI and release parity, version update and documentation.
+
+## Release 21 — `v2.19.0+` planned
+
+These items are deferred from `v2.18.0`:
 
 - **Physical silicon CI:** KVM AMD SEV-SNP and Intel TDX boot tests, NVIDIA H100/B200 CUDA, NVML and Vulkan tests, and execution on AVX-VNNI-INT8 and AVX-512 VNNI CPUs.
-- **SEV-SNP message keys:** Extraction of the VMPCKs from the secrets page into `@enclave` memory. Until then, the caller of `snp_channel_init` must hand over each key only once.
-- **VLEK-signed reports:** Report requests with a `KEY_SEL` value other than 1.
-- **Quote transport:** The extended SEV-SNP guest request (`0x8000_0012`), which also returns certificates, and the TDX `GetQuote` hypercall.
+- **AMD Turin VLEK:** Verification of VLEK reports for Turin, after AMD publishes its certificate profile.
+- **Interrupt-driven TDX `GetQuote`:** Completion by event notification. Guests now poll with a limit.
 - **Device fault emulation:** Recovery from arbitrary trapping loads and stores remains out of scope for the fatal handlers.
 - **Extended TD 1.5 body:** The 885-byte quote body (`body_type = 4`), after its layout is confirmed against Intel DCAP.
 - **Blackwell multi-FWID evidence and SPDM 1.2:** `MultiTcbInfo` (`2.23.133.5.4.5`), SPDM 1.2 with the VCA transcript, and `NVDAOD` opaque v2, after checks against real hardware captures.
