@@ -1278,7 +1278,12 @@ pub mod snp {
                         }
                     }
                 }
-                if !escape && matches!(op, 0x3a | 0xc6 | 0x84 | 0x20 | 0x08 | 0x88 | 0xf6 | 0x80) {
+                if !escape
+                    && matches!(
+                        op,
+                        0x3a | 0xc6 | 0x84 | 0x20 | 0x08 | 0x0a | 0x22 | 0x88 | 0xf6 | 0x80
+                    )
+                {
                     width = 1;
                 }
                 if gs {
@@ -1418,6 +1423,14 @@ pub mod snp {
                 if matches!(op, 0x3a | 0x3b) {
                     self.cf = y < x;
                     self.zf = y == x;
+                    continue;
+                }
+                // OR and AND r8, r/m8 reload a SETcc result that Clang spilled.
+                if matches!(op, 0x0a | 0x22) {
+                    assert!(rex != 0 || (src < 4 && (mode != 3 || dst < 4)));
+                    let v = if op == 0x0a { x | y } else { x & y };
+                    self.reg(src, 1, v);
+                    (self.cf, self.zf) = (false, v == 0);
                     continue;
                 }
                 let (kind, rhs) = match op {
