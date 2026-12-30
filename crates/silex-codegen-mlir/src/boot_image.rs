@@ -446,6 +446,7 @@ impl Windows {
 }
 
 struct Layout {
+    secrets_writable: bool,
     smp: Option<igvm::Smp>,
     ghcb: Option<u64>,
     dma: Option<(u64, u64)>,
@@ -820,7 +821,22 @@ pub fn build_with_windows(
     if end > LIMIT || (!is_igvm && end == LIMIT) {
         return Err("boot memory limit exceeded".into());
     }
+    let mut secrets_writable = false;
+    if matches!(format, Format::IgvmSevSnp) {
+        for obj in &objects {
+            if obj.references(super::native_verify::SNP_SECRETS)? {
+                let secrets_gpa = add(add(tables, plan.pages() * PAGE)?, PAGE)?;
+                if add(secrets_gpa, PAGE)? > LIMIT {
+                    return Err("SNP secrets page exceeds boot memory limit".into());
+                }
+                helpers.insert(super::native_verify::SNP_SECRETS, secrets_gpa);
+                secrets_writable = true;
+                break;
+            }
+        }
+    }
     let layout = Layout {
+        secrets_writable,
         smp,
         ghcb,
         dma,

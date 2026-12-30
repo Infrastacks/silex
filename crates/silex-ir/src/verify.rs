@@ -7,6 +7,7 @@ impl IrInst {
     pub fn inputs(&self) -> Vec<Value> {
         match self {
             Self::TeeTdcallRtmrExtend(args)
+            | Self::TeeSnpTakeVmpck(args)
             | Self::TeeTdxMmioRead { args, .. }
             | Self::TeeSnpMmioRead { args, .. } => args.to_vec(),
             Self::TeeTdxMmioWrite { args, .. } | Self::TeeSnpMmioWrite { args, .. } => {
@@ -284,6 +285,13 @@ fn gpu_valid(p: &IrProgram, caller: &IrFunction, kernel: bool, i: &Instruction) 
         I::Fs(op, _, args) if op.enclave_dst() => {
             !kernel
                 && matches!(args.as_slice(),[fd,ptr,len,out] if fd.space==Host && ptr.space==Enclave && len.space==Enclave && out.space==Host)
+                && i.outputs.iter().all(|v| v.space == Host)
+        }
+        I::TeeSnpTakeVmpck([id, ptr, len]) => {
+            !kernel
+                && id.space == Host
+                && ptr.space == Enclave
+                && len.space == Enclave
                 && i.outputs.iter().all(|v| v.space == Host)
         }
         I::TeeSnpGuestRequest(args) => {
@@ -747,6 +755,7 @@ fn valid(program: &IrProgram, i: &Instruction) -> bool {
         IrInst::TeePvalidate(a, b, c) => {
             a.ty == I64 && b.ty == I8 && c.ty == I8 && results == [crate::I32]
         }
+        IrInst::TeeSnpTakeVmpck(args) => types(args) == [I8, I64, I64] && results == [I8],
         IrInst::TeeSnpGuestRequest(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::TeeTdxGetReport(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
         IrInst::TeeTdcallRtmrExtend(args) => args.iter().all(|a| a.ty == I64) && results == [I64],
@@ -1351,6 +1360,7 @@ fn check(
                 | IrInst::TeeVmgexit(..)
                 | IrInst::TeePvalidate(..)
                 | IrInst::TeeTdcall(..)
+                | IrInst::TeeSnpTakeVmpck(..)
                 | IrInst::TeeSnpGuestRequest(..)
                 | IrInst::TeeTdxGetReport(..)
                 | IrInst::TeeTdcallRtmrExtend(..)
@@ -1483,7 +1493,8 @@ fn verify_smp(p: &IrProgram) -> Result<(), Vec<String>> {
                 | I::TeeTdcall(..)
                 | I::TeeTdxGetReport(..)
                 | I::TeeTdcallRtmrExtend(..) => {}
-                I::TeeSnpGuestRequest(..)
+                I::TeeSnpTakeVmpck(..)
+                | I::TeeSnpGuestRequest(..)
                 | I::TeeSmpRun { .. }
                 | I::ParForChunks { .. }
                 | I::ThreadSpawn { .. }
@@ -1553,6 +1564,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     IrInst::TeeSnpMmioRead { .. } | IrInst::TeeSnpMmioWrite { .. } => {
                         Some("SNP MMIO")
                     }
+                    IrInst::TeeSnpTakeVmpck(..) => Some("SNP VMPCK extraction"),
                     IrInst::TeeSnpGuestRequest(..) => Some("SNP guest request"),
                     IrInst::TeeTdxGetReport(..) => Some("TDX report"),
                     _ => None,
@@ -1573,6 +1585,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                         | IrInst::TeeVmgexit(..)
                         | IrInst::TeePvalidate(..)
                         | IrInst::TeeTdcall(..)
+                        | IrInst::TeeSnpTakeVmpck(..)
                         | IrInst::TeeSnpGuestRequest(..)
                         | IrInst::TeeTdxGetReport(..)
                         | IrInst::TeeTdcallRtmrExtend(..)
@@ -1675,6 +1688,7 @@ pub(crate) fn verify_with_limit(program: &IrProgram, limit: u64) -> Result<(), V
                     | IrInst::TeeVmgexit(..)
                     | IrInst::TeePvalidate(..)
                     | IrInst::TeeTdcall(..)
+                    | IrInst::TeeSnpTakeVmpck(..)
                     | IrInst::TeeSnpGuestRequest(..)
                     | IrInst::TeeTdxGetReport(..)
                     | IrInst::TeeTdcallRtmrExtend(..)
@@ -1776,6 +1790,7 @@ fn wasm_forbidden(f: &IrFunction) -> bool {
             | Op::TeeVmgexit(..)
             | Op::TeePvalidate(..)
             | Op::TeeTdcall(..)
+            | Op::TeeSnpTakeVmpck(..)
             | Op::TeeSnpGuestRequest(..)
             | Op::TeeTdxGetReport(..)
             | Op::TeeTdcallRtmrExtend(..)

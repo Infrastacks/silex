@@ -108,11 +108,12 @@ enum Role {
     Mmio,
 }
 impl Role {
-    fn flags(self) -> u64 {
+    fn flags(self, secrets_writable: bool) -> u64 {
         match self {
             Self::Code => 1,
             Self::Data | Self::Zero | Self::Ghcb | Self::DmaShared => NX | 3,
             Self::Mmio => NX | 0x1b,
+            Self::Secrets if secrets_writable => NX | 3,
             Self::ReadOnly | Self::Tables | Self::Descriptors | Self::Secrets | Self::Cpuid => {
                 NX | 1
             }
@@ -187,7 +188,13 @@ impl IgvmPageTables {
         }
     }
 
-    fn encode(&self, base: u64, map: &PhysicalMap, tdx: bool) -> Result<Vec<u8>> {
+    fn encode(
+        &self,
+        base: u64,
+        map: &PhysicalMap,
+        tdx: bool,
+        secrets_writable: bool,
+    ) -> Result<Vec<u8>> {
         let (private, shared) = if tdx { (0, 1 << 47) } else { (C, 0) };
         let mut bytes = vec![0; index(self.pages() * PAGE)?];
         let mut offsets = BTreeMap::from([((0, 0), 0)]);
@@ -219,7 +226,7 @@ impl IgvmPageTables {
             put(
                 &mut bytes,
                 index(pt + ((addr >> 12) & 511) * 8)?,
-                addr | bit | role.flags(),
+                addr | bit | role.flags(secrets_writable),
                 8,
             );
         }
@@ -725,7 +732,7 @@ pub(super) fn emit(
         put(&mut desc, 546, idt, 8);
     }
     let reset = reset_page();
-    let tables = plan.encode(l.tables, &map, tdx)?;
+    let tables = plan.encode(l.tables, &map, tdx, l.secrets_writable)?;
 
     let directive = |payload| add(8, align(payload, 8)?);
     let page_size = directive(24)?;
@@ -847,6 +854,7 @@ mod tests {
         let stub = |start, len| {
             validate_dma(start, len).unwrap();
             let layout = Layout {
+                secrets_writable: false,
                 smp: None,
                 ghcb: None,
                 dma: Some((start, len)),
@@ -891,6 +899,7 @@ mod tests {
         let high_len = 2 * PAGE;
         validate_dma(high_start, high_len).unwrap();
         let snp_layout = Layout {
+            secrets_writable: false,
             smp: None,
             ghcb: None,
             dma: Some((high_start, high_len)),

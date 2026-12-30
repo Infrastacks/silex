@@ -448,6 +448,7 @@ impl Context<'_> {
                     }
                     if matches!(callee, Callee::Intrinsic(k) if k.mmio())
                         && !(i == 0 && matches!(callee, Callee::Intrinsic(K::TeeSnpGuestRequest)))
+                        && !(i == 1 && matches!(callee, Callee::Intrinsic(K::TeeSnpTakeVmpck)))
                         && v.ty.space != Host
                     {
                         self.d.push(
@@ -639,6 +640,7 @@ impl Context<'_> {
                             | K::Fs(_)
                             | K::Proc(_)
                             | K::Net(_)
+                            | K::TeeSnpTakeVmpck
                             | K::MmioRegion
                             | K::WasiClockTimeGet
                             | K::WasiRandomGet

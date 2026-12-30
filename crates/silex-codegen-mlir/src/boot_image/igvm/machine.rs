@@ -336,6 +336,7 @@ pub mod snp {
 
     #[derive(Clone)]
     pub struct Guest {
+        pub secrets: Option<u64>,
         pub on_request: Option<GuestRequest>,
         pub r: Registers,
         pub ip: u64,
@@ -381,6 +382,14 @@ pub mod snp {
             let (mut guest, contexts) = Self::image(image);
             assert_eq!(contexts.len(), 1);
             guest.start_snp(contexts[0]);
+            guest
+        }
+
+        /// Firmware supplies this private page before the first guest instruction.
+        pub fn with_secrets(image: &[u8], page: &[u8; 4096]) -> Self {
+            let mut guest = Self::new(image);
+            let addr = guest.secrets.expect("missing Secrets directive");
+            guest.mem.get_mut(&addr).unwrap().copy_from_slice(page);
             guest
         }
 
@@ -449,6 +458,7 @@ pub mod snp {
                 psc_replies: VecDeque::new(),
                 pvalidates: vec![],
                 echo_xor: 0,
+                secrets: None,
                 on_request: None,
                 response: [0, 0, 0],
                 calls: vec![],
@@ -475,6 +485,9 @@ pub mod snp {
                 }
                 assert_eq!(d(h, 0), 0x302);
                 let a = q(h, 8);
+                if h[28] == 1 {
+                    assert!(g.secrets.replace(a).is_none());
+                }
                 let mut page = Box::new([0; 4096]);
                 let off = d(h, 20);
                 if off != 0 {

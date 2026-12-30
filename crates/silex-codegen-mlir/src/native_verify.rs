@@ -143,6 +143,16 @@ fn par_symbol(name: &str) -> bool {
     name.strip_prefix("__silex_par_trampoline_")
         .is_some_and(|n| n.parse::<usize>().is_ok_and(|i| i.to_string() == n))
 }
+pub const SNP_SECRETS: &str = "__silex_snp_secrets";
+pub(super) fn uses_snp_secrets(ir: &IrProgram) -> bool {
+    ir.target_layout.triple == "x86_64-unknown-none-elf" && ir.functions.iter().any(takes_vmpck)
+}
+pub(super) fn takes_vmpck(f: &silex_ir::IrFunction) -> bool {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i.kind, silex_ir::IrInst::TeeSnpTakeVmpck(..)))
+}
 pub(super) const SNP_GUEST_REQ: &str = "__silex_snp_guest_req";
 pub(super) fn uses_snp_guest_req(ir: &IrProgram) -> bool {
     ir.target_layout.triple == "x86_64-unknown-none-elf"
@@ -181,7 +191,7 @@ pub(super) fn uses_ghcb(ir: &IrProgram) -> bool {
 }
 
 fn check_symbol(name: &str, data_import: bool) -> Check<()> {
-    if data_import && matches!(name, GHCB | SMP | SNP_GUEST_REQ | TDX_REPORT) {
+    if data_import && matches!(name, GHCB | SMP | SNP_SECRETS | SNP_GUEST_REQ | TDX_REPORT) {
         return Ok(());
     }
     if name.starts_with("__silex_") && !ct_helper(name) {
@@ -669,6 +679,7 @@ pub fn authorized_expected(
             f.source_name != SNP_GUEST_REQ,
             "reserved SNP guest request symbol",
         )?;
+        require(f.source_name != SNP_SECRETS, "reserved SNP secrets symbol")?;
         require(f.source_name != TDX_REPORT, "reserved TDX report symbol")?;
         require(f.source_name != SMP, "reserved SMP state symbol")?;
         if par_symbol(&f.name) {
@@ -691,10 +702,16 @@ pub fn authorized_expected(
     )?;
     // The driver normalizes bare-metal triples to the Linux ELF container
     // format. Authorize the data import here, while the real target is known.
-    if uses_ghcb(ir) || uses_smp(ir) || uses_snp_guest_req(ir) || uses_tdx_report(ir) {
+    if uses_ghcb(ir)
+        || uses_smp(ir)
+        || uses_snp_guest_req(ir)
+        || uses_snp_secrets(ir)
+        || uses_tdx_report(ir)
+    {
         silex_ir::verify_ir(ir).map_err(|errors| errors.join("\n"))?;
         expected.ghcb = GhcbAuthorization(uses_ghcb(ir));
         expected.snp_guest_req = SnpGuestReqAuthorization(uses_snp_guest_req(ir));
+        expected.snp_secrets = SnpSecretsAuthorization(uses_snp_secrets(ir));
         expected.tdx_report = TdxReportAuthorization(uses_tdx_report(ir));
         expected.smp = SmpAuthorization(uses_smp(ir));
     }
@@ -1086,6 +1103,8 @@ pub struct SmpAuthorization(bool);
 #[derive(Debug, Default)]
 pub struct SnpGuestReqAuthorization(bool);
 #[derive(Debug, Default)]
+pub struct SnpSecretsAuthorization(bool);
+#[derive(Debug, Default)]
 pub struct TdxReportAuthorization(bool);
 
 #[derive(Debug, Default)]
@@ -1093,6 +1112,7 @@ pub struct NativeExpected {
     pub ghcb: GhcbAuthorization,
     pub smp: SmpAuthorization,
     pub snp_guest_req: SnpGuestReqAuthorization,
+    pub snp_secrets: SnpSecretsAuthorization,
     pub tdx_report: TdxReportAuthorization,
     pub exports: BTreeSet<String>,
     pub externs: BTreeSet<String>,
@@ -1103,6 +1123,7 @@ impl NativeExpected {
         match name {
             GHCB => self.ghcb.0,
             SNP_GUEST_REQ => self.snp_guest_req.0,
+            SNP_SECRETS => self.snp_secrets.0,
             TDX_REPORT => self.tdx_report.0,
             SMP => self.smp.0,
             _ => false,
@@ -1112,6 +1133,7 @@ impl NativeExpected {
     pub fn merge(&mut self, other: Self) {
         self.ghcb.0 |= other.ghcb.0;
         self.snp_guest_req.0 |= other.snp_guest_req.0;
+        self.snp_secrets.0 |= other.snp_secrets.0;
         self.tdx_report.0 |= other.tdx_report.0;
         self.smp.0 |= other.smp.0;
         self.exports.extend(other.exports);

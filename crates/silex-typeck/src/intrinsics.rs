@@ -386,6 +386,7 @@ pub enum IntrinsicKind {
     TeeSnpMmioWrite(IntPrim),
     TeeVmgexit,
     TeePvalidate,
+    TeeSnpTakeVmpck,
     TeeSnpGuestRequest,
     TeeTdxGetReport,
     TeeTdcallRtmrExtend,
@@ -465,8 +466,10 @@ pub struct IntrinsicSig {
 
 impl IntrinsicKind {
     pub(crate) fn enclave_dst(self) -> bool {
-        matches!(self, Self::Host(HostOp::RngFillEnclave))
-            || matches!(self, Self::Fs(op) if op.enclave_dst())
+        matches!(
+            self,
+            Self::TeeSnpTakeVmpck | Self::Host(HostOp::RngFillEnclave)
+        ) || matches!(self, Self::Fs(op) if op.enclave_dst())
     }
 
     /// Handle signatures specify the minimum mode. Only raw stdio fixes the root.
@@ -513,6 +516,7 @@ impl IntrinsicKind {
             Self::TeeVmgexit
                 | Self::TeePvalidate
                 | Self::TeeTdcall
+                | Self::TeeSnpTakeVmpck
                 | Self::TeeSnpGuestRequest
                 | Self::TeeTdxGetReport
                 | Self::TeeTdcallRtmrExtend
@@ -780,6 +784,7 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "tee_snp_mmio_write_u64" => return Some(IntrinsicKind::TeeSnpMmioWrite(IntPrim::U64)),
         "tee_vmgexit" => return Some(IntrinsicKind::TeeVmgexit),
         "tee_pvalidate" => return Some(IntrinsicKind::TeePvalidate),
+        "tee_snp_take_vmpck" => return Some(IntrinsicKind::TeeSnpTakeVmpck),
         "tee_snp_guest_request" => return Some(IntrinsicKind::TeeSnpGuestRequest),
         "tee_tdx_get_report" => return Some(IntrinsicKind::TeeTdxGetReport),
         "tee_tdcall_rtmr_extend" => return Some(IntrinsicKind::TeeTdcallRtmrExtend),
@@ -1320,6 +1325,19 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
                 p_copy(Ty::Prim(PrimType::Bool)),
             ],
             int_ty(IntPrim::U32),
+        ),
+        K::TeeSnpTakeVmpck => sig(
+            vec![
+                p_copy(int_ty(IntPrim::U8)),
+                IntrinsicParam {
+                    mode: ParamMode::Inout,
+                    ty: SpacedTy::new(
+                        Ty::MutSlice(Box::new(int_ty(IntPrim::U8))),
+                        MemorySpace::Enclave,
+                    ),
+                },
+            ],
+            Ty::Prim(PrimType::Bool),
         ),
         K::TeeSnpGuestRequest => sig(
             vec![

@@ -171,6 +171,12 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
         }
         globals.push_str("  llvm.mlir.global external @__silex_smp_state() {alignment = 4096 : i64, dso_local} : !llvm.array<4096 x i8>\n");
     }
+    let secrets = super::native_verify::uses_snp_secrets(ir);
+    if secrets {
+        globals.push_str(
+            "  llvm.mlir.global external @__silex_snp_secrets() {alignment = 4096 : i64, dso_local} : !llvm.array<4096 x i8>\n",
+        );
+    }
     if super::native_verify::uses_snp_guest_req(ir) {
         globals.push_str(
             "  llvm.mlir.global external @__silex_snp_guest_req() {alignment = 4096 : i64, dso_local} : !llvm.array<4096 x i8>\n",
@@ -333,6 +339,13 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
             text.push_str("    gpu.barrier\n");
         };
         clear_tiles(&mut text, "entry", false);
+        if secrets && (fun.linkage == Linkage::Entry || super::native_verify::takes_vmpck(fun)) {
+            text.push_str(
+                r#"    %secrets = llvm.mlir.addressof @__silex_snp_secrets : !llvm.ptr
+    llvm.inline_asm has_side_effects "", "r" %secrets : (!llvm.ptr) -> ()
+"#,
+            );
+        }
         for (id, block) in fun.blocks.iter().enumerate() {
             if id > 0 {
                 write!(text, "  ^bb{id}").unwrap();
@@ -509,6 +522,7 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                     | Op::TeeVmgexit(..)
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
+                    | Op::TeeSnpTakeVmpck(..)
                     | Op::TeeSnpGuestRequest(..)
                     | Op::TeeTdxGetReport(..)
                     | Op::TeeTdcallRtmrExtend(..)
@@ -558,6 +572,10 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                     Op::TeePvalidate(a, b, c) => {
                         writeln!(text,r#"    {tmp} = llvm.inline_asm has_side_effects "{PVALIDATE}", "{PV_REGS}" {a}, {b}, {c} : (i64, i8, i8) -> i64"#).unwrap();
                         format!("arith.trunci {tmp} : i64 to i32")
+                    }
+                    Op::TeeSnpTakeVmpck(args) => {
+                        snp_take_vmpck(&mut text, &key, inst.outputs[0], *args);
+                        continue;
                     }
                     Op::TeeSnpGuestRequest(args) => {
                         snp_guest_request(&mut text, &key, inst.outputs[0], *args);
@@ -1186,6 +1204,107 @@ fn tdx_mmio(
       {t}err = arith.constant -1 : i64
       scf.yield {t}err : i64
     }}"
+    )
+    .unwrap();
+}
+
+fn snp_take_vmpck(text: &mut String, key: &str, result: Value, [id, ptr, len]: [Value; 3]) {
+    let t = format!("%key{key}");
+    writeln!(
+        text,
+        "    {t}no = arith.constant 0 : i8
+    {t}yes = arith.constant 1 : i8
+    {t}last = arith.constant 3 : i8
+    {t}zero = arith.constant 0 : i64
+    {t}bytes = arith.constant 32 : i64
+    {t}page = arith.constant 4096 : i64
+    {t}size = arith.cmpi eq, {len}, {t}bytes : i64
+    {t}end = arith.addi {ptr}, {t}bytes : i64
+    {t}nowrap = arith.cmpi uge, {t}end, {ptr} : i64
+    {t}base = llvm.ptrtoint %secrets : !llvm.ptr to i64
+    {t}limit = arith.addi {t}base, {t}page : i64
+    {t}before = arith.cmpi ule, {t}end, {t}base : i64
+    {t}after = arith.cmpi uge, {ptr}, {t}limit : i64
+    {t}apart = arith.ori {t}before, {t}after : i1
+    {t}range = arith.andi {t}nowrap, {t}apart : i1
+    {t}safe = arith.andi {t}size, {t}range : i1
+    {result} = scf.if {t}safe -> (i8) {{
+      {t}dst = llvm.inttoptr {ptr} : i64 to !llvm.ptr
+      {t}validid = arith.cmpi ule, {id}, {t}last : i8
+      {t}version = llvm.load volatile %secrets {{alignment = 4 : i64}} : !llvm.ptr -> i32
+      {t}flags = llvm.getelementptr %secrets[4] : (!llvm.ptr) -> !llvm.ptr, i8
+      {t}imi = llvm.load volatile {t}flags {{alignment = 4 : i64}} : !llvm.ptr -> i32
+      {t}c0 = arith.constant 0 : i32
+      {t}c1 = arith.constant 1 : i32
+      {t}c2 = arith.constant 2 : i32
+      {t}c5 = arith.constant 5 : i32
+      {t}min = arith.cmpi uge, {t}version, {t}c2 : i32
+      {t}max = arith.cmpi ule, {t}version, {t}c5 : i32
+      {t}supported = arith.andi {t}min, {t}max : i1
+      {t}bit = arith.andi {t}imi, {t}c1 : i32
+      {t}disabled = arith.cmpi eq, {t}bit, {t}c0 : i32
+      {t}allowed = arith.andi {t}disabled, {t}validid : i1
+      {t}valid = arith.andi {t}allowed, {t}supported : i1"
+    )
+    .unwrap();
+    for off in [0, 8, 16, 24] {
+        writeln!(
+            text,
+            "      {t}d{off} = llvm.getelementptr {t}dst[{off}] : (!llvm.ptr) -> !llvm.ptr, i8"
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        "      {t}taken = scf.if {t}valid -> (i8) {{
+        {t}id = arith.extui {id} : i8 to i64
+        {t}offset = arith.muli {t}id, {t}bytes : i64
+        {t}index = arith.addi {t}offset, {t}bytes : i64
+        {t}slot = llvm.getelementptr %secrets[{t}index] : (!llvm.ptr, i64) -> !llvm.ptr, i8"
+    )
+    .unwrap();
+    for off in [0, 8, 16, 24] {
+        writeln!(
+            text,
+            "        {t}s{off} = llvm.getelementptr {t}slot[{off}] : (!llvm.ptr) -> !llvm.ptr, i8
+        {t}w{off} = llvm.load volatile {t}s{off} {{alignment = 8 : i64}} : !llvm.ptr -> i64"
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        "        {t}lo = arith.ori {t}w0, {t}w8 : i64
+        {t}hi = arith.ori {t}w16, {t}w24 : i64
+        {t}bits = arith.ori {t}lo, {t}hi : i64
+        {t}nonzero = arith.cmpi ne, {t}bits, {t}zero : i64
+        {t}status = scf.if {t}nonzero -> (i8) {{"
+    )
+    .unwrap();
+    for off in [0, 8, 16, 24] {
+        writeln!(text,"          llvm.store volatile {t}w{off}, {t}d{off} {{alignment = 1 : i64}} : i64, !llvm.ptr").unwrap();
+    }
+    for off in [0, 8, 16, 24] {
+        writeln!(text,"          llvm.store volatile {t}zero, {t}s{off} {{alignment = 8 : i64}} : i64, !llvm.ptr").unwrap();
+    }
+    let mut wipe = String::new();
+    for off in [0, 8, 16, 24] {
+        writeln!(wipe,"        llvm.store volatile {t}zero, {t}d{off} {{alignment = 1 : i64}} : i64, !llvm.ptr").unwrap();
+    }
+    writeln!(
+        text,
+        r#"          llvm.inline_asm has_side_effects "", "~{{memory}}" : () -> ()
+          scf.yield {t}yes : i8
+        }} else {{
+{wipe}          scf.yield {t}no : i8
+        }}
+        scf.yield {t}status : i8
+      }} else {{
+{wipe}        scf.yield {t}no : i8
+      }}
+      scf.yield {t}taken : i8
+    }} else {{
+      scf.yield {t}no : i8
+    }}"#
     )
     .unwrap();
 }

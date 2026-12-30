@@ -179,7 +179,7 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
             | IrInst::TeeTdxMmioWrite { .. } | IrInst::TeeSnpMmioWrite { .. }
             | IrInst::TeeVmgexit(..)
             | IrInst::TeePvalidate(..)
-            | IrInst::TeeTdcall(..) | IrInst::TeeSnpGuestRequest(..) | IrInst::TeeTdxGetReport(..) | IrInst::TeeTdcallRtmrExtend(..)
+            | IrInst::TeeTdcall(..) | IrInst::TeeSnpTakeVmpck(..) | IrInst::TeeSnpGuestRequest(..) | IrInst::TeeTdxGetReport(..) | IrInst::TeeTdcallRtmrExtend(..)
             | IrInst::DmaCopyFrom { .. }
             | IrInst::DmaCopyTo { .. } => true,
             IrInst::Binary("udiv" | "sdiv" | "urem" | "srem", a, _) => {

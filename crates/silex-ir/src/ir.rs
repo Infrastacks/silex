@@ -187,6 +187,8 @@ pub enum IrInst {
     TeeTdcallRtmrExtend([Value; 3]),
     /// Host report-data address/len and host output address/len (TDG.MR.REPORT leaf 4; callers may retry when `(rax >> 32) == 0x8000_0200`).
     TeeTdxGetReport([Value; 4]),
+    /// Host VMPCK index, enclave destination address and byte length.
+    TeeSnpTakeVmpck([Value; 3]),
     /// SNP guest request: DMA pointer/length, request and response offsets, host output pointer/length.
     TeeSnpGuestRequest([Value; 6]),
     /// Leaf, RCX, RDX, R8, R9, output address and element count.
@@ -368,7 +370,8 @@ impl IrInst {
     pub(crate) fn enclave_dst(&self) -> bool {
         matches!(
             self,
-            Self::Host(silex_typeck::intrinsics::HostOp::RngFillEnclave, ..)
+            Self::TeeSnpTakeVmpck(..)
+                | Self::Host(silex_typeck::intrinsics::HostOp::RngFillEnclave, ..)
         ) || matches!(self, Self::Fs(op, ..) if op.enclave_dst())
     }
 

@@ -231,6 +231,10 @@ pub(crate) fn emit(
         .unwrap();
         text.push_str("@__silex_smp_state = external dso_local global [4096 x i8], align 4096\n");
     }
+    let secrets = super::native_verify::uses_snp_secrets(ir);
+    if secrets {
+        text.push_str("@__silex_snp_secrets = external dso_local global [4096 x i8], align 4096\n");
+    }
     if super::native_verify::uses_snp_guest_req(ir) {
         text.push_str(
             "@__silex_snp_guest_req = external dso_local global [4096 x i8], align 4096\n",
@@ -554,6 +558,15 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
             }
             writeln!(text, "b{id}:").unwrap();
             if id == 0 {
+                // Keep the format gate even if optimization removes the call or its branch.
+                if secrets
+                    && (function.linkage == Linkage::Entry
+                        || super::native_verify::takes_vmpck(function))
+                {
+                    text.push_str(
+                        "  call void asm sideeffect \"\", \"r\"(ptr @__silex_snp_secrets)\n",
+                    );
+                }
                 for (bid, b) in function.blocks.iter().enumerate() {
                     for (n, i) in b.insts.iter().enumerate() {
                         if matches!(i.kind, Op::TeeTdxGetReport(..)) {
@@ -816,6 +829,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     | Op::TeeVmgexit(..)
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
+                    | Op::TeeSnpTakeVmpck(..)
                     | Op::TeeSnpGuestRequest(..)
                     | Op::TeeTdxGetReport(..)
                     | Op::TeeTdcallRtmrExtend(..)
@@ -848,6 +862,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         writeln!(text,r#"  {tmp} = call i64 asm sideeffect "{PVALIDATE}", "{PV_REGS}"(i64 {a}, i8 {b}, i8 {c})"#).unwrap();
                         format!("trunc i64 {tmp} to i32")
                     }
+                    Op::TeeSnpTakeVmpck(args) => snp_take_vmpck(&mut text, &key, *args),
                     Op::TeeSnpGuestRequest(args) => snp_guest_request(&mut text, &key, *args),
                     Op::TeeTdxGetReport(args) => tdx_get_report(&mut text, &key, *args),
                     Op::TeeTdcallRtmrExtend(args) => rtmr_extend(&mut text, &key, *args),
@@ -1628,6 +1643,103 @@ fn tdx_mmio(
 
 pub(super) const SNP_EXIT: &str = "movq $0, %rax; movq %rax, %rdx; shrq $$32, %rdx; movl $$0xc0010130, %ecx; wrmsr; .byte 0xf3, 0x0f, 0x01, 0xd9";
 pub(super) const SNP_REGS: &str = "r,~{rax},~{rcx},~{rdx},~{dirflag},~{fpsr},~{flags},~{memory}";
+
+fn snp_take_vmpck(text: &mut String, key: &str, [id, ptr, len]: [Value; 3]) -> String {
+    let k = format!("key{key}");
+    let t = format!("%{k}");
+    writeln!(
+        text,
+        "  {t}size = icmp eq i64 {len}, 32
+  {t}end = add i64 {ptr}, 32
+  {t}nowrap = icmp uge i64 {t}end, {ptr}
+  {t}base = ptrtoint ptr @__silex_snp_secrets to i64
+  {t}limit = add i64 {t}base, 4096
+  {t}before = icmp ule i64 {t}end, {t}base
+  {t}after = icmp uge i64 {ptr}, {t}limit
+  {t}apart = or i1 {t}before, {t}after
+  {t}range = and i1 {t}nowrap, {t}apart
+  {t}safe = and i1 {t}size, {t}range
+  br i1 {t}safe, label %{k}header, label %{k}fail
+{k}header:
+  {t}dst = inttoptr i64 {ptr} to ptr
+  {t}validid = icmp ule i8 {id}, 3
+  {t}version = load volatile i32, ptr @__silex_snp_secrets, align 4
+  {t}flags = getelementptr i8, ptr @__silex_snp_secrets, i64 4
+  {t}imi = load volatile i32, ptr {t}flags, align 4
+  {t}min = icmp uge i32 {t}version, 2
+  {t}max = icmp ule i32 {t}version, 5
+  {t}supported = and i1 {t}min, {t}max
+  {t}bit = and i32 {t}imi, 1
+  {t}disabled = icmp eq i32 {t}bit, 0
+  {t}allowed = and i1 {t}disabled, {t}validid
+  {t}valid = and i1 {t}allowed, {t}supported"
+    )
+    .unwrap();
+    for off in [0, 8, 16, 24] {
+        writeln!(
+            text,
+            "  {t}d{off} = getelementptr i8, ptr {t}dst, i64 {off}"
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        "  br i1 {t}valid, label %{k}read, label %{k}wipe
+{k}read:
+  {t}id = zext i8 {id} to i64
+  {t}offset = mul i64 {t}id, 32
+  {t}index = add i64 {t}offset, 32
+  {t}slot = getelementptr i8, ptr @__silex_snp_secrets, i64 {t}index"
+    )
+    .unwrap();
+    for off in [0, 8, 16, 24] {
+        writeln!(
+            text,
+            "  {t}s{off} = getelementptr i8, ptr {t}slot, i64 {off}
+  {t}w{off} = load volatile i64, ptr {t}s{off}, align 8"
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        "  {t}lo = or i64 {t}w0, {t}w8
+  {t}hi = or i64 {t}w16, {t}w24
+  {t}bits = or i64 {t}lo, {t}hi
+  {t}nonzero = icmp ne i64 {t}bits, 0
+  br i1 {t}nonzero, label %{k}copy, label %{k}wipe
+{k}wipe:"
+    )
+    .unwrap();
+    for off in [0, 8, 16, 24] {
+        writeln!(text, "  store volatile i64 0, ptr {t}d{off}, align 1").unwrap();
+    }
+    writeln!(
+        text,
+        "  br label %{k}fail
+{k}fail:
+  br label %{k}done
+{k}copy:"
+    )
+    .unwrap();
+    for off in [0, 8, 16, 24] {
+        writeln!(
+            text,
+            "  store volatile i64 {t}w{off}, ptr {t}d{off}, align 1"
+        )
+        .unwrap();
+    }
+    for off in [0, 8, 16, 24] {
+        writeln!(text, "  store volatile i64 0, ptr {t}s{off}, align 8").unwrap();
+    }
+    writeln!(
+        text,
+        r#"  call void asm sideeffect "", "~{{memory}}"()
+  br label %{k}done
+{k}done:"#
+    )
+    .unwrap();
+    format!("phi i8 [ 0, %{k}fail ], [ 1, %{k}copy ]")
+}
 
 fn snp_guest_request(
     text: &mut String,
