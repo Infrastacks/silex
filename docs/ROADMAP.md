@@ -205,13 +205,22 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 - **M138** shipped verification of TD 1.5 quotes whose launch and current SVNs name different TDX module versions.
 - **M139** shipped the three-lane seeded release gate with 13 named mutants, CI and release parity, version update, CLI help and documentation.
 
-## Release 19 — `v2.17.0+` planned
+## Release 19 — `v2.17.0` shipped (M140–M143)
 
-These items are deferred from `v2.16.0`:
+- **M140** shipped `tee_tdx_get_report`, which requests a local TDX report in a freestanding guest.
+- **M141** shipped `tee_snp_guest_request` and the linear `SnpGuestChannel`, which seals SEV-SNP report requests and opens the responses.
+- **M142** shipped `verify_tdx_quote_v5_with_pcs_ex` with an opt-in `TD_RELAUNCH_ADVISED` result and a separate identity type.
+- **M143** shipped the three-lane seeded release gate with 15 named mutants, CI and release parity, version update and documentation.
+
+## Release 20 — `v2.18.0+` planned
+
+These items are deferred from `v2.17.0`:
 
 - **Physical silicon CI:** KVM AMD SEV-SNP and Intel TDX boot tests, NVIDIA H100/B200 CUDA, NVML and Vulkan tests, and execution on AVX-VNNI-INT8 and AVX-512 VNNI CPUs.
+- **SEV-SNP message keys:** Extraction of the VMPCKs from the secrets page into `@enclave` memory. Until then, the caller of `snp_channel_init` must hand over each key only once.
+- **VLEK-signed reports:** Report requests with a `KEY_SEL` value other than 1.
+- **Quote transport:** The extended SEV-SNP guest request (`0x8000_0012`), which also returns certificates, and the TDX `GetQuote` hypercall.
 - **Device fault emulation:** Recovery from arbitrary trapping loads and stores remains out of scope for the fatal handlers.
-- **`TD_RELAUNCH_ADVISED`:** TD 1.5 quotes with an `OutOfDate` launch module and an `UpToDate` current module. `v2.16.0` rejects them.
 - **Extended TD 1.5 body:** The 885-byte quote body (`body_type = 4`), after its layout is confirmed against Intel DCAP.
 - **Blackwell multi-FWID evidence and SPDM 1.2:** `MultiTcbInfo` (`2.23.133.5.4.5`), SPDM 1.2 with the VCA transcript, and `NVDAOD` opaque v2, after checks against real hardware captures.
 - **Newer AMD reports:** SEV-SNP report v4 and v6, and AMD Venice.

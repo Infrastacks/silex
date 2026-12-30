@@ -2,7 +2,7 @@
 
 > Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
 
-**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.16.0`)
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.17.0`)
 
 The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
 
@@ -17,10 +17,20 @@ Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use th
 - [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
 - [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
 - [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
-- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.16.0`.
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.17.0`.
 - [Flagship Standalone Proof (`examples/silex-shell/`)](examples/silex-shell/README.md) — End-to-end capability-isolated proxy, kernel-confined worker, and pure-Silex RFC 8032 Ed25519 receipt signer.
 
 ## Highlights
+
+Silex `v2.17.0` lets a freestanding confidential guest request its own attestation evidence, and adds an opt-in policy for TDX quotes that need a relaunch (M140–M143).
+
+- `tee_tdx_get_report` requests a local TDX report (`TDREPORT_STRUCT`) for 64 bytes of report data. It clears the output on an error and wipes its private buffers.
+- `tee_snp_guest_request` sends one encrypted SEV-SNP guest message. The linear `std.tee::SnpGuestChannel` seals report requests and opens the responses with AES-256-GCM. You must supply a fresh VMPCK, because Silex does not yet read it from the SEV-SNP secrets page.
+- `std.tee::verify_tdx_quote_v5_with_pcs_ex` can report Intel's `TD_RELAUNCH_ADVISED` result as a separate identity type. The existing `verify_tdx_quote_v5_with_pcs` still rejects such a quote.
+- Tests interpret the emitted guest code with seeded inputs and hostile replies, and 15 named mutants must fail specific checks. CI has no physical SEV-SNP, TDX or GPU hardware. See the [security architecture](docs/SECURITY_ARCHITECTURE.md) for the limits of each feature.
+- The [release measurements](docs/BENCHMARKS.md) show no change in the private boot images, `par_q4_matmul` (70,392 B on macOS Arm64), `TlsWireBuf` (108,416 B) or the GPU verifier stack (57,728 B). All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
+
+### Earlier releases
 
 Silex `v2.16.0` runs guest code on every vCPU of a confidential VM, gives each SEV-SNP vCPU its own GHCB page, and verifies TDX quotes across a module update (M136–M139).
 
@@ -28,9 +38,7 @@ Silex `v2.16.0` runs guest code on every vCPU of a confidential VM, gives each S
 - `tee_snp_mmio_{read,write}_{u8,u16,u32,u64}` now also works in those workers. Each vCPU has its own GHCB page between unmapped guard pages.
 - `std.tee::verify_tdx_quote_v5_with_pcs` accepts a TD 1.5 quote after an update to a newer TDX module version. Both the launch module and the current module must be `UpToDate`. The call chain uses at most 83,984 B of stack.
 - Tests interpret the emitted guest code with seeded vCPU schedules and hostile host replies, and 13 named mutants must fail specific checks. CI has no physical SEV-SNP or TDX hardware. See the [security architecture](docs/SECURITY_ARCHITECTURE.md) for the limits of each feature.
-- The [release measurements](docs/BENCHMARKS.md) show no change in the private boot images, `par_q4_matmul` (70,392 B on macOS Arm64), `TlsWireBuf` (108,416 B) or the GPU verifier stack (57,728 B). All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
-
-### Earlier releases
+- The `v2.16.0` measurements show no change in the private boot images, `par_q4_matmul` (70,392 B on macOS Arm64), `TlsWireBuf` (108,416 B) or the GPU verifier stack (57,728 B). All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
 
 Silex `v2.15.0` adds SEV-SNP trapping MMIO, Intel TDX Quote v5 verification and multi-vCPU IGVM images (M132–M135).
 

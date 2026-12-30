@@ -2,6 +2,13 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.17.0] - 2026-12-29
+
+- **M140** adds `tee_tdx_get_report` for freestanding TDX guests under `cap Unsafe`. It requests a local 1,024-byte `TDREPORT_STRUCT` for 64 bytes of report data. The compiler aligns the private buffers, clears the output on an error and wipes the buffers after each call. The object needs the linker symbol `__silex_tdx_report`, which only a TDX IGVM image provides.
+- **M141** adds `tee_snp_guest_request`, which sends one prepared SEV-SNP guest message through the GHCB page of the calling vCPU. The new linear `SnpGuestChannel` in `std.tee` seals report requests and opens the responses with AES-256-GCM. It never reuses a sequence number, and retires on any authentication or binding failure. The caller supplies the VMPCK. Silex does not read it from the SEV-SNP secrets page.
+- **M142** adds `verify_tdx_quote_v5_with_pcs_ex`. With an explicit opt-in, it reports a TD 1.5 quote with an `OutOfDate` launch TCB and an `UpToDate` current TCB as `TdxPcsAppraisalV5::RelaunchAdvised`, which carries a separate identity type. `verify_tdx_quote_v5_with_pcs` still rejects that quote. Both functions now also reject a current SVN with any lower byte in positions 2 to 15.
+- **M143** adds a three-lane `SILEX_SIM_SEED` release gate with 15 named mutants, CI and release coverage, and two MLIR smoke checks. The gate interprets emitted guest instructions and checks synthetic signed evidence without physical TEE hardware. There are no new diagnostic codes or dependencies.
+
 ## [2.16.0] - 2026-12-29
 
 - **M136** adds `tee_smp_run` for freestanding IGVM guests under `cap Unsafe`. It runs one worker on every vCPU, gives each vCPU a separate part of the output, and returns after all of them finish. Workers have a hard 12,288-byte stack limit. Nested dispatch, DMA, atomics, port I/O and external calls in a worker give `E0604`. Private IGVM images and shared-window images are byte-identical to `v2.15.0` if they use neither `tee_smp_run` nor `tee_snp_mmio_*`.

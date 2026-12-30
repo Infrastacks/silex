@@ -87,14 +87,18 @@ fn doc_sx_blocks_compile() {
                     fs::write(&file, &code).unwrap();
                     (true, file)
                 }
-                ",strict-read" | ",tdx-mmio" | ",snp-mmio" => {
+                ",strict-read" | ",tdx-mmio" | ",snp-mmio" | ",snp-request" => {
                     let pkg = case.0.join(format!("native_{checked}_{idx}"));
                     fs::create_dir_all(&pkg).unwrap();
                     let grant = if tag == ",strict-read" {
                         r#"Fs[ReadOnly, Root(\"/keys\")]"#
                     } else {
                         cmd.args(["--target", "x86_64-unknown-none-elf", "--freestanding"]);
-                        "Unsafe"
+                        if tag == ",snp-request" {
+                            r#"Unsafe", "Declassify"#
+                        } else {
+                            "Unsafe"
+                        }
                     };
                     fs::write(
                         pkg.join("silex.toml"),

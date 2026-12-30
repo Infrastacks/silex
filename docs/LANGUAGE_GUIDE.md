@@ -1,6 +1,6 @@
 # Silex Language Guide
 
-This guide tours Silex (`v2.16.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
+This guide tours Silex (`v2.17.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
 
 ---
 
@@ -443,7 +443,7 @@ kernel fn scale_tile(
 }
 ```
 
-### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.16`)
+### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.17`)
 
 - **Freestanding PVH / Multiboot2 images:** Compile bare-metal x86-64 kernels with `silexc build examples/freestanding_vm/main.sx --freestanding --release --emit=exe --target=x86_64-unknown-none-elf --boot-format=pvh --no-cache` (pure-Rust ELF64 builder, 4 KiB hardware `W^X` paging, unmapped 4 KiB stack guard page, `12,288 B` bootable image).
 - **Virtual `[workspace]` manifests (`E0513`):** Declare `[workspace] members = [...]` with sibling `[dependencies.<name>] workspace = true` in flat closures, select a member with `-p <name>`, and format explicit `.sx` files or clean explicit nested virtual manifests (`silexc fmt --check <stage>/silex.toml`) with full confinement.
@@ -453,6 +453,7 @@ kernel fn scale_tile(
 - **IGVM shared windows (`v2.14`)** support `--boot-mmio` and `--boot-dma-shared`. The guest converts host-backed DMA memory with SEV-SNP PSC or TDX MapGPA before `silex_main`. Validate all shared data. The dedicated `#VC` and `#VE` handlers terminate the guest.
 - **IGVM vCPUs (`v2.15`):** Add `--boot-vcpus=<1..64>` to an IGVM build. The `=` is required. Only the first vCPU runs `main`.
 - **Work on every vCPU (`v2.16`):** Call `tee_smp_run` from `main` to run one worker on all vCPUs. The other vCPUs park if the program does not use it. See the example below.
+- **Attestation requests (`v2.17`):** Call `tee_tdx_get_report` in a TDX guest, or `tee_snp_guest_request` with a `std.tee::SnpGuestChannel` in an SEV-SNP guest. See the examples below.
 
 #### Read a private file on a hosted target
 
@@ -517,6 +518,73 @@ fn invert_all(inout out: MutSlice[u8]@host, let u: cap Unsafe) {
 }
 ```
 
+#### Request a local TDX report
+
+Grant `Unsafe` and build with `--release --freestanding --target x86_64-unknown-none-elf --emit=exe --boot-format=igvm --boot-tee=tdx`. Pass a 64-byte nonce and a 1,024-byte output. The example retries only while the TDX module is busy. Use `out` only if the function returns `true`. The report is local evidence. A remote party needs a quote, and Silex does not request one.
+
+```sx,tdx-mmio
+module report
+fn local_report(let nonce: Slice[u8]@host, inout out: MutSlice[u8]@host, let u: cap Unsafe) -> bool {
+    var status = 0u64;
+    for attempt in 0..1000 {
+        status = tee_tdx_get_report(nonce, inout out);
+        if (status >> 32u64) != 0x80000200u64 {
+            return status == 0u64;
+        }
+    }
+    false
+}
+```
+
+#### Request an SEV-SNP attestation report
+
+Grant `Unsafe` and `Declassify`. Build an image with `--emit=exe --boot-format=igvm --boot-tee=sev-snp --boot-dma-shared=8192 --max-stack-bytes=32768`. The last option also sets the size of the guest stack. The default of 16,384 bytes is too small for this complete exchange. Create the channel with `snp_channel()`, give it a fresh 32-byte VMPCK with `snp_channel_init`, and end it with `snp_channel_drop`.
+
+Silex does not read the VMPCK from the secrets page. You must hand each key to one channel only, and make sure that nothing else has used it. A second use of the same key breaks the encryption.
+
+```sx,snp-request
+module guest
+import std.tee {SnpGuestChannel, snp_channel_open_report_response, snp_channel_retire, snp_channel_seal_report_request}
+
+fn exchange(inout page: MutSlice[u8]@host, inout dma: MutSlice[u8]@dma_shared, let u: cap Unsafe) -> bool {
+    var pages = [0u8; 8192];
+    for i in 0..4096 {
+        pages[i] = page[i];
+    }
+    copy_to_dma(pages[..], inout dma);
+    var words = [0u64; 2];
+    for attempt in 0..1000 {
+        if tee_snp_guest_request(inout dma, 0usize, 4096usize, inout words[..]) != 0u64 {
+            return false;
+        }
+        if words[0] != 0u64 || words[1] != 0x200000000u64 {
+            break;
+        }
+    }
+    copy_from_dma(dma, inout pages[..]);
+    for i in 0..4096 {
+        page[i] = pages[4096 + i];
+    }
+    words[0] == 0u64 && words[1] == 0u64
+}
+
+fn request_report(inout ch: SnpGuestChannel@enclave, inout dma: MutSlice[u8]@dma_shared,
+                  let nonce: Slice[u8]@host, inout report: MutSlice[u8]@host,
+                  let u: cap Unsafe, let d: cap Declassify) -> bool {
+    var page = [0u8; 4096];
+    if dma.len != 8192usize || !snp_channel_seal_report_request(inout ch, nonce, 0u32, inout page[..], d) {
+        return false;
+    }
+    if !exchange(inout page[..], inout dma, u) {
+        snp_channel_retire(inout ch);
+        return false;
+    }
+    snp_channel_open_report_response(inout ch, page[..], inout report, d)
+}
+```
+
+On `BUSY` (`words[1] == 0x200000000`), the loop sends the identical request again. Every other error retires the channel. `exchange` copies the response to private memory, so the channel never reads the shared page. Then pass `report` to `verify_sev_snp_report_with_chain_ex` to check the signature. That function accepts only VMPL 0, which the example requests.
+
 #### Verify a TDX Quote v5
 
 Supply an authentic Intel root, current collateral and CRLs, and the current time. This policy requires a TD 1.5 quote without a service TD. Pass a 48-byte `expected_mrservicetd` to require a specific service TD instead.
@@ -533,6 +601,39 @@ fn accept(let quote: Slice[u8], let root: Slice[u8], let pck_crl: Slice[u8], let
                                        now, min_eval, nonce, mrtd, true, no_service[..0]) {
         Option::None => false,
         Option::Some(id) => verified_tdx_v5_body_type(id) == 3u16
+    }
+}
+```
+
+This function rejects a TD that started on an `OutOfDate` TDX module, even if the current module is `UpToDate`. To handle that case (Intel `TD_RELAUNCH_ADVISED`), use `verify_tdx_quote_v5_with_pcs_ex` with a final argument of `true`. Set your own minimum launch SVN, because the collateral does not limit the age of the launch module. Accept the result only until you can relaunch the TD.
+
+```sx
+module appraisal
+import std.tee {TdxPcsAppraisalV5, verify_tdx_quote_v5_with_pcs_ex, verified_tdx_v5_relaunch_tee_tcb_svn}
+
+fn accept(let quote: Slice[u8], let root: Slice[u8], let pck_crl: Slice[u8], let root_crl: Slice[u8],
+          let signers: Slice[u8], let tcb_info: Slice[u8], let qe_identity: Slice[u8],
+          copy now: u64, copy min_eval: u32, let nonce: Slice[u8], let mrtd: Slice[u8],
+          let launch_floor: [u8; 16]) -> bool {
+    let no_service = [0u8; 1];
+    match verify_tdx_quote_v5_with_pcs_ex(quote, root, pck_crl, root_crl, signers, tcb_info, qe_identity,
+                                          now, min_eval, nonce, mrtd, true, no_service[..0], true) {
+        Option::None => false,
+        Option::Some(result) => match result {
+            TdxPcsAppraisalV5::UpToDate(id) => true,
+            TdxPcsAppraisalV5::RelaunchAdvised(id) => {
+                let launch = verified_tdx_v5_relaunch_tee_tcb_svn(id);
+                if launch[1] != launch_floor[1] {
+                    return false;
+                }
+                for i in 0..16 {
+                    if launch[i] < launch_floor[i] {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
     }
 }
 ```
@@ -633,13 +734,13 @@ If an issuer in your device chain cannot sign CRLs, clear that edge's bit and co
 
 ---
 
-## 12. Known Limitations (`v2.16.0`)
+## 12. Known Limitations (`v2.17.0`)
 
-The following features are intentionally out of scope for `v2.16.0`:
+The following features are intentionally out of scope for `v2.17.0`:
 
 - **TLS 1.2, 0-RTT, PSK resumption & client-side SPIFFE server-SVID verification:** `std.tls` implements RFC 8446 TLS 1.3 with X25519, AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, ChaCha20-Poly1305/SHA-256, Ed25519 and constant-time RFC 6979 P-256 signing, mutual TLS (`tls_server_init_mtls`, `tls_server_init_mtls_strict`, `tls_client_init_mtls`), strict EKU enforcement (`X509EkuPolicy::RequireExplicit`), immediate fail-closed `tls_close`, `tls_peer_anchor_index`, server-side multi-CA-safe SPIFFE X.509-SVID extraction (`tls_peer_spiffe_id`, `tls_peer_leaf_sha256`), and offline RFC 5280 DER CRL verification with authenticated metadata (`x509_verify_crl`, `x509_verify_crl_with_meta`, `x509_verify_crl_issuer`); HelloRetryRequest, 0-RTT, PSK resumption, post-handshake auth, and TLS-client server-SVID verification remain out of scope.
 - **Vulkan and VNNI hardware tests:** `runtime/silex_gpu_rt_vk.c` loads `--emit=spv-bin` modules on 64-bit Linux and is tested only with a mock driver. The host must authenticate each module against a trusted `spirv_sha256`, because the runtime does not sandbox shaders. The `x86-64-vnni-int8` and `x86-64-avx512-vnni` profiles are checked by disassembly and simulated CPUID values, not on a physical CPU with those instructions.
-- **Physical GPU/TEE hardware CI & IGVM device access:** `runtime/silex_gpu_rt_cuda.c` is mock-`libcuda`/mock-NVML CI-verified on macOS and Linux (not physical-GPU hardware-tested) and keeps `REAL + CONFIDENTIAL` sessions attest-only until `silex_gpu_session_activate_confidential` succeeds in an opt-in build that links `runtime/silex_gpu_cc_verifier.sx` (`SXGA` v1 SPDM 1.1 evidence verified offline for **NVIDIA Hopper** via `std.tee::verify_gpu_evidence_v1 -> Option[VerifiedGpuIdentity]` and **NVIDIA Blackwell** 5-cert `DiceTcbInfo` `.5.4.1.1` via `std.tee::verify_blackwell_gpu_evidence_v1 -> Option[VerifiedBlackwellGpuIdentity]`; Blackwell `MultiTcbInfo` `.5.4.5`, SPDM 1.2, `NVDAOD` opaque v2 and physical-GPU compute launches remain deferred to `v2.17.0+`). `std.tee` provides offline AMD Milan/Genoa (v2/v3/v5) and AMD Turin (v3/v5) ARK→ASK→VCEK + complete direct ASK CRL verification (`verify_sev_snp_report_with_chain_ex`) and Intel TDX DCAP Quote v4 mandatory dual-CRL (`verify_tdx_quote_v4_with_crls`) plus offline signed Intel PCS `TcbInfo` v3 / `QEIdentity` v2 verification (`verify_tdx_quote_v4_with_pcs -> Option[VerifiedTdxPcsIdentity]`, and `verify_tdx_quote_v5_with_pcs -> Option[VerifiedTdxPcsIdentityV5]` for Quote v5) against caller-pinned roots (AMD Venice and physical TEE silicon execution remain deferred). Freestanding `x86_64-unknown-none-elf` provides pure-Rust IGVM v1 guest packaging for both SEV-SNP (`--boot-tee=sev-snp`) and Intel TDX (`--boot-tee=tdx`) plus `tee_vmgexit`, `tee_pvalidate`, allowlisted `tee_tdcall` `{1, 3, 4, 6}`, and `tee_tdcall_rtmr_extend` (verified via independent parsers and `llvm-objdump`). Shared-window fault handlers terminate the guest. General instruction emulation, TDX quotes with `body_type = 4` or a `TD_RELAUNCH_ADVISED` result, and live KVM SEV-SNP/TDX boot tests remain deferred.
+- **Physical GPU/TEE hardware CI & IGVM device access:** `runtime/silex_gpu_rt_cuda.c` is mock-`libcuda`/mock-NVML CI-verified on macOS and Linux (not physical-GPU hardware-tested) and keeps `REAL + CONFIDENTIAL` sessions attest-only until `silex_gpu_session_activate_confidential` succeeds in an opt-in build that links `runtime/silex_gpu_cc_verifier.sx` (`SXGA` v1 SPDM 1.1 evidence verified offline for **NVIDIA Hopper** via `std.tee::verify_gpu_evidence_v1 -> Option[VerifiedGpuIdentity]` and **NVIDIA Blackwell** 5-cert `DiceTcbInfo` `.5.4.1.1` via `std.tee::verify_blackwell_gpu_evidence_v1 -> Option[VerifiedBlackwellGpuIdentity]`; Blackwell `MultiTcbInfo` `.5.4.5`, SPDM 1.2, `NVDAOD` opaque v2 and physical-GPU compute launches remain deferred to `v2.18.0+`). `std.tee` provides offline AMD Milan/Genoa (v2/v3/v5) and AMD Turin (v3/v5) ARK→ASK→VCEK + complete direct ASK CRL verification (`verify_sev_snp_report_with_chain_ex`) and Intel TDX DCAP Quote v4 mandatory dual-CRL (`verify_tdx_quote_v4_with_crls`) plus offline signed Intel PCS `TcbInfo` v3 / `QEIdentity` v2 verification (`verify_tdx_quote_v4_with_pcs -> Option[VerifiedTdxPcsIdentity]`, and `verify_tdx_quote_v5_with_pcs -> Option[VerifiedTdxPcsIdentityV5]` for Quote v5) against caller-pinned roots (AMD Venice and physical TEE silicon execution remain deferred). Freestanding `x86_64-unknown-none-elf` provides pure-Rust IGVM v1 guest packaging for both SEV-SNP (`--boot-tee=sev-snp`) and Intel TDX (`--boot-tee=tdx`) plus `tee_vmgexit`, `tee_pvalidate`, allowlisted `tee_tdcall` `{1, 3, 4, 6}`, and `tee_tdcall_rtmr_extend` (verified via independent parsers and `llvm-objdump`). Shared-window fault handlers terminate the guest. General instruction emulation, TDX quotes with `body_type = 4`, extraction of VMPCKs from the SEV-SNP secrets page, `KEY_SEL` values other than 1, the extended SEV-SNP guest request, TDX `GetQuote`, and live KVM SEV-SNP/TDX boot tests remain deferred.
 - **Packed SIMD on SPIR-V:** Portable SIMD supports `v4f32`, `v8f32`, `v8f16`, `v8bf16`, `v16i8`, and `v4i32` on CPU backends with strictly non-wrapping scaled-loop bounds/overflow elision; unsupported packed `v8bf16` and `v4i32` operations on SPIR-V reject upfront with `E0604_UNSUPPORTED_TARGET`.
 - **Open-world dynamic dispatch (vtables):** Silex provides bounded closed-world `dyn Trait[T1, T2, ...]` (`1..=64` concrete types, zero heap) rather than open-world heap vtables.
 - **Existential quantifiers (`exists`):** Only single-view `@host` universal range contracts `(forall i in lo..hi: P)` are supported (no nested `forall`, no multi-array relational quantifiers, no non-`@host` quantifiers).

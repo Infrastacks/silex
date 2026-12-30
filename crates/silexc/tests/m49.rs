@@ -215,7 +215,7 @@ fn external_lock_digest() {
         let name = field("name").unwrap();
         let version = field("version").unwrap();
         if local.remove(name) {
-            assert_eq!(version, "2.16.0");
+            assert_eq!(version, "2.17.0");
             assert!(field("source").is_none() && field("checksum").is_none());
         } else {
             let source = field("source").unwrap();
@@ -263,11 +263,11 @@ import json, subprocess, sys
 def report(*args):
     return json.loads(subprocess.check_output([sys.argv[1], *args, 'benchmarks/systems/verified_slice_parser.sx']))
 for doc in (report('check', '--no-cache', '--diag=json'), report('inspect', '--json')):
-    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.16.0'
+    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.17.0'
 sarif = report('check', '--no-cache', '--diag=sarif')
 assert sarif['version'] == '2.1.0'
 run, = sarif['runs']
-assert run['tool']['driver']['version'] == '2.16.0'
+assert run['tool']['driver']['version'] == '2.17.0'
 ", env!("CARGO_BIN_EXE_silexc")]).status().unwrap();
     assert!(status.success());
 }
@@ -403,7 +403,7 @@ fn check_snp_smoke(ci: &str) -> Result<(), String> {
                         .and_then(|s| s.parse::<u8>().ok())
                         .is_none_or(|code| code == 0) =>
             {
-                return Err("early exit".into())
+                return Err("early exit".into());
             }
             _ if command.ends_with('{') || command.ends_with('(') => return Err(command.clone()),
             _ => {}
@@ -563,6 +563,10 @@ fn ci_contract() {
                 "m137_snp_per_ap_ghcb",
                 "m138_tdx_v5_cross_module",
                 "m139_v216_fuzz_gate",
+                "m140_tdx_get_report",
+                "m141_snp_guest_request",
+                "m142_tdx_v5_relaunch_advised",
+                "m143_v217_fuzz_gate",
             ] {
                 assert!(runs(line, gate), "missing {gate} in {name}: {line}");
             }
@@ -593,6 +597,10 @@ fn ci_contract() {
                 "m137_snp_per_ap_ghcb",
                 "m138_tdx_v5_cross_module",
                 "m139_v216_fuzz_gate",
+                "m140_tdx_get_report",
+                "m141_snp_guest_request",
+                "m142_tdx_v5_relaunch_advised",
+                "m143_v217_fuzz_gate",
             ] {
                 assert!(runs(line, gate), "missing {gate}: {line}");
             }
@@ -603,6 +611,8 @@ fn ci_contract() {
         "out_mmio/mmio_smoke",
         "out_mmio_snp/mmio_snp_smoke",
         "out_smp_snp/smp_snp_smoke",
+        "out_tdx_report/tdx_report_smoke",
+        "out_snp_guest_req/snp_guest_req_smoke",
     ] {
         let cmd = format!(r#"mlir-opt --verify-diagnostics "$tmp/{smoke}.mlir""#);
         assert!(
@@ -707,6 +717,59 @@ fn ci_contract() {
             assert!(!line.contains(suppressed), "{suppressed} in {line}");
         }
     }
+    // The v2.17 smokes follow. Each one checks its intrinsic, its exit sequence
+    // and its link symbol before MLIR validation, and no command hides a failure.
+    let mut previous = verify;
+    for (name, dir, call, checks) in [
+        (
+            "tdx_report_smoke",
+            "out_tdx_report",
+            "return tee_tdx_get_report(data, inout dst);",
+            &[
+                ".byte 0x66, 0x0f, 0x01, 0xcc",
+                "llvm.mlir.global external @__silex_tdx_report() {dso_local} : i8",
+            ][..],
+        ),
+        (
+            "snp_guest_req_smoke",
+            "out_snp_guest_req",
+            "= tee_snp_guest_request(inout dma, 0usize, 4096usize, inout words[..]);",
+            &[
+                ".byte 0xf3, 0x0f, 0x01, 0xd9",
+                "llvm.mlir.global external @__silex_snp_guest_req() {alignment = 4096 : i64, dso_local}",
+                "arith.constant 2147483665 : i64",
+                "arith.constant 28 : i8",
+            ],
+        ),
+    ] {
+        let output = format!(r#""$tmp/{dir}/{name}.mlir""#);
+        let source = active(&format!(r#"cat > "$tmp/tee/{name}.sx" <<'EOF'"#));
+        let call = active(call);
+        let compile = active(&format!(r#"silexc build --no-cache "$tmp/tee/{name}.sx""#));
+        let build = active(&format!(r#"--emit=mlir --out "$tmp/{dir}" --name {name}"#));
+        let verify = active(&format!(
+            "mlir-opt --verify-diagnostics {output} >/dev/null"
+        ));
+        assert!(
+            previous < source && source < call && call < compile,
+            "{name}"
+        );
+        assert_eq!(build, compile + 2, "{name}");
+        assert!(
+            strict[compile + 1]
+                .contains("--release --freestanding --target x86_64-unknown-none-elf")
+        );
+        for check in checks {
+            let check = active(&format!("grep -Fq '{check}' {output}"));
+            assert!((build..verify).contains(&check), "{name}");
+        }
+        for line in &strict[compile..=verify] {
+            for suppressed in ["||", ";", " & ", "set +e"] {
+                assert!(!line.contains(suppressed), "{suppressed} in {line}");
+            }
+        }
+        previous = verify;
+    }
     // The variable must be set on the step that runs the suites.
     let suites: Vec<_> = steps(&strict)
         .into_iter()
@@ -783,6 +846,10 @@ fn ci_contract() {
         "m137_snp_per_ap_ghcb",
         "m138_tdx_v5_cross_module",
         "m139_v216_fuzz_gate",
+        "m140_tdx_get_report",
+        "m141_snp_guest_request",
+        "m142_tdx_v5_relaunch_advised",
+        "m143_v217_fuzz_gate",
     ] {
         assert!(
             tests.windows(2).any(|args| args == ["--test", gate]),
@@ -790,8 +857,8 @@ fn ci_contract() {
         );
     }
     for expected in [
-        r#"doc["compiler_version"] == "2.16.0""#,
-        r#"run["tool"]["driver"]["version"] == "2.16.0""#,
+        r#"doc["compiler_version"] == "2.17.0""#,
+        r#"run["tool"]["driver"]["version"] == "2.17.0""#,
     ] {
         assert!(ci.contains(expected), "{expected}");
     }

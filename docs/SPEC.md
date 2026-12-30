@@ -1,8 +1,8 @@
-# Silex language specification v2.16.0
+# Silex language specification v2.17.0
 
-## v2.16 Implementation Parity Matrix
+## v2.17 Implementation Parity Matrix
 
-The compiler and all ten Cargo workspace packages share version `2.16.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
+The compiler and all ten Cargo workspace packages share version `2.17.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
 
 | Area | Implemented in silexc | Deferred or limited |
 |---|---|---|
@@ -49,7 +49,8 @@ The compiler and all ten Cargo workspace packages share version `2.16.0`. The CL
 | Floating-point & portable SIMD (M74, M78, M83, M86, M90) | `f32`/`f64`, storage-only `f16`/`bf16` (with portable `uint16_t*` C-ABI for `Slice[bf16]`/`MutSlice[bf16]`/`inout bf16`/`#[repr(C)]` fields; `let`/`copy`/`-> bf16` and `@enclave` `bf16` C params rejected with `E0601`), `v4f32`/`v8f32`/`v8f16`/`v8bf16`/`v16i8`/`v4i32`, zero-`libm` deterministic activations, unfused `simd_mul_add_*`, `simd_dot_i8x16`/`simd_dot_q4x16`, `simd_dot_acc_*` (register-only `V8I8` + `SIMD_UNPACK_Q4X16`), `simd_load`/`store_bf16x8`, register-only `SIMD_BF16X8_TO_F32X8`, `simd_f32x8_to_bf16x8`, `simd_load`/`store`/`add_i32x4`, strictly non-wrapping scaled-loop bounds/overflow elision, NaN-safe refinements, DMA SIMD taint, enclave temp wiping | `riscv32imac` and `thumbv7em` `f64`/math and unsupported SPIR-V packed `v8bf16`/`v4i32` ops reject upfront with `E0604` |
 | GPU `@gpu_shared` & race checking (M75) | Workgroup `@gpu_shared` SRAM (`E0238`, entry/exit zeroing), `gpu_barrier()`, `gpu_warp_shuffle_xor_f32`, `gpu_mma_f16_f32`, IR divergence analysis (`E0237`), static race checking (`E0219`), lockstep `--gpu=sim` race detection | Driver/runtime must clear residual SRAM on hardware fault or host cancellation |
 | Freestanding micro-VM & TEE boot harness (M76, M102, M111, M116, M125, M129, M130, M132, M134, M136, M137) | Pure-Rust ELF64 PVH/Multiboot2 image builder (`--boot-format=pvh\|multiboot2`, `E0609`) with 4 KiB hardware `W^X` paging, stack guard page, and optional uncached MMIO/DMA windows, plus pure-Rust IGVM v1 guest emitters for SEV-SNP (`--boot-format=igvm --boot-tee=sev-snp`, C-bit 51 W^X paging, GHCB MSR zero-`hlt` termination stub, 4 KiB SEV-SNP VMSA at `0xFFFFFFFFF000`) and Intel TDX (`--boot-tee=tdx`), both with one BSP, up to 63 APs (`--boot-vcpus=<1..64>`), `tee_smp_run` work dispatch to all vCPUs, optional shared MMIO/DMA windows, guest `PSC`/`MapGPA` conversion of the DMA window and fatal `#VC`/`#VE` handlers. Eight `tee_tdx_mmio_*` and eight `tee_snp_mmio_*` intrinsics request trapping MMIO from a TDX or SEV-SNP guest. Each SEV-SNP vCPU uses its own guarded GHCB page | `x86_64-unknown-none-elf` `--freestanding --release --emit=exe` only; IGVM rejects `pio_*` with `E0604`. IGVM DMA memory has untrusted, host-controlled initial contents. APs run only `tee_smp_run` workers, and the host can stop any vCPU. Interrupt and exception handlers must not use the GHCB. No live KVM SEV-SNP or TDX boot |
-| Intel TDX Quote v5 (M133, M138) | `core.tee::parse_tdx_quote_v5` and the sealed `std.tee::verify_tdx_quote_v5_with_pcs` for TD 1.0 (584-byte) and TD 1.5 (648-byte) bodies, with signed Intel PCS collateral, checks on both TCB SVNs, updates to a newer TDX module version, a service TD policy and an anti-downgrade option | Rejects `body_type = 4`, migratable TDs, module downgrades and an `OutOfDate` launch module (`TD_RELAUNCH_ADVISED`). The caller supplies current collateral, the root and the time |
+| Guest attestation requests (M140, M141) | `tee_tdx_get_report` requests a local `TDREPORT_STRUCT` in a TDX guest. `tee_snp_guest_request` sends one SEV-SNP guest message. The linear `std.tee::SnpGuestChannel` seals report requests and opens responses with AES-256-GCM | `x86_64-unknown-none-elf` `--freestanding --release` only for the two intrinsics. The caller supplies each VMPCK once. Extraction from the secrets page, `KEY_SEL` values other than 1, certificates (`0x8000_0012`) and TDX `GetQuote` are deferred |
+| Intel TDX Quote v5 (M133, M138, M142) | `core.tee::parse_tdx_quote_v5` and the sealed `std.tee::verify_tdx_quote_v5_with_pcs` for TD 1.0 (584-byte) and TD 1.5 (648-byte) bodies, with signed Intel PCS collateral, checks on both TCB SVNs, updates to a newer TDX module version, a service TD policy, an anti-downgrade option and an opt-in `TD_RELAUNCH_ADVISED` result (`verify_tdx_quote_v5_with_pcs_ex`) | Rejects `body_type = 4`, migratable TDs, module downgrades and, by default, an `OutOfDate` launch module (`TD_RELAUNCH_ADVISED`). The caller supplies current collateral, the root and the time |
 
 ### Virtual workspaces (M80, M82, M91)
 
@@ -646,7 +647,75 @@ The limits are:
 - The hypervisor controls the status and the data. A success status does not authenticate a value or prove that a device completed a write.
 - The guest clears its data from the page after each exit. The host can keep a copy.
 
-#### Intel TDX Quote v5 (M133, M138)
+#### Local TDX report (M140)
+
+```text
+tee_tdx_get_report(let report_data: Slice[u8]@host, inout out_report: MutSlice[u8]@host) -> u64
+```
+
+The call executes `TDG.MR.REPORT` (leaf 4). It needs `cap Unsafe` and the `x86_64-unknown-none-elf` target with `--release --freestanding`. `report_data` must have 64 bytes and `out_report` must have 1,024 bytes. Neither slice needs an alignment. The compiler copies them through private stack buffers with the 64-byte and 1,024-byte alignment that the TDX module requires, and wipes both buffers after each call.
+
+| Return value | `out_report` | Meaning |
+|---|---|---|
+| `u64::MAX` | Unchanged | `out_report.len` is not 1,024. No call was made. |
+| `u64::MAX` | Zero | `report_data.len` is not 64. No call was made. |
+| Other nonzero value | Zero | The TDX module rejected the call. |
+| 0 | `TDREPORT_STRUCT` | The TDX module reports success. |
+
+`TDX_OPERAND_BUSY` is temporary. If `(status >> 32) == 0x8000_0200`, call the intrinsic again, with a limit on the number of attempts. Treat every other nonzero value as final.
+
+- The stack must be private memory where the virtual address equals the guest physical address. The Silex TDX entry stub provides this. Another boot environment must do the same.
+- A `tee_smp_run` worker can call the intrinsic. Its 2,144 bytes of buffer space and a 256-byte reserve count toward the 12,288-byte limit of the worker.
+- An object that contains the call refers to `__silex_tdx_report`. Only an image with `--boot-format=igvm --boot-tee=tdx` provides this symbol. Every other image gives `E0609`.
+- `core.tee::parse_tdx_tdreport` reads the fields without verification. A remote party cannot check the MAC of a local report. The conversion to a quote is outside Silex.
+
+#### SEV-SNP guest requests and report channel (M141)
+
+```text
+tee_snp_guest_request(inout dma: MutSlice[u8]@dma_shared, copy req_off: usize, copy resp_off: usize, inout out: MutSlice[u64]@host) -> u64
+```
+
+The call sends the GHCB exit `SNP_GUEST_REQUEST` (`0x8000_0011`) with a request page and a response page. It needs `cap Unsafe` and the same target as `tee_tdx_get_report`. Both offsets must select a complete 4 KiB-aligned page in `dma`. The pages must differ, and must not overlap the GHCB pages or their guard pages. `out` needs at least two words and must not overlap `dma` or the GHCB range.
+
+| Return value | `out[0]` | `out[1]` | Meaning |
+|---|---|---|---|
+| `u64::MAX` | 0, or unchanged | 0, or unchanged | No exit was made. If `out` is too short, overflows or overlaps a reserved range or `dma`, its words are unchanged. If only a page is invalid, the first two words are 0. |
+| 0 | `SW_EXITINFO1` | `SW_EXITINFO2` | The hypervisor answered. Success requires that both words are 0. |
+
+| `out[1]` | Meaning | Action |
+|---|---|---|
+| 0 | No error, if `out[0]` is also 0 | Copy the response page to private memory, and open that copy. |
+| `2 << 32` (`BUSY`) | The hypervisor asks for a later attempt | Send the identical request page again, with a limit on the number of attempts. |
+| `1 << 32` (`INVALID_LEN`) | The hypervisor rejects the length | Do not retry. Call `snp_channel_retire`. |
+| Any other value | Firmware or hypervisor error | Do not retry. Call `snp_channel_retire`. |
+
+An object that contains the call refers to `__silex_snp_guest_req`. The linker provides it only for `--boot-format=igvm --boot-tee=sev-snp` with `--boot-dma-shared` (`E0609` otherwise). A `--boot-mmio` window is not needed. The call uses the GHCB page of the calling vCPU, and shares that page with `tee_snp_mmio_*`. `tee_smp_run` workers cannot use DMA memory and therefore cannot make this call.
+
+`std.tee` builds and checks the messages. `SnpGuestChannel` is linear, so a program must end each channel with `snp_channel_drop`.
+
+```text
+snp_channel() -> SnpGuestChannel
+snp_channel_init(inout ch: SnpGuestChannel@enclave, inout vmpck: MutSlice[u8]@enclave, copy vmpck_id: u8, copy max_requests: u32, let d: cap Declassify) -> bool
+snp_channel_seal_report_request(inout ch: SnpGuestChannel@enclave, let report_data: Slice[u8]@host, copy vmpl: u32, inout req_page: MutSlice[u8]@host, let d: cap Declassify) -> bool
+snp_channel_open_report_response(inout ch: SnpGuestChannel@enclave, let resp_page: Slice[u8]@host, inout out_report: MutSlice[u8]@host, let d: cap Declassify) -> bool
+snp_channel_has_pending(let ch: SnpGuestChannel@enclave, let d: cap Declassify) -> bool
+snp_channel_is_retired(let ch: SnpGuestChannel@enclave, let d: cap Declassify) -> bool
+snp_channel_retire(inout ch: SnpGuestChannel@enclave)
+snp_channel_drop(sink ch: SnpGuestChannel@enclave)
+```
+
+- **Single handoff.** `snp_channel_init` needs a 32-byte VMPCK that has never encrypted a message, because every channel starts at sequence number 1. It wipes `vmpck` on every return. Until `v2.18.0+`, Silex does not extract the key from the secrets page, so the caller must ensure that each key reaches exactly one channel and that no other copy is used. The compiler cannot check this rule.
+- `vmpck_id` is 0 to 3. `max_requests` is 1 to 8,388,608. Later requests retire the channel. An invalid argument also retires a new channel.
+- A sealed request has type 5, an odd sequence number, the 64 bytes of `report_data`, the VMPL (0 to 3) and `KEY_SEL = 1`, which selects a VCEK signature.
+- Only one request can be pending. A second seal returns `false` and changes neither the page nor the channel. Other failures clear a page of 4,096 bytes.
+- `snp_channel_open_report_response` needs a 4,096-byte page and a 1,184-byte output. It checks the header, the next even sequence number, the authentication tag, the firmware status, the report size, the VMPL and the report data. On any failure it retires the channel and clears a 1,184-byte output.
+- A successful open does not verify the signature of the report. Use `verify_sev_snp_report_with_chain_ex`. Both this function and `core.tee::parse_sev_snp_report` accept only `VMPL == 0`, so request VMPL 0 if Silex must verify the report.
+
+The seal and open calls fit the default 16,384-byte stack limit only with a small caller. For a complete exchange in a guest, set a larger `--max-stack-bytes`, which also sets the size of the boot stack.
+
+The checks interpret emitted guest instructions, compare the messages with OpenSSL 3, and use synthetic reports and certificates. No SEV-SNP or TDX hardware produced a report in these tests.
+
+#### Intel TDX Quote v5 (M133, M138, M142)
 
 `parse_tdx_quote_v5` returns `Option[UnverifiedTdxQuoteV5]`. It accepts version 5, ECDSA P-256 quotes with one of two body descriptors: type 2 with 584 bytes (TD 1.0) or type 3 with 648 bytes (TD 1.5). All other pairs are rejected, including `body_type = 4`. Each length must match exactly, so one trailing byte is an error. A debug TD is rejected. `tee_tcb_svn_2` and `mrservicetd` are `Option::None` for a TD 1.0 body.
 
@@ -657,11 +726,23 @@ The limits are:
 - `expected_mrservicetd` must have 0 or 48 bytes. With 48 bytes, the quote must have a TD 1.5 body with an equal value. An empty slice rejects a nonzero TD 1.5 value. It accepts a TD 1.0 quote, which cannot report a service TD. To prove that there is no service TD, also set `require_td15 = true`.
 - `MIGRATABLE` (bit 29 of the TD attributes) must be clear. SEAM attributes and the low eight TD attribute bits must also be zero.
 - For TD 1.5, the signed TCB levels must give `UpToDate` for the launch SVN and for the current SVN. One stale SVN is enough to reject the quote.
-- The second byte of each SVN is the TDX module version. The two versions can differ after a TD-preserving update. The current version must not be lower than the launch version. For equal versions, the current module SVN must not be lower. A newer version can restart its SVN at 0, so `(1, 5)` to `(2, 0)` is valid.
+- The second byte of each SVN is the TDX module version. The two versions can differ after a TD-preserving update. The current version must not be lower than the launch version. For equal versions, the current module SVN must not be lower. Bytes 2 to 15 of the current SVN must never be lower than the launch bytes. A newer version can restart its SVN at 0, so `(1, 5)` to `(2, 0)` is valid.
 - Each nonzero version is checked against the entry with the same uppercase `TDX_XX` ID in the signed `tdxModuleIdentities`. The entry must occur exactly once, and must match the signer and the attributes. Version 0 is checked only against `tdxModule`. A `TDX_00` entry is ignored.
-- Intel's verification library reports `TD_RELAUNCH_ADVISED` for an `OutOfDate` launch module and an `UpToDate` current module. Silex rejects that quote.
+- Intel's verification library reports `TD_RELAUNCH_ADVISED` for an `OutOfDate` launch module and an `UpToDate` current module. This function rejects that quote.
 
 `launch_tdx_module_version()`, `current_tdx_module_version()` and `tdx_module_updated()` on the verified identity report the two versions and whether either of the first two SVN bytes changed. For TD 1.0, the versions are equal and the last result is `false`.
+
+`verify_tdx_quote_v5_with_pcs_ex` takes the same arguments and a final `copy allow_td_relaunch_advised: bool`. It returns `Option[TdxPcsAppraisalV5]`:
+
+```text
+enum TdxPcsAppraisalV5 { UpToDate(VerifiedTdxPcsIdentityV5), RelaunchAdvised(VerifiedTdxPcsRelaunchIdentityV5) }
+```
+
+- `UpToDate` has the same conditions as `verify_tdx_quote_v5_with_pcs`.
+- `RelaunchAdvised` needs `allow_td_relaunch_advised = true`, a TD 1.5 quote, an `OutOfDate` launch TCB, an `UpToDate` current TCB, and two different SVNs. All other rules of the verifier still apply. A `Revoked` launch TCB is always rejected.
+- With `false`, or for a TD 1.0 quote, the function never returns `RelaunchAdvised`.
+- `VerifiedTdxPcsRelaunchIdentityV5` is sealed and is a different type from `VerifiedTdxPcsIdentityV5`. It has the same three version methods and its own `verified_tdx_v5_relaunch_*` accessors.
+- The signed collateral does not limit how old an `OutOfDate` launch TCB can be. Compare `verified_tdx_v5_relaunch_tee_tcb_svn` with a minimum launch SVN from your own policy. Byte 1 is the module version. Byte 0 is the SVN within that version, so compare it only between equal versions.
 
 The caller must supply an authentic root, current collateral and CRLs, a correct time and a minimum evaluation number. The verifier does not use the network. Tests use synthetic signed fixtures, not quotes from Intel hardware.
 
