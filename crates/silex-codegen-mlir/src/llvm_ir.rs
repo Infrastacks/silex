@@ -234,6 +234,10 @@ pub(crate) fn emit(
         .unwrap();
         text.push_str("@__silex_smp_state = external dso_local global [4096 x i8], align 4096\n");
     }
+    let extended = ir
+        .functions
+        .iter()
+        .any(super::native_verify::extended_request);
     let secrets = super::native_verify::uses_snp_secrets(ir);
     if secrets {
         text.push_str("@__silex_snp_secrets = external dso_local global [4096 x i8], align 4096\n");
@@ -570,6 +574,16 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         "  call void asm sideeffect \"\", \"r\"(ptr @__silex_snp_secrets)\n",
                     );
                 }
+                if extended
+                    && (function.linkage == Linkage::Entry
+                        || super::native_verify::extended_request(function))
+                {
+                    writeln!(
+                        text,
+                        r#"  call void asm sideeffect "", "r"(ptr @__silex_snp_guest_req)"#
+                    )
+                    .unwrap();
+                }
                 // Anchor in the entry block even if LLVM folds away the calling branch.
                 if function
                     .blocks
@@ -846,6 +860,7 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
                     | Op::TeeSnpTakeVmpck(..)
+                    | Op::TeeSnpExtendedGuestRequest(..)
                     | Op::TeeSnpGuestRequest(..)
                     | Op::TeeTdxGetQuote(..)
                     | Op::TeeTdxGetReport(..)
@@ -880,7 +895,15 @@ declare i32 @__silex_random_get(i32, i32) "wasm-import-module"="wasi_snapshot_pr
                         format!("trunc i64 {tmp} to i32")
                     }
                     Op::TeeSnpTakeVmpck(args) => snp_take_vmpck(&mut text, &key, *args),
-                    Op::TeeSnpGuestRequest(args) => snp_guest_request(&mut text, &key, *args),
+                    Op::TeeSnpExtendedGuestRequest(
+                        [dma, size, req, resp, cert, count, out, len],
+                    ) => snp_guest_request(
+                        &mut text,
+                        &key,
+                        [*dma, *size, *req, *resp, *out, *len],
+                        Some((*cert, *count)),
+                    ),
+                    Op::TeeSnpGuestRequest(args) => snp_guest_request(&mut text, &key, *args, None),
                     Op::TeeTdxGetQuote(args) => tdx_get_quote(&mut text, &key, *args),
                     Op::TeeTdxGetReport(args) => tdx_get_report(&mut text, &key, *args),
                     Op::TeeTdcallRtmrExtend(args) => rtmr_extend(&mut text, &key, *args),
@@ -1763,14 +1786,102 @@ fn snp_guest_request(
     text: &mut String,
     key: &str,
     [dma, size, req, resp, ptr, len]: [Value; 6],
+    certs: Option<(Value, Value)>,
 ) -> String {
     let k = format!("req{key}");
     let t = format!("%req{key}");
+    let (minimum, exit_code, unsafe_out, valid) = if certs.is_some() {
+        (3, 0x8000_0012u64, "invalid", "allok")
+    } else {
+        (2, 0x8000_0011, "badout", "ok")
+    };
+    let mut descriptor = String::new();
+    let mut combined = String::new();
+    let mut validation = String::new();
+    let mut fields = String::new();
+    let mut clear = String::new();
+    let mut publish = String::new();
+    let response;
+    if let Some((cert, count)) = certs {
+        descriptor = format!(
+            r"  {t}under = icmp ult i64 {t}base, 4096
+  {t}badoff = icmp ugt i64 {t}off, {t}span
+  {t}offbits = and i64 {t}off, 4095
+  {t}unaligned = icmp ne i64 {t}offbits, 0
+  {t}lastwrap = icmp ult i64 {t}last, {t}base
+  {t}endwrap = icmp ult i64 {t}end, {t}last
+  {t}badspan = or i1 {t}lastwrap, {t}endwrap
+  {t}badbase = or i1 {t}under, {t}badspan
+  {t}badpage = or i1 {t}badoff, {t}unaligned
+  {t}baddesc = or i1 {t}badbase, {t}badpage
+"
+        );
+        combined = format!("  {t}invalid = or i1 {t}baddesc, {t}badout\n");
+        validation = format!(
+            r"  {t}third = getelementptr i64, ptr {t}out, i64 2
+  {t}positive = icmp uge i64 {count}, 1
+  {t}bounded = icmp ule i64 {count}, 512
+  {t}countok = and i1 {t}positive, {t}bounded
+  {t}certbytes = shl i64 {count}, 12
+  {t}capacity = icmp uge i64 {size}, {t}certbytes
+  {t}room = sub i64 {size}, {t}certbytes
+  {t}fits = icmp ule i64 {cert}, {t}room
+  {t}certfits = and i1 {t}capacity, {t}fits
+  {t}certaddr = add i64 {dma}, {cert}
+  {t}certbits = and i64 {t}certaddr, 4095
+  {t}aligned = icmp eq i64 {t}certbits, 0
+  {t}ceiling = sub i64 2251799813685248, {t}certbytes
+  {t}low = icmp ule i64 {t}certaddr, {t}ceiling
+  {t}addressok = and i1 {t}aligned, {t}low
+  {t}certend = add i64 {t}certaddr, {t}certbytes
+  {t}before = icmp ule i64 {t}certend, {t}lo
+  {t}after = icmp uge i64 {t}certaddr, {t}end
+  {t}apart = or i1 {t}before, {t}after
+  {t}leftreq = icmp ule i64 {t}certend, {t}reqaddr
+  {t}rightreq = icmp uge i64 {t}certaddr, {t}reqnext
+  {t}noreq = or i1 {t}leftreq, {t}rightreq
+  {t}leftresp = icmp ule i64 {t}certend, {t}respaddr
+  {t}rightresp = icmp uge i64 {t}certaddr, {t}respnext
+  {t}noresp = or i1 {t}leftresp, {t}rightresp
+  {t}separate = and i1 {t}noreq, {t}noresp
+  {t}isolated = and i1 {t}separate, {t}apart
+  {t}rangeok = and i1 {t}countok, {t}certfits
+  {t}certok = and i1 {t}rangeok, {t}addressok
+  {t}valid = and i1 {t}certok, {t}isolated
+  {t}allok = and i1 {t}ok, {t}valid
+"
+        );
+        fields = format!(
+            r"  store volatile i64 {t}certaddr, ptr {t}p504
+  store volatile i64 {count}, ptr {t}p792
+  store volatile i8 128, ptr {t}p1015
+  store volatile i8 8, ptr {t}p1020
+"
+        );
+        clear = format!(
+            r"  store volatile i64 0, ptr {t}third, align 8
+"
+        );
+        publish = format!(
+            r"  store volatile i64 {t}needed, ptr {t}third, align 8
+"
+        );
+        response = format!(
+            r#"  {t}rbx = load volatile i64, ptr {t}p792
+  call void asm sideeffect "", "r,r,r,~{{memory}}"(i64 {t}info1, i64 {t}info2, i64 {t}rbx)
+  {t}retry = icmp eq i64 {t}info2, 4294967296
+  {t}needed = select i1 {t}retry, i64 {t}rbx, i64 0"#
+        );
+    } else {
+        response = format!(
+            r#"  call void asm sideeffect "", "r,r,~{{memory}}"(i64 {t}info1, i64 {t}info2)"#
+        );
+    }
     // Keep the link requirement even for a constant short output.
     writeln!(
         text,
         r#"  call void asm sideeffect "", "r"(ptr @__silex_snp_guest_req)
-  {t}short = icmp ult i64 {len}, 2
+  {t}short = icmp ult i64 {len}, {minimum}
   {t}large = icmp ugt i64 {len}, 2305843009213693951
   {t}badlen = or i1 {t}short, {t}large
   br i1 {t}badlen, label %{k}fail, label %{k}descriptor
@@ -1783,14 +1894,14 @@ fn snp_guest_request(
   {t}lo = sub i64 {t}base, 4096
   {t}last = add i64 {t}base, {t}span
   {t}end = add i64 {t}last, 4096
-  {t}bytes = shl i64 {len}, 3
+{descriptor}  {t}bytes = shl i64 {len}, 3
   {t}past = add i64 {ptr}, {t}bytes
   {t}wrap = icmp ult i64 {t}past, {ptr}
   {t}left = icmp ult i64 {ptr}, {t}end
   {t}right = icmp ugt i64 {t}past, {t}lo
   {t}cross = and i1 {t}left, {t}right
   {t}badout = or i1 {t}wrap, {t}cross
-  br i1 {t}badout, label %{k}fail, label %{k}window
+{combined}  br i1 {t}{unsafe_out}, label %{k}fail, label %{k}window
 {k}window:
   {t}dend = add i64 {dma}, {size}
   {t}dwrap = icmp ult i64 {t}dend, {dma}
@@ -1834,25 +1945,28 @@ fn snp_guest_request(
   {t}pair = and i1 {t}distinct, {t}enough
   {t}pages = and i1 {t}reqvalid, {t}respvalid
   {t}ok = and i1 {t}pair, {t}pages
-  br i1 {t}ok, label %{k}call, label %{k}clear
+{validation}  br i1 {t}{valid}, label %{k}call, label %{k}clear
 {k}clear:
   store volatile i64 0, ptr {t}out, align 8
   store volatile i64 0, ptr {t}second, align 8
-  br label %{k}fail
+{clear}  br label %{k}fail
 {k}fail:
   br label %{k}done
 {k}call:
   {t}page = inttoptr i64 {t}g to ptr"#
     )
     .unwrap();
-    for off in [2048, 1008, 1016, 912, 920, 928, 936, 4090, 4092, 1022] {
+    for off in [2048, 1008, 1016, 912, 920, 928, 936, 4090, 4092, 1022]
+        .into_iter()
+        .chain(certs.into_iter().flat_map(|_| [504, 792, 1015, 1020]))
+    {
         writeln!(
             text,
             "  {t}p{off} = getelementptr i8, ptr {t}page, i64 {off}"
         )
         .unwrap();
     }
-    let scrub = format!(
+    let mut scrub = format!(
         "  store volatile i64 0, ptr {t}p2048
   store volatile i64 0, ptr {t}p1008
   store volatile i64 0, ptr {t}p1016
@@ -1861,23 +1975,28 @@ fn snp_guest_request(
   store volatile i64 0, ptr {t}p928
   store volatile i64 0, ptr {t}p936"
     );
+    if certs.is_some() {
+        for off in [504, 792] {
+            write!(scrub, "\n  store volatile i64 0, ptr {t}p{off}").unwrap();
+        }
+    }
     writeln!(
         text,
         r#"{scrub}
   store volatile i16 2, ptr {t}p4090
   store volatile i32 0, ptr {t}p4092
-  store volatile i64 2147483665, ptr {t}p912
+{fields}  store volatile i64 {exit_code}, ptr {t}p912
   store volatile i64 {t}reqaddr, ptr {t}p920
   store volatile i64 {t}respaddr, ptr {t}p928
   store volatile i8 28, ptr {t}p1022
   call void asm sideeffect "{SNP_EXIT}", "{SNP_REGS}"(i64 {t}g)
   {t}info1 = load volatile i64, ptr {t}p920
   {t}info2 = load volatile i64, ptr {t}p928
-  call void asm sideeffect "", "r,r,~{{memory}}"(i64 {t}info1, i64 {t}info2)
+{response}
 {scrub}
   store volatile i64 {t}info1, ptr {t}out, align 8
   store volatile i64 {t}info2, ptr {t}second, align 8
-  br label %{k}done
+{publish}  br label %{k}done
 {k}done:"#
     )
     .unwrap();

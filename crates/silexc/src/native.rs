@@ -3,6 +3,7 @@ use super::{
     TempDirGuard, TypedProgram, env, fs, native_verify, verified,
 };
 use silex_ast::{CapKind, FsMode};
+use silex_codegen_mlir::boot_image::Format;
 use silex_typeck::{
     hir::{Callee, HirExprKind},
     intrinsics::IntrinsicKind,
@@ -315,14 +316,12 @@ pub fn admit(
                     );
                 }
                 // Without a DMA window, entry validation runs before the linker.
-                // Preserve the GetQuote link diagnostic only on TDX when the
+                // Preserve the format-specific link diagnostic only when the
                 // signature would otherwise be valid with a DMA window.
-                let mut missing_quote_window = false;
+                let mut missing_window = None;
                 if !valid
-                    && matches!(
-                        mode.boot,
-                        Some(silex_codegen_mlir::boot_image::Format::IgvmTdx)
-                    )
+                    && matches!(mode.boot, Some(Format::IgvmTdx | Format::IgvmSevSnp))
+                    && f.contracts.requires.is_empty()
                     && mode.windows.dma_bytes().is_none()
                     && !f.is_kernel
                     && !f.is_export_c
@@ -354,22 +353,19 @@ pub fn admit(
                     if dma_root {
                         for function in &p.mono_fns {
                             function.body.visit(&mut |e| {
-                                missing_quote_window |= matches!(
-                                    e.kind,
-                                    HirExprKind::Call {
-                                        callee: Callee::Intrinsic(IntrinsicKind::TeeTdxGetQuote),
-                                        ..
+                                if let HirExprKind::Call { callee: Callee::Intrinsic(k), .. } = &e.kind {
+                                    match (mode.boot, k) {
+                                        (Some(Format::IgvmTdx), IntrinsicKind::TeeTdxGetQuote) => missing_window = Some("__silex_tdx_get_quote: undefined external symbol without --boot-dma-shared"),
+                                        (Some(Format::IgvmSevSnp), IntrinsicKind::TeeSnpExtendedGuestRequest) => missing_window = Some("__silex_snp_guest_req: undefined external symbol without --boot-dma-shared"),
+                                        _ => {}
                                     }
-                                );
+                                }
                             });
                         }
                     }
                 }
-                if missing_quote_window {
-                    error(
-                        ErrorCode::E0609_BOOT_IMAGE_LINK_FAILED,
-                        "__silex_tdx_get_quote: undefined external symbol without --boot-dma-shared",
-                    );
+                if let Some(message) = missing_window {
+                    error(ErrorCode::E0609_BOOT_IMAGE_LINK_FAILED, message);
                 } else if !valid {
                     error(
                         ErrorCode::E0607_BINARY_VERIFY_FAILED,

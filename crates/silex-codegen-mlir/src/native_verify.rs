@@ -153,6 +153,12 @@ pub(super) fn takes_vmpck(f: &silex_ir::IrFunction) -> bool {
         .flat_map(|b| &b.insts)
         .any(|i| matches!(i.kind, silex_ir::IrInst::TeeSnpTakeVmpck(..)))
 }
+pub(super) fn extended_request(f: &silex_ir::IrFunction) -> bool {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i.kind, silex_ir::IrInst::TeeSnpExtendedGuestRequest(..)))
+}
 pub(super) const SNP_GUEST_REQ: &str = "__silex_snp_guest_req";
 pub(super) fn uses_snp_guest_req(ir: &IrProgram) -> bool {
     ir.target_layout.triple == "x86_64-unknown-none-elf"
@@ -161,7 +167,13 @@ pub(super) fn uses_snp_guest_req(ir: &IrProgram) -> bool {
             .iter()
             .flat_map(|f| &f.blocks)
             .flat_map(|b| &b.insts)
-            .any(|i| matches!(i.kind, silex_ir::IrInst::TeeSnpGuestRequest(..)))
+            .any(|i| {
+                matches!(
+                    i.kind,
+                    silex_ir::IrInst::TeeSnpGuestRequest(..)
+                        | silex_ir::IrInst::TeeSnpExtendedGuestRequest(..)
+                )
+            })
 }
 pub const TDX_GET_QUOTE: &str = "__silex_tdx_get_quote";
 pub(super) fn uses_tdx_get_quote(ir: &IrProgram) -> bool {

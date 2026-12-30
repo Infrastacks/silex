@@ -450,7 +450,11 @@ impl Context<'_> {
                         && !(i == 0
                             && matches!(
                                 callee,
-                                Callee::Intrinsic(K::TeeSnpGuestRequest | K::TeeTdxGetQuote)
+                                Callee::Intrinsic(
+                                    K::TeeSnpExtendedGuestRequest
+                                        | K::TeeSnpGuestRequest
+                                        | K::TeeTdxGetQuote
+                                )
                             ))
                         && !(i == 1 && matches!(callee, Callee::Intrinsic(K::TeeSnpTakeVmpck)))
                         && v.ty.space != Host
@@ -598,7 +602,11 @@ impl Context<'_> {
                             }
                             Host
                         }
-                        Callee::Intrinsic(K::TeeSnpGuestRequest | K::TeeTdxGetQuote) => {
+                        Callee::Intrinsic(
+                            K::TeeSnpExtendedGuestRequest
+                            | K::TeeSnpGuestRequest
+                            | K::TeeTdxGetQuote,
+                        ) => {
                             if i == 0 {
                                 self.flow(v, DmaShared, true);
                                 continue;

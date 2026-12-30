@@ -458,3 +458,90 @@ pub fn parse_tdx_get_quote_header(let buf: Slice[u8]) -> Option[TdxGetQuoteHeade
         out_len: out_len
     })
 }
+
+// Zero the shared pages before the request. Copy them once to private memory,
+// then parse and use spans only on that snapshot. Never trust the supplied ARK.
+pub struct SnpCertSpan {
+    pub offset: usize,
+    pub len: usize
+}
+
+pub struct UnverifiedSnpCertTable {
+    pub vcek: Option[SnpCertSpan],
+    pub vlek: Option[SnpCertSpan],
+    pub ask: Option[SnpCertSpan],
+    pub ark: Option[SnpCertSpan],
+    pub crl: Option[SnpCertSpan],
+    pub entry_count: usize
+}
+
+fn snp_cert_span(let raw: Slice[u8], copy pos: usize) -> SnpCertSpan {
+    SnpCertSpan {
+        offset: from_le_bytes_u32(block[4](raw, pos + 16)) as usize,
+        len: from_le_bytes_u32(block[4](raw, pos + 20)) as usize
+    }
+}
+
+pub fn parse_snp_cert_table(let raw: Slice[u8]) -> Option[UnverifiedSnpCertTable] {
+    if raw.len < 24usize || raw.len > 2097152usize {
+        return Option::None;
+    }
+    var count = 0usize;
+    while count < 16usize {
+        let pos = count * 24;
+        if pos + 24 > raw.len {
+            return Option::None;
+        }
+        if from_be_bytes_u64(block[8](raw, pos)) == 0u64 && from_be_bytes_u64(block[8](raw, pos + 8)) == 0u64 {
+            if from_be_bytes_u64(block[8](raw, pos + 16)) != 0u64 {
+                return Option::None;
+            }
+            break;
+        }
+        count = count + 1;
+    }
+    if count == 16usize {
+        return Option::None;
+    }
+    let table_end = (count + 1) * 24;
+    var table = UnverifiedSnpCertTable {
+        vcek: Option::None,
+        vlek: Option::None,
+        ask: Option::None,
+        ark: Option::None,
+        crl: Option::None,
+        entry_count: count
+    };
+    for i in 0..count {
+        let pos = i * 24;
+        let span = snp_cert_span(raw, pos);
+        if span.len == 0usize || span.offset < table_end || span.offset > raw.len || span.len > raw.len - span.offset {
+            return Option::None;
+        }
+        // Compare the two wire-order halves, including for unknown GUIDs.
+        let hi = from_be_bytes_u64(block[8](raw, pos));
+        let lo = from_be_bytes_u64(block[8](raw, pos + 8));
+        for j in 0..i {
+            let prev = j * 24;
+            let other = snp_cert_span(raw, prev);
+            if span.offset < other.offset + other.len && other.offset < span.offset + span.len {
+                return Option::None;
+            }
+            if hi == from_be_bytes_u64(block[8](raw, prev)) && lo == from_be_bytes_u64(block[8](raw, prev + 8)) {
+                return Option::None;
+            }
+        }
+        if hi == 0x63da758de6644564u64 && lo == 0xadc5f4b93be8accdu64 {
+            table.vcek = Option::Some(span);
+        } else if hi == 0xa8074bc2a25a483eu64 && lo == 0xaae639c045a0b8a1u64 {
+            table.vlek = Option::Some(span);
+        } else if hi == 0x4ab7b379bbac4fe4u64 && lo == 0xa02f05aef327c782u64 {
+            table.ask = Option::Some(span);
+        } else if hi == 0xc0b406a4a8034952u64 && lo == 0x97433fb6014cd0aeu64 {
+            table.ark = Option::Some(span);
+        } else if hi == 0x92f81bc358114d3du64 && lo == 0x97ffd19f88dc67eau64 {
+            table.crl = Option::Some(span);
+        }
+    }
+    Option::Some(table)
+}

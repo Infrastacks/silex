@@ -4558,6 +4558,7 @@ impl FnChecker<'_, '_> {
                 kind,
                 IntrinsicKind::TeeSnpTakeVmpck
                     | IntrinsicKind::TeeTdxGetReport
+                    | IntrinsicKind::TeeSnpExtendedGuestRequest
                     | IntrinsicKind::TeeSnpGuestRequest
                     | IntrinsicKind::TeeTdxGetQuote
             ))
@@ -5239,6 +5240,7 @@ impl FnChecker<'_, '_> {
             | IntrinsicKind::CopyFromDma
             | IntrinsicKind::CopyToDma
             | IntrinsicKind::TeeSnpTakeVmpck
+            | IntrinsicKind::TeeSnpExtendedGuestRequest
             | IntrinsicKind::TeeSnpGuestRequest
             | IntrinsicKind::TeeTdxGetQuote
             | IntrinsicKind::Declassify => sig.ret.space,

@@ -9,6 +9,7 @@ import core.tee {
     UnverifiedGpuEvidence,
     parse_spdm_measurement_report_v1,
     parse_sev_snp_report,
+    UnverifiedSevSnpReport,
     parse_tdx_quote_v4,
     UnverifiedTdxQuote,
     parse_tdx_quote_v5,
@@ -34,6 +35,7 @@ import std.crypto.x509 {
     x509_attest_gpu_pem_chain_v2,
     x509_attest_blackwell_gpu_pem_chain,
     x509_attest_chain,
+    x509_attest_amd_vlek_chain,
     x509_attest_chain_ex
 };
 
@@ -102,6 +104,51 @@ pub fn verified_snp_report_data(let id: VerifiedSevSnpIdentity) -> [u8; 64] {
     id.report_data
 }
 
+// A loaded key authenticates the CSP. It does not bind a chip identifier.
+pub struct VerifiedSevSnpVlekIdentity {
+    seal: Seal,
+    version: u32,
+    guest_svn: u32,
+    policy: u64,
+    reported_tcb: u64,
+    launch_mit_vector: Option[u64],
+    current_mit_vector: Option[u64],
+    measurement: [u8; 48],
+    report_data: [u8; 64]
+}
+
+pub fn verified_snp_vlek_launch_mit_vector(let id: VerifiedSevSnpVlekIdentity) -> Option[u64] {
+    id.launch_mit_vector
+}
+
+pub fn verified_snp_vlek_current_mit_vector(let id: VerifiedSevSnpVlekIdentity) -> Option[u64] {
+    id.current_mit_vector
+}
+
+pub fn verified_snp_vlek_version(let id: VerifiedSevSnpVlekIdentity) -> u32 {
+    id.version
+}
+
+pub fn verified_snp_vlek_guest_svn(let id: VerifiedSevSnpVlekIdentity) -> u32 {
+    id.guest_svn
+}
+
+pub fn verified_snp_vlek_policy(let id: VerifiedSevSnpVlekIdentity) -> u64 {
+    id.policy
+}
+
+pub fn verified_snp_vlek_reported_tcb(let id: VerifiedSevSnpVlekIdentity) -> u64 {
+    id.reported_tcb
+}
+
+pub fn verified_snp_vlek_measurement(let id: VerifiedSevSnpVlekIdentity) -> [u8; 48] {
+    id.measurement
+}
+
+pub fn verified_snp_vlek_report_data(let id: VerifiedSevSnpVlekIdentity) -> [u8; 64] {
+    id.report_data
+}
+
 // Trim the high end of a little-endian scalar, then emit it in reverse.
 // Return zero for an invalid zero scalar. Each INTEGER takes at most 51 bytes.
 fn put_integer(inout der: [u8; 104], copy pos: usize, let le: [u8; 48]) -> usize {
@@ -128,6 +175,92 @@ fn put_integer(inout der: [u8; 104], copy pos: usize, let le: [u8; 48]) -> usize
     start + n
 }
 
+fn snp_signature(let raw: Slice[u8], let p: UnverifiedSevSnpReport, let key: Slice[u8]) -> bool {
+    if key.len != 97usize || key[0] != 4u8 {
+        return false;
+    }
+    var der = [0u8; 104];
+    let next = put_integer(inout der, 2, p.sig_r);
+    if next == 0usize {
+        return false;
+    }
+    let end = put_integer(inout der, next, p.sig_s);
+    if end == 0usize {
+        return false;
+    }
+    der[0] = 0x30u8;
+    der[1] = (end - 2) as u8;
+    ecdsa_p384_verify_der(key, raw[0..672], der[0..end])
+}
+
+// Supply a pinned ARK independently of the certificate table.
+pub fn verify_sev_snp_report_with_vlek_chain(
+    let raw_report: Slice[u8],
+    let vlek_der: Slice[u8],
+    let asvk_der: Slice[u8],
+    let trusted_ark_der: Slice[u8],
+    let asvk_crl_der: Slice[u8],
+    copy now_utc_secs: u64,
+    copy expected_generation: u8,
+    let expected_csp_id: Slice[u8],
+    let expected_report_data: Slice[u8],
+    let expected_measurement: Slice[u8],
+    copy min_tcb: u64
+) -> Option[VerifiedSevSnpVlekIdentity] {
+    if expected_generation != SEV_SNP_GEN_MILAN_GENOA || asvk_crl_der.len == 0usize || vlek_der.len == 0usize || vlek_der.len > 8192usize || asvk_der.len == 0usize || asvk_der.len > 8192usize || trusted_ark_der.len == 0usize || trusted_ark_der.len > 8192usize || asvk_crl_der.len > 65536usize || expected_report_data.len != 64usize || expected_measurement.len != 48usize {
+        return Option::None;
+    }
+    match parse_sev_snp_report(raw_report) {
+        Option::None => Option::None,
+        Option::Some(p) => {
+            let model = raw_report[393];
+            if p.version != 2u32 && (raw_report[392] != 25u8 || (model > 31u8 && (model < 160u8 || model > 175u8))) {
+                return Option::None;
+            }
+            if (raw_report[72] & 28u8) != 4u8 || ((p.reported_tcb | min_tcb) & 0x0000ffffffff0000u64) != 0u64 {
+                return Option::None;
+            }
+            let minimum = to_le_bytes_u64(min_tcb);
+            for i in 0..8 {
+                if raw_report[384 + i] < minimum[i] {
+                    return Option::None;
+                }
+            }
+            let key = match x509_attest_amd_vlek_chain(
+                vlek_der,
+                asvk_der,
+                trusted_ark_der,
+                asvk_crl_der,
+                now_utc_secs,
+                p.reported_tcb,
+                expected_csp_id
+            ) {
+                Result::Err(e) => return Option::None,
+                Result::Ok(k) => k
+            };
+            if !snp_signature(raw_report, p, vlek_der[key.offset..key.offset + key.len]) {
+                return Option::None;
+            }
+            let data_ok = ct_eq_bytes(p.report_data[..], expected_report_data);
+            let measurement_ok = ct_eq_bytes(p.measurement[..], expected_measurement);
+            if (data_ok & measurement_ok) != 1u8 {
+                return Option::None;
+            }
+            Option::Some(VerifiedSevSnpVlekIdentity {
+                seal: Seal::Verified,
+                version: p.version,
+                guest_svn: p.guest_svn,
+                policy: p.policy,
+                reported_tcb: p.reported_tcb,
+                launch_mit_vector: p.launch_mit_vector,
+                current_mit_vector: p.current_mit_vector,
+                measurement: p.measurement,
+                report_data: p.report_data
+            })
+        }
+    }
+}
+
 // With a pinned key, the caller must authenticate its chip, signing-key
 // selection and TCB. Use the chain verifier for VCEK certificate binding.
 pub fn verify_sev_snp_report_with_vcek(
@@ -142,18 +275,7 @@ pub fn verify_sev_snp_report_with_vcek(
     match parse_sev_snp_report(raw) {
         Option::None => Option::None,
         Option::Some(p) => {
-            var der = [0u8; 104];
-            let next = put_integer(inout der, 2, p.sig_r);
-            if next == 0usize {
-                return Option::None;
-            }
-            let end = put_integer(inout der, next, p.sig_s);
-            if end == 0usize {
-                return Option::None;
-            }
-            der[0] = 0x30u8;
-            der[1] = (end - 2) as u8;
-            if !ecdsa_p384_verify_der(trusted_vcek_sec1_uncompressed, raw[0..672], der[0..end]) {
+            if !snp_signature(raw, p, trusted_vcek_sec1_uncompressed) {
                 return Option::None;
             }
             let data_ok = ct_eq_bytes(p.report_data[..], expected_report_data);
@@ -2350,6 +2472,10 @@ pub fn verify_tdx_quote_v5_with_pcs_ex(
     }))
 }
 
+pub const SNP_KEY_SEL_VCEK: u8 = 1u8;
+
+pub const SNP_KEY_SEL_VLEK: u8 = 2u8;
+
 // One fresh VMPCK per channel. Never initialize another channel with the same key.
 // States: 0 uninitialized, 1 ready, 2 pending, 3 permanently retired.
 pub linear struct SnpGuestChannel {
@@ -2360,6 +2486,7 @@ pub linear struct SnpGuestChannel {
     limit_seqno: [u64; 1],
     pending_seqno: [u64; 1],
     pending_vmpl: [u32; 1],
+    pending_key_sel: [u8; 1],
     pending_report_data: [u8; 64]
 }
 
@@ -2374,6 +2501,7 @@ pub fn snp_channel() -> SnpGuestChannel {
         limit_seqno: [0u64; 1],
         pending_seqno: [0u64; 1],
         pending_vmpl: [0u32; 1],
+        pending_key_sel: [0u8; 1],
         pending_report_data: [0u8; 64]
     }
 }
@@ -2381,6 +2509,7 @@ pub fn snp_channel() -> SnpGuestChannel {
 fn snp_clear_pending(inout ch: SnpGuestChannel@enclave) {
     secure_zero(inout ch.pending_seqno[..]);
     secure_zero(inout ch.pending_vmpl[..]);
+    secure_zero(inout ch.pending_key_sel[..]);
     secure_zero(inout ch.pending_report_data[..]);
 }
 
@@ -2403,6 +2532,7 @@ pub fn snp_channel_drop(sink ch: SnpGuestChannel@enclave) {
         limit_seqno,
         pending_seqno,
         pending_vmpl,
+        pending_key_sel,
         pending_report_data
     }
     = sink owned;
@@ -2458,9 +2588,11 @@ fn snp_aad(copy id: u8, copy kind: u8, copy size: u16) -> [u8; 48] {
     aad
 }
 
-// Keep the sealed page until the request completes. On BUSY, retry the exact
-// same bytes. On INVALID_LEN or any other terminal transport error, call
-// snp_channel_retire. The transport cannot update the channel itself.
+// Keep the sealed page pending on BUSY. INVALID_LEN is terminal for 0x8000_0011.
+// For 0x8000_0012 only, exact INFO2 == 1 << 32 permits a bounded retry with
+// strictly more pages (out[2] must fit the DMA window and be <= 512), or a
+// standard request. Resend identical sealed bytes. Never reseal a retry.
+// Call snp_channel_retire on terminal errors.
 pub fn snp_channel_seal_report_request(
     inout ch: SnpGuestChannel@enclave,
     let report_data: Slice[u8]@host,
@@ -2468,9 +2600,26 @@ pub fn snp_channel_seal_report_request(
     inout req_page: MutSlice[u8]@host,
     let d: cap Declassify
 ) -> bool {
+    snp_channel_seal_report_request_ex(inout ch, report_data, vmpl, SNP_KEY_SEL_VCEK, inout req_page, d)
+}
+
+pub fn snp_channel_seal_report_request_ex(
+    inout ch: SnpGuestChannel@enclave,
+    let report_data: Slice[u8]@host,
+    copy vmpl: u32,
+    copy key_sel: u8,
+    inout req_page: MutSlice[u8]@host,
+    let d: cap Declassify
+) -> bool {
     let state = declassify(ch.state[0], d);
     // BUSY permits only a retry of the original sealed bytes.
     if state == 2u8 {
+        return false;
+    }
+    if key_sel != SNP_KEY_SEL_VCEK && key_sel != SNP_KEY_SEL_VLEK {
+        if req_page.len == 4096usize {
+            secure_zero(inout req_page);
+        }
         return false;
     }
     let exhausted = state == 1u8 && declassify(ch.next_seqno[0] > ch.limit_seqno[0], d);
@@ -2487,6 +2636,7 @@ pub fn snp_channel_seal_report_request(
     ch.next_seqno[0] = seq + 2u64;
     ch.pending_seqno[0] = seq + 1u64;
     ch.pending_vmpl[0] = vmpl;
+    ch.pending_key_sel[0] = key_sel;
     for i in 0..64 {
         ch.pending_report_data[i] = report_data[i];
     }
@@ -2512,8 +2662,7 @@ pub fn snp_channel_seal_report_request(
     for i in 0..4 {
         plain[64 + i] = level[i];
     }
-    plain[68] = 1u8;
-    // KEY_SEL = VCEK
+    plain[68] = key_sel;
     let ok = aes256_gcm_seal(
         ch.key[..],
         iv[..],
@@ -2543,8 +2692,9 @@ pub fn snp_channel_seal_report_request(
 }
 
 // Pass a private snapshot of the response. This checks the message and its
-// binding to the request. Use verify_sev_snp_report_with_chain_ex to check
-// the report signature and identity before trusting the report.
+// binding to the request. Use verify_sev_snp_report_with_chain_ex (VCEK) or
+// verify_sev_snp_report_with_vlek_chain (VLEK) to check the report signature
+// and identity before trusting the report.
 pub fn snp_channel_open_report_response(
     inout ch: SnpGuestChannel@enclave,
     let resp_page: Slice[u8]@host,
@@ -2574,7 +2724,10 @@ pub fn snp_channel_open_report_response(
         ) {
             let size = to_le_bytes_u32(1184u32);
             let vmpl = from_le_bytes_u32([plain[80], plain[81], plain[82], plain[83]]);
-            ok = ct_eq(plain[..4], zeros[..4]) && ct_eq(plain[4..8], size[..]) && ct_eq(plain[8..32], zeros[..]) && vmpl == declassify(ch.pending_vmpl[0], d) && ct_eq_enclave(ch.pending_report_data[..], plain[112..176], d);
+            let selected = declassify(ch.pending_key_sel[0], d);
+            let signing = plain[104] & 28u8;
+            let bound = (selected == SNP_KEY_SEL_VCEK && signing == 0u8) || (selected == SNP_KEY_SEL_VLEK && signing == 4u8);
+            ok = bound && ct_eq(plain[..4], zeros[..4]) && ct_eq(plain[4..8], size[..]) && ct_eq(plain[8..32], zeros[..]) && vmpl == declassify(ch.pending_vmpl[0], d) && ct_eq_enclave(ch.pending_report_data[..], plain[112..176], d);
         }
     }
     if ok {

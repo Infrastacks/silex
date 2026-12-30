@@ -321,6 +321,7 @@ pub fn compile(
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
                     | Op::TeeSnpTakeVmpck(..)
+                    | Op::TeeSnpExtendedGuestRequest(..)
                     | Op::TeeSnpGuestRequest(..)
                     | Op::TeeTdxGetQuote(..)
                     | Op::TeeTdxGetReport(..)

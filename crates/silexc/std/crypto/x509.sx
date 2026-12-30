@@ -2151,7 +2151,9 @@ fn attest_extensions(
     let chip: Slice[u8],
     copy tcb: u64,
     copy tagged: bool,
-    copy turin: bool
+    copy turin: bool,
+    copy vlek: bool,
+    let csp: Slice[u8]
 ) -> Result[bool, X509Error] {
     let wrap = exact(b, c.spki.end, c.tbs.end, 163u8)?;
     let seq = exact(b, wrap.off, wrap.end, 48u8)?;
@@ -2164,12 +2166,14 @@ fn attest_extensions(
     } else {
         64usize
     };
-    let required = if turin {
+    let required = if vlek {
+        189u8
+    } else if turin {
         127u8
     } else {
         63u8
     };
-    if amd && chip.len != 64usize {
+    if amd && !vlek && chip.len != 64usize {
         return Result::Err(X509Error::Identity);
     }
     var p = seq.off;
@@ -2190,7 +2194,19 @@ fn attest_extensions(
         } else if oid.end - oid.off >= 9usize && ct_eq(b[oid.off..oid.off + 8], prefix[..]) {
             var bit = 1u8;
             let kind = b[oid.off + 8];
-            if oid.end - oid.off == 9usize && kind == 4u8 {
+            if oid.end - oid.off == 9usize && kind == 5u8 {
+                if !vlek {
+                    return Result::Err(X509Error::Identity);
+                }
+                let id = exact(b, val.off, val.end, 22u8)?;
+                if ct_eq_bytes(b[id.off..id.end], csp) != 1u8 {
+                    return Result::Err(X509Error::Identity);
+                }
+                bit = 128u8;
+            } else if oid.end - oid.off == 9usize && kind == 4u8 {
+                if vlek {
+                    return Result::Err(X509Error::Identity);
+                }
                 if val.end - val.off != width || ct_eq_bytes(b[val.off..val.end], chip[..width]) != 1u8 {
                     return Result::Err(X509Error::Identity);
                 }
@@ -2279,7 +2295,9 @@ pub fn x509_attest_chain(
         chip,
         tcb,
         false,
-        false
+        false,
+        false,
+        chip[..0]
     )
 }
 
@@ -2310,7 +2328,44 @@ pub fn x509_attest_chain_ex(
         chip,
         tcb,
         true,
-        turin
+        turin,
+        false,
+        chip[..0]
+    )
+}
+
+// Internal bridge for Milan/Genoa loaded endorsement keys.
+pub fn x509_attest_amd_vlek_chain(
+    let leaf: Slice[u8],
+    let intermediate: Slice[u8],
+    let root: Slice[u8],
+    let crl: Slice[u8],
+    copy now: u64,
+    copy tcb: u64,
+    let csp: Slice[u8]
+) -> Result[ByteRange, X509Error] {
+    if crl.len == 0usize || crl.len > X509_MAX_CRL_BYTES || csp.len == 0usize || csp.len > 64usize {
+        return Result::Err(X509Error::Identity);
+    }
+    for i in 0..csp.len {
+        if csp[i] < 32u8 || csp[i] > 126u8 {
+            return Result::Err(X509Error::Identity);
+        }
+    }
+    attest_chain_profile(
+        leaf,
+        intermediate,
+        root,
+        crl,
+        crl[..0],
+        now,
+        true,
+        leaf[..0],
+        tcb,
+        true,
+        false,
+        true,
+        csp
     )
 }
 
@@ -2325,12 +2380,14 @@ fn attest_chain_profile(
     let chip: Slice[u8],
     copy tcb: u64,
     copy tagged: bool,
-    copy turin: bool
+    copy turin: bool,
+    copy vlek: bool,
+    let csp: Slice[u8]
 ) -> Result[ByteRange, X509Error] {
     let r = x509_attest_parse_cert(root, now, amd, true, true)?;
     let ca = x509_attest_parse_cert(intermediate, now, amd, true, false)?;
     let c = x509_attest_parse_cert(leaf, now, amd, false, false)?;
-    let _ = attest_extensions(leaf, c, amd, chip, tcb, tagged, turin)?;
+    let _ = attest_extensions(leaf, c, amd, chip, tcb, tagged, turin, vlek, csp)?;
     let _ = x509_attest_verify_sig(root, r, root, r)?;
     let _ = x509_attest_verify_sig(intermediate, ca, root, r)?;
     let _ = x509_attest_verify_sig(leaf, c, intermediate, ca)?;

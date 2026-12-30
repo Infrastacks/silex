@@ -334,6 +334,14 @@ pub mod snp {
         dyn Fn(&[u8; 4096]) -> ([u8; 4096], u64, u64) + Send + Sync + std::panic::RefUnwindSafe,
     >;
 
+    // Response page, certificate bytes, SW_EXITINFO2 and RBX.
+    pub type ExtendedRequest = std::sync::Arc<
+        dyn Fn(&[u8; 4096], u64) -> ([u8; 4096], Vec<u8>, u64, u64)
+            + Send
+            + Sync
+            + std::panic::RefUnwindSafe,
+    >;
+
     pub type QuoteRequest = std::sync::Arc<
         dyn Fn(&[u8]) -> (u64, u64, Option<Vec<u8>>) + Send + Sync + std::panic::RefUnwindSafe,
     >;
@@ -347,6 +355,7 @@ pub mod snp {
         pub quote_polls: std::collections::VecDeque<Vec<u8>>,
         pub quote_reads: usize,
         dma_window: Option<(u64, u64)>,
+        pub on_extended: Option<ExtendedRequest>,
         pub on_request: Option<GuestRequest>,
         pub r: Registers,
         pub ip: u64,
@@ -474,6 +483,7 @@ pub mod snp {
                 pvalidates: vec![],
                 echo_xor: 0,
                 secrets: None,
+                on_extended: None,
                 on_request: None,
                 response: [0, 0, 0],
                 calls: vec![],
@@ -689,9 +699,10 @@ pub mod snp {
                         });
                     }
                     let code = self.load(g + 0x390, 8);
-                    let bitmap = match code {
-                        0x8000_0001 | 0x8000_0002 => 0x3c,
-                        0x8000_0011 => 0x1c,
+                    let (low, expected) = match code {
+                        0x8000_0001 | 0x8000_0002 => (0, 0x3c << 48),
+                        0x8000_0011 => (0, 0x1c << 48),
+                        0x8000_0012 => (1 << 63, 0x001c_0008_0000_0000),
                         _ => panic!("unexpected GHCB exit {code:x}"),
                     };
                     let mut call = [
@@ -701,19 +712,19 @@ pub mod snp {
                         self.load(g + 0x3a8, 8),
                         0,
                     ];
-                    if code != 0x8000_0011 {
+                    if code < 0x8000_0011 {
                         call[4] = self.load(g + 0x800, 8);
                     }
                     self.calls.push(call);
-                    assert_eq!(self.load(g + 0x3f0, 8), 0);
-                    let (found, expected) = (self.load(g + 0x3f8, 8), bitmap << 48);
+                    assert_eq!(self.load(g + 0x3f0, 8), low);
+                    let found = self.load(g + 0x3f8, 8);
                     if found != expected {
                         return Err(GhcbReject::ValidBitmap { found, expected });
                     }
                     assert_eq!(self.load(g + 0xffa, 2), 2);
                     assert_eq!(self.load(g + 0xffc, 4), 0);
                     let mut reply = self.response;
-                    let words = if code == 0x8000_0011 {
+                    let words = if code >= 0x8000_0011 {
                         let [_, req, resp, scratch, _] = call;
                         assert_eq!(scratch, 0);
                         assert_ne!(req, resp);
@@ -724,7 +735,29 @@ pub mod snp {
                             assert_eq!(self.rmp[&addr], Rmp::Shared);
                             assert!(addr < base - P || addr >= end);
                         }
-                        if let Some(callback) = &self.on_request {
+                        if code == 0x8000_0012 {
+                            let cert = self.load(g + 504, 8);
+                            let pages = self.load(g + 792, 8);
+                            assert!((1..=512).contains(&pages));
+                            assert_eq!(cert % P, 0);
+                            for i in 0..pages {
+                                let addr = cert + i * P;
+                                assert_ne!(addr, req);
+                                assert_ne!(addr, resp);
+                                assert_eq!(self.rmp[&addr], Rmp::Shared);
+                                assert!(addr < base - P || addr >= end);
+                            }
+                            let callback = self
+                                .on_extended
+                                .as_ref()
+                                .expect("unexpected extended request");
+                            let (response, bytes, status, rbx) = callback(&self.mem[&req], pages);
+                            **self.mem.get_mut(&resp).unwrap() = response;
+                            self.write_vmm_bytes(cert, pages * P, &bytes);
+                            self.mem.get_mut(&g).unwrap()[792..800]
+                                .copy_from_slice(&rbx.to_le_bytes());
+                            reply = [req, status, 0];
+                        } else if let Some(callback) = &self.on_request {
                             let (response, info1, info2) = callback(&self.mem[&req]);
                             **self.mem.get_mut(&resp).unwrap() = response;
                             reply = [info1, info2, 0];
@@ -744,7 +777,7 @@ pub mod snp {
             };
             Ok(())
         }
-        fn replace_quote(&mut self, start: u64, len: u64, bytes: &[u8]) {
+        fn write_vmm_bytes(&mut self, start: u64, len: u64, bytes: &[u8]) {
             assert!(bytes.len() as u64 <= len);
             for (a, &b) in (start..).zip(bytes) {
                 // VMM writes are separate from the guest write trace.
@@ -758,7 +791,7 @@ pub mod snp {
                 if self.quote_reads != 0
                     && let Some(bytes) = self.quote_polls.pop_front()
                 {
-                    self.replace_quote(start, len, &bytes);
+                    self.write_vmm_bytes(start, len, &bytes);
                 }
                 self.quote_reads += 1;
             }
@@ -831,7 +864,7 @@ pub mod snp {
                     let (rax, r10, reply) =
                         self.on_quote.as_ref().expect("unexpected GetQuote")(&request);
                     if let Some(bytes) = reply {
-                        self.replace_quote(start, len, &bytes);
+                        self.write_vmm_bytes(start, len, &bytes);
                     }
                     self.r[0] = rax;
                     self.r[10] = r10;
@@ -1196,18 +1229,18 @@ pub mod snp {
                         self.reg(ext + usize::from(op & 7), width, v);
                         continue;
                     }
-                    (false, 0x0d | 0x25 | 0x3d) => {
+                    (false, 0x0d | 0x25 | 0x3d | 0xa9) => {
                         let v = self.signed(4);
                         let address = self.r[0];
                         let mask = if width == 8 { u64::MAX } else { 0xffff_ffff };
                         self.cf = op == 0x3d && address & mask < v & mask;
                         let x = match op {
                             0x0d => address | v,
-                            0x25 => address & v,
+                            0x25 | 0xa9 => address & v,
                             _ => address.wrapping_sub(v),
                         };
                         self.zf = x & mask == 0;
-                        if op != 0x3d {
+                        if !matches!(op, 0x3d | 0xa9) {
                             self.reg(0, width, x);
                         }
                         continue;
@@ -1303,8 +1336,12 @@ pub mod snp {
                         continue;
                     }
                     (true, 0x92..=0x97) => {
-                        assert_eq!(mode, 3);
-                        self.reg(dst, 1, u64::from(self.cond(op)));
+                        let flag = u64::from(self.cond(op));
+                        if mode == 3 {
+                            self.reg(dst, 1, flag);
+                        } else {
+                            self.store(address, 1, flag);
+                        }
                         continue;
                     }
                     (true, 0x57) => {
@@ -1378,7 +1415,7 @@ pub mod snp {
                 assert!(!escape, "unknown 0f {op:x} at {start:x}");
                 let mask = u64::MAX >> (64 - 8 * width);
                 let y = self.r[src] & mask;
-                if op == 0x3a {
+                if matches!(op, 0x3a | 0x3b) {
                     self.cf = y < x;
                     self.zf = y == x;
                     continue;
@@ -1425,6 +1462,11 @@ pub mod snp {
                     if mode == 3 {
                         self.reg(dst, width, v);
                     } else {
+                        // Clang spills SETcc results and combines them on the private stack.
+                        if op == 0x08 && address.wrapping_sub(self.r[4]) < 128 {
+                            self.store(address, 1, v);
+                            continue;
+                        }
                         assert!(locked);
                         self.store(address, width, v);
                     }

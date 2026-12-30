@@ -1049,6 +1049,7 @@ fn wasm_intrinsic(k: crate::intrinsics::IntrinsicKind) -> bool {
         | K::TeePvalidate
         | K::TeeTdcall
         | K::TeeSnpTakeVmpck
+        | K::TeeSnpExtendedGuestRequest
         | K::TeeSnpGuestRequest
         | K::TeeTdxGetQuote
         | K::TeeTdxGetReport

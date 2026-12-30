@@ -387,6 +387,7 @@ pub enum IntrinsicKind {
     TeeVmgexit,
     TeePvalidate,
     TeeSnpTakeVmpck,
+    TeeSnpExtendedGuestRequest,
     TeeSnpGuestRequest,
     TeeTdxGetQuote,
     TeeTdxGetReport,
@@ -518,6 +519,7 @@ impl IntrinsicKind {
                 | Self::TeePvalidate
                 | Self::TeeTdcall
                 | Self::TeeSnpTakeVmpck
+                | Self::TeeSnpExtendedGuestRequest
                 | Self::TeeSnpGuestRequest
                 | Self::TeeTdxGetQuote
                 | Self::TeeTdxGetReport
@@ -788,6 +790,7 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicKind> {
         "tee_pvalidate" => return Some(IntrinsicKind::TeePvalidate),
         "tee_snp_take_vmpck" => return Some(IntrinsicKind::TeeSnpTakeVmpck),
         "tee_tdx_get_quote" => return Some(IntrinsicKind::TeeTdxGetQuote),
+        "tee_snp_extended_guest_request" => return Some(IntrinsicKind::TeeSnpExtendedGuestRequest),
         "tee_snp_guest_request" => return Some(IntrinsicKind::TeeSnpGuestRequest),
         "tee_tdx_get_report" => return Some(IntrinsicKind::TeeTdxGetReport),
         "tee_tdcall_rtmr_extend" => return Some(IntrinsicKind::TeeTdcallRtmrExtend),
@@ -1341,6 +1344,26 @@ pub fn intrinsic_sig(kind: IntrinsicKind, target: silex_ast::TargetLayout) -> In
                 },
             ],
             Ty::Prim(PrimType::Bool),
+        ),
+        K::TeeSnpExtendedGuestRequest => sig(
+            vec![
+                IntrinsicParam {
+                    mode: ParamMode::Inout,
+                    ty: SpacedTy::new(
+                        Ty::MutSlice(Box::new(int_ty(IntPrim::U8))),
+                        MemorySpace::DmaShared,
+                    ),
+                },
+                p_copy(int_ty(IntPrim::Usize)),
+                p_copy(int_ty(IntPrim::Usize)),
+                p_copy(int_ty(IntPrim::Usize)),
+                p_copy(int_ty(IntPrim::Usize)),
+                IntrinsicParam {
+                    mode: ParamMode::Inout,
+                    ty: SpacedTy::host(Ty::MutSlice(Box::new(int_ty(IntPrim::U64)))),
+                },
+            ],
+            int_ty(IntPrim::U64),
         ),
         K::TeeSnpGuestRequest | K::TeeTdxGetQuote => sig(
             vec![

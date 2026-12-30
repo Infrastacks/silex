@@ -174,6 +174,10 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
         }
         globals.push_str("  llvm.mlir.global external @__silex_smp_state() {alignment = 4096 : i64, dso_local} : !llvm.array<4096 x i8>\n");
     }
+    let extended = ir
+        .functions
+        .iter()
+        .any(super::native_verify::extended_request);
     let secrets = super::native_verify::uses_snp_secrets(ir);
     if secrets {
         globals.push_str(
@@ -305,6 +309,17 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                 .flat_map(|b| &b.insts)
                 .any(|i| matches!(i.kind, Op::GpuWarpShuffleXor(..)));
             launch_guard(&mut text, cmp, limit, shuffle);
+        }
+        // Retain the format gate even when the only caller is folded away.
+        if extended
+            && (fun.linkage == Linkage::Entry || super::native_verify::extended_request(fun))
+        {
+            writeln!(
+                text,
+                r#"    %ext_anchor = llvm.mlir.addressof @__silex_snp_guest_req : !llvm.ptr
+    llvm.inline_asm has_side_effects "", "r" %ext_anchor : (!llvm.ptr) -> ()"#
+            )
+            .unwrap();
         }
         // Keep the relocation outside any conditional GetQuote block.
         if fun
@@ -540,6 +555,7 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                     | Op::TeePvalidate(..)
                     | Op::TeeTdcall(..)
                     | Op::TeeSnpTakeVmpck(..)
+                    | Op::TeeSnpExtendedGuestRequest(..)
                     | Op::TeeSnpGuestRequest(..)
                     | Op::TeeTdxGetQuote(..)
                     | Op::TeeTdxGetReport(..)
@@ -595,8 +611,20 @@ pub fn try_emit_mlir_with_mode(ir: &IrProgram, freestanding: bool) -> Result<Str
                         snp_take_vmpck(&mut text, &key, inst.outputs[0], *args);
                         continue;
                     }
+                    Op::TeeSnpExtendedGuestRequest(
+                        [dma, size, req, resp, cert, count, out, len],
+                    ) => {
+                        snp_guest_request(
+                            &mut text,
+                            &key,
+                            inst.outputs[0],
+                            [*dma, *size, *req, *resp, *out, *len],
+                            Some((*cert, *count)),
+                        );
+                        continue;
+                    }
                     Op::TeeSnpGuestRequest(args) => {
-                        snp_guest_request(&mut text, &key, inst.outputs[0], *args);
+                        snp_guest_request(&mut text, &key, inst.outputs[0], *args, None);
                         continue;
                     }
                     Op::TeeTdxGetQuote(args) => {
@@ -1336,9 +1364,104 @@ fn snp_guest_request(
     key: &str,
     result: Value,
     [dma, size, req, resp, ptr, len]: [Value; 6],
+    certs: Option<(Value, Value)>,
 ) {
     use super::llvm_ir::{SNP_EXIT, SNP_REGS};
     let t = format!("%req{key}");
+    let (minimum, exit_code, unsafe_out, valid) = if certs.is_some() {
+        (3, 0x8000_0012u64, "invalid", "allok")
+    } else {
+        (2, 0x8000_0011, "badout", "ok")
+    };
+    let mut descriptor = String::new();
+    let mut combined = String::new();
+    let mut validation = String::new();
+    let mut fields = String::new();
+    let mut clear = String::new();
+    let mut publish = String::new();
+    let response;
+    if let Some((cert, count)) = certs {
+        descriptor = format!(
+            r"      {t}under = arith.cmpi ult, {t}base, {t}c4096 : i64
+      {t}badoff = arith.cmpi ugt, {t}off, {t}span : i64
+      {t}offbits = arith.andi {t}off, {t}c4095 : i64
+      {t}unaligned = arith.cmpi ne, {t}offbits, {t}c0 : i64
+      {t}lastwrap = arith.cmpi ult, {t}last, {t}base : i64
+      {t}endwrap = arith.cmpi ult, {t}end, {t}last : i64
+      {t}badspan = arith.ori {t}lastwrap, {t}endwrap : i1
+      {t}badbase = arith.ori {t}under, {t}badspan : i1
+      {t}badpage = arith.ori {t}badoff, {t}unaligned : i1
+      {t}baddesc = arith.ori {t}badbase, {t}badpage : i1
+"
+        );
+        combined = format!("      {t}invalid = arith.ori {t}baddesc, {t}badout : i1\n");
+        validation = format!(
+            r"          {t}c1 = arith.constant 1 : i64
+          {t}c512 = arith.constant 512 : i64
+          {t}c12 = arith.constant 12 : i64
+          {t}c2251799813685248 = arith.constant 2251799813685248 : i64
+          {t}third = llvm.getelementptr {t}out[2] : (!llvm.ptr) -> !llvm.ptr, i64
+          {t}positive = arith.cmpi uge, {count}, {t}c1 : i64
+          {t}bounded = arith.cmpi ule, {count}, {t}c512 : i64
+          {t}countok = arith.andi {t}positive, {t}bounded : i1
+          {t}certbytes = arith.shli {count}, {t}c12 : i64
+          {t}capacity = arith.cmpi uge, {size}, {t}certbytes : i64
+          {t}room = arith.subi {size}, {t}certbytes : i64
+          {t}fits = arith.cmpi ule, {cert}, {t}room : i64
+          {t}certfits = arith.andi {t}capacity, {t}fits : i1
+          {t}certaddr = arith.addi {dma}, {cert} : i64
+          {t}certbits = arith.andi {t}certaddr, {t}c4095 : i64
+          {t}aligned = arith.cmpi eq, {t}certbits, {t}c0 : i64
+          {t}ceiling = arith.subi {t}c2251799813685248, {t}certbytes : i64
+          {t}low = arith.cmpi ule, {t}certaddr, {t}ceiling : i64
+          {t}addressok = arith.andi {t}aligned, {t}low : i1
+          {t}certend = arith.addi {t}certaddr, {t}certbytes : i64
+          {t}before = arith.cmpi ule, {t}certend, {t}lo : i64
+          {t}after = arith.cmpi uge, {t}certaddr, {t}end : i64
+          {t}apart = arith.ori {t}before, {t}after : i1
+          {t}leftreq = arith.cmpi ule, {t}certend, {t}reqaddr : i64
+          {t}rightreq = arith.cmpi uge, {t}certaddr, {t}reqnext : i64
+          {t}noreq = arith.ori {t}leftreq, {t}rightreq : i1
+          {t}leftresp = arith.cmpi ule, {t}certend, {t}respaddr : i64
+          {t}rightresp = arith.cmpi uge, {t}certaddr, {t}respnext : i64
+          {t}noresp = arith.ori {t}leftresp, {t}rightresp : i1
+          {t}separate = arith.andi {t}noreq, {t}noresp : i1
+          {t}isolated = arith.andi {t}separate, {t}apart : i1
+          {t}rangeok = arith.andi {t}countok, {t}certfits : i1
+          {t}certok = arith.andi {t}rangeok, {t}addressok : i1
+          {t}valid = arith.andi {t}certok, {t}isolated : i1
+          {t}allok = arith.andi {t}ok, {t}valid : i1
+"
+        );
+        fields = format!(
+            r"            llvm.store volatile {t}certaddr, {t}p504 : i64, !llvm.ptr
+            llvm.store volatile {count}, {t}p792 : i64, !llvm.ptr
+            {t}raxbit = arith.constant 128 : i8
+            {t}rbxbit = arith.constant 8 : i8
+            llvm.store volatile {t}raxbit, {t}p1015 : i8, !llvm.ptr
+            llvm.store volatile {t}rbxbit, {t}p1020 : i8, !llvm.ptr
+"
+        );
+        clear = format!(
+            r"            llvm.store volatile {t}c0, {t}third {{alignment = 8 : i64}} : i64, !llvm.ptr
+"
+        );
+        publish = format!(
+            r"            llvm.store volatile {t}needed, {t}third {{alignment = 8 : i64}} : i64, !llvm.ptr
+"
+        );
+        response = format!(
+            r#"            {t}rbx = llvm.load volatile {t}p792 : !llvm.ptr -> i64
+            llvm.inline_asm has_side_effects "", "r,r,r,~{{memory}}" {t}info1, {t}info2, {t}rbx : (i64, i64, i64) -> ()
+            {t}enospace = arith.constant 4294967296 : i64
+            {t}retry = arith.cmpi eq, {t}info2, {t}enospace : i64
+            {t}needed = arith.select {t}retry, {t}rbx, {t}c0 : i64"#
+        );
+    } else {
+        response = format!(
+            r#"            llvm.inline_asm has_side_effects "", "r,r,~{{memory}}" {t}info1, {t}info2 : (i64, i64) -> ()"#
+        );
+    }
     // Keep the link requirement even for a constant short output.
     writeln!(
         text,
@@ -1353,7 +1476,7 @@ fn snp_guest_request(
     {t}c2305843009213693951 = arith.constant 2305843009213693951 : i64
     {t}c2251799813681152 = arith.constant 2251799813681152 : i64
     {t}err = arith.constant -1 : i64
-    {t}short = arith.cmpi ult, {len}, {t}c2 : i64
+    {t}short = arith.cmpi ult, {len}, {t}c{minimum} : i64
     {t}large = arith.cmpi ugt, {len}, {t}c2305843009213693951 : i64
     {t}badlen = arith.ori {t}short, {t}large : i1
     {result} = scf.if {t}badlen -> (i64) {{
@@ -1369,14 +1492,14 @@ fn snp_guest_request(
       {t}lo = arith.subi {t}base, {t}c4096 : i64
       {t}last = arith.addi {t}base, {t}span : i64
       {t}end = arith.addi {t}last, {t}c4096 : i64
-      {t}bytes = arith.shli {len}, {t}c3 : i64
+{descriptor}      {t}bytes = arith.shli {len}, {t}c3 : i64
       {t}past = arith.addi {ptr}, {t}bytes : i64
       {t}wrap = arith.cmpi ult, {t}past, {ptr} : i64
       {t}left = arith.cmpi ult, {ptr}, {t}end : i64
       {t}right = arith.cmpi ugt, {t}past, {t}lo : i64
       {t}cross = arith.andi {t}left, {t}right : i1
       {t}badout = arith.ori {t}wrap, {t}cross : i1
-      {t}window = scf.if {t}badout -> (i64) {{
+{combined}      {t}window = scf.if {t}{unsafe_out} -> (i64) {{
         scf.yield {t}err : i64
       }} else {{
         {t}dend = arith.addi {dma}, {size} : i64
@@ -1422,14 +1545,17 @@ fn snp_guest_request(
           {t}pair = arith.andi {t}distinct, {t}enough : i1
           {t}pages = arith.andi {t}reqvalid, {t}respvalid : i1
           {t}ok = arith.andi {t}pair, {t}pages : i1
-          {t}status = scf.if {t}ok -> (i64) {{
+{validation}          {t}status = scf.if {t}{valid} -> (i64) {{
             {t}page = llvm.inttoptr {t}g : i64 to !llvm.ptr"#
     )
     .unwrap();
-    for off in [2048, 1008, 1016, 912, 920, 928, 936, 4090, 4092, 1022] {
+    for off in [2048, 1008, 1016, 912, 920, 928, 936, 4090, 4092, 1022]
+        .into_iter()
+        .chain(certs.into_iter().flat_map(|_| [504, 792, 1015, 1020]))
+    {
         writeln!(text,"            {t}p{off} = llvm.getelementptr {t}page[{off}] : (!llvm.ptr) -> !llvm.ptr, i8").unwrap();
     }
-    let scrub = format!(
+    let mut scrub = format!(
         "            llvm.store volatile {t}c0, {t}p2048 : i64, !llvm.ptr
             llvm.store volatile {t}c0, {t}p1008 : i64, !llvm.ptr
             llvm.store volatile {t}c0, {t}p1016 : i64, !llvm.ptr
@@ -1438,12 +1564,23 @@ fn snp_guest_request(
             llvm.store volatile {t}c0, {t}p928 : i64, !llvm.ptr
             llvm.store volatile {t}c0, {t}p936 : i64, !llvm.ptr"
     );
-    writeln!(text,r#"{scrub}
+    if certs.is_some() {
+        for off in [504, 792] {
+            write!(
+                scrub,
+                "\n            llvm.store volatile {t}c0, {t}p{off} : i64, !llvm.ptr"
+            )
+            .unwrap();
+        }
+    }
+    writeln!(
+        text,
+        r#"{scrub}
             {t}v4090 = arith.constant 2 : i16
             llvm.store volatile {t}v4090, {t}p4090 : i16, !llvm.ptr
             {t}v4092 = arith.constant 0 : i32
             llvm.store volatile {t}v4092, {t}p4092 : i32, !llvm.ptr
-            {t}v912 = arith.constant 2147483665 : i64
+{fields}            {t}v912 = arith.constant {exit_code} : i64
             llvm.store volatile {t}v912, {t}p912 : i64, !llvm.ptr
             llvm.store volatile {t}reqaddr, {t}p920 : i64, !llvm.ptr
             llvm.store volatile {t}respaddr, {t}p928 : i64, !llvm.ptr
@@ -1452,22 +1589,24 @@ fn snp_guest_request(
             llvm.inline_asm has_side_effects "{SNP_EXIT}", "{SNP_REGS}" {t}g : (i64) -> ()
             {t}info1 = llvm.load volatile {t}p920 : !llvm.ptr -> i64
             {t}info2 = llvm.load volatile {t}p928 : !llvm.ptr -> i64
-            llvm.inline_asm has_side_effects "", "r,r,~{{memory}}" {t}info1, {t}info2 : (i64, i64) -> ()
+{response}
 {scrub}
             llvm.store volatile {t}info1, {t}out {{alignment = 8 : i64}} : i64, !llvm.ptr
             llvm.store volatile {t}info2, {t}second {{alignment = 8 : i64}} : i64, !llvm.ptr
-            scf.yield {t}c0 : i64
+{publish}            scf.yield {t}c0 : i64
           }} else {{
             llvm.store volatile {t}c0, {t}out {{alignment = 8 : i64}} : i64, !llvm.ptr
             llvm.store volatile {t}c0, {t}second {{alignment = 8 : i64}} : i64, !llvm.ptr
-            scf.yield {t}err : i64
+{clear}            scf.yield {t}err : i64
           }}
           scf.yield {t}status : i64
         }}
         scf.yield {t}checked : i64
       }}
       scf.yield {t}window : i64
-    }}"#).unwrap();
+    }}"#
+    )
+    .unwrap();
 }
 
 fn snp_mmio(

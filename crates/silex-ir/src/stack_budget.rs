@@ -179,6 +179,7 @@ fn frame_parts(f: &IrFunction, word: u64) -> Option<(u64, u64)> {
             | IrInst::TeeTdxMmioWrite { .. } | IrInst::TeeSnpMmioWrite { .. }
             | IrInst::TeeVmgexit(..)
             | IrInst::TeePvalidate(..)
+            | IrInst::TeeSnpExtendedGuestRequest(..)
             | IrInst::TeeTdcall(..) | IrInst::TeeSnpTakeVmpck(..) | IrInst::TeeSnpGuestRequest(..) | IrInst::TeeTdxGetQuote(..) | IrInst::TeeTdxGetReport(..) | IrInst::TeeTdcallRtmrExtend(..)
             | IrInst::DmaCopyFrom { .. }
             | IrInst::DmaCopyTo { .. } => true,
