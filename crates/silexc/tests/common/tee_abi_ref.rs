@@ -343,3 +343,109 @@ pub const SNP_REPORT_OFF_VMPL: usize = 0x30;
 pub const SNP_REPORT_OFF_REPORT_DATA: usize = 0x50;
 #[allow(dead_code)]
 pub const SNP_CHANNEL_MAX_REQUESTS: u32 = 8_388_608;
+
+// ---- AMD SEV-SNP Secrets Page, Extended Guest Request (0x8000_0012) & VLEK (v2.18.0) ----
+// Transcribed directly from AMD Pub #56860 rev 1.54-1.60, AMD Pub #56421 rev 2.04 §4.1.8,
+// and AMD Pub #58369 rev 0.10 Table 9 (Milan/Genoa VLEK profile).
+
+#[allow(dead_code)]
+pub const SNP_SECRETS_PAGE_SIZE: usize = 4096;
+#[allow(dead_code)]
+pub const SNP_SECRETS_OFF_VERSION: usize = 0x00;
+#[allow(dead_code)]
+pub const SNP_SECRETS_VERSION_MIN: u32 = 2;
+#[allow(dead_code)]
+pub const SNP_SECRETS_VERSION_MAX: u32 = 5;
+#[allow(dead_code)]
+pub const SNP_SECRETS_OFF_IMI_EN: usize = 0x04;
+#[allow(dead_code)]
+pub const SNP_SECRETS_OFF_VMPCK0: usize = 0x20;
+#[allow(dead_code)]
+pub const SNP_SECRETS_OFF_VMPCK1: usize = 0x40;
+#[allow(dead_code)]
+pub const SNP_SECRETS_OFF_VMPCK2: usize = 0x60;
+#[allow(dead_code)]
+pub const SNP_SECRETS_OFF_VMPCK3: usize = 0x80;
+#[allow(dead_code)]
+pub const SNP_VMPCK_LEN: usize = 32;
+
+#[allow(dead_code)]
+pub const GHCB_SW_EXITCODE_SNP_EXT_GUEST_REQUEST: u64 = 0x8000_0012;
+#[allow(dead_code)]
+pub const GHCB_OFF_RAX: usize = 0x1F8;
+#[allow(dead_code)]
+pub const GHCB_OFF_RBX: usize = 0x318;
+#[allow(dead_code)]
+pub const GHCB_OFF_VALID_BITMAP_BYTE7: usize = 0x3F7;
+#[allow(dead_code)]
+pub const GHCB_VALID_BITMAP_RAX_BYTE7: u8 = 0x80;
+#[allow(dead_code)]
+pub const GHCB_OFF_VALID_BITMAP_BYTE12: usize = 0x3FC;
+#[allow(dead_code)]
+pub const GHCB_VALID_BITMAP_RBX_BYTE12: u8 = 0x08;
+#[allow(dead_code)]
+pub const GHCB_SNP_EXT_VALID_BITMAP_LO: u64 = 0x8000_0000_0000_0000;
+#[allow(dead_code)]
+pub const GHCB_SNP_EXT_VALID_BITMAP_HI: u64 = 0x001C_0008_0000_0000;
+
+#[allow(dead_code)]
+pub const SNP_CERT_TABLE_ENTRY_SIZE: usize = 24;
+#[allow(dead_code)]
+pub const SNP_CERT_TABLE_MAX_SLOTS: usize = 16;
+
+// RFC 4122 big-endian wire GUIDs per AMD GHCB rev 2.04 §4.1.8.
+#[allow(dead_code)]
+pub const SNP_GUID_VCEK: [u8; 16] = [
+    0x63, 0xda, 0x75, 0x8d, 0xe6, 0x64, 0x45, 0x64, 0xad, 0xc5, 0xf4, 0xb9, 0x3b, 0xe8, 0xac, 0xcd,
+];
+#[allow(dead_code)]
+pub const SNP_GUID_VLEK: [u8; 16] = [
+    0xa8, 0x07, 0x4b, 0xc2, 0xa2, 0x5a, 0x48, 0x3e, 0xaa, 0xe6, 0x39, 0xc0, 0x45, 0xa0, 0xb8, 0xa1,
+];
+#[allow(dead_code)]
+pub const SNP_GUID_ASK: [u8; 16] = [
+    0x4a, 0xb7, 0xb3, 0x79, 0xbb, 0xac, 0x4f, 0xe4, 0xa0, 0x2f, 0x05, 0xae, 0xf3, 0x27, 0xc7, 0x82,
+];
+#[allow(dead_code)]
+pub const SNP_GUID_ARK: [u8; 16] = [
+    0xc0, 0xb4, 0x06, 0xa4, 0xa8, 0x03, 0x49, 0x52, 0x97, 0x43, 0x3f, 0xb6, 0x01, 0x4c, 0xd0, 0xae,
+];
+#[allow(dead_code)]
+pub const SNP_GUID_CRL: [u8; 16] = [
+    0x92, 0xf8, 0x1b, 0xc3, 0x58, 0x11, 0x4d, 0x3d, 0x97, 0xff, 0xd1, 0x9f, 0x88, 0xdc, 0x67, 0xea,
+];
+
+#[allow(dead_code)]
+pub const SNP_KEY_SEL_VLEK: u32 = 2;
+#[allow(dead_code)]
+pub const SNP_REPORT_OFF_FLAGS: usize = 0x48;
+#[allow(dead_code)]
+pub const SNP_REPORT_FLAGS_SIGNING_KEY_MASK: u8 = 0x1C;
+#[allow(dead_code)]
+pub const SNP_SIGNING_KEY_VCEK: u8 = 0x00;
+#[allow(dead_code)]
+pub const SNP_SIGNING_KEY_VLEK: u8 = 0x04;
+#[allow(dead_code)]
+pub const AMD_OID_CSP_ID: &str = "1.3.6.1.4.1.3704.1.5";
+
+// ---- Intel TDX GHCI v1.5 TDG.VP.VMCALL<GetQuote> (v2.18.0) ----
+// Transcribed directly from Intel TDX GHCI v1.5 §3.3 & Linux uapi/asm/tdx.h.
+
+#[allow(dead_code)]
+pub const TDG_VP_VMCALL_LEAF: u64 = 0;
+#[allow(dead_code)]
+pub const TDG_VP_VMCALL_MASK_GET_QUOTE: u64 = 0x3C00;
+#[allow(dead_code)]
+pub const TDG_VP_VMCALL_SUBFUNC_GET_QUOTE: u64 = 0x10002;
+#[allow(dead_code)]
+pub const TDX_GET_QUOTE_HDR_SIZE: usize = 24;
+#[allow(dead_code)]
+pub const TDX_GET_QUOTE_VERSION: u64 = 1;
+#[allow(dead_code)]
+pub const TDX_GET_QUOTE_STATUS_SUCCESS: u64 = 0;
+#[allow(dead_code)]
+pub const TDX_GET_QUOTE_STATUS_IN_FLIGHT: u64 = u64::MAX;
+#[allow(dead_code)]
+pub const TDX_GET_QUOTE_STATUS_ERROR: u64 = 0x8000_0000_0000_0000;
+#[allow(dead_code)]
+pub const TDX_GET_QUOTE_STATUS_SERVICE_UNAVAILABLE: u64 = 0x8000_0000_0000_0001;
