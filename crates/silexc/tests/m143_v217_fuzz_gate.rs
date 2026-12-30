@@ -1950,6 +1950,7 @@ int main(int argc,char **argv){
         let size = u32::try_from(SNP_ATTESTATION_REPORT_SIZE).unwrap();
         plain[4..8].copy_from_slice(&size.to_le_bytes());
         let report = &mut plain[SNP_MSG_REPORT_RSP_HDR_SIZE..];
+        report[SNP_REPORT_OFF_FLAGS] &= !SNP_REPORT_FLAGS_SIGNING_KEY_MASK;
         report[SNP_REPORT_OFF_VMPL..][..4].copy_from_slice(&u32::from(vmpl).to_le_bytes());
         report[SNP_REPORT_OFF_REPORT_DATA..][..64].copy_from_slice(data);
         message(id, seqno, SNP_MSG_REPORT_RSP, &plain)
