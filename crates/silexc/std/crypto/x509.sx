@@ -415,7 +415,9 @@ fn extensions(
         }
         if uris.blackwell {
             let dice = [103u8, 129u8, 5u8, 5u8, 4u8, 1u8, 1u8];
+            // Reject both MultiTcbInfo and MultiTcbInfoComp at every depth.
             let multi = [103u8, 129u8, 5u8, 5u8, 4u8, 5u8];
+            let compressed = [103u8, 129u8, 5u8, 5u8, 4u8, 8u8];
             let id = b[oid.off..oid.end];
             if ct_eq(id, dice[..]) {
                 if !uris.gpu_leaf {
@@ -426,7 +428,7 @@ fn extensions(
                 uris.fwid_end = value.end;
                 continue;
             }
-            if ct_eq(id, dice[..6]) || ct_eq(id, multi[..]) {
+            if ct_eq(id, dice[..6]) || ct_eq(id, multi[..]) || ct_eq(id, compressed[..]) {
                 return Result::Err(X509Error::Extension);
             }
         } else if uris.gpu_leaf {
@@ -2908,6 +2910,8 @@ fn blackwell_dice(let b: Slice[u8], let scan: UriScan) -> Result[[u8; 48], X509E
     var next = 0u8;
     var fw = [0u8; 48];
     var found = false;
+    // GB100 leaves can omit both OperationalFlags and flagsMask.
+    var has_flags = false;
     while p < seq.end {
         let field = tlv(b, inout p, seq.end, 0u8)?;
         let id = field.tag & 31u8;
@@ -2939,8 +2943,14 @@ fn blackwell_dice(let b: Slice[u8], let scan: UriScan) -> Result[[u8; 48], X509E
             if (n == 1usize && unused != 0u8) || (b[field.end - 1] & ((1u8 << unused) - 1u8)) != 0u8 {
                 return Result::Err(X509Error::Der);
             }
-            // Reject notSecure, recovery and debug. Bit zero is notConfigured.
-            if id == 7u8 && n > 1usize && (b[field.off + 1] & 112u8) != 0u8 {
+            // Allow notConfigured (bit 0). A mask must mark notSecure,
+            // recovery and debug as known, and the flags must clear them.
+            if id == 7u8 {
+                has_flags = true;
+                if n > 1usize && (b[field.off + 1] & 112u8) != 0u8 {
+                    return Result::Err(X509Error::Identity);
+                }
+            } else if !has_flags || n <= 1usize || (b[field.off + 1] & 112u8) != 112u8 {
                 return Result::Err(X509Error::Identity);
             }
         }

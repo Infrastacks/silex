@@ -417,7 +417,7 @@ const TEST_LISTS: [TestList; 8] = [
 ];
 /// Every list runs these gates, whatever its size. They are named here so that
 /// the removal of a test file cannot remove the requirement.
-const REQUIRED: [&str; 20] = [
+const REQUIRED: [&str; 22] = [
     "m128_fs_read_enclave_strict",
     "m129_igvm_guest_psc_mapgpa",
     "m130_tee_guest_ops",
@@ -438,6 +438,8 @@ const REQUIRED: [&str; 20] = [
     "m145_snp_ext_vlek",
     "m146_tdx_get_quote",
     "m147_v218_fuzz_gate",
+    "m148_enclave_aead",
+    "m150_attest_hardening",
 ];
 /// The general lists also run these gates.
 const REQUIRED_GENERAL: [&str; 10] = [

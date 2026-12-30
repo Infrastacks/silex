@@ -362,6 +362,7 @@ pub fn parse_spdm_measurement_report_v1(let raw: Slice[u8]) -> Option[Unverified
     p = opaque;
     var entries = 0usize;
     var fw = 0usize;
+    var seen_ver = false;
     while p < sig {
         if entries >= 64usize || sig - p < 4usize {
             return Option::None;
@@ -378,6 +379,17 @@ pub fn parse_spdm_measurement_report_v1(let raw: Slice[u8]) -> Option[Unverified
                 return Option::None;
             }
             fw = p;
+        } else if kind == 34u16 {
+            // NVIDIA legacy versions stop at 2. Silex permits omission but
+            // fails closed on duplicates or a width other than one LE u16.
+            if seen_ver || n != 2usize {
+                return Option::None;
+            }
+            let ver = from_le_bytes_u16(block[2](raw, p));
+            if ver > 2u16 {
+                return Option::None;
+            }
+            seen_ver = true;
         }
         p = p + n;
     }

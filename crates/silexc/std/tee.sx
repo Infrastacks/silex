@@ -217,6 +217,9 @@ pub fn verify_sev_snp_report_with_vlek_chain(
             if p.version != 2u32 && (raw_report[392] != 25u8 || (model > 31u8 && (model < 160u8 || model > 175u8))) {
                 return Option::None;
             }
+            if (raw_report[72] & 0xe0u8) != 0u8 || raw_report[73] != 0u8 || raw_report[74] != 0u8 || raw_report[75] != 0u8 {
+                return Option::None;
+            }
             if (raw_report[72] & 28u8) != 4u8 || ((p.reported_tcb | min_tcb) & 0x0000ffffffff0000u64) != 0u64 {
                 return Option::None;
             }
@@ -316,6 +319,16 @@ pub fn verify_sev_snp_report_with_chain(
     match parse_sev_snp_report(raw_report) {
         Option::None => Option::None,
         Option::Some(p) => {
+            if (raw_report[72] & 0xe2u8) != 0u8 || raw_report[73] != 0u8 || raw_report[74] != 0u8 || raw_report[75] != 0u8 {
+                return Option::None;
+            }
+            var chip = 0u8;
+            for i in 0..64 {
+                chip = chip | p.chip_id[i];
+            }
+            if chip == 0u8 {
+                return Option::None;
+            }
             if (raw_report[72] & 28u8) != 0u8 || ((p.reported_tcb | min_tcb) & 0x0000ffffffff0000u64) != 0u64 {
                 return Option::None;
             }
@@ -380,6 +393,16 @@ pub fn verify_sev_snp_report_with_chain_ex(
                 }
                 reserved = 0x00ffffff00000000u64;
             } else if expected_generation != SEV_SNP_GEN_MILAN_GENOA || (p.version != 2u32 && (family != 25u8 || (model > 31u8 && (model < 160u8 || model > 175u8)))) {
+                return Option::None;
+            }
+            if (raw_report[72] & 0xe2u8) != 0u8 || raw_report[73] != 0u8 || raw_report[74] != 0u8 || raw_report[75] != 0u8 {
+                return Option::None;
+            }
+            var chip = 0u8;
+            for i in 0..64 {
+                chip = chip | p.chip_id[i];
+            }
+            if chip == 0u8 {
                 return Option::None;
             }
             if (raw_report[72] & 28u8) != 0u8 || ((p.reported_tcb | min_tcb) & reserved) != 0u64 {
