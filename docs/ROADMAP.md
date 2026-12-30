@@ -219,9 +219,18 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 - **M146** shipped `tee_tdx_get_quote` and the `core.tee` functions for its header.
 - **M147** shipped the three-lane seeded release gate with 125 named mutants in 16 groups, mandatory MLIR lowering checks, CI and release parity, version update and documentation.
 
-## Release 21 — `v2.19.0+` planned
+## Release 21 — `v2.19.0` shipped (M148–M151)
 
-These items are deferred from `v2.18.0`:
+- **M148** shipped AES-256-GCM and ChaCha20-Poly1305 with `@enclave` plaintext, and pure predicates for their length limits.
+- **M149** shipped SEV-SNP derived keys on `SnpGuestChannel`, and the rejection of an all-zero VMPCK.
+- **M150** shipped stricter checks of SEV-SNP report flags and chip IDs, Blackwell `DiceTcbInfo` masks and the SPDM opaque version.
+- **M151** shipped the three-lane seeded release gate with 138 named mutants in 8 groups, stack calibration and ceilings on three targets, CI and release parity, version update and documentation.
+
+## Release 22 — `v2.20.0+` planned
+
+These items are deferred from `v2.19.0`:
+
+- **SEV-SNP key messages after version 1:** Later `MSG_KEY_REQ` and `MSG_KEY_RSP` versions, after a test with physical firmware.
 
 - **Physical silicon CI:** KVM AMD SEV-SNP and Intel TDX boot tests, NVIDIA H100/B200 CUDA, NVML and Vulkan tests, and execution on AVX-VNNI-INT8 and AVX-512 VNNI CPUs.
 - **AMD Turin VLEK:** Verification of VLEK reports for Turin, after AMD publishes its certificate profile.

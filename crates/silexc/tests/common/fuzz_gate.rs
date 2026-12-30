@@ -1,4 +1,4 @@
-// Shared seed, mutation, MLIR and build helpers for the M143 and M147 gates.
+// Shared seed, mutation, MLIR and build helpers for the M143, M147 and M151 gates.
 // The gate that includes this file defines `DEFAULT_SEED` and `GATE`.
 struct Seed {
     start: u64,
@@ -349,12 +349,16 @@ fn compile(ll: &str) -> Vec<u8> {
     fs::read(d.0.join("m.o")).unwrap()
 }
 
-/// Compile `user` on both backends. Each pair in `replaced` gives a library
-/// module and the text to use for it.
-fn objects(user: &str, replaced: &[(&str, &str)]) -> [Vec<Vec<u8>>; 2] {
-    let mut d = silex_diag::DiagBag::new();
+/// Check `user` for `target`, or for the host. Each pair in `replaced` gives a
+/// library module and the text to use for it.
+fn typed(
+    user: &str,
+    replaced: &[(&str, &str)],
+    target: Option<&str>,
+    d: &mut silex_diag::DiagBag,
+) -> Vec<silex_typeck::TypedProgram> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let user = silex_parser::parse_module(silex_diag::FileId(0), user, &mut d)
+    let user = silex_parser::parse_module(silex_diag::FileId(0), user, d)
         .unwrap_or_else(|| panic!("{:?}", d.items()));
     let imports = |m: &silex_ast::Module| -> Vec<String> {
         m.imports
@@ -378,22 +382,27 @@ fn objects(user: &str, replaced: &[(&str, &str)]) -> [Vec<Vec<u8>>; 2] {
             fs::read_to_string(dir.join(path.replace('.', "/")).with_extension("sx")).unwrap()
         };
         let id = silex_diag::FileId(u32::try_from(loaded.len()).unwrap());
-        let m = silex_parser::parse_module(id, &text, &mut d)
+        let m = silex_parser::parse_module(id, &text, d)
             .unwrap_or_else(|| panic!("{:?}", d.items()));
         pending.extend(imports(&m));
         library.push(m);
     }
     let mut policy = silex_typeck::BuildPolicy::default();
     policy.capabilities.insert(silex_ast::CapKind::Declassify);
-    let programs = silex_typeck::check_package_with_core(
+    silex_typeck::check_package_with_core(
         &[("m.sx".into(), user)],
         &library,
         policy,
         false,
-        silex_ast::TargetLayout::from_triple(None).unwrap(),
-        &mut d,
+        silex_ast::TargetLayout::from_triple(target).unwrap(),
+        d,
     )
-    .unwrap_or_else(|| panic!("{:?}", d.items()));
+    .unwrap_or_else(|| panic!("{:?}", d.items()))
+}
+/// Compile `user` on both backends, with the modules in `replaced`.
+fn objects(user: &str, replaced: &[(&str, &str)]) -> [Vec<Vec<u8>>; 2] {
+    let mut d = silex_diag::DiagBag::new();
+    let programs = typed(user, replaced, None, &mut d);
     MODES.map(|mode| {
         programs
             .iter()

@@ -2,6 +2,16 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.19.0] - 2026-12-30
+
+- **M148** adds four functions to `std.crypto.aead` that keep the plaintext in `@enclave` memory: `aes256_gcm_open_enclave`, `aes256_gcm_seal_enclave`, `chacha20_poly1305_open_enclave` and `chacha20_poly1305_seal_enclave`. They need `cap Declassify`. `open` checks the tag before it decrypts, and clears the complete output on every failure. `seal` clears the ciphertext and the tag if an argument is invalid. The pure predicates `aead_gcm_bounds_ok`, `aead_chacha_bounds_ok` and `aead_block_len_ok` give the length limits. The existing AEAD functions do not change.
+- **M149** adds SEV-SNP derived keys. `snp_channel_seal_key_request` and `snp_channel_open_key_response` exchange `MSG_KEY_REQ` and `MSG_KEY_RSP` version 1 on an `SnpGuestChannel`. The request must name one root key and must select the guest policy and the launch measurement. The 32-byte key goes directly to `@enclave` memory.
+- **M149 compatibility:** `snp_channel_init` now rejects an all-zero VMPCK in constant time, and the channel records which type of response it waits for.
+- **M150** makes the attestation checks stricter. The SEV-SNP chain verifiers reject any reserved bit in the report `FLAGS`. The VCEK verifiers also reject `MASK_CHIP_KEY` and an all-zero `chip_id`. The Blackwell verifier checks `flagsMask` `[10]` in `DiceTcbInfo` and rejects `MultiTcbInfoComp` (`2.23.133.5.4.8`) in every certificate. The SPDM parser accepts at most one opaque version entry (34), with a value of 0 to 2. New tests also pin the existing rejection of negative and non-minimal DER `INTEGER` values.
+- **M150 compatibility:** The verifiers can now reject evidence that `v2.18.0` accepted, if it has one of these defects.
+- **M151** adds a three-lane `SILEX_SIM_SEED` release gate with 138 named mutants in 8 groups. It also calibrates the stack budget, checks 12 stack ceilings on the `--dev`, `--release` and freestanding `--release` targets, and updates the ELF `.stack_sizes` reader and boot-image validator to accept clang 18/19 multi-section `.stack_sizes` linked to allocated `.rodata` jump tables while still requiring every record to resolve to a defined `STT_FUNC` in an executable `SHT_PROGBITS` section. CI and the release run it. There are no new diagnostic codes or dependencies, and the pinned boot images have the same SHA-256 digests as before.
+- **Verification limits:** Tests ran the guest code on a deterministic instruction interpreter and used synthetic keys, messages and evidence that OpenSSL 3 sealed or signed. No AMD firmware has answered a key request. Nothing in this release was tested on physical AMD SEV-SNP, Intel TDX or NVIDIA GPU hardware.
+
 ## [2.18.0] - 2026-12-30
 
 - **M144** adds `tee_snp_take_vmpck` for freestanding SEV-SNP guests under `cap Unsafe`. It moves one VMPCK from the SEV-SNP secrets page into `@enclave` memory and wipes the slot, so a second call for the same key fails. The linker maps the secrets page as writable only for images that use the intrinsic. The pinned test images do not change: the default PVH image, the private SEV-SNP and TDX IGVM images with 1, 2 and 64 vCPUs, and the `v2.15.0` SEV-SNP shared-window image have the same SHA-256 digests as before.

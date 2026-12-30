@@ -1,5 +1,44 @@
 # Silex benchmarks
 
+## Silex v2.19.0 Zero-Regression Verification (`silexc 2.19.0`)
+
+Verified on Apple Silicon with `silexc 2.19.0`, `SILEX_CACHE_DIR=""` and `--no-cache`.
+
+| Image or binary | Size | Change from `v2.18.0` | SHA-256 |
+|---|---:|---|---|
+| Default PVH (`--boot-format=pvh`) | **12,288 B** | Byte-identical | `304194708754f6ae23dba166382c177b8c0cfb1eee309933be50468ac46c3b6c` |
+| Private SEV-SNP IGVM (`--boot-tee=sev-snp`) | **65,536 B** | Byte-identical | `b5c7a46efa72458e1d978671403c1f61f679f87c956127f46824140613d7f6b4` |
+| Private Intel TDX IGVM (`--boot-tee=tdx`) | **65,536 B** | Byte-identical | `65d25bd318d74f17e3241e346dd97c52fde919eb40c5c57f43c4efa40cfb8aea` |
+| Private SEV-SNP IGVM, 2 vCPUs | **69,632 B** | Byte-identical | `a799c0aa7d486d3fab0c43831f3dc0b21a7c08c28c38019e4aedc73d491747ae` |
+| Private SEV-SNP IGVM, 64 vCPUs | **331,776 B** | Byte-identical | `7397ee498ec6caa944b707632bb240e0e6856e6259dc6cff52fc9eddf797d4f8` |
+| Private Intel TDX IGVM, 2 vCPUs | **65,536 B** | Byte-identical | `1ca5e3d2f2bd5421a9369ff8db62c30c53a8246f7381f521165d0d4271dbcf59` |
+| Private Intel TDX IGVM, 64 vCPUs | **73,728 B** | Byte-identical | `93371facded01579791cf948e01709b2cb89c4545c8429f12dbdf493ecc7d8ca` |
+| `par_q4_matmul` (`--release`, macOS Arm64) | **70,392 B** | Same size | Not pinned |
+
+The byte-identity result covers the pinned images in this table and the pinned shared-window images. Images that use `tee_smp_run`, `tee_snp_mmio_*` or one of the attestation intrinsics have no pinned digest, so this release makes no byte-identity claim for them.
+
+| Stack of one call from `main` | `--dev` and `--release` | Freestanding `--release` | Maximum |
+|---|---:|---:|---:|
+| `verify_sev_snp_report_with_vlek_chain` | **44,016 B** | **44,000 B** | 48,128 B |
+| `verify_blackwell_gpu_evidence_v1` | **55,568 B** | **55,552 B** | 73,728 B |
+| `verify_tdx_quote_v5_with_pcs` | **94,064 B** | **94,048 B** | 98,304 B |
+| `verify_tdx_quote_v5_with_pcs_ex` | **87,648 B** | **87,632 B** | 98,304 B |
+| `snp_channel_seal_key_request` | **11,184 B** | **11,168 B** | 16,384 B |
+| `snp_channel_open_key_response` | **11,520 B** | **11,504 B** | 16,384 B |
+| `snp_channel_seal_report_request_ex` | **11,216 B** | **11,200 B** | 16,384 B |
+| `snp_channel_open_report_response` | **13,696 B** | **13,680 B** | 16,384 B |
+| `aes256_gcm_open_enclave` | **5,648 B** | **5,632 B** | 8,192 B |
+| `aes256_gcm_seal_enclave` | **5,616 B** | **5,600 B** | 8,192 B |
+| `chacha20_poly1305_open_enclave` | **5,440 B** | **5,424 B** | 8,192 B |
+| `chacha20_poly1305_seal_enclave` | **5,408 B** | **5,392 B** | 8,192 B |
+
+- The freestanding column is the estimate for `x86_64-unknown-none-elf`. The build also adds up the frames that Clang made, and that sum must stay within the maximum too.
+- **Stack calibration:** Two test functions with frames of 2,240 B each pass a limit of 4,000 B alone. Their call chain needs 4,560 B, so the compiler rejects it at 4,000 B and at 4,559 B and accepts it at 4,560 B. The result is the same on all three targets. Recursion and calls to external functions are rejected at every limit.
+- **Compared with `v2.18.0`**, in the smaller test programs of that release, the VLEK verifier uses 192 B more stack and the three report channel functions use 16 B more. The v4 and v5 TDX verifiers do not change. The `v2.18.0` table shows the values of the two v5 functions in the wrong rows: the larger value belongs to `verify_tdx_quote_v5_with_pcs`, which calls the other function.
+- **`TlsWireBuf`** (108,416 B), the `silex_cc_verify_gpu_evidence` stack (57,728 B) and the boot stubs with 64 vCPUs (569 B for SEV-SNP and 540 B for TDX) do not change.
+- No throughput or physical TEE measurements were taken for this release.
+- Replay the checks with `SILEX_CACHE_DIR="" SILEX_SIM_SEED=0x511e_7219 cargo test --offline --locked -p silexc --test m151_v219_fuzz_gate`. OpenSSL 3 must be first in `PATH`. The lockfile has 44 external packages and 54 packages in total.
+
 ## Silex v2.18.0 Zero-Regression Verification (`silexc 2.18.0`)
 
 Verified on Apple Silicon with `silexc 2.18.0`, `SILEX_CACHE_DIR=""` and `--no-cache`.

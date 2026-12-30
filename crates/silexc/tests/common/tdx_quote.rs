@@ -231,6 +231,12 @@ fn run(mut cmd: Command, input: &[u8]) -> Output {
 impl Fixture {
     fn openssl(&self, args: &[&str], input: &[u8]) -> Vec<u8> {
         let mut cmd = Command::new("openssl");
+        // The macOS system tool is LibreSSL. Use OpenSSL 3 if Homebrew has it.
+        let brew = std::path::Path::new("/opt/homebrew/opt/openssl@3/bin");
+        if cfg!(target_os = "macos") && brew.is_dir() {
+            let path = std::env::var("PATH").unwrap_or_default();
+            cmd.env("PATH", format!("{}:{path}", brew.display()));
+        }
         cmd.current_dir(&self.0).args(args);
         let o = run(cmd, input);
         assert!(

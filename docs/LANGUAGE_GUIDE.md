@@ -1,6 +1,6 @@
 # Silex Language Guide
 
-This guide tours Silex (`v2.18.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
+This guide tours Silex (`v2.19.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
 
 ---
 
@@ -443,7 +443,7 @@ kernel fn scale_tile(
 }
 ```
 
-### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.18`)
+### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.19`)
 
 - **Freestanding PVH / Multiboot2 images:** Compile bare-metal x86-64 kernels with `silexc build examples/freestanding_vm/main.sx --freestanding --release --emit=exe --target=x86_64-unknown-none-elf --boot-format=pvh --no-cache` (pure-Rust ELF64 builder, 4 KiB hardware `W^X` paging, unmapped 4 KiB stack guard page, `12,288 B` bootable image).
 - **Virtual `[workspace]` manifests (`E0513`):** Declare `[workspace] members = [...]` with sibling `[dependencies.<name>] workspace = true` in flat closures, select a member with `-p <name>`, and format explicit `.sx` files or clean explicit nested virtual manifests (`silexc fmt --check <stage>/silex.toml`) with full confinement.
@@ -455,6 +455,7 @@ kernel fn scale_tile(
 - **Work on every vCPU (`v2.16`):** Call `tee_smp_run` from `main` to run one worker on all vCPUs. The other vCPUs park if the program does not use it. See the example below.
 - **Attestation requests (`v2.17`):** Call `tee_tdx_get_report` in a TDX guest, or `tee_snp_guest_request` with a `std.tee::SnpGuestChannel` in an SEV-SNP guest. See the examples below.
 - **Keys, certificates and quotes (`v2.18`):** Take the SEV-SNP message key with `tee_snp_take_vmpck`, get certificates with `tee_snp_extended_guest_request`, and request a TDX quote with `tee_tdx_get_quote`. See the examples below.
+- **Derived sealing keys (`v2.19`):** In an SEV-SNP guest, get a key that is bound to the launch measurement with `snp_channel_seal_key_request` and `snp_channel_open_key_response`. Derive a data key with `std.crypto.hkdf`, and encrypt with `aes256_gcm_seal_enclave`. See the [specification](SPEC.md) for the fields and the [security architecture](SECURITY_ARCHITECTURE.md) for the limits.
 
 #### Read a private file on a hosted target
 
@@ -852,9 +853,9 @@ If an issuer in your device chain cannot sign CRLs, clear that edge's bit and co
 
 ---
 
-## 12. Known Limitations (`v2.18.0`)
+## 12. Known Limitations (`v2.19.0`)
 
-The following features are intentionally out of scope for `v2.18.0`:
+The following features are intentionally out of scope for `v2.19.0`:
 
 - **TLS 1.2, 0-RTT, PSK resumption & client-side SPIFFE server-SVID verification:** `std.tls` implements RFC 8446 TLS 1.3 with X25519, AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, ChaCha20-Poly1305/SHA-256, Ed25519 and constant-time RFC 6979 P-256 signing, mutual TLS (`tls_server_init_mtls`, `tls_server_init_mtls_strict`, `tls_client_init_mtls`), strict EKU enforcement (`X509EkuPolicy::RequireExplicit`), immediate fail-closed `tls_close`, `tls_peer_anchor_index`, server-side multi-CA-safe SPIFFE X.509-SVID extraction (`tls_peer_spiffe_id`, `tls_peer_leaf_sha256`), and offline RFC 5280 DER CRL verification with authenticated metadata (`x509_verify_crl`, `x509_verify_crl_with_meta`, `x509_verify_crl_issuer`); HelloRetryRequest, 0-RTT, PSK resumption, post-handshake auth, and TLS-client server-SVID verification remain out of scope.
 - **Vulkan and VNNI hardware tests:** `runtime/silex_gpu_rt_vk.c` loads `--emit=spv-bin` modules on 64-bit Linux and is tested only with a mock driver. The host must authenticate each module against a trusted `spirv_sha256`, because the runtime does not sandbox shaders. The `x86-64-vnni-int8` and `x86-64-avx512-vnni` profiles are checked by disassembly and simulated CPUID values, not on a physical CPU with those instructions.

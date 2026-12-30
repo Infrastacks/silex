@@ -1,8 +1,8 @@
-# Silex language specification v2.18.0
+# Silex language specification v2.19.0
 
-## v2.18 Implementation Parity Matrix
+## v2.19 Implementation Parity Matrix
 
-The compiler and all ten Cargo workspace packages share version `2.18.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
+The compiler and all ten Cargo workspace packages share version `2.19.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
 
 | Area | Implemented in silexc | Deferred or limited |
 |---|---|---|
@@ -51,6 +51,8 @@ The compiler and all ten Cargo workspace packages share version `2.18.0`. The CL
 | Freestanding micro-VM & TEE boot harness (M76, M102, M111, M116, M125, M129, M130, M132, M134, M136, M137) | Pure-Rust ELF64 PVH/Multiboot2 image builder (`--boot-format=pvh\|multiboot2`, `E0609`) with 4 KiB hardware `W^X` paging, stack guard page, and optional uncached MMIO/DMA windows, plus pure-Rust IGVM v1 guest emitters for SEV-SNP (`--boot-format=igvm --boot-tee=sev-snp`, C-bit 51 W^X paging, GHCB MSR zero-`hlt` termination stub, 4 KiB SEV-SNP VMSA at `0xFFFFFFFFF000`) and Intel TDX (`--boot-tee=tdx`), both with one BSP, up to 63 APs (`--boot-vcpus=<1..64>`), `tee_smp_run` work dispatch to all vCPUs, optional shared MMIO/DMA windows, guest `PSC`/`MapGPA` conversion of the DMA window and fatal `#VC`/`#VE` handlers. Eight `tee_tdx_mmio_*` and eight `tee_snp_mmio_*` intrinsics request trapping MMIO from a TDX or SEV-SNP guest. Each SEV-SNP vCPU uses its own guarded GHCB page | `x86_64-unknown-none-elf` `--freestanding --release --emit=exe` only; IGVM rejects `pio_*` with `E0604`. IGVM DMA memory has untrusted, host-controlled initial contents. APs run only `tee_smp_run` workers, and the host can stop any vCPU. Interrupt and exception handlers must not use the GHCB. No live KVM SEV-SNP or TDX boot |
 | Guest attestation requests (M140, M141, M144–M146) | `tee_tdx_get_report` requests a local `TDREPORT_STRUCT` in a TDX guest. `tee_snp_guest_request` sends one SEV-SNP guest message. The linear `std.tee::SnpGuestChannel` seals report requests and opens responses with AES-256-GCM. `tee_snp_take_vmpck` moves a VMPCK out of the secrets page. `tee_snp_extended_guest_request` also returns certificates, which `core.tee::parse_snp_cert_table` locates. `tee_tdx_get_quote` submits a TDX `GetQuote` request | `x86_64-unknown-none-elf` `--freestanding --release` only for the five intrinsics. Only the boot vCPU can call the three new intrinsics and `tee_snp_guest_request`. No interrupt-driven `GetQuote` completion. No test on physical hardware |
 | SEV-SNP VLEK reports (M145) | `snp_channel_seal_report_request_ex` with `SNP_KEY_SEL_VLEK`, and the sealed `std.tee::verify_sev_snp_report_with_vlek_chain` with a mandatory ASVK CRL and an exact `csp_id` | Milan and Genoa only. Turin is rejected until AMD publishes its VLEK profile. The caller supplies the ARK, the CRL and the time |
+| Enclave AEAD (M148) | AES-256-GCM and ChaCha20-Poly1305 with `@enclave` plaintext in `std.crypto.aead`, with length predicates and a clear on failure | AES-128-GCM has no `@enclave` plaintext variant |
+| SEV-SNP derived keys (M149) | `snp_channel_seal_key_request` and `snp_channel_open_key_response` for message version 1, with a required policy and measurement | Not tested with AMD firmware. No rollback protection. |
 | Intel TDX Quote v5 (M133, M138, M142) | `core.tee::parse_tdx_quote_v5` and the sealed `std.tee::verify_tdx_quote_v5_with_pcs` for TD 1.0 (584-byte) and TD 1.5 (648-byte) bodies, with signed Intel PCS collateral, checks on both TCB SVNs, updates to a newer TDX module version, a service TD policy, an anti-downgrade option and an opt-in `TD_RELAUNCH_ADVISED` result (`verify_tdx_quote_v5_with_pcs_ex`) | Rejects `body_type = 4`, migratable TDs, module downgrades and, by default, an `OutOfDate` launch module (`TD_RELAUNCH_ADVISED`). The caller supplies current collateral, the root and the time |
 
 ### Virtual workspaces (M80, M82, M91)
@@ -78,10 +80,34 @@ The eight `std.crypto.*` modules use caller buffers and fixed local storage. The
 
 - `hash` supplies SHA-256, SHA-384 and SHA-512. Use `sha256_init()`, `sha256_update(inout state, bytes)`, `sha256_clone(state)` and `sha256_finalize(state)` for a transcript. Finalization preserves the state. The other hashes use the same naming rule. The one-shot functions return fixed byte arrays.
 - `hkdf` supports HMAC, extract, expand and TLS 1.3 expand-label with SHA-256 or SHA-384. The last argument is `let d: cap Declassify`. Silex treats enclave slice lengths as confidential, so the functions release only the length-check result. Outputs stay in the enclave. HMAC, HKDF and X25519 clear the output buffer on length errors. Expand accepts at most 255 digest blocks. Pass a label of 1–249 bytes without the `tls13 ` prefix and at most 255 context bytes.
-- `aead` supplies AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305. Use a unique 12-byte nonce per key, a 16-byte tag and equal input and output lengths. Open authenticates before writing any plaintext. Failure leaves the destination unchanged.
+- `aead` supplies AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305. Use a unique 12-byte nonce per key, a 16-byte tag and equal input and output lengths. Open authenticates before writing any plaintext. Failure leaves the destination unchanged. The four `_enclave` functions below clear it instead.
 - `x25519` rejects and clears an all-zero shared result. `ed25519` signs with a 32-byte seed. Public verification requires canonical encodings and a nonidentity prime-order public key. `ecdsa` verifies uncompressed P-256/SHA-256 and P-384/SHA-384 keys with DER signatures. `rsa` accepts 2048, 3072 and 4096 bits and odd 32-bit exponents of at least 65537. PSS uses the same hash for MGF1 and a digest-length salt. Use PKCS#1 v1.5 only for certificate signatures.
 - `x509_verify_chain(chain, lengths, anchors, anchor_lengths, host, ip, now_utc_secs)` in `x509` checks a leaf-first DER chain against caller-pinned DER anchors. Each length array must cover its buffer exactly. The chain limit is four certificates and 24,576 bytes. Each certificate or anchor is at most 8,192 bytes. The caller controls the anchor count. Pass ASCII DNS bytes with `ip = false`, or 4 or 16 network-order bytes with `ip = true`. Only SAN identities match. The verifier rejects unsupported SAN forms, name constraints, duplicate extensions and unknown critical extensions. It checks the supplied time, issuer names, signatures and CA constraints, including the selected anchor. The verifier stops at the first valid pin and ignores later certificates. A pinned leaf must match exactly. A v3 issuer pin needs CA evidence from BasicConstraints or KeyUsage. A pin can have a legacy serial or self-signature algorithm. DNS targets cannot end in an all-digit label. The root can be sent or omitted. On success, `X509LeafKey` identifies the key type and the SPKI and key ranges in `chain`. The RSA key range contains DER RSAPublicKey. Other ranges contain raw Ed25519 or SEC1 public keys.
 - For incremental verification, create a fresh `X509ChainVerifier` with `x509_verify_init()`. Call `x509_verify_step(inout state, chain, lengths, anchors, anchor_lengths, host, ip, now_utc_secs)` with the same immutable inputs on every call. Each call checks at most one signature. Repeat on `X509Step::Continue`. Stop on `X509Step::Verified(key)` or `X509Step::Err(error)`.
+
+#### Authenticated encryption of enclave data (M148)
+
+```text
+aes256_gcm_open_enclave(let key: Slice[u8]@enclave, let nonce: Slice[u8], let aad: Slice[u8], let ciphertext: Slice[u8], let tag: Slice[u8], inout plaintext: MutSlice[u8]@enclave, let d: cap Declassify) -> bool
+aes256_gcm_seal_enclave(let key: Slice[u8]@enclave, let nonce: Slice[u8], let aad: Slice[u8], let plaintext: Slice[u8]@enclave, inout ciphertext: MutSlice[u8], inout tag: MutSlice[u8], let d: cap Declassify) -> bool
+aead_gcm_bounds_ok(copy ct_len: u64, copy aad_len: u64) -> bool
+aead_chacha_bounds_ok(copy ct_len: u64, copy aad_len: u64) -> bool
+aead_block_len_ok(copy len: usize) -> bool
+```
+
+`chacha20_poly1305_open_enclave` and `chacha20_poly1305_seal_enclave` have the same parameters as the AES-256-GCM functions. The key has 32 bytes, the nonce 12 and the tag 16. The plaintext and the ciphertext have equal lengths.
+
+- `open` checks the tag in constant time before it decrypts. On every failure it clears the complete `plaintext` slice, also if that slice has the wrong length.
+- `seal` clears the complete `ciphertext` and `tag` slices if an argument is invalid. Never use a nonce twice with one key. The functions cannot detect that.
+- `cap Declassify` releases the length checks, the result of the tag check, the ciphertext and the tag. The functions release no key stream or plaintext byte. The length of the text is public through the ciphertext.
+- `plaintext` for `seal` can also be `@host` memory. `@dma_shared` memory gives `E0414`, a `@host` output for `open` and an `@enclave` output for `seal` give `E0401`, an `@enclave` ciphertext or tag for `open` gives `E0412`, and a missing capability gives `E0502`.
+
+| Predicate | Largest `ct_len` | Largest `aad_len` |
+|---|---:|---:|
+| `aead_gcm_bounds_ok` | 68,719,476,704 | 2,305,843,009,213,693,951 |
+| `aead_chacha_bounds_ok` | 274,877,906,880 | 2,305,843,009,213,693,951 |
+
+`aead_block_len_ok` is true if `len` is at most `usize::MAX - 63`, so that the block count cannot overflow. The four functions call these predicates before they read the text or the associated data. Each call chain uses at most 8,192 bytes of stack.
 
 #### P-256 signing and certificate inspection (M79)
 
@@ -706,7 +732,7 @@ snp_channel_retire(inout ch: SnpGuestChannel@enclave)
 snp_channel_drop(sink ch: SnpGuestChannel@enclave)
 ```
 
-- **Single handoff.** `snp_channel_init` needs a 32-byte VMPCK that has never encrypted a message, because every channel starts at sequence number 1. It wipes `vmpck` on every return. Take the key with `tee_snp_take_vmpck` (see below), and call `snp_channel_init` only if that call returned `true`. `snp_channel_init` does not reject an all-zero key. The caller must ensure that each key reaches exactly one channel and that no other copy is used. The compiler cannot check this rule.
+- **Single handoff.** `snp_channel_init` needs a 32-byte VMPCK that has never encrypted a message, because every channel starts at sequence number 1. It wipes `vmpck` on every return. Take the key with `tee_snp_take_vmpck` (see below), and call `snp_channel_init` only if that call returned `true`. Since `v2.19.0`, `snp_channel_init` rejects an all-zero 32-byte VMPCK in constant time and retires the channel. This finds only a missing key, not a weak or reused one. The caller must ensure that each key reaches exactly one channel and that no other copy is used. The compiler cannot check this rule.
 - `vmpck_id` is 0 to 3. `max_requests` is 1 to 8,388,608. Later requests retire the channel. An invalid argument also retires a new channel.
 - A sealed request has type 5, an odd sequence number, the 64 bytes of `report_data`, the VMPL (0 to 3) and `KEY_SEL`. `snp_channel_seal_report_request` always uses `SNP_KEY_SEL_VCEK` (1). `snp_channel_seal_report_request_ex` also accepts `SNP_KEY_SEL_VLEK` (2). Any other value returns `false`, clears the page and leaves a ready channel ready.
 - Only one request can be pending. A second seal returns `false` and changes neither the page nor the channel. Other failures clear a page of 4,096 bytes.
@@ -736,6 +762,38 @@ The call moves the 32-byte VMPCK `vmpck_id` (0 to 3) from the SEV-SNP secrets pa
 - **`cap Unsafe` is the boundary.** The holder can still build an `mmio_region` that covers the secrets page. Such code can read or restore a key, and Silex does not prevent it.
 - **Register residue.** The key passes through CPU registers. The call wipes the slot, but it does not clear registers, and the compiler can spill a register to the private stack. Private guest memory and the VMSA are encrypted, but later code in the guest could read such a copy.
 - An object that contains the call refers to `__silex_snp_secrets`, even if the call is in a function or branch that never runs. Only `--boot-format=igvm --boot-tee=sev-snp` provides the symbol (`E0609` otherwise). The reference also makes the secrets page writable in the page tables. In every other image the page stays read-only. It is never executable.
+
+#### SEV-SNP derived keys (M149)
+
+```text
+snp_channel_seal_key_request(inout ch: SnpGuestChannel@enclave, copy key_root: u32, copy guest_field_select: u64, copy vmpl: u32, copy guest_svn: u32, copy tcb_version: u64, inout req_page: MutSlice[u8]@host, let d: cap Declassify) -> bool
+snp_channel_open_key_response(inout ch: SnpGuestChannel@enclave, let resp_page: Slice[u8]@host, inout out_key: MutSlice[u8]@enclave, let d: cap Declassify) -> bool
+```
+
+These functions of `std.tee` exchange `MSG_KEY_REQ` (type 3) and `MSG_KEY_RSP` (type 4) on the channel that also carries report requests. Send the sealed page with `tee_snp_guest_request` (`0x8000_0011`), and not with the extended request.
+
+| `key_root` | Value | Root of the derived key |
+|---|---:|---|
+| `SNP_KEY_ROOT_VMRK` | 1 | VM root key |
+| `SNP_KEY_ROOT_VCEK` | 2 | Chip key |
+| `SNP_KEY_ROOT_VLEK` | 4 | Key of the cloud provider |
+
+| `guest_field_select` bit | Value | Rule |
+|---|---:|---|
+| `SNP_GUEST_FIELD_POLICY` | 1 | Required |
+| `SNP_GUEST_FIELD_IMAGE_ID` | 2 | Optional |
+| `SNP_GUEST_FIELD_FAMILY_ID` | 4 | Optional |
+| `SNP_GUEST_FIELD_MEASUREMENT` | 8 | Required |
+| `SNP_GUEST_FIELD_GUEST_SVN` | 16 | Optional. Without it, `guest_svn` must be 0. |
+| `SNP_GUEST_FIELD_TCB_VERSION` | 32 | Optional. With it, `tcb_version` must not be 0. Without it, `tcb_version` must be 0. |
+
+- `vmpl` is 0 to 3. Any other root, field bit or value returns `false`, clears a page of 4,096 bytes, and leaves a ready channel ready. The sequence number, `max_requests` and pending rules are those of a report request.
+- `snp_channel_open_key_response` needs a 4,096-byte private copy of the response page and a 32-byte `out_key`. It reads only the first 160 bytes. It checks the complete header, the expected sequence number and the tag. The status, the 28 reserved bytes and a nonzero key come next.
+- On any failure it clears `out_key` and retires the channel. This includes a response of the other type, a replayed response, and the authenticated firmware errors `0x16` (`INVALID_PARAM`) and `0x27` (`INVALID_KEY`). The VMPCK is then lost until the next launch, because `tee_snp_take_vmpck` cannot take it again.
+- Only message version 1 is supported.
+- Do not use the key directly as a data key. Derive one key for each purpose with `hkdf_extract_sha256` and `hkdf_expand_sha256`, and encrypt with an `_enclave` AEAD function. Then clear the derived key with `secure_zero`.
+
+The [security architecture](SECURITY_ARCHITECTURE.md) explains what each root and field does and does not prove. Tests use synthetic keys and responses that OpenSSL 3 sealed. No AMD firmware has answered a key request.
 
 #### Extended SEV-SNP guest request and certificates (M145)
 
@@ -796,6 +854,20 @@ verify_sev_snp_report_with_vlek_chain(let raw_report: Slice[u8], let vlek_der: S
 `VerifiedSevSnpVlekIdentity` is sealed and is a different type from `VerifiedSevSnpIdentity`. It has no chip ID, because a VLEK identifies a cloud provider and not a chip. Read it with the `verified_snp_vlek_*` accessors: `version`, `guest_svn`, `policy`, `reported_tcb`, `launch_mit_vector`, `current_mit_vector`, `measurement` and `report_data`.
 
 The VCEK chain functions reject a VLEK report and a certificate with a `csp_id`. `verify_sev_snp_report_with_vcek` takes a pinned key and does not check `SIGNING_KEY`.
+
+#### Stricter evidence checks (M150)
+
+| Evidence | Rejected since `v2.19.0` |
+|---|---|
+| SEV-SNP report `FLAGS` in all chain verifiers | A reserved bit (5 to 31) |
+| SEV-SNP report with a VCEK signature | `MASK_CHIP_KEY` (bit 1), or a `chip_id` that is all zero |
+| Blackwell `DiceTcbInfo` | `flagsMask` `[10]` without `flags` `[7]`, or without all of the bits 1, 2 and 3 |
+| Blackwell certificate chain | `MultiTcbInfoComp` (`2.23.133.5.4.8`) in any of the five certificates |
+| SPDM opaque data | An entry 34 that is repeated, does not have two bytes, or has a value above 2 |
+
+Two older rules now have their own tests. The verifiers reject an empty, negative or non-minimal DER `INTEGER` in a certificate extension, for example `80`, `FF`, `00 00` or `00 7F`, and a repeated or misplaced field in `DiceTcbInfo`.
+
+`AUTHOR_KEY_EN` (bit 0) stays valid. The VLEK verifier accepts `MASK_CHIP_KEY`, because its result has no chip ID. `verify_sev_snp_report_with_vcek` takes a pinned key and does not check `FLAGS`. A `DiceTcbInfo` without `flags` or `flagsMask` stays valid, because some GB100 leaf certificates omit both. The verifiers still accept report versions 2, 3 and 5, and version 2 is not valid for Turin.
 
 #### TDX GetQuote (M146)
 

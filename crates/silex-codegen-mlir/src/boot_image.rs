@@ -244,7 +244,9 @@ impl<'a> Object<'a> {
         }
         for s in &sections {
             if s.kind == 4 && sections[s.info].kind != 1
-                || s.flags & 128 != 0 && sections[s.link].group != Some(0)
+                || s.flags & 128 != 0
+                    && (s.name != ".stack_sizes"
+                        || !matches!(sections[s.link].group, Some(0 | 1)))
             {
                 return Err(format!("{}: invalid section target", s.name));
             }

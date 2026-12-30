@@ -115,7 +115,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Check<BTreeMap<&str, u64>> {
     }
     let mut frames = BTreeMap::new();
     for (i, s) in tables {
-        let text = link(s)?;
+        let linked = section(link(s)?)?;
+        // Clang 18/19 can emit a second SHF_LINK_ORDER .stack_sizes section linked
+        // to an allocated SHT_PROGBITS section (.rodata jump tables) while its
+        // relocations still reference defined STT_FUNC symbols in .text.
+        require(
+            linked.uint(4)? == 1 && linked.word(8, wide)? & 2 != 0,
+            "bad stack section link",
+        )?;
         let mut entries = data(s)?;
         let rel = relocations.remove(&i).ok_or("missing stack relocations")?;
         let rela = rel.uint(4)? == 4;
@@ -140,7 +147,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Check<BTreeMap<&str, u64>> {
             let kind = if wide { info & 0xffff_ffff } else { info & 255 };
             let &(idx, base, ty) = addresses.get(symbol).ok_or("invalid relocation symbol")?;
             require(
-                kind == abs && idx == text && matches!(ty, 0 | 2 | 3),
+                kind == abs && matches!(ty, 0 | 2 | 3),
                 "invalid stack relocation",
             )?;
             let addend = if rela {
@@ -150,18 +157,18 @@ pub(crate) fn parse(bytes: &[u8]) -> Check<BTreeMap<&str, u64>> {
             };
             let addr = base.checked_add(addend).ok_or("stack address overflow")?;
             require(
-                targets.insert(pos, addr).is_none(),
+                targets.insert(pos, (idx, addr)).is_none(),
                 "duplicate stack relocation",
             )?;
         }
         let len = entries.0.len();
         while !entries.0.is_empty() {
-            let addr = targets
+            let target = targets
                 .remove(&(len - entries.0.len()))
                 .ok_or("unresolved stack address")?;
             entries.take(word)?;
             let name = functions
-                .remove(&(text, addr))
+                .remove(&target)
                 .ok_or("unknown stack function")?;
             require(
                 frames.insert(name, uleb(&mut entries)?).is_none(),
@@ -251,6 +258,66 @@ mod tests {
         assert_eq!(parse(&b).unwrap()["f"], 256);
         b[340] = 2; // R_RISCV_64 is invalid here.
         assert!(parse(&b).is_err());
+    }
+
+    #[test]
+    fn rodata_linked_stack_sizes() {
+        // ELF32 with .text (sec 1), .rodata (sec 6, SHT_PROGBITS|SHF_ALLOC),
+        // .strtab (sec 2), .symtab (sec 3), .stack_sizes (sec 4 linked to .rodata),
+        // and .rela.stack_sizes (sec 5 relocating to f in .text).
+        let mut b = vec![0u8; 392];
+        b[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        b[16] = 1;
+        b[18] = 243;
+        b[20] = 1;
+        b[32] = 52;
+        b[40] = 52;
+        b[46] = 40;
+        b[48] = 7;
+        b[50] = 2;
+        let set_section = |buf: &mut [u8], index: usize, fields: [u32; 10]| {
+            let start = 52 + index * 40;
+            for (dst, field) in buf[start..start + 40].chunks_exact_mut(4).zip(fields) {
+                dst.copy_from_slice(&field.to_le_bytes());
+            }
+        };
+        set_section(&mut b, 1, [0, 1, 6, 0, 332, 4, 0, 0, 4, 0]);
+        set_section(&mut b, 2, [0, 3, 0, 0, 392, 16, 0, 0, 1, 0]);
+        set_section(&mut b, 3, [0, 2, 0, 0, 336, 32, 2, 1, 4, 16]);
+        set_section(&mut b, 4, [1, 1, 128, 0, 368, 6, 6, 0, 1, 0]); // sh_link = 6 (.rodata)
+        set_section(&mut b, 5, [0, 4, 0, 0, 376, 12, 3, 4, 4, 12]);
+        set_section(&mut b, 6, [0, 1, 2, 0, 332, 4, 0, 0, 4, 0]); // .rodata (SHT_PROGBITS, SHF_ALLOC)
+        b.extend_from_slice(b"\0.stack_sizes\0f\0");
+        b[352] = 14;
+        b[364] = 0x12; // STT_FUNC
+        b[366] = 1; // in .text (sec 1)
+        b[372..374].copy_from_slice(&[0x80, 0x02]);
+        b[380..384].copy_from_slice(&0x101u32.to_le_bytes());
+        assert_eq!(parse(&b).unwrap()["f"], 256);
+
+        // Negative: sh_link pointing to non-allocated .strtab (sec 2) must fail.
+        let mut bad_link = b.clone();
+        set_section(&mut bad_link, 4, [1, 1, 128, 0, 368, 6, 2, 0, 1, 0]);
+        assert!(parse(&bad_link).is_err());
+
+        // Negative: relocation pointing to a non-function symbol in .rodata must fail.
+        let mut bad_sym = b.clone();
+        bad_sym[366] = 6; // symbol in .rodata (not SHF_EXECINSTR)
+        assert!(parse(&bad_sym).is_err());
+
+        // Negative: `f` stays a function in .text, but the record names a separate
+        // section symbol in .rodata.
+        let mut other = b.clone();
+        let symbols = u32::try_from(other.len()).unwrap();
+        other.extend_from_slice(&b[336..368]);
+        let mut symbol = [0u8; 16];
+        symbol[12] = 3; // STT_SECTION
+        symbol[14] = 6; // in .rodata (sec 6)
+        other.extend_from_slice(&symbol);
+        set_section(&mut other, 3, [0, 2, 0, 0, symbols, 48, 2, 1, 4, 16]);
+        assert_eq!(parse(&other).unwrap()["f"], 256);
+        other[380..384].copy_from_slice(&0x201u32.to_le_bytes());
+        assert_eq!(parse(&other).unwrap_err(), "unknown stack function");
     }
 
     #[test]
