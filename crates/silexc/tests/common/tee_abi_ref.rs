@@ -449,3 +449,121 @@ pub const TDX_GET_QUOTE_STATUS_IN_FLIGHT: u64 = u64::MAX;
 pub const TDX_GET_QUOTE_STATUS_ERROR: u64 = 0x8000_0000_0000_0000;
 #[allow(dead_code)]
 pub const TDX_GET_QUOTE_STATUS_SERVICE_UNAVAILABLE: u64 = 0x8000_0000_0000_0001;
+
+// ---- NIST SP 800-38D & RFC 8439 AEAD Length / Counter Ceilings (v2.19.0 / M148) ----
+
+#[allow(dead_code)]
+pub const AES_GCM_MAX_PT_BYTES: u64 = 68_719_476_704; // (2^32 - 2) * 16
+#[allow(dead_code)]
+pub const CHACHA20_POLY1305_MAX_PT_BYTES: u64 = 274_877_906_880; // (2^32 - 1) * 64
+#[allow(dead_code)]
+pub const AEAD_MAX_AAD_BYTES: u64 = 2_305_843_009_213_693_951; // 2^61 - 1
+#[allow(dead_code)]
+pub const AEAD_BLOCK_LEN_GUARD_MARGIN: usize = 63;
+
+// ---- AMD Pub #56860 rev 1.58 Tables 19-20 MSG_KEY_REQ / MSG_KEY_RSP & FLAGS (v2.19.0 / M149-M150) ----
+
+#[allow(dead_code)]
+pub const SNP_MSG_TYPE_KEY_REQ: u8 = 3;
+#[allow(dead_code)]
+pub const SNP_MSG_TYPE_KEY_RSP: u8 = 4;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_VERSION_1: u8 = 1;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_REQ_V1_LEN: usize = 32;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_RSP_V1_LEN: usize = 64;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_RSP_SNAPSHOT_LEN: usize = 160; // 96-byte header + 64-byte ciphertext
+
+// Unambiguous dword-0 key-root selectors:
+// bit 0 = ROOT_KEY_SELECT (0 = endorsement root, 1 = VMRK)
+// bits 2:1 = KEY_SEL (1 = explicit VCEK, 2 = explicit VLEK; 0 rejected as ambiguous)
+#[allow(dead_code)]
+pub const SNP_KEY_ROOT_VMRK: u32 = 1;
+#[allow(dead_code)]
+pub const SNP_KEY_ROOT_VCEK: u32 = 2;
+#[allow(dead_code)]
+pub const SNP_KEY_ROOT_VLEK: u32 = 4;
+
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_REQ_OFF_ROOT_SELECT: usize = 0x00;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_REQ_OFF_RSVD: usize = 0x04;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_REQ_OFF_GUEST_FIELD_SELECT: usize = 0x08;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_REQ_OFF_VMPL: usize = 0x10;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_REQ_OFF_GUEST_SVN: usize = 0x14;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_REQ_OFF_TCB_VERSION: usize = 0x18;
+
+#[allow(dead_code)]
+pub const SNP_GUEST_FIELD_POLICY: u64 = 1u64 << 0;
+#[allow(dead_code)]
+pub const SNP_GUEST_FIELD_IMAGE_ID: u64 = 1u64 << 1;
+#[allow(dead_code)]
+pub const SNP_GUEST_FIELD_FAMILY_ID: u64 = 1u64 << 2;
+#[allow(dead_code)]
+pub const SNP_GUEST_FIELD_MEASUREMENT: u64 = 1u64 << 3;
+#[allow(dead_code)]
+pub const SNP_GUEST_FIELD_GUEST_SVN: u64 = 1u64 << 4;
+#[allow(dead_code)]
+pub const SNP_GUEST_FIELD_TCB_VERSION: u64 = 1u64 << 5;
+#[allow(dead_code)]
+pub const SNP_GUEST_FIELD_VALID_MASK: u64 = 0x3F;
+
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_RSP_OFF_STATUS: usize = 0x00;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_RSP_OFF_RSVD: usize = 0x04;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_RSP_RSVD_LEN: usize = 28;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_RSP_OFF_DERIVED_KEY: usize = 0x20;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_RSP_DERIVED_KEY_LEN: usize = 32;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_RSP_STATUS_SUCCESS: u32 = 0x00;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_RSP_STATUS_INVALID_PARAM: u32 = 0x16;
+#[allow(dead_code)]
+pub const SNP_MSG_KEY_RSP_STATUS_INVALID_KEY: u32 = 0x27;
+
+// ATTESTATION_REPORT.FLAGS (u32 LE at offset 0x48 = bytes 72..76)
+#[allow(dead_code)]
+pub const SNP_REPORT_FLAGS_AUTHOR_KEY_EN: u32 = 0x01;
+#[allow(dead_code)]
+pub const SNP_REPORT_FLAGS_MASK_CHIP_KEY: u32 = 0x02;
+#[allow(dead_code)]
+pub const SNP_REPORT_FLAGS_SIGNING_KEY_MASK_U32: u32 = 0x1C;
+#[allow(dead_code)]
+pub const SNP_REPORT_FLAGS_RESERVED_MASK: u32 = 0xFFFF_FFE0;
+#[allow(dead_code)]
+pub const SNP_REPORT_FLAGS_RESERVED_BYTE0_MASK: u8 = 0xE0;
+#[allow(dead_code)]
+pub const SNP_REPORT_FLAGS_VCEK_FORBIDDEN_BYTE0_MASK: u8 = 0xE2;
+#[allow(dead_code)]
+pub const SNP_REPORT_OFF_CHIP_ID: usize = 0x1A0;
+#[allow(dead_code)]
+pub const SNP_REPORT_CHIP_ID_LEN: usize = 64;
+
+// ---- TCG DICE v1.1 rev 18 §6.1.1.1 & NVIDIA Legacy Opaque Data (v2.19.0 / M150) ----
+
+// BIT STRING byte 0 (after unused-bits byte): bits 1=notSecure (0x40), 2=recovery (0x20), 3=debug (0x10)
+#[allow(dead_code)]
+pub const TCG_DICE_FLAGS_MASK_OPMODE_BITS: u8 = 0x70;
+#[allow(dead_code)]
+pub const TCG_DICE_OID_MULTI_TCB_INFO_COMP: &str = "2.23.133.5.4.8";
+#[allow(dead_code)]
+pub const TCG_DICE_OID_MULTI_TCB_INFO_COMP_DER: [u8; 8] = [
+    0x06, 0x06, 0x67, 0x81, 0x05, 0x05, 0x04, 0x08,
+];
+
+#[allow(dead_code)]
+pub const NVIDIA_OPAQUE_FIELD_ID_VERSION: u16 = 34; // 0x22
+#[allow(dead_code)]
+pub const NVIDIA_OPAQUE_VERSION_LEN: usize = 2;
+#[allow(dead_code)]
+pub const NVIDIA_OPAQUE_LEGACY_MAX_VERSION: u16 = 2;
