@@ -400,10 +400,11 @@ fn verification_digest(
     if w.server {
         mode[0] = 1u8;
     }
-    if w.require_client_eku {
-        mode[1] = 2u8;
-    } else if w.require_client_auth {
+    if w.require_client_auth {
         mode[1] = 1u8;
+    }
+    if w.require_client_eku {
+        mode[1] = mode[1] | 2u8;
     }
     sha256_update(inout h, mode[..]);
     commit_number(inout h, scheme(w.sign_kind) as u64);
@@ -454,6 +455,35 @@ pub fn tls_client_init_pinned(
     )
 }
 
+// Bind explicit serverAuth enforcement to the pinned verification inputs.
+pub fn tls_client_init_pinned_strict(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    inout entropy: [u8; 64]@enclave,
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    let host: Slice[u8],
+    copy ip: bool,
+    copy now_utc_secs: u64,
+    let d: cap Declassify
+) -> TlsStep {
+    pinned_init(
+        inout w,
+        inout s,
+        inout entropy,
+        false,
+        false,
+        true,
+        TlsSignKeyKind::Ed25519,
+        anchors,
+        anchor_lengths,
+        host,
+        ip,
+        now_utc_secs,
+        d
+    )
+}
+
 pub fn tls_client_init_mtls(
     inout w: TlsWireBuf,
     inout s: TlsSecrets@enclave,
@@ -473,6 +503,36 @@ pub fn tls_client_init_mtls(
         false,
         true,
         false,
+        client_sign_kind,
+        server_anchors,
+        server_anchor_lengths,
+        host,
+        ip,
+        now_utc_secs,
+        d
+    )
+}
+
+// Bind explicit serverAuth enforcement to the pinned verification inputs.
+pub fn tls_client_init_mtls_strict(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    inout entropy: [u8; 64]@enclave,
+    copy client_sign_kind: TlsSignKeyKind,
+    let server_anchors: Slice[u8],
+    let server_anchor_lengths: Slice[usize],
+    let host: Slice[u8],
+    copy ip: bool,
+    copy now_utc_secs: u64,
+    let d: cap Declassify
+) -> TlsStep {
+    pinned_init(
+        inout w,
+        inout s,
+        inout entropy,
+        false,
+        true,
+        true,
         client_sign_kind,
         server_anchors,
         server_anchor_lengths,
@@ -2265,8 +2325,7 @@ fn authenticated_peer(let w: TlsWireBuf) -> bool {
 
 // Positions 1 to 4 correspond to the SPIFFE mask bits. Zero means no
 // authenticated open peer or an anchor in position 5 or later. Keep the
-// same immutable bundle from handshake through authorization. Leaf DER
-// export remains available only on the server for an authenticated client.
+// same immutable bundle from handshake through authorization.
 pub fn tls_peer_anchor_index(let w: TlsWireBuf) -> u8 {
     if authenticated_peer(w) && w.verified_anchor >= 1u8 && w.verified_anchor <= 4u8 {
         return w.verified_anchor;
@@ -2295,6 +2354,26 @@ pub fn tls_peer_spiffe_id(
     if !authenticated_client(w) {
         return Result::Err(X509Error::Path);
     }
+    peer_spiffe_id(w, expected_trust_domain, allowed_anchor_mask, inout out, inout out_len)
+}
+
+pub fn tls_peer_leaf_der(let w: TlsWireBuf, inout out: MutSlice[u8], inout out_len: usize) -> bool {
+    out_len = 0usize;
+    if !authenticated_client(w) || w.lengths[0] > out.len {
+        return false;
+    }
+    out_len = w.lengths[0];
+    move_bytes(inout out, w.chain[..out_len]);
+    true
+}
+
+fn peer_spiffe_id(
+    let w: TlsWireBuf,
+    let expected_trust_domain: Slice[u8],
+    copy allowed_anchor_mask: u8,
+    inout out: MutSlice[u8],
+    inout out_len: usize
+) -> Result[bool, X509Error] {
     if w.verified_anchor < 1u8 || w.verified_anchor > 4u8 || allowed_anchor_mask == 0u8 || (allowed_anchor_mask & (1u8 << (w.verified_anchor - 1u8))) == 0u8 {
         return Result::Err(X509Error::Untrusted);
     }
@@ -2306,9 +2385,37 @@ pub fn tls_peer_spiffe_id(
     )
 }
 
-pub fn tls_peer_leaf_der(let w: TlsWireBuf, inout out: MutSlice[u8], inout out_len: usize) -> bool {
+fn authenticated_server(let w: TlsWireBuf) -> bool {
+    !w.server && open_peer(w) && !w.got_close
+}
+
+pub fn tls_server_peer_leaf_sha256(let w: TlsWireBuf, inout out: [u8; 32]) -> bool {
+    secure_zero(inout out[..]);
+    if !authenticated_server(w) {
+        return false;
+    }
+    out = sha256(w.chain[..w.lengths[0]]);
+    true
+}
+
+// Bit zero authorizes the first configured server anchor for this domain.
+pub fn tls_server_peer_spiffe_id(
+    let w: TlsWireBuf,
+    let expected_trust_domain: Slice[u8],
+    copy allowed_anchor_mask: u8,
+    inout out: MutSlice[u8],
+    inout out_len: usize
+) -> Result[bool, X509Error] {
     out_len = 0usize;
-    if !authenticated_client(w) || w.lengths[0] > out.len {
+    if !authenticated_server(w) || !w.require_client_eku {
+        return Result::Err(X509Error::Path);
+    }
+    peer_spiffe_id(w, expected_trust_domain, allowed_anchor_mask, inout out, inout out_len)
+}
+
+pub fn tls_server_peer_leaf_der(let w: TlsWireBuf, inout out: MutSlice[u8], inout out_len: usize) -> bool {
+    out_len = 0usize;
+    if !authenticated_server(w) || w.lengths[0] > out.len {
         return false;
     }
     out_len = w.lengths[0];

@@ -651,6 +651,61 @@ fn ccrypt_from_enclave(
     }
 }
 
+pub fn aes128_gcm_open_enclave(
+    let key: Slice[u8]@enclave,
+    let nonce: Slice[u8],
+    let aad: Slice[u8],
+    let ciphertext: Slice[u8],
+    let tag: Slice[u8],
+    inout plaintext: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if !declassify(key.len == 16usize, d) || nonce.len != 12usize || tag.len != 16usize || !declassify(plaintext.len == ciphertext.len, d) || !aead_gcm_bounds_ok(ciphertext.len as u64, aad.len as u64) || !aead_block_len_ok(ciphertext.len) || !aead_block_len_ok(aad.len) {
+        secure_zero(inout plaintext);
+        return false;
+    }
+    var expected: [u8; 16]@enclave = [0u8; 16];
+    var keys: [u8; 240]@enclave = [0u8; 240];
+    schedule(key, 16usize, 10usize, inout keys);
+    gtag(keys, 10usize, nonce, aad, ciphertext[..], inout expected);
+    let ok = ct_eq_enclave(expected[..], tag, d);
+    if ok {
+        gcrypt_to_enclave(keys, 10usize, nonce, ciphertext, inout plaintext);
+    } else {
+        secure_zero(inout plaintext);
+    }
+    secure_zero(inout keys[..]);
+    secure_zero(inout expected[..]);
+    ok
+}
+
+pub fn aes128_gcm_seal_enclave(
+    let key: Slice[u8]@enclave,
+    let nonce: Slice[u8],
+    let aad: Slice[u8],
+    let plaintext: Slice[u8]@enclave,
+    inout ciphertext: MutSlice[u8],
+    inout tag: MutSlice[u8],
+    let d: cap Declassify
+) -> bool {
+    if !declassify(key.len == 16usize, d) || nonce.len != 12usize || tag.len != 16usize || !declassify(plaintext.len == ciphertext.len, d) || !aead_gcm_bounds_ok(ciphertext.len as u64, aad.len as u64) || !aead_block_len_ok(ciphertext.len) || !aead_block_len_ok(aad.len) {
+        secure_zero(inout ciphertext);
+        secure_zero(inout tag);
+        return false;
+    }
+    var expected: [u8; 16]@enclave = [0u8; 16];
+    var keys: [u8; 240]@enclave = [0u8; 240];
+    schedule(key, 16usize, 10usize, inout keys);
+    gcrypt_from_enclave(keys, 10usize, nonce, plaintext, inout ciphertext, d);
+    gtag(keys, 10usize, nonce, aad, ciphertext[..], inout expected);
+    for i in 0..16 {
+        tag[i] = declassify(expected[i], d);
+    }
+    secure_zero(inout keys[..]);
+    secure_zero(inout expected[..]);
+    true
+}
+
 pub fn aes256_gcm_open_enclave(
     let key: Slice[u8]@enclave,
     let nonce: Slice[u8],

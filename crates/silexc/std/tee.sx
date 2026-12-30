@@ -6,6 +6,7 @@ import std.crypto.aead {
 };
 
 import core.tee {
+    parse_snp_cert_table,
     parse_gpu_evidence_v1,
     UnverifiedGpuEvidence,
     parse_spdm_measurement_report_v1,
@@ -2956,4 +2957,108 @@ pub fn snp_channel_open_key_response(
     secure_zero(inout iv[..]);
     secure_zero(inout snap[..]);
     ok
+}
+
+// Verify a VCEK report (Milan, Genoa or Turin) from one private host snapshot.
+// The chain verifier checks the signing key, flags, chip ID and VMPL.
+// Pin the ARK, ASK CRL, time, generation, measurement and TCB floor.
+// Bind report data to a fresh verifier challenge. Ignore host ARK and CRL data.
+pub fn verify_sev_snp_report_with_cert_table(
+    let raw_report: Slice[u8],
+    let cert_table: Slice[u8],
+    let trusted_ark_der: Slice[u8],
+    let ask_crl_der: Slice[u8],
+    copy now_utc_secs: u64,
+    copy expected_generation: u8,
+    let expected_report_data: Slice[u8],
+    let expected_measurement: Slice[u8],
+    copy min_tcb: u64
+) -> Option[VerifiedSevSnpIdentity] {
+    if ask_crl_der.len == 0usize {
+        return Option::None;
+    }
+    let table = match parse_snp_cert_table(cert_table) {
+        Option::None => return Option::None,
+        Option::Some(t) => t
+    };
+    match table.vlek {
+        Option::Some(_) => return Option::None,
+        Option::None => {}
+    }
+    let leaf = match table.vcek {
+        Option::None => return Option::None,
+        Option::Some(span) => span
+    };
+    let ca = match table.ask {
+        Option::None => return Option::None,
+        Option::Some(span) => span
+    };
+    if leaf.len == 0usize || leaf.len > 8192usize || ca.len == 0usize || ca.len > 8192usize {
+        return Option::None;
+    }
+    verify_sev_snp_report_with_chain_ex(
+        raw_report,
+        cert_table[leaf.offset..leaf.offset + leaf.len],
+        cert_table[ca.offset..ca.offset + ca.len],
+        trusted_ark_der,
+        ask_crl_der,
+        now_utc_secs,
+        expected_generation,
+        expected_report_data,
+        expected_measurement,
+        min_tcb
+    )
+}
+
+// Verify a VLEK report (Milan or Genoa) from one private host snapshot.
+// GHCB uses the ASK GUID for ASVK. The sealed identity has no chip ID.
+// Pin the ARK, ASVK CRL, time, generation, CSP, measurement and TCB floor.
+// Bind report data to a fresh verifier challenge. Ignore host ARK and CRL data.
+pub fn verify_sev_snp_report_with_vlek_cert_table(
+    let raw_report: Slice[u8],
+    let cert_table: Slice[u8],
+    let trusted_ark_der: Slice[u8],
+    let asvk_crl_der: Slice[u8],
+    copy now_utc_secs: u64,
+    copy expected_generation: u8,
+    let expected_csp_id: Slice[u8],
+    let expected_report_data: Slice[u8],
+    let expected_measurement: Slice[u8],
+    copy min_tcb: u64
+) -> Option[VerifiedSevSnpVlekIdentity] {
+    if asvk_crl_der.len == 0usize {
+        return Option::None;
+    }
+    let table = match parse_snp_cert_table(cert_table) {
+        Option::None => return Option::None,
+        Option::Some(t) => t
+    };
+    match table.vcek {
+        Option::Some(_) => return Option::None,
+        Option::None => {}
+    }
+    let leaf = match table.vlek {
+        Option::None => return Option::None,
+        Option::Some(span) => span
+    };
+    let ca = match table.ask {
+        Option::None => return Option::None,
+        Option::Some(span) => span
+    };
+    if leaf.len == 0usize || leaf.len > 8192usize || ca.len == 0usize || ca.len > 8192usize {
+        return Option::None;
+    }
+    verify_sev_snp_report_with_vlek_chain(
+        raw_report,
+        cert_table[leaf.offset..leaf.offset + leaf.len],
+        cert_table[ca.offset..ca.offset + ca.len],
+        trusted_ark_der,
+        asvk_crl_der,
+        now_utc_secs,
+        expected_generation,
+        expected_csp_id,
+        expected_report_data,
+        expected_measurement,
+        min_tcb
+    )
 }
