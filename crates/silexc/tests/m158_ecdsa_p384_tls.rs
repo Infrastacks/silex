@@ -73,8 +73,9 @@ fn openssl_interop() {
 fn loopback_and_guards() {
     let d = wasi::temp();
     d.grant("\"Declassify\"");
-    let (setup, uri) = fixture(&d);
+    let root = cert(&d, "root", CURVE, CA);
     let mismatch = cert(&d, "p256", "prime256v1", SERVER);
+    let (setup, uri) = fixture_with_root(&d, &root);
     let setup = format!(
         "{setup} let uri={};let uk:[u8;48]@enclave={};let mismatch={};",
         bytes(&uri),
@@ -102,12 +103,12 @@ fn loopback_and_guards() {
         );
         let status = Command::new(d.0.join("out/m")).status().unwrap();
         assert!(status.success(), "{mode} {status}");
-        eprintln!("{mode} TlsSignKeyKind 1 B, TlsWireBuf 108680 B");
+        eprintln!("{mode} TlsSignKeyKind 1 B, TlsWireBuf 108808 B");
     }
 }
 const LOOPBACK: &str = r#"
 fn main(sink root:RootCap)->i32{
-    if size_of[TlsSignKeyKind]()!=1usize||size_of[TlsWireBuf]()!=108680usize{return 1i32;}
+    if size_of[TlsSignKeyKind]()!=1usize||size_of[TlsWireBuf]()!=108808usize{return 1i32;}
     let d=cap_declassify(root);
     var x:TlsSecrets@enclave=tls_secrets();
     var y:TlsSecrets@enclave=tls_secrets();

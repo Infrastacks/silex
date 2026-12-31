@@ -62,7 +62,7 @@ fn main(sink root:RootCap)->i32{
  var w=tls_wire();w.phase=OPEN;w.tx_end=1usize;w.pending_key_update_reply=true;
  let _=tls_close(inout w,inout s,d);
  let bad=w.pending_key_update_reply||w.tx_end!=1usize;
- tls_secrets_drop(sink s);if bad{return 1i32;}if size_of[TlsWireBuf]()!=108680usize{return 2i32;}0i32
+ tls_secrets_drop(sink s);if bad{return 1i32;}if size_of[TlsWireBuf]()!=108808usize{return 2i32;}0i32
 }
 ",
     ]

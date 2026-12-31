@@ -356,7 +356,7 @@ const BAD_USAGE:usize=6usize;
 const INDIRECT:usize=7usize;
 
 fn main(sink root:RootCap)->i32{
-    if size_of[TlsWireBuf]()!=108680usize{return 1i32;}
+    if size_of[TlsWireBuf]()!=108808usize{return 1i32;}
     let d=cap_declassify(root);
     var x:TlsSecrets@enclave=tls_secrets();
     var y:TlsSecrets@enclave=tls_secrets();

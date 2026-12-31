@@ -110,7 +110,7 @@ import std.tee {verified_snp_launch_mit_vector,verified_snp_current_mit_vector,v
  verified_tdx_pcs_td_attributes,verified_tdx_pcs_seam_attributes,verified_tdx_pcs_xfam,verified_tdx_pcs_mrconfigid,
  verified_tdx_pcs_mrowner,verified_tdx_pcs_mrownerconfig,verified_tdx_pcs_rtmr0,verified_tdx_pcs_rtmr1,verified_tdx_pcs_rtmr2,verified_tdx_pcs_rtmr3}
 export "C" fn probe(copy op:u32,let raw:Slice[u8],let root:Slice[u8],let crl:Slice[u8],let leaf:Slice[u8],let ca:Slice[u8],let tcb:Slice[u8],let qe:Slice[u8])->u32 {
- if size_of[TlsWireBuf]() != 108680usize {return 3u32;}
+ if size_of[TlsWireBuf]() != 108808usize {return 3u32;}
  if op==99u32 {
   let key=b"key";
   return match json_object_get_range(raw,key[..]){

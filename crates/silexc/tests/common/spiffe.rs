@@ -146,7 +146,7 @@ fn handshake_fixture() -> String {
 const HANDSHAKE: &str = r#"
 const NOW: u64=1704067200u64;
 fn main(sink root:RootCap)->i32{
- if size_of[TlsWireBuf]()!=108680usize{return 1i32;}
+ if size_of[TlsWireBuf]()!=108808usize{return 1i32;}
  let d=cap_declassify(root);var x:TlsSecrets@enclave=tls_secrets();var y:TlsSecrets@enclave=tls_secrets();
  let code=matrix(inout x,inout y,d);
  tls_secrets_drop(sink x);tls_secrets_drop(sink y);code

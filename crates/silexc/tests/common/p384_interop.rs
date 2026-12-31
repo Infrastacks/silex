@@ -62,6 +62,9 @@ const CURVE: &str = "secp384r1";
 const SPIFFE: &str = "basicConstraints=CA:false\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=URI:spiffe://example.org/ns/a/sa/svc1";
 fn fixture(d: &wasi::Temp) -> (String, Vec<u8>) {
     let root = cert(d, "root", CURVE, CA);
+    fixture_with_root(d, &root)
+}
+fn fixture_with_root(d: &wasi::Temp, root: &[u8]) -> (String, Vec<u8>) {
     let server = cert(d, "server", CURVE, SERVER);
     let client = cert(d, "client", CURVE, CLIENT);
     // Capture verification time only after issuing every peer certificate.
@@ -71,7 +74,7 @@ fn fixture(d: &wasi::Temp) -> (String, Vec<u8>) {
  let server_chain={};let sl=[server_chain.len];var sk:[u8;48]@enclave={};
  let client_chain={};let cl=[client_chain.len];var ck:[u8;48]@enclave={};
  let kind=TlsSignKeyKind::EcdsaP384;"#,
-        bytes(&root),
+        bytes(root),
         now(),
         bytes(&server),
         key(d, "server"),

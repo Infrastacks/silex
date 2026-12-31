@@ -137,6 +137,11 @@ fn argument_layout(p: &TypedProgram, worker: &crate::hir::MonoFn, skip: usize) -
 fn round(size: u64, a: u64) -> Res<u64> {
     Ok(size.checked_add(a - 1).ok_or("layout overflow")? & !(a - 1))
 }
+/// True if the type is linear or contains a linear value.
+pub fn is_linear(p: &TypedProgram, ty: &Ty) -> bool {
+    p.type_env().is_linear(ty)
+}
+
 pub fn layout(p: &TypedProgram, t: &Ty) -> Res<Layout> {
     checked(
         &crate::types::TypeEnv {

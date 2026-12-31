@@ -148,7 +148,7 @@ fn extensions(copy kind:u16,let current:Option[[u8;16]],let service:Option[[u8;4
  a && b && kind==(raw[48] as u16)
 }
 export "C" fn probe(copy op:u32,let raw:Slice[u8],let root:Slice[u8],let crl:Slice[u8],let leaf:Slice[u8],let ca:Slice[u8],let tcb:Slice[u8],let qe:Slice[u8],let expected:Slice[u8])->u32 {
- if size_of[TlsWireBuf]() != 108680usize {return 3u32;}
+ if size_of[TlsWireBuf]() != 108808usize {return 3u32;}
  if op==2u32 {
   return match parse_tdx_quote_v5(raw){
    Option::None=>0u32,

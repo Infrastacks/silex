@@ -219,6 +219,7 @@ impl Cx<'_, '_> {
         if repr.indirect() && matches!(callee, Callee::MonoFn(_) | Callee::ExternFn(_)) {
             values.push(result);
         }
+        let mut wipe_sinks = Vec::new();
         for (index, a) in args.iter().enumerate() {
             if index == 3 && matches!(callee, Callee::Intrinsic(super::K::MmioRegion)) {
                 let super::E::IntLit {
@@ -251,6 +252,15 @@ impl Cx<'_, '_> {
             }
             if al.size == 0 {
                 continue;
+            }
+            // A copyable sink can still alias live caller storage. Wipe only linear moves.
+            if matches!(callee, Callee::MonoFn(_) | Callee::ExternFn(_))
+                && al.indirect()
+                && a.mode == ParamMode::Sink
+                && silex_typeck::layout::is_linear(self.p, t)
+                && a.expr.ty.space == silex_ast::MemorySpace::Enclave
+            {
+                wipe_sinks.push((v, al.size));
             }
             if matches!(t, Ty::Slice(_) | Ty::MutSlice(_)) {
                 let (mut ptr, len, elem) = self.parts(v, t)?;
@@ -449,6 +459,9 @@ impl Cx<'_, '_> {
             self.b.effect(call);
             result
         };
+        for (ptr, len) in wipe_sinks {
+            self.b.effect(IrInst::VolatileZeroize { ptr, len });
+        }
         if let Callee::ExternFn(i) = callee {
             self.validate(&self.p.extern_fns[i.0 as usize].ret.ty, v)?;
             for (t, ptr) in checks {
