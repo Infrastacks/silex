@@ -142,7 +142,20 @@ const OPEN: usize = 15usize;
 const CLOSED: usize = 16usize;
 const FAILED: usize = 17usize;
 
+pub const TLS_ALPN_MAX_PROTOCOL_LEN: usize = 64usize;
+
+pub const TLS_ALPN_MAX_PROTOCOLS: usize = 8usize;
+
+pub const TLS_ALPN_MAX_OFFER_BYTES: usize = 128usize;
+
 pub struct TlsWireBuf {
+    id_pin: [u8; 32],
+    alpn_offer: [u8; 128],
+    alpn_sel: [u8; 64],
+    alpn_offer_len: u8,
+    alpn_sel_len: u8,
+    alpn_configured: bool,
+    alpn_required: bool,
     pin: [u8; 32],
     pinned: bool,
     sign_kind: TlsSignKeyKind,
@@ -194,6 +207,13 @@ pub struct TlsWireBuf {
 
 pub fn tls_wire() -> TlsWireBuf {
     TlsWireBuf {
+        id_pin: [0u8; 32],
+        alpn_offer: [0u8; 128],
+        alpn_sel: [0u8; 64],
+        alpn_offer_len: 0u8,
+        alpn_sel_len: 0u8,
+        alpn_configured: false,
+        alpn_required: false,
         pin: [0u8; 32],
         pinned: false,
         sign_kind: TlsSignKeyKind::Ed25519,
@@ -271,7 +291,16 @@ pub fn tls_secrets_drop(sink s: TlsSecrets@enclave) {
     = sink owned;
 }
 
-// The transmit queue can still contain a sealed fatal alert.
+fn clear_session_identity(inout w: TlsWireBuf) {
+    secure_zero(inout w.id_pin[..]);
+    clear_offer(inout w);
+    secure_zero(inout w.alpn_sel[..]);
+    w.alpn_sel_len = 0u8;
+    w.alpn_configured = false;
+    w.alpn_required = false;
+}
+
+// The transmit queue can still contain a fatal alert.
 fn clear_handshake(inout w: TlsWireBuf) {
     sha256_wipe(inout w.h);
     sha384_wipe(inout w.g);
@@ -284,6 +313,7 @@ fn clear_handshake(inout w: TlsWireBuf) {
     secure_zero(inout w.sid[..]);
     secure_zero(inout w.app_hash[..]);
     secure_zero(inout w.pin[..]);
+    clear_session_identity(inout w);
     secure_zero(inout w.lengths[..]);
     w.pinned = false;
     w.require_client_auth = false;
@@ -333,16 +363,23 @@ fn fail(
     copy description: u8,
     let d: cap Declassify
 ) -> TlsStep {
+    let phase = w.phase;
+    let can_plaintext_alert = phase == HELLO && w.tx_end == 0usize && (description == 47u8 || description == 50u8 || description == 51u8 || description == 109u8 || description == 110u8 || description == 120u8);
     if w.phase != FAILED && !w.sent_close {
-        if w.tx_end == 0usize && w.phase >= EXTENSIONS && w.phase <= OPEN && description != 0u8 {
+        if w.tx_end == 0usize && phase >= EXTENSIONS && phase <= OPEN && description != 0u8 {
             let alert = [2u8, description];
             let _ = seal(inout w, inout s, alert[..], 21u8, d);
+        } else if can_plaintext_alert {
+            let record_bytes = [21u8, 3u8, 3u8, 0u8, 2u8, 2u8, description];
+            move_bytes(inout w.tx_record[..], record_bytes[..]);
+            w.tx_start = 0usize;
+            w.tx_end = 7usize;
         } else {
             w.tx_start = 0usize;
             w.tx_end = 0usize;
         }
     }
-    // Keep the complete sealed alert stable across partial writes and repeated failures.
+    // Keep the complete alert stable across partial writes and repeated failures.
     secure_zero(inout w.tx_record[w.tx_end..]);
     clear_handshake(inout w);
     wipe(inout s);
@@ -375,6 +412,9 @@ fn init(
     }
     secure_zero(inout entropy[..]);
     w.server = server;
+    if server {
+        w.id_pin = server_identity(w);
+    }
     w.phase = START;
     w.h = sha256_init();
     w.g = sha384_init();
@@ -393,6 +433,76 @@ pub fn tls_client_init(
 fn commit_number(inout h: Sha256State, copy n: u64) {
     let bytes = to_be_bytes_u64(n);
     sha256_update(inout h, bytes[..]);
+}
+
+// Bind identity and policy independently of the verification time.
+fn policy_identity_digest(
+    let w: TlsWireBuf,
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    let host: Slice[u8],
+    copy ip: bool,
+    let workload: Slice[u8],
+    copy mask: u8
+) -> [u8; 32] {
+    var h = sha256_init();
+    let tag = b"SILEX-TLS13-IDPIN-V1";
+    sha256_update(inout h, tag[..]);
+    var mode = [0u8; 2];
+    if w.server {
+        mode[0] = 1u8;
+    }
+    if w.require_client_auth {
+        mode[1] = 1u8;
+    }
+    if w.require_client_eku {
+        mode[1] = mode[1] | 2u8;
+    }
+    if w.spiffe_server {
+        mode[1] = mode[1] | 4u8;
+    }
+    sha256_update(inout h, mode[..]);
+    commit_number(inout h, scheme(w.sign_kind) as u64);
+    commit_number(inout h, anchors.len as u64);
+    sha256_update(inout h, anchors);
+    commit_number(inout h, anchor_lengths.len as u64);
+    for i in 0..anchor_lengths.len {
+        commit_number(inout h, anchor_lengths[i] as u64);
+    }
+    if w.server {
+        commit_number(inout h, 0u64);
+        commit_number(inout h, 0u64);
+    } else {
+        commit_number(inout h, host.len as u64);
+        sha256_update(inout h, host);
+        if w.spiffe_server {
+            commit_number(inout h, workload.len as u64);
+            sha256_update(inout h, workload);
+            commit_number(inout h, mask as u64);
+        } else {
+            let flag = [if ip {
+                1u8
+            } else {
+                0u8
+            }];
+            sha256_update(inout h, flag[..]);
+        }
+    }
+    let digest = sha256_finalize(h);
+    sha256_wipe(inout h);
+    digest
+}
+
+fn server_identity(let w: TlsWireBuf) -> [u8; 32] {
+    policy_identity_digest(
+        w,
+        w.chain[..0],
+        w.lengths[..0],
+        w.chain[..0],
+        false,
+        w.chain[..0],
+        0u8
+    )
 }
 
 // Length prefixes distinguish all possible partitions of the same bytes.
@@ -641,6 +751,7 @@ fn pinned_init(
             w.require_client_eku = strict;
             w.pinned = true;
             w.pin = verification_digest(w, anchors, anchor_lengths, host, ip, now_utc_secs);
+            w.id_pin = policy_identity_digest(w, anchors, anchor_lengths, host, ip, host[..0], 0u8);
         },
         _ => ()
     };
@@ -744,6 +855,7 @@ fn spiffe_init(
             w.sign_kind = kind;
             w.pinned = true;
             w.pin = spiffe_verification_digest(w, anchors, lengths, domain, path, mask, now);
+            w.id_pin = policy_identity_digest(w, anchors, lengths, domain, false, path, mask);
             TlsStep::Continue
         },
         TlsStep::Failed(e) => {
@@ -836,6 +948,7 @@ pub fn tls_server_init_with_kind(
     match step {
         TlsStep::Continue => {
             w.sign_kind = sign_kind;
+            w.id_pin = server_identity(w);
             w.pin = verification_digest(w, w.chain[..0], w.lengths[..0], w.chain[..0], false, 0u64);
         },
         _ => ()
@@ -1334,6 +1447,80 @@ fn header(inout w: TlsWireBuf, copy kind: u8, copy n: usize) {
     w.have = n;
 }
 
+fn clear_offer(inout w: TlsWireBuf) {
+    secure_zero(inout w.alpn_offer[..]);
+    w.alpn_offer_len = 0u8;
+}
+
+// Only scan a validated list or the validated prefix of a local offer.
+fn alpn_contains(let list: Slice[u8], let protocol: Slice[u8]) -> bool {
+    var p = 0usize;
+    while p < list.len {
+        let n = list[p] as usize;
+        p = p + 1;
+        if n == protocol.len && ct_eq(list[p..p + n], protocol) {
+            return true;
+        }
+        p = p + n;
+    }
+    false
+}
+
+fn valid_alpn_list(let protocols: Slice[u8]) -> bool {
+    if protocols.len < 2usize || protocols.len > TLS_ALPN_MAX_OFFER_BYTES {
+        return false;
+    }
+    var p = 0usize;
+    var count = 0usize;
+    while p < protocols.len {
+        let n = protocols[p] as usize;
+        let end = p + 1 + n;
+        if count == TLS_ALPN_MAX_PROTOCOLS || n == 0usize || n > TLS_ALPN_MAX_PROTOCOL_LEN || end > protocols.len {
+            return false;
+        }
+        if alpn_contains(protocols[..p], protocols[p + 1..end]) {
+            return false;
+        }
+        p = end;
+        count = count + 1;
+    }
+    p == protocols.len
+}
+
+pub fn tls_set_alpn(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    let protocols: Slice[u8],
+    copy required: bool,
+    let d: cap Declassify
+) -> TlsStep {
+    if w.phase != START || w.used != 0usize || w.tx_end != 0usize || w.alpn_configured || !valid_alpn_list(protocols) {
+        return TlsStep::Failed(TlsError::State);
+    }
+    move_bytes(inout w.alpn_offer[..], protocols);
+    secure_zero(inout w.alpn_offer[protocols.len..]);
+    w.alpn_offer_len = protocols.len as u8;
+    w.alpn_configured = true;
+    w.alpn_required = required;
+    TlsStep::Continue
+}
+
+fn session_open(let w: TlsWireBuf) -> bool {
+    w.phase == OPEN && !w.closing && !w.sent_close && !w.got_close
+}
+
+pub fn tls_alpn_protocol(let w: TlsWireBuf, inout out: MutSlice[u8], inout out_len: usize) -> bool {
+    secure_zero(inout out);
+    out_len = 0usize;
+    let n = w.alpn_sel_len as usize;
+    if !session_open(w) || n == 0usize || n > out.len {
+        return false;
+    }
+    move_bytes(inout out, w.alpn_sel[..n]);
+    out_len = n;
+    true
+}
+
 fn hello(
     inout w: TlsWireBuf,
     let s: TlsSecrets@enclave,
@@ -1389,6 +1576,14 @@ fn hello(
             put(inout w.msg[..], p + 7, host.len);
             move_bytes(inout w.msg[p + 9..], host);
             p = p + 9 + host.len;
+        }
+        if w.alpn_configured {
+            let n = w.alpn_offer_len as usize;
+            put(inout w.msg[..], p, 16usize);
+            put(inout w.msg[..], p + 2, n + 2);
+            put(inout w.msg[..], p + 4, n);
+            move_bytes(inout w.msg[p + 6..], w.alpn_offer[..n]);
+            p = p + 6 + n;
         }
         // Offer only PSK-DHE mode so peers can issue tickets. Never offer
         // a PSK identity or early data. Discard all received tickets.
@@ -1549,25 +1744,55 @@ fn versions(let b: Slice[u8]) -> bool {
     false
 }
 
-fn parse_hello(inout w: TlsWireBuf, let b: Slice[u8]) -> bool {
-    if b.len < 44usize || word(b, 4usize) != 771usize || b[38] > 32u8 {
+// Peer names can use the full RFC 7301 byte range. Validate the entire
+// list before looking for a match in local preference order.
+fn client_alpn(inout w: TlsWireBuf, let b: Slice[u8]) -> bool {
+    if b.len < 4usize || b.len > 1026usize || word(b, 0usize) != b.len - 2 {
         return false;
+    }
+    var p = 2usize;
+    var count = 0usize;
+    while p < b.len {
+        let n = b[p] as usize;
+        if n == 0usize || p + 1 + n > b.len || count == 64usize {
+            return false;
+        }
+        p = p + 1 + n;
+        count = count + 1;
+    }
+    p = 0usize;
+    while p < (w.alpn_offer_len as usize) {
+        let n = w.alpn_offer[p] as usize;
+        p = p + 1;
+        if alpn_contains(b[2..], w.alpn_offer[p..p + n]) {
+            move_bytes(inout w.alpn_sel[..], w.alpn_offer[p..p + n]);
+            w.alpn_sel_len = n as u8;
+            break;
+        }
+        p = p + n;
+    }
+    true
+}
+
+fn parse_hello(inout w: TlsWireBuf, let b: Slice[u8]) -> u8 {
+    if b.len < 44usize || word(b, 4usize) != 771usize || b[38] > 32u8 {
+        return 10u8;
     }
     let sid = b[38] as usize;
     var p = 39usize + sid;
     if p + 5 > b.len {
-        return false;
+        return 10u8;
     }
     if w.server {
         if b[0] != 1u8 {
-            return false;
+            return 10u8;
         }
         w.sid_len = sid;
         move_bytes(inout w.sid[..], b[39..p]);
         let n = word(b, p);
         p = p + 2;
         if n % 2 != 0usize || p + n + 4 > b.len {
-            return false;
+            return 10u8;
         }
         let stop = p + n;
         while p < stop {
@@ -1578,21 +1803,21 @@ fn parse_hello(inout w: TlsWireBuf, let b: Slice[u8]) -> bool {
             p = p + 2;
         }
         if w.suite == 0usize || word(b, p) != 256usize {
-            return false;
+            return 10u8;
         }
         p = p + 2;
     } else {
         if b[0] != 2u8 || sid != 0usize || forbidden_random(b[6..38]) || b[p + 2] != 0u8 {
-            return false;
+            return 10u8;
         }
         w.suite = word(b, p);
         if w.suite < 4865usize || w.suite > 4867usize {
-            return false;
+            return 10u8;
         }
         p = p + 3;
     }
     if word(b, p) != b.len - p - 2 {
-        return false;
+        return 10u8;
     }
     p = p + 2;
     var seen = [0usize; 32];
@@ -1601,19 +1826,26 @@ fn parse_hello(inout w: TlsWireBuf, let b: Slice[u8]) -> bool {
     var share = false;
     var groups = false;
     var signature = false;
+    var alpn = false;
     while p < b.len {
         if b.len - p < 4usize || count == seen.len {
-            return false;
+            return 10u8;
         }
         let t = word(b, p);
         let n = word(b, p + 2);
         p = p + 4;
         if n > b.len - p {
-            return false;
+            if t == 16usize {
+                return 50u8;
+            }
+            return 10u8;
         }
         for i in 0..count {
             if seen[i] == t {
-                return false;
+                if t == 16usize {
+                    return 47u8;
+                }
+                return 10u8;
             }
         }
         seen[count] = t;
@@ -1626,84 +1858,141 @@ fn parse_hello(inout w: TlsWireBuf, let b: Slice[u8]) -> bool {
             }
         } else if t == 51usize {
             share = shares(inout w, b[p..p + n]);
+        } else if t == 16usize {
+            if !w.server {
+                if w.alpn_configured {
+                    return 47u8;
+                }
+                return 110u8;
+            }
+            if !client_alpn(inout w, b[p..p + n]) {
+                return 50u8;
+            }
+            alpn = true;
         } else if !w.server || t == 42usize {
-            return false;
+            return 10u8;
         } else if t == 65281usize {
             if n != 1usize || b[p] != 0u8 {
-                return false;
+                return 10u8;
             }
         } else if t == 10usize {
             groups = offers(b[p..p + n], 29usize);
         } else if t == 13usize || t == 50usize {
             if n < 4usize || n % 2 != 0usize || word(b, p) != n - 2 {
-                return false;
+                return 10u8;
             }
             if t == 13usize {
                 signature = offers(b[p..p + n], scheme(w.sign_kind));
             }
         } else if t == 0usize {
             if n < 6usize || word(b, p) != n - 2 || b[p + 2] != 0u8 || word(b, p + 3) != n - 5 {
-                return false;
+                return 10u8;
             }
         } else if t == 45usize {
             if n != 2usize || word(b, p) != 257usize {
-                return false;
+                return 10u8;
             }
         } else if t == 11usize {
             if n < 2usize || (b[p] as usize) != n - 1 {
-                return false;
+                return 10u8;
             }
         } else if t == 22usize || t == 23usize || t == 35usize || t == 49usize {
             if n != 0usize {
-                return false;
+                return 10u8;
             }
         }
         p = p + n;
     }
-    version && share && (!w.server || (groups && signature))
+    if !version || !share || (w.server && (!groups || !signature)) {
+        return 10u8;
+    }
+    if w.server {
+        if w.alpn_configured && (alpn || w.alpn_required) && w.alpn_sel_len == 0u8 {
+            return 120u8;
+        }
+        clear_offer(inout w);
+    }
+    0u8
 }
 
-fn encrypted_extensions(let b: Slice[u8], copy ip: bool) -> bool {
+fn encrypted_extensions(inout w: TlsWireBuf, copy ip: bool) -> u8 {
+    if w.have < 6usize || word(w.msg[..], 4usize) != w.have - 6 {
+        return 50u8;
+    }
     var name = false;
     var groups = false;
-    var p = 0usize;
-    while p < b.len {
-        if b.len - p < 4usize {
-            return false;
+    var alpn = false;
+    var p = 6usize;
+    while p < w.have {
+        if w.have - p < 4usize {
+            return 50u8;
         }
-        let t = word(b, p);
-        let n = word(b, p + 2);
+        let t = word(w.msg[..], p);
+        let n = word(w.msg[..], p + 2);
         p = p + 4;
-        if n > b.len - p {
-            return false;
+        if n > w.have - p {
+            return 50u8;
         }
-        if t == 0usize && !ip && !name && n == 0usize {
+        if t == 16usize {
+            if alpn {
+                return 47u8;
+            }
+            if !w.alpn_configured {
+                return 110u8;
+            }
+            if n < 4usize || word(w.msg[..], p) != n - 2 {
+                return 50u8;
+            }
+            let size = w.msg[p + 2] as usize;
+            if size == 0usize || size > TLS_ALPN_MAX_PROTOCOL_LEN || size + 3 != n {
+                return 50u8;
+            }
+            if !alpn_contains(w.alpn_offer[..w.alpn_offer_len as usize], w.msg[p + 3..p + n]) {
+                return 47u8;
+            }
+            move_bytes(inout w.alpn_sel[..], w.msg[p + 3..p + n]);
+            w.alpn_sel_len = size as u8;
+            alpn = true;
+        } else if t == 0usize && !ip && !name && n == 0usize {
             name = true;
-        } else if t == 10usize && !groups && n >= 4usize && n % 2 == 0usize && word(b, p) == n - 2 {
+        } else if t == 10usize && !groups && n >= 4usize && n % 2 == 0usize && word(w.msg[..], p) == n - 2 {
             groups = true;
+        } else if t == 0usize || t == 10usize {
+            return 47u8;
         } else {
-            return false;
+            return 110u8;
         }
         p = p + n;
     }
-    true
+    if !alpn && w.alpn_required {
+        return 120u8;
+    }
+    clear_offer(inout w);
+    0u8
 }
 
-fn certificates(inout w: TlsWireBuf) -> bool {
+fn certificates(inout w: TlsWireBuf) -> u8 {
     if w.have < 8usize || w.msg[0] != 11u8 || w.msg[4] != 0u8 || triple(w.msg[..], 5usize) != w.have - 8 {
-        return false;
+        return 50u8;
     }
     var p = 8usize;
     w.count = 0usize;
     w.total = 0usize;
     while p < w.have {
         if w.count == 4usize || w.have - p < 5usize {
-            return false;
+            return 50u8;
         }
         let n = triple(w.msg[..], p);
         p = p + 3;
-        if n == 0usize || n > 8192usize || n + w.total > 24576usize || p + n + 2 > w.have || word(w.msg[..], p + n) != 0usize {
-            return false;
+        if n == 0usize || n > 8192usize || n + w.total > 24576usize || p + n + 2 > w.have {
+            return 50u8;
+        }
+        let extensions = word(w.msg[..], p + n);
+        if extensions > w.have - p - n - 2 {
+            return 50u8;
+        }
+        if extensions != 0usize {
+            return 110u8;
         }
         move_bytes(inout w.chain[w.total..], w.msg[p..p + n]);
         w.lengths[w.count] = n;
@@ -1711,7 +2000,11 @@ fn certificates(inout w: TlsWireBuf) -> bool {
         w.total = w.total + n;
         p = p + n + 2;
     }
-    w.count != 0usize
+    if w.count == 0usize {
+        50u8
+    } else {
+        0u8
+    }
 }
 
 fn make_chain(inout w: TlsWireBuf, let chain: Slice[u8], let lengths: Slice[usize]) -> bool {
@@ -1964,8 +2257,18 @@ fn flight(
             return false;
         }
         if w.phase == EXTENSIONS {
-            header(inout w, 8u8, 6usize);
-            put(inout w.msg[..], 4usize, 0usize);
+            var size = 0usize;
+            if w.alpn_sel_len != 0u8 {
+                let n = w.alpn_sel_len as usize;
+                size = n + 7;
+                put(inout w.msg[..], 6usize, 16usize);
+                put(inout w.msg[..], 8usize, n + 3);
+                put(inout w.msg[..], 10usize, n + 1);
+                w.msg[12] = w.alpn_sel_len;
+                move_bytes(inout w.msg[13..], w.alpn_sel[..n]);
+            }
+            header(inout w, 8u8, 6usize + size);
+            put(inout w.msg[..], 4usize, size);
         } else if w.phase == REQUEST {
             let n = signature_extensions(inout w.msg[7..]);
             header(inout w, 13u8, 7usize + n);
@@ -2070,15 +2373,16 @@ fn consume(
     inout s: TlsSecrets@enclave,
     copy ip: bool,
     let d: cap Declassify
-) -> bool {
+) -> u8 {
     if w.phase == HELLO {
         if w.pos != w.end {
-            return false;
+            return 10u8;
         }
         let b = w.msg;
         let n = w.have;
-        if !parse_hello(inout w, b[..n]) {
-            return false;
+        let code = parse_hello(inout w, b[..n]);
+        if code != 0u8 {
+            return code;
         }
         if w.server {
             w.phase = SERVER_HELLO;
@@ -2086,16 +2390,21 @@ fn consume(
             w.phase = EXCHANGE;
         }
     } else if w.phase == EXTENSIONS {
-        if w.msg[0] != 8u8 || w.have < 6usize || word(w.msg[..], 4usize) != w.have - 6 {
-            return false;
+        if w.msg[0] != 8u8 {
+            return 10u8;
         }
-        if !encrypted_extensions(w.msg[6..w.have], ip) {
-            return false;
+        let code = encrypted_extensions(inout w, ip);
+        if code != 0u8 {
+            return code;
         }
         w.phase = CERT;
     } else if w.phase == CERT || w.phase == CLIENT_CERT {
-        if !certificates(inout w) {
-            return false;
+        if w.msg[0] != 11u8 {
+            return 10u8;
+        }
+        let code = certificates(inout w);
+        if code != 0u8 {
+            return code;
         }
         w.phase = VERIFY_CHAIN;
         if w.server {
@@ -2107,10 +2416,10 @@ fn consume(
         match w.leaf {
             Option::Some(key) => {
                 if !verify_signature(key, w.chain[..w.total], w.msg[..w.have], ctx[..n]) {
-                    return false;
+                    return handshake_alert(w);
                 }
             },
-            Option::None => return false
+            Option::None => return handshake_alert(w)
         }
         w.phase = FINISH;
         if w.server {
@@ -2119,14 +2428,17 @@ fn consume(
         }
     } else {
         if w.server && w.require_client_auth && !w.client_verified {
-            return false;
+            return handshake_alert(w);
         }
         if !check_finished(w, s, d) {
-            return false;
+            return handshake_alert(w);
         }
         if w.server {
             w.have = 0usize;
-            return application(inout w, inout s, d);
+            if !application(inout w, inout s, d) {
+                return handshake_alert(w);
+            }
+            return 0u8;
         }
         w.phase = CLIENT_FINISH;
     }
@@ -2138,7 +2450,7 @@ fn consume(
             w.phase = CLIENT_CERT;
         }
     }
-    true
+    0u8
 }
 
 // Invalid records carry an alert description. Do not echo a peer fatal alert.
@@ -2162,15 +2474,6 @@ fn record_alert(copy t: u8, let w: TlsWireBuf) -> u8 {
 
 fn handshake_alert(let w: TlsWireBuf) -> u8 {
     let kind = w.msg[0];
-    if w.phase == EXTENSIONS && kind == 8u8 {
-        if w.have < 6usize || word(w.msg[..], 4usize) != w.have - 6 {
-            return 50u8;
-        }
-        return 47u8;
-    }
-    if (w.phase == CERT || w.phase == CLIENT_CERT) && kind == 11u8 {
-        return 50u8;
-    }
     if (w.phase == SIGNATURE || w.phase == CLIENT_SIGNATURE) && kind == 15u8 {
         if w.have < 9usize || word(w.msg[..], 6usize) != w.have - 8 {
             return 50u8;
@@ -2224,11 +2527,13 @@ fn receive(
         }
         remember(inout w);
         w.have = 0usize;
-    } else if !consume(inout w, inout s, ip, d) {
+        return TlsStep::Continue;
+    }
+    let code = consume(inout w, inout s, ip, d);
+    if code != 0u8 {
         if w.phase == CLIENT_CERT && w.have == 8usize && w.msg[0] == 11u8 && w.msg[4] == 0u8 && triple(w.msg[..], 5usize) == 0usize {
             return fail(inout w, inout s, TlsError::CertificateRequired, 116u8, d);
         }
-        let code = handshake_alert(w);
         return fail(inout w, inout s, TlsError::Authentication, code, d);
     }
     TlsStep::Continue
@@ -2400,6 +2705,7 @@ fn client_poll(
     }
     if !w.pinned {
         w.pin = actual;
+        w.id_pin = policy_identity_digest(w, anchors, anchor_lengths, host, ip, workload, mask);
         w.pinned = true;
     }
     if w.tx_end != 0usize {
@@ -2920,6 +3226,7 @@ pub fn tls_close(inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let d: cap De
     if w.phase != OPEN {
         return fail(inout w, inout s, TlsError::State, 80u8, d);
     }
+    clear_session_identity(inout w);
     w.closing = true;
     w.pending_key_update_reply = false;
     if w.tx_end != 0usize {
@@ -2942,7 +3249,12 @@ pub fn tls_eof(inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let d: cap Decl
     if w.got_close && w.phase != FAILED {
         return close_state(inout w, inout s);
     }
-    fail(inout w, inout s, TlsError::UnexpectedEof, 50u8, d)
+    let alert = if w.phase == HELLO {
+        0u8
+    } else {
+        50u8
+    };
+    fail(inout w, inout s, TlsError::UnexpectedEof, alert, d)
 }
 
 pub fn tls_read(
@@ -2978,6 +3290,7 @@ pub fn tls_read(
     }
     if t == 21u8 && w.end == 2usize && w.plain[0] == 1u8 && w.plain[1] == 0u8 {
         secure_zero(inout s.recv[..]);
+        clear_session_identity(inout w);
         w.got_close = true;
         w.pending_key_update_reply = false;
         w.pos = w.end;

@@ -102,12 +102,12 @@ fn loopback_and_guards() {
         );
         let status = Command::new(d.0.join("out/m")).status().unwrap();
         assert!(status.success(), "{mode} {status}");
-        eprintln!("{mode} TlsSignKeyKind 1 B, TlsWireBuf 108416 B");
+        eprintln!("{mode} TlsSignKeyKind 1 B, TlsWireBuf 108648 B");
     }
 }
 const LOOPBACK: &str = r#"
 fn main(sink root:RootCap)->i32{
-    if size_of[TlsSignKeyKind]()!=1usize||size_of[TlsWireBuf]()!=108416usize{return 1i32;}
+    if size_of[TlsSignKeyKind]()!=1usize||size_of[TlsWireBuf]()!=108648usize{return 1i32;}
     let d=cap_declassify(root);
     var x:TlsSecrets@enclave=tls_secrets();
     var y:TlsSecrets@enclave=tls_secrets();

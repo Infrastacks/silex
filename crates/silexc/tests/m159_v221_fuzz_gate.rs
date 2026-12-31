@@ -262,8 +262,8 @@ fn boundaries() {
                 "tls_server_step_mtls" => (59728, 60400, 0),
                 "tls_server_step_with_key" => (59664, 60256, 0),
                 "x509_valid_trust_domain" => (448, 592, 656),
-                "x509_verify_chain_server_spiffe" => (41392, 41760, 47112),
-                "x509_verify_step_server_spiffe" => (39888, 40272, 44072),
+                "x509_verify_chain_server_spiffe" => (41152, 41520, 46616),
+                "x509_verify_step_server_spiffe" => (39648, 40032, 44072),
                 _ => panic!("{name}"),
             };
             assert_eq!(root, ir, "{name}");
@@ -1283,7 +1283,7 @@ fn layout_and_lists() {
  import std.tls {TlsWireBuf,TlsSignKeyKind};
  import std.crypto.x509 {X509ChainVerifier};
  fn main(sink root:RootCap)->i32{
- if size_of[TlsWireBuf]()!=108416usize||align_of[TlsWireBuf]()!=8usize{return 1i32;}
+ if size_of[TlsWireBuf]()!=108648usize||align_of[TlsWireBuf]()!=8usize{return 1i32;}
  if size_of[X509ChainVerifier]()!=360usize||align_of[X509ChainVerifier]()!=8usize{return 2i32;}
  if size_of[TlsSignKeyKind]()!=1usize||align_of[TlsSignKeyKind]()!=1usize{return 3i32;}
  0i32

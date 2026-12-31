@@ -678,7 +678,7 @@ const AUTH: &str = r"
 fn verify_path(inout s:TlsSecrets@enclave,let der:Slice[u8],let sizes:Slice[usize],let trust:Slice[u8],let target:Slice[u8],copy time:u64,let d:cap Declassify)->usize{
  var w=tls_wire();
  let pins=[trust.len];w.phase=CERT;
- if !make_chain(inout w,der,sizes)||!consume(inout w,inout s,false,d){return 99usize;}
+ if !make_chain(inout w,der,sizes)||consume(inout w,inout s,false,d)!=0u8{return 99usize;}
  for i in 0..6{
  match tls_client_step(inout w,inout s,trust,pins[..],target,false,time,d){
  TlsStep::Continue=>{if w.phase==SIGNATURE{return i+1;}},TlsStep::Failed(_)=>return 0usize,_=>return 98usize
@@ -696,14 +696,14 @@ fn test(inout s:TlsSecrets@enclave,let d:cap Declassify)->i32{
  var e:[u8;64]@enclave=[77u8;64];let _=tls_server_init(inout w,inout s,inout e,d);
  w.suite=4865usize;if !hello(inout w,s,host[..],false,d){return 11i32;}
  let n=w.tx_end;var buf=w.tx_record;w.server=false;
- if !parse_hello(inout w,buf[5..n]){return 12i32;}
- buf[54]=3u8;if parse_hello(inout w,buf[5..n]){return 13i32;}buf[54]=4u8;
+ if parse_hello(inout w,buf[5..n])!=0u8{return 12i32;}
+ buf[54]=3u8;if parse_hello(inout w,buf[5..n])==0u8{return 13i32;}buf[54]=4u8;
  let sentinel=[68u8,79u8,87u8,78u8,71u8,82u8,68u8,0u8];move_bytes(inout buf[35..],sentinel[..]);
- if parse_hello(inout w,buf[5..n]){return 26i32;}buf[42]=1u8;if parse_hello(inout w,buf[5..n]){return 27i32;}
- let retry=RETRY;move_bytes(inout buf[11..],retry[..]);if parse_hello(inout w,buf[5..n]){return 14i32;}
- buf=w.tx_record;buf[56]=43u8;if parse_hello(inout w,buf[5..n]){return 15i32;}
- buf[56]=99u8;if parse_hello(inout w,buf[5..n]){return 16i32;}
- w.phase=CERT;if !make_chain(inout w,chain[..],lens[..])||!consume(inout w,inout s,false,d){return 17i32;}
+ if parse_hello(inout w,buf[5..n])==0u8{return 26i32;}buf[42]=1u8;if parse_hello(inout w,buf[5..n])==0u8{return 27i32;}
+ let retry=RETRY;move_bytes(inout buf[11..],retry[..]);if parse_hello(inout w,buf[5..n])==0u8{return 14i32;}
+ buf=w.tx_record;buf[56]=43u8;if parse_hello(inout w,buf[5..n])==0u8{return 15i32;}
+ buf[56]=99u8;if parse_hello(inout w,buf[5..n])==0u8{return 16i32;}
+ w.phase=CERT;if !make_chain(inout w,chain[..],lens[..])||consume(inout w,inout s,false,d)!=0u8{return 17i32;}
  w.tx_end=0usize;
  let _=tls_client_step(inout w,inout s,anchor[..],pins[..],host[..],false,now,d);
  if w.phase!=SIGNATURE{return 18i32;}
@@ -712,17 +712,17 @@ fn test(inout s:TlsSecrets@enclave,let d:cap Declassify)->i32{
  if !ed25519_sign(seed[..],ctx[..size],inout w.msg[8..72],d){return 19i32;}
  let algs=[1025usize,1281usize,1027usize,1283usize,2052usize,2053usize];
  for i in 0..algs.len{
- put(inout w.msg[..],4usize,algs[i]);if consume(inout w,inout s,false,d){return 20i32;}
+ put(inout w.msg[..],4usize,algs[i]);if consume(inout w,inout s,false,d)==0u8{return 20i32;}
  }
  put(inout w.msg[..],4usize,2055usize);w.msg[8]=w.msg[8]^1u8;
- if consume(inout w,inout s,false,d){return 21i32;}
- w.msg[8]=w.msg[8]^1u8;if !consume(inout w,inout s,false,d){return 22i32;}
+ if consume(inout w,inout s,false,d)==0u8{return 21i32;}
+ w.msg[8]=w.msg[8]^1u8;if consume(inout w,inout s,false,d)!=0u8{return 22i32;}
  if !make_finished(inout w,s,d){return 23i32;}
- w.msg[4]=w.msg[4]^1u8;if consume(inout w,inout s,false,d){return 24i32;}
- w.msg[4]=w.msg[4]^1u8;if !consume(inout w,inout s,false,d){return 25i32;}
+ w.msg[4]=w.msg[4]^1u8;if consume(inout w,inout s,false,d)==0u8{return 24i32;}
+ w.msg[4]=w.msg[4]^1u8;if consume(inout w,inout s,false,d)!=0u8{return 25i32;}
  let rsa=RSA_DER;let sizes=[rsa.len];let sig256=SIG256;let sig384=SIG384;
  var peer=tls_wire();peer.phase=CERT;peer.suite=4865usize;
- if !make_chain(inout peer,rsa[..],sizes[..])||!consume(inout peer,inout s,false,d){return 28i32;}
+ if !make_chain(inout peer,rsa[..],sizes[..])||consume(inout peer,inout s,false,d)!=0u8{return 28i32;}
  let _=tls_client_step(inout peer,inout s,anchor[..],pins[..],host[..],false,now,d);
  match peer.leaf{
  Option::Some(key)=>{
@@ -760,12 +760,17 @@ fn main(sink root:RootCap)->i32{
  let d=cap_declassify(root);var s:TlsSecrets@enclave=tls_secrets();
  let rc=check_messages(inout s,d);tls_secrets_drop(sink s);rc
 }
+fn check_ee(inout w:TlsWireBuf,let body:Slice[u8],let ip:bool)->u8{
+ header(inout w,8u8,6+body.len);put(inout w.msg[..],4usize,body.len);
+ move_bytes(inout w.msg[6..],body);
+ encrypted_extensions(inout w,ip)
+}
 fn check_messages(inout s:TlsSecrets@enclave,let d:cap Declassify)->i32{
  var w=tls_wire();var e:[u8;64]@enclave=[73u8;64];let host=[0u8;4];
  let _=tls_client_init(inout w,inout s,inout e,d);
  if !hello(inout w,s,host[..],true,d){return 1i32;}
  let n=w.tx_end-5;let original=w.msg;w.server=true;
- if !parse_hello(inout w,original[..n]){return 2i32;}
+ if parse_hello(inout w,original[..n])!=0u8{return 2i32;}
  // No session ID or SNI. Extensions start at 51 after the cipher list and compression.
  for i in 0..9{
  var b=original;w.suite=0usize;
@@ -778,26 +783,28 @@ fn check_messages(inout s:TlsSecrets@enclave,let d:cap Declassify)->i32{
  if i==6usize{b[n-37]=37u8;}
  if i==7usize{b[52]=42u8;}
  if i==8usize{b[52]=43u8;}
- if parse_hello(inout w,b[..n]){return 3i32+(i as i32);}
+ if parse_hello(inout w,b[..n])==0u8{return 3i32+(i as i32);}
  }
  var extended=original;
  for i in 0..27{
  let p=n+i*4;put(inout extended[..],p,60000usize+i);put(inout extended[..],p+2,0usize);
  let end=p+4;put(inout extended[..],49usize,end-51);put(inout extended[..],2usize,end-4);
- w.suite=0usize;if parse_hello(inout w,extended[..end])!=(i<26usize){return 12i32;}
+ w.suite=0usize;if (parse_hello(inout w,extended[..end])==0u8)!=(i<26usize){return 12i32;}
  }
  put(inout extended[..],n+4,60000usize);put(inout extended[..],49usize,n+8-51);put(inout extended[..],2usize,n+8-4);
- if parse_hello(inout w,extended[..n+8]){return 13i32;}
+ if parse_hello(inout w,extended[..n+8])==0u8{return 13i32;}
  var keys=[0u8;48];put(inout keys[..],0usize,46usize);
  put(inout keys[..],2usize,23usize);put(inout keys[..],4usize,1usize);
  move_bytes(inout keys[7..],original[n-36..n]);put(inout keys[..],43usize,24usize);put(inout keys[..],45usize,1usize);
  if !shares(inout w,keys[..]){return 14i32;}
  keys[44]=23u8;if shares(inout w,keys[..]){return 15i32;}
  let ee=[0u8,0u8,0u8,0u8,0u8,10u8,0u8,4u8,0u8,2u8,0u8,23u8];
- if !encrypted_extensions(ee[..],false)||encrypted_extensions(ee[..],true){return 16i32;}
- var invalid=ee;invalid[5]=16u8;if encrypted_extensions(invalid[..],false){return 17i32;}
- invalid=ee;invalid[9]=1u8;if encrypted_extensions(invalid[..],false){return 18i32;}
- invalid=ee;invalid[5]=0u8;invalid[7]=0u8;if encrypted_extensions(invalid[..8],false){return 19i32;}
+ if check_ee(inout w,ee[..],false)!=0u8||check_ee(inout w,ee[..],true)!=47u8{return 16i32;}
+ var invalid=ee;invalid[5]=16u8;if check_ee(inout w,invalid[..],false)!=110u8{return 17i32;}
+ invalid=ee;invalid[9]=1u8;if check_ee(inout w,invalid[..],false)!=47u8{return 18i32;}
+ invalid=ee;invalid[5]=0u8;invalid[7]=0u8;if check_ee(inout w,invalid[..8],false)!=47u8{return 19i32;}
+ if check_ee(inout w,ee[..11],false)!=50u8{return 24i32;}
+ invalid=ee;invalid[5]=23u8;if check_ee(inout w,invalid[..],false)!=110u8{return 25i32;}
  // Build complete certificate vectors to exercise inbound limits independently of make_chain.
  for j in 0..4{
  var count=5usize;var size=1usize;
@@ -809,7 +816,7 @@ fn check_messages(inout s:TlsSecrets@enclave,let d:cap Declassify)->i32{
  }
  if j==3usize{w.msg[p]=0u8;put(inout w.msg[..],p+1,1usize);put(inout w.msg[..],p+4,0usize);p=p+6;}
  header(inout w,11u8,p);w.msg[5]=0u8;put(inout w.msg[..],6usize,p-8);
- if certificates(inout w)!=(j==2usize){return 20i32+(j as i32);}
+ if (certificates(inout w)==0u8)!=(j==2usize){return 20i32+(j as i32);}
  }
  0i32
 }
@@ -826,7 +833,7 @@ fn main(sink root:RootCap)->i32{
  let rc=alerts(inout s,inout peer,d);tls_secrets_drop(sink s);tls_secrets_drop(sink peer);rc
 }
 fn alerts(inout s:TlsSecrets@enclave,inout peer:TlsSecrets@enclave,let d:cap Declassify)->i32{
- let codes=[10u8,47u8,50u8,51u8,70u8,80u8,42u8,22u8];
+ let codes=[10u8,47u8,50u8,51u8,70u8,80u8,42u8,22u8,110u8];
  for i in 0..codes.len{
  var w=tls_wire();var other=tls_wire();w.suite=4865usize;other.suite=w.suite;
  w.phase=EXTENSIONS;other.phase=OPEN;
@@ -834,7 +841,8 @@ fn alerts(inout s:TlsSecrets@enclave,inout peer:TlsSecrets@enclave,let d:cap Dec
  s.send[48]=77u8;peer.recv[48]=77u8;s.send_seq[0]=3u64;peer.recv_seq[0]=3u64;
  w.plain[0]=8u8;w.plain[3]=2u8;w.end=6usize;
  if i==0usize{w.plain[0]=11u8;}
- if i==1usize{w.plain[3]=6u8;w.plain[5]=4u8;w.plain[7]=16u8;w.end=10usize;}
+ if i==1usize{w.plain[3]=7u8;w.plain[5]=5u8;w.plain[9]=1u8;w.end=11usize;}
+ if i==8usize{w.plain[3]=6u8;w.plain[5]=4u8;w.plain[7]=16u8;w.end=10usize;}
  if i==2usize{w.plain[5]=1u8;}
  if i==3usize{w.phase=FINISH;w.plain[0]=20u8;w.plain[3]=32u8;w.end=36usize;}
  if i==4usize||i==7usize{

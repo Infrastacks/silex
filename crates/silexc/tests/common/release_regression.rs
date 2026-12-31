@@ -892,7 +892,7 @@ mod release {
     fn wire_buffer_size() {
         let _seed = Seed::new();
         let d = wasi::temp();
-        d.source("import std.tls {TlsWireBuf} fn main(sink root:RootCap)->i32{if size_of[TlsWireBuf]()==108416usize{0i32}else{1i32}}");
+        d.source("import std.tls {TlsWireBuf} fn main(sink root:RootCap)->i32{if size_of[TlsWireBuf]()==108648usize{0i32}else{1i32}}");
         for mode in super::MODES {
             d.run(
                 &[

@@ -402,7 +402,7 @@ fn main(sink root:RootCap)->i32{
  let rc=probe(inout s,d);tls_secrets_drop(sink s);rc
 }
 fn probe(inout s:TlsSecrets@enclave,let d:cap Declassify)->i32{
- if size_of[TlsWireBuf]()>108592usize || size_of[TlsWireBuf]()>108416usize+8usize{return 1i32;}
+ if size_of[TlsWireBuf]()!=108648usize{return 1i32;}
  var w=tls_wire();
  for i in 0..8{
  w.phase=OPEN;w.client_verified=true;w.verified_anchor=1u8;w.count=1usize;w.total=1usize;w.lengths[0]=1usize;

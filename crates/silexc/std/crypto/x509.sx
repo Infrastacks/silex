@@ -6,6 +6,7 @@ import std.io {
 
 import std.crypto.hash {
     sha256,
+    sha384,
     ct_eq
 };
 
@@ -157,6 +158,10 @@ fn leap(copy y: usize) -> bool {
 
 // Compare in seconds from 0001-01-01 so pre-epoch dates remain ordered.
 fn time(let b: Slice[u8], let v: Tlv) -> Result[u64, X509Error] {
+    calendar_time(b, v, 2050usize)
+}
+
+fn calendar_time(let b: Slice[u8], let v: Tlv, copy min_generalized: usize) -> Result[u64, X509Error] {
     let n = v.end - v.off;
     if !((v.tag == 23u8 && n == 13usize) || (v.tag == 24u8 && n == 15usize)) || b[v.end - 1] != 90u8 {
         return Result::Err(X509Error::Time);
@@ -170,7 +175,7 @@ fn time(let b: Slice[u8], let v: Tlv) -> Result[u64, X509Error] {
     var y = pair(b, p);
     if n == 15usize {
         y = y + pair(b, v.off) * 100;
-        if y < 2050usize {
+        if y < min_generalized {
             return Result::Err(X509Error::Time);
         }
     } else if y < 50usize {
@@ -316,7 +321,9 @@ struct Policy {
     cert_sign: bool,
     permitted: bool,
     san_critical: bool,
-    matched: bool
+    matched: bool,
+    ocsp_signing: bool,
+    ocsp_nocheck: bool
 }
 
 fn names(
@@ -441,7 +448,13 @@ fn extensions(
         if kind == 30u8 || (attest && critical && kind != 19u8 && kind != 15u8) {
             return Result::Err(X509Error::Unsupported);
         }
-        if kind == 19u8 {
+        let nocheck = [43u8, 6u8, 1u8, 5u8, 5u8, 7u8, 48u8, 1u8, 5u8];
+        if ct_eq(b[oid.off..oid.end], nocheck[..]) {
+            if critical {
+                return Result::Err(X509Error::Unsupported);
+            }
+            policy.ocsp_nocheck = value.end - value.off == 2usize && b[value.off] == 5u8 && b[value.off + 1] == 0u8;
+        } else if kind == 19u8 {
             let basic = exact(b, value.off, value.end, 48u8)?;
             var i = basic.off;
             policy.basic = true;
@@ -491,6 +504,7 @@ fn extensions(
             }
             policy.permitted = false;
             policy.explicit_eku = true;
+            let signing = [43u8, 6u8, 1u8, 5u8, 5u8, 7u8, 3u8, 9u8];
             let any_usage = [85u8, 29u8, 37u8, 0u8];
             var required = [43u8, 6u8, 1u8, 5u8, 5u8, 7u8, 3u8, 1u8];
             if client {
@@ -498,6 +512,9 @@ fn extensions(
             }
             while i < eku.end {
                 let id = tlv(b, inout i, eku.end, 6u8)?;
+                if ct_eq(b[id.off..id.end], signing[..]) {
+                    policy.ocsp_signing = true;
+                }
                 if ct_eq(b[id.off..id.end], any_usage[..]) {
                     policy.explicit_eku = false;
                 }
@@ -983,7 +1000,9 @@ fn parse_with_uris(
         cert_sign: false,
         permitted: true,
         san_critical: false,
-        matched: client
+        matched: client,
+        ocsp_signing: false,
+        ocsp_nocheck: false
     };
     if i < tbs.end {
         if !v3 {
@@ -1366,6 +1385,28 @@ pub fn x509_verified_anchor(let state: X509ChainVerifier) -> u8 {
     state.verified_anchor
 }
 
+// A terminal failure clears pin. During a search pin is only a cursor.
+pub fn x509_verified_pin_index(let v: X509ChainVerifier) -> usize {
+    if v.done {
+        return v.pin;
+    }
+    0usize
+}
+
+// Zero for a direct pin or issuer. Otherwise chain[1] issued the leaf.
+pub fn x509_verified_chain_depth(let v: X509ChainVerifier) -> usize {
+    if x509_verified_pin_index(v) != 0usize {
+        return v.index;
+    }
+    0usize
+}
+
+fn verification_failed(inout state: X509ChainVerifier, copy error: X509Error) -> X509Step {
+    state.done = true;
+    state.pin = 0usize;
+    X509Step::Err(error)
+}
+
 pub fn x509_verify_init() -> X509ChainVerifier {
     X509ChainVerifier {
         current: Option::None,
@@ -1640,17 +1681,15 @@ fn verify_step(
     state.require_eku = require_eku;
     state.client = client;
     if state.done {
-        return X509Step::Err(X509Error::Path);
+        return verification_failed(inout state, X509Error::Path);
     }
     state.spiffe_server = spiffe_server;
     if spiffe_server {
         if anchor_lengths.len == 0usize || anchor_lengths.len > 4usize {
-            state.done = true;
-            return X509Step::Err(X509Error::Bounds);
+            return verification_failed(inout state, X509Error::Bounds);
         }
         if !valid_workload(host, workload) {
-            state.done = true;
-            return X509Step::Err(X509Error::Identity);
+            return verification_failed(inout state, X509Error::Identity);
         }
     }
     match advance(
@@ -1668,19 +1707,18 @@ fn verify_step(
             if !verified {
                 return X509Step::Continue;
             }
-            state.done = true;
             let key = match state.leaf {
                 Option::Some(k) => k,
-                Option::None => return X509Step::Err(X509Error::Path)
+                Option::None => return verification_failed(inout state, X509Error::Path)
             };
+            state.done = true;
             if state.pin >= 1usize && state.pin <= 4usize {
                 state.verified_anchor = state.pin as u8;
             }
             X509Step::Verified(key)
         },
         Err(e) => {
-            state.done = true;
-            X509Step::Err(e)
+            verification_failed(inout state, e)
         }
     }
 }
@@ -1790,10 +1828,23 @@ fn crl_oid(let b: Slice[u8], let oid: Tlv) -> u8 {
 }
 
 // parse has validated this v3 leaf. Keep the serial out of the TLS verifier.
-fn crl_leaf_serial(let b: Slice[u8], let leaf: Cert) -> Result[Tlv, X509Error] {
+fn cert_leaf_serial(let b: Slice[u8], let leaf: Cert) -> Result[Tlv, X509Error] {
     var i = leaf.tbs.off;
     let _ = tlv(b, inout i, leaf.tbs.end, 160u8)?;
-    let serial = read_tlv(b, inout i, leaf.tbs.end, 2u8, false)?;
+    positive_serial(b, inout i, leaf.tbs.end)
+}
+
+fn positive_serial(let b: Slice[u8], inout i: usize, copy end: usize) -> Result[Tlv, X509Error] {
+    let serial = tlv(b, inout i, end, 2u8)?;
+    let n = serial.end - serial.off;
+    if n > 20usize || (n == 1usize && b[serial.off] == 0u8) {
+        return Result::Err(X509Error::Der);
+    }
+    Result::Ok(serial)
+}
+
+fn crl_leaf_serial(let b: Slice[u8], let leaf: Cert) -> Result[Tlv, X509Error] {
+    let serial = cert_leaf_serial(b, leaf)?;
     if leaf.spki.end < leaf.tbs.end {
         let wrap = exact(b, leaf.spki.end, leaf.tbs.end, 163u8)?;
         let seq = exact(b, wrap.off, wrap.end, 48u8)?;
@@ -3417,4 +3468,368 @@ pub fn x509_attest_intel_pck(
         }
     }
     Result::Err(X509Error::Extension)
+}
+
+pub const X509_MAX_OCSP_BYTES: usize = 4096usize;
+
+pub const X509_MAX_OCSP_RESPONSES: usize = 16usize;
+
+pub const X509_MAX_OCSP_EXTENSIONS: usize = 16usize;
+
+pub struct X509OcspMetadata {
+    pub produced_at_utc: i64,
+    pub this_update_utc: i64,
+    pub next_update_utc: i64,
+    pub delegated_responder: bool
+}
+
+pub struct X509OcspCheck {
+    pub status: X509RevocationStatus,
+    pub meta: X509OcspMetadata
+}
+
+fn ocsp_time(let b: Slice[u8], inout p: usize, copy end: usize) -> Result[i64, X509Error] {
+    let stamp = tlv(b, inout p, end, 24u8)?;
+    let seconds = calendar_time(b, stamp, 1970usize)?;
+    Result::Ok((seconds as i64) - 62135596800i64)
+}
+
+fn ocsp_enum(let b: Slice[u8], inout p: usize, copy end: usize) -> Result[u8, X509Error] {
+    let code = tlv(b, inout p, end, 10u8)?;
+    if code.end - code.off != 1usize {
+        return Result::Err(X509Error::Der);
+    }
+    Result::Ok(b[code.off])
+}
+
+fn ocsp_basic(let b: Slice[u8]) -> Result[Tlv, X509Error] {
+    let response = exact(b, 0usize, b.len, 48u8)?;
+    var p = response.off;
+    let status = ocsp_enum(b, inout p, response.end)?;
+    if status != 0u8 {
+        if p != response.end || status == 4u8 || status > 6u8 {
+            return Result::Err(X509Error::Der);
+        }
+        return Result::Err(X509Error::Untrusted);
+    }
+    let wrap = exact(b, p, response.end, 160u8)?;
+    let bytes = exact(b, wrap.off, wrap.end, 48u8)?;
+    var q = bytes.off;
+    let oid = tlv(b, inout q, bytes.end, 6u8)?;
+    let basic = [43u8, 6u8, 1u8, 5u8, 5u8, 7u8, 48u8, 1u8, 1u8];
+    if !ct_eq(b[oid.off..oid.end], basic[..]) {
+        return Result::Err(X509Error::Unsupported);
+    }
+    let body = exact(b, q, bytes.end, 4u8)?;
+    exact(b, body.off, body.end, 48u8)
+}
+
+// Both extension lists are optional. If present they must consume the remainder.
+fn ocsp_extensions(let b: Slice[u8], copy start: usize, copy end: usize) -> Result[bool, X509Error] {
+    if start == end {
+        return Result::Ok(true);
+    }
+    let wrap = exact(b, start, end, 161u8)?;
+    let seq = exact(b, wrap.off, wrap.end, 48u8)?;
+    var p = seq.off;
+    var count = 0usize;
+    if p == seq.end {
+        return Result::Err(X509Error::Extension);
+    }
+    while p < seq.end {
+        if count == X509_MAX_OCSP_EXTENSIONS {
+            return Result::Err(X509Error::Bounds);
+        }
+        count = count + 1;
+        let ext = tlv(b, inout p, seq.end, 48u8)?;
+        var q = ext.off;
+        let oid = tlv(b, inout q, ext.end, 6u8)?;
+        var prev = seq.off;
+        while prev < ext.start {
+            let other = tlv(b, inout prev, ext.start, 48u8)?;
+            var z = other.off;
+            let id = tlv(b, inout z, other.end, 6u8)?;
+            if ct_eq(b[id.off..id.end], b[oid.off..oid.end]) {
+                return Result::Err(X509Error::Duplicate);
+            }
+        }
+        // DER omits DEFAULT FALSE. No critical OCSP extension is supported.
+        if q < ext.end && b[q] == 1u8 {
+            let flag = tlv(b, inout q, ext.end, 1u8)?;
+            if b[flag.off] == 0u8 {
+                return Result::Err(X509Error::Der);
+            }
+            return Result::Err(X509Error::Extension);
+        }
+        let _ = exact(b, q, ext.end, 4u8)?;
+    }
+    Result::Ok(true)
+}
+
+fn ocsp_cert_id(
+    let b: Slice[u8],
+    let id: Tlv,
+    let subject: Slice[u8],
+    let key: Slice[u8],
+    let serial: Slice[u8]
+) -> Result[bool, X509Error] {
+    var p = id.off;
+    let alg = tlv(b, inout p, id.end, 48u8)?;
+    var q = alg.off;
+    let oid = tlv(b, inout q, alg.end, 6u8)?;
+    let sha256_oid = [96u8, 134u8, 72u8, 1u8, 101u8, 3u8, 4u8, 2u8, 1u8];
+    let sha384_oid = [96u8, 134u8, 72u8, 1u8, 101u8, 3u8, 4u8, 2u8, 2u8];
+    var width = 32usize;
+    if ct_eq(b[oid.off..oid.end], sha384_oid[..]) {
+        width = 48usize;
+    } else if !ct_eq(b[oid.off..oid.end], sha256_oid[..]) {
+        return Result::Err(X509Error::Unsupported);
+    }
+    if q < alg.end {
+        let param = exact(b, q, alg.end, 5u8)?;
+        if param.off != param.end {
+            return Result::Err(X509Error::Der);
+        }
+    }
+    let nh = tlv(b, inout p, id.end, 4u8)?;
+    let kh = tlv(b, inout p, id.end, 4u8)?;
+    let number = positive_serial(b, inout p, id.end)?;
+    if p != id.end || nh.end - nh.off != width || kh.end - kh.off != width {
+        return Result::Err(X509Error::Der);
+    }
+    let same_serial = ct_eq(serial, b[number.off..number.end]);
+    if width == 32usize {
+        let n = sha256(subject);
+        let k = sha256(key);
+        let same_name = ct_eq(n[..], b[nh.off..nh.end]);
+        let same_key = ct_eq(k[..], b[kh.off..kh.end]);
+        return Result::Ok(same_name && same_key && same_serial);
+    }
+    let n = sha384(subject);
+    let k = sha384(key);
+    let same_name = ct_eq(n[..], b[nh.off..nh.end]);
+    let same_key = ct_eq(k[..], b[kh.off..kh.end]);
+    Result::Ok(same_name && same_key && same_serial)
+}
+
+fn ocsp_status(let b: Slice[u8], let status: Tlv) -> Result[bool, X509Error] {
+    if status.tag == 161u8 {
+        var p = status.off;
+        let _ = ocsp_time(b, inout p, status.end)?;
+        if p < status.end {
+            let wrap = exact(b, p, status.end, 160u8)?;
+            var q = wrap.off;
+            let code = ocsp_enum(b, inout q, wrap.end)?;
+            if q != wrap.end || code == 7u8 || code > 10u8 {
+                return Result::Err(X509Error::Der);
+            }
+        }
+    } else if (status.tag != 128u8 && status.tag != 130u8) || status.off != status.end {
+        return Result::Err(X509Error::Der);
+    }
+    Result::Ok(true)
+}
+
+fn ocsp_responses(
+    let b: Slice[u8],
+    let seq: Tlv,
+    let subject: Slice[u8],
+    let key: Slice[u8],
+    let serial: Slice[u8],
+    copy now: i64,
+    inout meta: X509OcspMetadata
+) -> Result[X509RevocationStatus, X509Error] {
+    var p = seq.off;
+    var count = 0usize;
+    var found = 0u8;
+    while p < seq.end {
+        if count == X509_MAX_OCSP_RESPONSES {
+            return Result::Err(X509Error::Bounds);
+        }
+        count = count + 1;
+        let entry = tlv(b, inout p, seq.end, 48u8)?;
+        var q = entry.off;
+        let id = tlv(b, inout q, entry.end, 48u8)?;
+        let same = ocsp_cert_id(b, id, subject, key, serial)?;
+        let status = tlv(b, inout q, entry.end, 0u8)?;
+        let _ = ocsp_status(b, status)?;
+        let current = ocsp_time(b, inout q, entry.end)?;
+        var next = -1i64;
+        if q < entry.end && b[q] == 160u8 {
+            let wrap = tlv(b, inout q, entry.end, 160u8)?;
+            var r = wrap.off;
+            next = ocsp_time(b, inout r, wrap.end)?;
+            if r != wrap.end {
+                return Result::Err(X509Error::Der);
+            }
+        }
+        let _ = ocsp_extensions(b, q, entry.end)?;
+        if same {
+            if found != 0u8 || next < current {
+                return Result::Err(X509Error::Der);
+            }
+            found = status.tag;
+            meta.this_update_utc = current;
+            meta.next_update_utc = next;
+        }
+    }
+    if count == 0usize {
+        return Result::Err(X509Error::Der);
+    }
+    if found == 0u8 || found == 130u8 {
+        return Result::Err(X509Error::Untrusted);
+    }
+    if now < meta.this_update_utc || now > meta.next_update_utc {
+        return Result::Err(X509Error::Time);
+    }
+    if found == 161u8 {
+        return Result::Ok(X509RevocationStatus::Revoked);
+    }
+    Result::Ok(X509RevocationStatus::Good)
+}
+
+fn ocsp_authorize(
+    let b: Slice[u8],
+    let basic: Tlv,
+    let tbs: Tlv,
+    let responder: Tlv,
+    let issuer_der: Slice[u8],
+    let issuer: Cert,
+    copy now: u64
+) -> Result[bool, X509Error] {
+    var p = tbs.end;
+    let alg = tlv(b, inout p, basic.end, 48u8)?;
+    let scheme = signature_scheme(b[alg.off..alg.end])?;
+    let bits = tlv(b, inout p, basic.end, 3u8)?;
+    if bits.end - bits.off < 2usize || b[bits.off] != 0u8 {
+        return Result::Err(X509Error::Der);
+    }
+    let msg = b[tbs.start..tbs.end];
+    let sig = b[bits.off + 1..bits.end];
+    let identity = b[responder.start..responder.end];
+    if p < basic.end {
+        let wrap = exact(b, p, basic.end, 160u8)?;
+        let certs = exact(b, wrap.off, wrap.end, 48u8)?;
+        let cert = exact(b, certs.off, certs.end, 48u8)?;
+        let der = b[cert.start..cert.end];
+        if !ct_eq(der, issuer_der) {
+            let signer = parse(der, der[..0], false, now, false, true, true)?;
+            let policy = signer.policy;
+            if !signer.v3 || policy.ca || !policy.usage || !policy.sign || policy.cert_sign || policy.crl_sign || !policy.explicit_eku || !policy.ocsp_signing || !policy.ocsp_nocheck || !ct_eq(identity, der[signer.subject.start..signer.subject.end]) {
+                return Result::Err(X509Error::Untrusted);
+            }
+            if !link(der, signer, issuer_der, issuer) || !signature(
+                scheme,
+                signer.kind,
+                der[signer.key.off..signer.key.end],
+                msg,
+                sig
+            ) {
+                return Result::Err(X509Error::Signature);
+            }
+            return Result::Ok(true);
+        }
+    }
+    if (issuer.policy.usage && !issuer.policy.sign) || !ct_eq(identity, issuer_der[issuer.subject.start..issuer.subject.end]) {
+        return Result::Err(X509Error::Untrusted);
+    }
+    if !signature(
+        scheme,
+        issuer.kind,
+        issuer_der[issuer.key.off..issuer.key.end],
+        msg,
+        sig
+    ) {
+        return Result::Err(X509Error::Signature);
+    }
+    Result::Ok(false)
+}
+
+// Supply the authenticated direct issuer from the verified chain. This checks
+// one leaf and one offline response. It does not establish trust in the issuer.
+pub fn x509_verify_ocsp_with_meta(
+    let leaf_der: Slice[u8],
+    let issuer_der: Slice[u8],
+    let ocsp_der: Slice[u8],
+    copy now_utc_secs: u64
+) -> Result[X509OcspCheck, X509Error] {
+    if leaf_der.len == 0usize || leaf_der.len > X509_MAX_CERT_BYTES || issuer_der.len == 0usize || issuer_der.len > X509_MAX_CERT_BYTES || ocsp_der.len == 0usize || ocsp_der.len > X509_MAX_OCSP_BYTES {
+        return Result::Err(X509Error::Bounds);
+    }
+    if now_utc_secs > 253402300799u64 {
+        return Result::Err(X509Error::Time);
+    }
+    let now = now_utc_secs + 62135596800u64;
+    let leaf = parse(leaf_der, leaf_der[..0], false, now, false, true, true)?;
+    let serial = cert_leaf_serial(leaf_der, leaf)?;
+    let issuer = parse(issuer_der, issuer_der[..0], false, now, true, true, true)?;
+    if !issuer.policy.ca || (issuer.policy.usage && !issuer.policy.cert_sign) {
+        return Result::Err(X509Error::Usage);
+    }
+    if !ct_eq(
+        leaf_der[leaf.issuer.start..leaf.issuer.end],
+        issuer_der[issuer.subject.start..issuer.subject.end]
+    ) {
+        return Result::Err(X509Error::Issuer);
+    }
+    let key = issuer_der[issuer.key.off..issuer.key.end];
+    if !signature(
+        leaf.scheme,
+        issuer.kind,
+        key,
+        leaf_der[leaf.tbs.start..leaf.tbs.end],
+        leaf_der[leaf.sig.off + 1..leaf.sig.end]
+    ) {
+        return Result::Err(X509Error::Signature);
+    }
+    let b = ocsp_der;
+    let basic = ocsp_basic(b)?;
+    var p = basic.off;
+    let tbs = tlv(b, inout p, basic.end, 48u8)?;
+    var q = tbs.off;
+    let id = tlv(b, inout q, tbs.end, 0u8)?;
+    if id.tag == 162u8 {
+        return Result::Err(X509Error::Unsupported);
+    }
+    if id.tag != 161u8 {
+        return Result::Err(X509Error::Der);
+    }
+    let responder = exact(b, id.off, id.end, 48u8)?;
+    let _ = name(b, responder)?;
+    let produced = ocsp_time(b, inout q, tbs.end)?;
+    if produced > (now_utc_secs as i64) {
+        return Result::Err(X509Error::Time);
+    }
+    let entries = tlv(b, inout q, tbs.end, 48u8)?;
+    let _ = ocsp_extensions(b, q, tbs.end)?;
+    var meta = X509OcspMetadata {
+        produced_at_utc: produced,
+        this_update_utc: 0i64,
+        next_update_utc: 0i64,
+        delegated_responder: false
+    };
+    let status = ocsp_responses(
+        b,
+        entries,
+        issuer_der[issuer.subject.start..issuer.subject.end],
+        issuer_der[issuer.key.off..issuer.key.end],
+        leaf_der[serial.off..serial.end],
+        now_utc_secs as i64,
+        inout meta
+    )?;
+    meta.delegated_responder = ocsp_authorize(b, basic, tbs, responder, issuer_der, issuer, now)?;
+    Result::Ok(X509OcspCheck {
+        status: status,
+        meta: meta
+    })
+}
+
+pub fn x509_verify_ocsp(
+    let leaf_der: Slice[u8],
+    let issuer_der: Slice[u8],
+    let ocsp_der: Slice[u8],
+    copy now_utc_secs: u64
+) -> Result[X509RevocationStatus, X509Error] {
+    let check = x509_verify_ocsp_with_meta(leaf_der, issuer_der, ocsp_der, now_utc_secs)?;
+    Result::Ok(check.status)
 }

@@ -277,7 +277,7 @@ fn mutual_and_failures() {
  FIXTURE
  let other=OTHER;let op=[other.len];
  // M76 measured 108336 bytes on the 64-bit host.
- if size_of[TlsWireBuf]()>108592usize{return 1i32;}
+ if size_of[TlsWireBuf]()!=108648usize{return 1i32;}
  // CertificateVerify is compatible, but extension 50 forbids the CA signature.
  var req=tls_wire();req.require_client_auth=true;req.sign_kind=kind;
  let list=[0u8,0u8,16u8,0u8,13u8,0u8,4u8,0u8,2u8,8u8,7u8,0u8,50u8,0u8,4u8,0u8,2u8,4u8,3u8];
