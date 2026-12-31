@@ -377,10 +377,10 @@ fn blocked(let w:TlsWireBuf)->bool{
     var hash=[91u8;32];let zero=[0u8;32];
     if tls_server_peer_leaf_sha256(w,inout hash)||!ct_eq(hash[..],zero[..]){return false;}
     let sentinel=[91u8;8192];var out=sentinel;var n=91usize;
-    if tls_server_peer_leaf_der(w,inout out[..],inout n)||n!=0usize||!ct_eq(out[..],sentinel[..]){return false;}
+    let zeros=[0u8;8192];if tls_server_peer_leaf_der(w,inout out[..],inout n)||n!=0usize||!ct_eq(out[..],zeros[..]){return false;}out=sentinel;
     n=91usize;
     match tls_server_peer_spiffe_id(w,domain[..],255u8,inout out[..],inout n){
-        Err(X509Error::Path)=>n==0usize && ct_eq(out[..],sentinel[..]),_=>false
+        Err(X509Error::Path)=>n==0usize && ct_eq(out[..],zeros[..]),_=>false
     }
 }
 

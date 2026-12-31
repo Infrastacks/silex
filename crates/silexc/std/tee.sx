@@ -1,11 +1,21 @@
 module std.tee
+import std.crypto.hkdf {
+    hkdf_extract_sha256,
+    hkdf_expand_sha256_enclave
+};
+
 import std.crypto.aead {
+    aes256_gcm_seal_enclave,
     aes256_gcm_open,
     aes256_gcm_open_enclave,
     aes256_gcm_seal
 };
 
 import core.tee {
+    encode_sealed_blob_header_v1,
+    parse_sealed_blob_header_v1,
+    SEALED_BLOB_V1_MAX_BINDING_AAD_BYTES,
+    SEALED_BLOB_V1_MAX_PLAINTEXT_BYTES,
     parse_snp_cert_table,
     parse_gpu_evidence_v1,
     UnverifiedGpuEvidence,
@@ -3061,4 +3071,201 @@ pub fn verify_sev_snp_report_with_vlek_cert_table(
         expected_measurement,
         min_tcb
     )
+}
+
+fn sealed_inputs_ok(
+    let root_key: Slice[u8]@enclave,
+    let binding_aad: Slice[u8],
+    let d: cap Declassify
+) -> bool {
+    binding_aad.len > 0usize && binding_aad.len <= SEALED_BLOB_V1_MAX_BINDING_AAD_BYTES && declassify(root_key.len == 32usize, d) && !ct_is_zero_enclave(root_key, d)
+}
+
+fn sealed_key(
+    let root_key: Slice[u8]@enclave,
+    let salt: Slice[u8],
+    let prefix: Slice[u8],
+    let binding_aad: Slice[u8],
+    inout aad80: MutSlice[u8],
+    inout dek: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    let size = to_le_bytes_u64(binding_aad.len as u64);
+    var digest = sha256(binding_aad);
+    for i in 0..40 {
+        aad80[i] = prefix[i];
+    }
+    for i in 0..8 {
+        aad80[40 + i] = size[i];
+    }
+    for i in 0..32 {
+        aad80[48 + i] = digest[i];
+    }
+    secure_zero(inout digest[..]);
+    var salt_enc: [u8; 16]@enclave = [0u8; 16];
+    var prk: [u8; 32]@enclave = [0u8; 32];
+    var info100: [u8; 100]@enclave = [0u8; 100];
+    let domain = b"silex.tee.sealed.v1";
+    for i in 0..16 {
+        salt_enc[i] = salt[i];
+    }
+    // The zero at offset 19 terminates the domain.
+    for i in 0..19 {
+        info100[i] = domain[i];
+    }
+    for i in 0..80 {
+        info100[20 + i] = aad80[i];
+    }
+    let ok = hkdf_extract_sha256(salt_enc[..], root_key, inout prk[..], d) && hkdf_expand_sha256_enclave(prk[..], info100[..], inout dek, d);
+    secure_zero(inout salt_enc[..]);
+    secure_zero(inout prk[..]);
+    secure_zero(inout info100[..]);
+    ok
+}
+
+// Keep all buffers stable to prevent TOCTOU. In guests, blob, out_blob,
+// binding_aad, salt and nonce MUST reside in private guest memory. Copy the
+// untrusted blob from shared host memory once before open. After a successful
+// seal, copy only out_blob[..out_len] to shared host memory once.
+// Hosted callers MUST use rng_fill with cap Rng for fresh salt and nonce on
+// each seal and MUST abort sealing if rng_fill fails.
+// Freestanding SEV-SNP and TDX guests MUST NOT use constants or untrusted
+// host values for salt or nonce. Each pair MUST be unique for the root key
+// across guest restarts and VM or snapshot rollback. Without private hardware
+// entropy or an authenticated source that never repeats, guests MUST NOT
+// seal with a deterministic root key.
+// Open proves authenticity and binding to binding_aad. It cannot prove
+// freshness. To prevent rollback, include a trusted monotonic counter or
+// other trusted external state in binding_aad.
+pub fn tee_seal_enclave_blob_v1(
+    let root_key: Slice[u8]@enclave,
+    let salt: Slice[u8],
+    let nonce: Slice[u8],
+    let binding_aad: Slice[u8],
+    let plaintext: Slice[u8]@enclave,
+    inout out_blob: MutSlice[u8],
+    inout out_len: usize,
+    let d: cap Declassify
+) -> bool {
+    out_len = 0usize;
+    if salt.len != 16usize || nonce.len != 12usize {
+        secure_zero(inout out_blob);
+        return false;
+    }
+    var salt_local = [0u8; 16];
+    var nonce_local = [0u8; 12];
+    for i in 0..16 {
+        salt_local[i] = salt[i];
+    }
+    for i in 0..12 {
+        nonce_local[i] = nonce[i];
+    }
+    var header = [0u8; 56];
+    var tag = [0u8; 16];
+    var aad80 = [0u8; 80];
+    var dek: [u8; 32]@enclave = [0u8; 32];
+    let pt_len = declassify(plaintext.len, d);
+    var ok = false;
+    // The first encode validates the salt and builds the canonical prefix.
+    if sealed_inputs_ok(root_key, binding_aad, d) && pt_len <= SEALED_BLOB_V1_MAX_PLAINTEXT_BYTES && out_blob.len >= 56usize && out_blob.len - 56usize >= pt_len && encode_sealed_blob_header_v1(1u16, salt_local[..], nonce_local[..], tag[..], inout header[..]) {
+        let end = 56usize + pt_len;
+        ok = sealed_key(
+            root_key,
+            salt_local[..],
+            header[..40],
+            binding_aad,
+            inout aad80[..],
+            inout dek[..],
+            d
+        ) && aes256_gcm_seal_enclave(
+            dek[..],
+            nonce_local[..],
+            aad80[..],
+            plaintext,
+            inout out_blob[56..end],
+            inout tag[..],
+            d
+        ) && encode_sealed_blob_header_v1(
+            1u16,
+            salt_local[..],
+            nonce_local[..],
+            tag[..],
+            inout out_blob[..56]
+        );
+        if ok {
+            out_len = end;
+        }
+    }
+    secure_zero(inout salt_local[..]);
+    secure_zero(inout nonce_local[..]);
+    secure_zero(inout header[..]);
+    secure_zero(inout tag[..]);
+    secure_zero(inout aad80[..]);
+    secure_zero(inout dek[..]);
+    secure_zero(inout out_blob[out_len..]);
+    ok
+}
+
+// Keep all buffers stable to prevent TOCTOU. In guests, blob, out_blob,
+// binding_aad, salt and nonce MUST reside in private guest memory. Copy the
+// untrusted blob from shared host memory once before open. After a successful
+// seal, copy only out_blob[..out_len] to shared host memory once.
+// Hosted callers MUST use rng_fill with cap Rng for fresh salt and nonce on
+// each seal and MUST abort sealing if rng_fill fails.
+// Freestanding SEV-SNP and TDX guests MUST NOT use constants or untrusted
+// host values for salt or nonce. Each pair MUST be unique for the root key
+// across guest restarts and VM or snapshot rollback. Without private hardware
+// entropy or an authenticated source that never repeats, guests MUST NOT
+// seal with a deterministic root key.
+// Open proves authenticity and binding to binding_aad. It cannot prove
+// freshness. To prevent rollback, include a trusted monotonic counter or
+// other trusted external state in binding_aad.
+pub fn tee_open_enclave_blob_v1(
+    let root_key: Slice[u8]@enclave,
+    let binding_aad: Slice[u8],
+    let blob: Slice[u8],
+    inout out_plaintext: MutSlice[u8]@enclave,
+    inout out_len: usize,
+    let d: cap Declassify
+) -> bool {
+    out_len = 0usize;
+    var hdr = match parse_sealed_blob_header_v1(blob) {
+        Option::None => {
+            secure_zero(inout out_plaintext);
+            return false;
+        },
+        Option::Some(h) => h
+    };
+    var aad80 = [0u8; 80];
+    var dek: [u8; 32]@enclave = [0u8; 32];
+    var ok = false;
+    if sealed_inputs_ok(root_key, binding_aad, d) && declassify(out_plaintext.len >= hdr.ciphertext_len, d) {
+        ok = sealed_key(
+            root_key,
+            hdr.salt[..],
+            blob[..40],
+            binding_aad,
+            inout aad80[..],
+            inout dek[..],
+            d
+        ) && aes256_gcm_open_enclave(
+            dek[..],
+            hdr.nonce[..],
+            aad80[..],
+            blob[hdr.ciphertext_offset..],
+            hdr.tag[..],
+            inout out_plaintext[..hdr.ciphertext_len],
+            d
+        );
+        if ok {
+            out_len = hdr.ciphertext_len;
+        }
+    }
+    secure_zero(inout hdr.salt[..]);
+    secure_zero(inout hdr.nonce[..]);
+    secure_zero(inout hdr.tag[..]);
+    secure_zero(inout aad80[..]);
+    secure_zero(inout dek[..]);
+    secure_zero(inout out_plaintext[out_len..]);
+    ok
 }

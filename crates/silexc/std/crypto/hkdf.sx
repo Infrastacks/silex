@@ -279,6 +279,43 @@ pub fn hkdf_expand_label_sha256(
     ok
 }
 
+pub fn hkdf_expand_label_sha256_enclave(
+    let secret: Slice[u8]@enclave,
+    let label: Slice[u8]@enclave,
+    let context: Slice[u8]@enclave,
+    inout okm: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if declassify(
+        label.len == 0usize || label.len > 249usize || context.len > 255usize || okm.len > 8160usize,
+        d
+    ) {
+        if declassify(okm.len > 0usize, d) {
+            secure_zero(inout okm);
+        }
+        return false;
+    }
+    var info: [u8; 514]@enclave = [0u8; 514];
+    let prefix = b"tls13 ";
+    let size = to_be_bytes_u16(okm.len as u16);
+    info[0] = size[0];
+    info[1] = size[1];
+    info[2] = (6usize + label.len) as u8;
+    for i in 0..6 {
+        info[3 + i] = prefix[i];
+    }
+    for i in 0..label.len {
+        info[9 + i] = label[i];
+    }
+    info[9 + label.len] = context.len as u8;
+    for i in 0..context.len {
+        info[10 + label.len + i] = context[i];
+    }
+    let ok = expand256(secret, info[..10 + label.len + context.len], inout okm, d);
+    secure_zero(inout info[..]);
+    ok
+}
+
 // Hash the concatenation of a pad, secret input, info and optional counter.
 fn digest384(
     let pad: Slice[u8]@enclave,
@@ -460,6 +497,43 @@ pub fn hkdf_expand_label_sha384(
 ) -> bool {
     if label.len == 0usize || label.len > 249usize || context.len > 255usize || declassify(okm.len > 12240usize, d) {
         if okm.len > 0usize {
+            secure_zero(inout okm);
+        }
+        return false;
+    }
+    var info: [u8; 514]@enclave = [0u8; 514];
+    let prefix = b"tls13 ";
+    let size = to_be_bytes_u16(okm.len as u16);
+    info[0] = size[0];
+    info[1] = size[1];
+    info[2] = (6usize + label.len) as u8;
+    for i in 0..6 {
+        info[3 + i] = prefix[i];
+    }
+    for i in 0..label.len {
+        info[9 + i] = label[i];
+    }
+    info[9 + label.len] = context.len as u8;
+    for i in 0..context.len {
+        info[10 + label.len + i] = context[i];
+    }
+    let ok = expand384(secret, info[..10 + label.len + context.len], inout okm, d);
+    secure_zero(inout info[..]);
+    ok
+}
+
+pub fn hkdf_expand_label_sha384_enclave(
+    let secret: Slice[u8]@enclave,
+    let label: Slice[u8]@enclave,
+    let context: Slice[u8]@enclave,
+    inout okm: MutSlice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    if declassify(
+        label.len == 0usize || label.len > 249usize || context.len > 255usize || okm.len > 12240usize,
+        d
+    ) {
+        if declassify(okm.len > 0usize, d) {
             secure_zero(inout okm);
         }
         return false;

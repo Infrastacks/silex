@@ -1,6 +1,7 @@
 module std.crypto.ecdsa
 import std.crypto.hkdf {
-    hkdf_extract_sha256
+    hkdf_extract_sha256,
+    hkdf_extract_sha384
 };
 
 import std.crypto.hash {
@@ -517,26 +518,26 @@ fn low(copy x: u64@enclave) -> u8@enclave {
     b[0]
 }
 
-fn scalar(let b: Slice[u8]@enclave) -> [u64; 12]@enclave {
+fn scalar(let b: Slice[u8]@enclave, copy size: usize) -> [u64; 12]@enclave {
     var a: [u64; 12]@enclave = ZERO;
-    for i in 0..32 {
-        let v = from_le_bytes_u64([b[31usize - i], 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]);
+    for i in 0..size {
+        let v = from_le_bytes_u64([b[size - 1 - i], 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]);
         a[i / 4] = a[i / 4] | (v << (((i % 4) * 8) as u64));
     }
     a
 }
 
-fn octets(let a: [u64; 12]@enclave) -> [u8; 32]@enclave {
-    var b: [u8; 32]@enclave = [0u8; 32];
-    for i in 0..32 {
-        b[31usize - i] = low(a[i / 4] >> (((i % 4) * 8) as u64));
+fn octets(let a: [u64; 12]@enclave, copy size: usize) -> [u8; 48]@enclave {
+    var b: [u8; 48]@enclave = [0u8; 48];
+    for i in 0..size {
+        b[size - 1 - i] = low(a[i / 4] >> (((i % 4) * 8) as u64));
     }
     b
 }
 
 fn nonzero(let a: [u64; 12]@enclave) -> u64@enclave {
     var v: u64@enclave = 0u64;
-    for i in 0..8 {
+    for i in 0..12 {
         v = v | a[i];
     }
     wrapping_sub_u64(0u64, v) >> 63
@@ -544,24 +545,24 @@ fn nonzero(let a: [u64; 12]@enclave) -> u64@enclave {
 
 fn valid_scalar(let a: [u64; 12]@enclave, let m: Modulus, let d: cap Declassify) -> bool {
     var borrow: u64@enclave = 0u64;
-    for i in 0..8 {
+    for i in 0..m.count {
         borrow = wrapping_sub_u64(a[i], wrapping_add_u64(m.n[i], borrow)) >> 63;
     }
     declassify((borrow & nonzero(a)) == 1u64, d)
 }
 
-// Input is below 2m, including the carry above bit 255.
+// Input is below 2m, including the carry above the active limbs.
 fn ct_reduce(let a: [u64; 12]@enclave, copy high: u64@enclave, let m: Modulus) -> [u64; 12]@enclave {
     var t: [u64; 12]@enclave = ZERO;
     var borrow: u64@enclave = 0u64;
-    for i in 0..8 {
+    for i in 0..m.count {
         let x = wrapping_sub_u64(a[i], wrapping_add_u64(m.n[i], borrow));
         t[i] = x & 4294967295u64;
         borrow = x >> 63;
     }
-    let keep = low(borrow & (high ^ 1u64));
-    for i in 0..8 {
-        t[i] = ct_select_u64(keep, a[i], t[i]);
+    let keep = to_le_bytes_u64(borrow & (high ^ 1u64));
+    for i in 0..m.count {
+        t[i] = ct_select_u64(keep[0], a[i], t[i]);
     }
     t
 }
@@ -569,7 +570,7 @@ fn ct_reduce(let a: [u64; 12]@enclave, copy high: u64@enclave, let m: Modulus) -
 fn ct_add(let a: [u64; 12]@enclave, let b: [u64; 12]@enclave, let m: Modulus) -> [u64; 12]@enclave {
     var t: [u64; 12]@enclave = ZERO;
     var c: u64@enclave = 0u64;
-    for i in 0..8 {
+    for i in 0..m.count {
         let x = wrapping_add_u64(wrapping_add_u64(a[i], b[i]), c);
         t[i] = x & 4294967295u64;
         c = x >> 32;
@@ -580,14 +581,14 @@ fn ct_add(let a: [u64; 12]@enclave, let b: [u64; 12]@enclave, let m: Modulus) ->
 fn ct_sub(let a: [u64; 12]@enclave, let b: [u64; 12]@enclave, let m: Modulus) -> [u64; 12]@enclave {
     var t: [u64; 12]@enclave = ZERO;
     var c: u64@enclave = 0u64;
-    for i in 0..8 {
+    for i in 0..m.count {
         let x = wrapping_sub_u64(a[i], wrapping_add_u64(b[i], c));
         t[i] = x & 4294967295u64;
         c = x >> 63;
     }
     let borrow = low(c);
     c = 0u64;
-    for i in 0..8 {
+    for i in 0..m.count {
         let x = wrapping_add_u64(wrapping_add_u64(t[i], ct_select_u64(borrow, m.n[i], 0u64)), c);
         t[i] = x & 4294967295u64;
         c = x >> 32;
@@ -598,9 +599,9 @@ fn ct_sub(let a: [u64; 12]@enclave, let b: [u64; 12]@enclave, let m: Modulus) ->
 fn ct_mul(let a: [u64; 12]@enclave, let b: [u64; 12]@enclave, let m: Modulus) -> [u64; 12]@enclave {
     var t: [u64; 12]@enclave = ZERO;
     var high: u64@enclave = 0u64;
-    for i in 0..8 {
+    for i in 0..m.count {
         var c: u64@enclave = 0u64;
-        for j in 0..8 {
+        for j in 0..m.count {
             let v = wrapping_add_u64(wrapping_mul_u64(a[j], b[i]), wrapping_add_u64(t[j], c));
             t[j] = v & 4294967295u64;
             c = v >> 32;
@@ -608,7 +609,7 @@ fn ct_mul(let a: [u64; 12]@enclave, let b: [u64; 12]@enclave, let m: Modulus) ->
         high = wrapping_add_u64(high, c);
         let q = wrapping_mul_u64(t[0], m.factor) & 4294967295u64;
         c = 0u64;
-        for j in 0..8 {
+        for j in 0..m.count {
             let v = wrapping_add_u64(wrapping_mul_u64(m.n[j], q), wrapping_add_u64(t[j], c));
             if j > 0usize {
                 t[j - 1] = v & 4294967295u64;
@@ -616,7 +617,7 @@ fn ct_mul(let a: [u64; 12]@enclave, let b: [u64; 12]@enclave, let m: Modulus) ->
             c = v >> 32;
         }
         high = wrapping_add_u64(high, c);
-        t[7] = high & 4294967295u64;
+        t[m.count - 1] = high & 4294967295u64;
         high = high >> 32;
     }
     ct_reduce(t, high, m)
@@ -632,10 +633,11 @@ fn ct_inverse(let a: [u64; 12]@enclave, let m: Modulus) -> [u64; 12]@enclave {
     var e = m.n;
     e[0] = e[0] - 2u64;
     var t: [u64; 12]@enclave = m.unit;
-    for j in 0..256 {
+    let bits = m.count * 32;
+    for j in 0..bits {
         t = ct_mul(t, t, m);
         // The exponent is public and fixed for each modulus.
-        if bit(e, 255usize - j) {
+        if bit(e, bits - 1 - j) {
             t = ct_mul(t, a, m);
         }
     }
@@ -646,46 +648,90 @@ fn triple_field(let v: [u64; 12]@enclave, let m: Modulus) -> [u64; 12]@enclave {
     ct_add(v, ct_add(v, v, m), m)
 }
 
+// Write into caller-owned slots so that each field operation can reuse
+// the same temporary storage throughout a point addition.
+fn product(
+    inout dst: [u64; 12]@enclave,
+    let a: [u64; 12]@enclave,
+    let b: [u64; 12]@enclave,
+    let m: Modulus
+) {
+    dst = ct_mul(a, b, m);
+}
+
+fn difference(
+    inout dst: [u64; 12]@enclave,
+    let a: [u64; 12]@enclave,
+    let b: [u64; 12]@enclave,
+    let m: Modulus
+) {
+    dst = ct_sub(a, b, m);
+}
+
+fn field_sum(
+    inout dst: [u64; 12]@enclave,
+    let a: [u64; 12]@enclave,
+    let b: [u64; 12]@enclave,
+    let m: Modulus
+) {
+    dst = ct_add(a, b, m);
+}
+
+fn sum_products(
+    inout dst: [u64; 12]@enclave,
+    let a: [u64; 12]@enclave,
+    let b: [u64; 12]@enclave,
+    let c: [u64; 12]@enclave,
+    let d: [u64; 12]@enclave,
+    let m: Modulus
+) {
+    dst = ct_add(ct_mul(a, b, m), ct_mul(c, d, m), m);
+}
+
 // Renes-Costello-Batina Algorithm 1, a = -3. Homogeneous coordinates
 // (X/Z,Y/Z), including the identity (0:1:0), for both add and double.
 fn complete_sum(
+    inout result: Point@enclave,
     let p: Point@enclave,
     let q: Point@enclave,
     let b3: [u64; 12]@enclave,
     let m: Modulus
-) -> Point@enclave {
-    let xx = ct_mul(p.x, q.x, m);
-    let yy = ct_mul(p.y, q.y, m);
-    let zz = ct_mul(p.z, q.z, m);
-    let xy = ct_sub(
-        ct_mul(ct_add(p.x, p.y, m), ct_add(q.x, q.y, m), m),
-        ct_add(xx, yy, m),
-        m
-    );
-    let xz = ct_sub(
-        ct_mul(ct_add(p.x, p.z, m), ct_add(q.x, q.z, m), m),
-        ct_add(xx, zz, m),
-        m
-    );
-    let yz = ct_sub(
-        ct_mul(ct_add(p.y, p.z, m), ct_add(q.y, q.z, m), m),
-        ct_add(yy, zz, m),
-        m
-    );
-    let z = ct_sub(ct_mul(b3, zz, m), triple_field(xz, m), m);
-    let minus_y = ct_sub(yy, z, m);
-    let plus_y = ct_add(yy, z, m);
-    let t = triple_field(ct_sub(xx, zz, m), m);
-    let u = ct_sub(
-        ct_mul(b3, xz, m),
-        triple_field(ct_add(xx, triple_field(zz, m), m), m),
-        m
-    );
-    Point {
-        x: ct_sub(ct_mul(xy, minus_y, m), ct_mul(yz, u, m), m),
-        y: ct_add(ct_mul(minus_y, plus_y, m), ct_mul(t, u, m), m),
-        z: ct_add(ct_mul(yz, plus_y, m), ct_mul(xy, t, m), m)
-    }
+) {
+    var xx: [u64; 12]@enclave = ZERO;
+    var yy: [u64; 12]@enclave = ZERO;
+    var zz: [u64; 12]@enclave = ZERO;
+    var xy: [u64; 12]@enclave = ZERO;
+    var xz: [u64; 12]@enclave = ZERO;
+    var yz: [u64; 12]@enclave = ZERO;
+    product(inout xx, p.x, q.x, m);
+    product(inout yy, p.y, q.y, m);
+    product(inout zz, p.z, q.z, m);
+    sum_products(inout xy, p.x, q.y, p.y, q.x, m);
+    sum_products(inout xz, p.x, q.z, p.z, q.x, m);
+    sum_products(inout yz, p.y, q.z, p.z, q.y, m);
+    var z: [u64; 12]@enclave = ZERO;
+    var minus_y: [u64; 12]@enclave = ZERO;
+    var plus_y: [u64; 12]@enclave = ZERO;
+    // Use the output as scratch until the final three coordinates are ready.
+    // z = 3b*zz - 3*xz, t = 3*(xx - zz), u = 3b*xz - 3*(xx + 3*zz).
+    product(inout result.x, b3, zz, m);
+    result.y = triple_field(xz, m);
+    difference(inout z, result.x, result.y, m);
+    difference(inout minus_y, yy, z, m);
+    field_sum(inout plus_y, yy, z, m);
+    difference(inout yy, xx, zz, m);
+    let t = triple_field(yy, m);
+    product(inout z, b3, xz, m);
+    result.x = triple_field(zz, m);
+    field_sum(inout yy, xx, result.x, m);
+    result.y = triple_field(yy, m);
+    var u: [u64; 12]@enclave = ZERO;
+    difference(inout u, z, result.y, m);
+    product(inout xx, xy, minus_y, m);
+    product(inout zz, yz, u, m);
+    difference(inout result.x, xx, zz, m);
+    sum_products(inout result.y, minus_y, plus_y, t, u, m);
+    sum_products(inout result.z, yz, plus_y, xy, t, m);
 }
 
 fn wipe_point(inout p: Point@enclave) {
@@ -694,40 +740,45 @@ fn wipe_point(inout p: Point@enclave) {
     secure_zero(inout p.z[..]);
 }
 
-fn base_multiple(let k: [u64; 12]@enclave, let c: Curve, let m: Modulus) -> Point@enclave {
-    let g: Point@enclave = Point {
-        x: ct_mul(c.gx, m.squared, m),
-        y: ct_mul(c.gy, m.squared, m),
+fn to_affine(inout p: Point@enclave, let m: Modulus) {
+    var iz = ct_inverse(p.z, m);
+    p.x = ct_normal(ct_mul(p.x, iz, m), m);
+    p.y = ct_normal(ct_mul(p.y, iz, m), m);
+    secure_zero(inout iz[..]);
+    secure_zero(inout p.z[..]);
+}
+
+fn base_multiple(
+    inout p: Point@enclave,
+    let k: [u64; 12]@enclave,
+    let c: Curve,
+    let m: Modulus
+) {
+    // Only the public curve constants use the verification arithmetic.
+    let g = Point {
+        x: mul(c.gx, m.squared, m),
+        y: mul(c.gy, m.squared, m),
         z: m.unit
     };
-    let b3 = triple_field(ct_mul(c.b, m.squared, m), m);
-    var p: Point@enclave = Point {
-        x: ZERO,
-        y: m.unit,
-        z: ZERO
-    };
-    for j in 0..256 {
-        let i = 255usize - j;
+    let b = mul(c.b, m.squared, m);
+    let b3 = add(twice(b, m), b, m);
+    // Caller supplies a zeroed point. Set the homogeneous identity.
+    p.y = m.unit;
+    var a: Point@enclave = g;
+    let bits = c.size * 8;
+    for j in 0..bits {
+        let i = bits - 1 - j;
         let choose = low((k[i / 32] >> ((i % 32) as u64)) & 1u64);
-        var a = complete_sum(p, p, b3, m);
-        var b = complete_sum(a, g, b3, m);
-        for l in 0..8 {
-            p.x[l] = ct_select_u64(choose, b.x[l], a.x[l]);
-            p.y[l] = ct_select_u64(choose, b.y[l], a.y[l]);
-            p.z[l] = ct_select_u64(choose, b.z[l], a.z[l]);
+        complete_sum(inout a, p, p, b3, m);
+        complete_sum(inout p, a, g, b3, m);
+        for l in 0..m.count {
+            p.x[l] = ct_select_u64(choose, p.x[l], a.x[l]);
+            p.y[l] = ct_select_u64(choose, p.y[l], a.y[l]);
+            p.z[l] = ct_select_u64(choose, p.z[l], a.z[l]);
         }
         wipe_point(inout a);
-        wipe_point(inout b);
     }
-    var iz = ct_inverse(p.z, m);
-    let result: Point@enclave = Point {
-        x: ct_normal(ct_mul(p.x, iz, m), m),
-        y: ct_normal(ct_mul(p.y, iz, m), m),
-        z: ZERO
-    };
-    secure_zero(inout iz[..]);
-    wipe_point(inout p);
-    result
+    to_affine(inout p, m);
 }
 
 pub fn ecdsa_p256_public_key(
@@ -739,17 +790,38 @@ pub fn ecdsa_p256_public_key(
     if out_sec1.len != 65usize || !declassify(privkey.len == 32usize, d) {
         return false;
     }
-    let c = curve256();
-    var key = scalar(privkey);
-    let ok = valid_scalar(key, modulus(c.n, 8usize), d);
+    public_key(privkey, inout out_sec1, curve256(), d)
+}
+
+pub fn ecdsa_p384_public_key(
+    let privkey: Slice[u8]@enclave,
+    inout out_sec1: MutSlice[u8],
+    let d: cap Declassify
+) -> bool {
+    secure_zero(inout out_sec1);
+    if out_sec1.len != 97usize || !declassify(privkey.len == 48usize, d) {
+        return false;
+    }
+    public_key(privkey, inout out_sec1, curve384(), d)
+}
+
+fn public_key(
+    let privkey: Slice[u8]@enclave,
+    inout out_sec1: MutSlice[u8],
+    let c: Curve,
+    let d: cap Declassify
+) -> bool {
+    var key = scalar(privkey, c.size);
+    let ok = valid_scalar(key, modulus(c.n, c.size / 4), d);
     if ok {
-        var p = base_multiple(key, c, modulus(c.p, 8usize));
-        var x = octets(p.x);
-        var y = octets(p.y);
+        var p: Point@enclave = infinity();
+        base_multiple(inout p, key, c, modulus(c.p, c.size / 4));
+        var x = octets(p.x, c.size);
+        var y = octets(p.y, c.size);
         out_sec1[0] = 4u8;
-        for i in 0..32 {
+        for i in 0..c.size {
             out_sec1[1 + i] = declassify(x[i], d);
-            out_sec1[33 + i] = declassify(y[i], d);
+            out_sec1[1 + c.size + i] = declassify(y[i], d);
         }
         secure_zero(inout x[..]);
         secure_zero(inout y[..]);
@@ -761,16 +833,19 @@ pub fn ecdsa_p256_public_key(
 
 // DER length and sign padding depend only on the released signature.
 fn emit_integer(
-    let v: [u8; 32]@enclave,
+    let v: [u64; 12]@enclave,
+    copy size: usize,
     inout out: MutSlice[u8],
     let d: cap Declassify
 ) -> usize {
-    var b = [0u8; 32];
-    for i in 0..32 {
-        b[i] = declassify(v[i], d);
+    var encoded = octets(v, size);
+    var b = [0u8; 48];
+    for i in 0..size {
+        b[i] = declassify(encoded[i], d);
     }
+    secure_zero(inout encoded[..]);
     var start = 0usize;
-    while start < 31usize && b[start] == 0u8 {
+    while start < size - 1 && b[start] == 0u8 {
         start = start + 1;
     }
     var pos = 2usize;
@@ -778,13 +853,27 @@ fn emit_integer(
         out[pos] = 0u8;
         pos = pos + 1;
     }
-    for i in start..32 {
+    for i in start..size {
         out[pos] = b[i];
         pos = pos + 1;
     }
     out[0] = 2u8;
     out[1] = (pos - 2) as u8;
     pos
+}
+
+fn signature_s(
+    let k: [u64; 12]@enclave,
+    let key: [u64; 12]@enclave,
+    let z: [u64; 12]@enclave,
+    let r: [u64; 12]@enclave,
+    let m: Modulus
+) -> [u64; 12]@enclave {
+    var inv = ct_inverse(ct_mul(k, m.squared, m), m);
+    // rR * key / R and invR * (z + r*key) / R return ordinary residues.
+    let s = ct_mul(inv, ct_add(z, ct_mul(ct_mul(r, m.squared, m), key, m), m), m);
+    secure_zero(inout inv[..]);
+    s
 }
 
 fn sign_candidate(
@@ -796,17 +885,15 @@ fn sign_candidate(
     inout out: MutSlice[u8],
     let d: cap Declassify
 ) -> usize {
-    var p = base_multiple(k, c, modulus(c.p, 8usize));
+    var p: Point@enclave = infinity();
+    base_multiple(inout p, k, c, modulus(c.p, c.size / 4));
     var r = ct_reduce(p.x, 0u64, m);
     wipe_point(inout p);
-    var inv = ct_inverse(ct_mul(k, m.squared, m), m);
-    // rR * key / R and invR * (z + r*key) / R return ordinary residues.
-    var s = ct_mul(inv, ct_add(z, ct_mul(ct_mul(r, m.squared, m), key, m), m), m);
-    secure_zero(inout inv[..]);
+    var s = signature_s(k, key, z, r, m);
     var n = 0usize;
     if declassify((nonzero(r) & nonzero(s)) == 1u64, d) {
-        let end = 2usize + emit_integer(octets(r), inout out[2..], d);
-        n = end + emit_integer(octets(s), inout out[end..], d);
+        let end = 2usize + emit_integer(r, c.size, inout out[2..], d);
+        n = end + emit_integer(s, c.size, inout out[end..], d);
         out[0] = 48u8;
         out[1] = (n - 2) as u8;
     }
@@ -856,10 +943,10 @@ pub fn ecdsa_p256_sign_rfc6979(
         return false;
     }
     let c = curve256();
-    let m = modulus(c.n, 8usize);
-    var key = scalar(privkey);
+    let m = modulus(c.n, c.size / 4);
+    var key = scalar(privkey, c.size);
     var z = ct_reduce(read_num(digest32), 0u64, m);
-    var h = octets(z);
+    var h = octets(z, c.size);
     var mac: [u8; 32]@enclave = [0u8; 32];
     // V occupies the first 32 bytes, followed by the separator, x and bits2octets(h).
     var data: [u8; 97]@enclave = [1u8; 97];
@@ -879,7 +966,85 @@ pub fn ecdsa_p256_sign_rfc6979(
             ok = reseed(inout mac, inout data, 33usize, d);
         }
         ok = ok && update_v(mac, inout data, d);
-        var k = scalar(data[..32]);
+        var k = scalar(data[..32], c.size);
+        if ok && valid_scalar(k, m, d) {
+            out_len = sign_candidate(k, key, z, c, m, inout out_der, d);
+        }
+        secure_zero(inout k[..]);
+        attempts = attempts + 1;
+    }
+    secure_zero(inout key[..]);
+    secure_zero(inout mac[..]);
+    secure_zero(inout data[..]);
+    secure_zero(inout h[..]);
+    secure_zero(inout z[..]);
+    out_len != 0usize
+}
+
+fn update_v_384(
+    let key: [u8; 48]@enclave,
+    inout data: [u8; 145]@enclave,
+    let d: cap Declassify
+) -> bool {
+    var next: [u8; 48]@enclave = [0u8; 48];
+    let ok = hkdf_extract_sha384(key[..], data[..48], inout next[..], d);
+    for i in 0..48 {
+        data[i] = next[i];
+    }
+    secure_zero(inout next[..]);
+    ok
+}
+
+fn reseed_384(
+    inout key: [u8; 48]@enclave,
+    inout data: [u8; 145]@enclave,
+    copy n: usize,
+    let d: cap Declassify
+) -> bool {
+    var next: [u8; 48]@enclave = [0u8; 48];
+    let ok = hkdf_extract_sha384(key[..], data[..n], inout next[..], d);
+    key = next;
+    secure_zero(inout next[..]);
+    ok && update_v_384(key, inout data, d)
+}
+
+pub fn ecdsa_p384_sign_rfc6979(
+    let privkey: Slice[u8]@enclave,
+    let digest48: Slice[u8],
+    inout out_der: MutSlice[u8],
+    inout out_len: usize,
+    let d: cap Declassify
+) -> bool {
+    out_len = 0usize;
+    secure_zero(inout out_der);
+    if digest48.len != 48usize || out_der.len < 104usize || !declassify(privkey.len == 48usize, d) {
+        return false;
+    }
+    let c = curve384();
+    let m = modulus(c.n, c.size / 4);
+    var key = scalar(privkey, c.size);
+    var z = ct_reduce(read_num(digest48), 0u64, m);
+    var h = octets(z, c.size);
+    var mac: [u8; 48]@enclave = [0u8; 48];
+    // V occupies the first 48 bytes, followed by the separator, x and bits2octets(h).
+    var data: [u8; 145]@enclave = [1u8; 145];
+    for i in 0..48 {
+        data[49 + i] = privkey[i];
+        data[97 + i] = h[i];
+    }
+    var ok = valid_scalar(key, m, d);
+    for j in 0..2 {
+        data[48] = j as u8;
+        ok = ok && reseed_384(inout mac, inout data, 145usize, d);
+    }
+    data[48] = 0u8;
+    var attempts = 0usize;
+    while ok && out_len == 0usize && attempts < 33usize {
+        if attempts > 0usize {
+            ok = reseed_384(inout mac, inout data, 49usize, d);
+        }
+        ok = ok && update_v_384(mac, inout data, d);
+        var k = scalar(data[..48], c.size);
         if ok && valid_scalar(k, m, d) {
             out_len = sign_candidate(k, key, z, c, m, inout out_der, d);
         }

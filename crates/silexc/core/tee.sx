@@ -557,3 +557,94 @@ pub fn parse_snp_cert_table(let raw: Slice[u8]) -> Option[UnverifiedSnpCertTable
     }
     Option::Some(table)
 }
+
+pub const SEALED_BLOB_V1_HEADER_BYTES: usize = 56usize;
+
+pub const SEALED_BLOB_V1_PREFIX_BYTES: usize = 40usize;
+
+pub const SEALED_BLOB_V1_VERSION: u16 = 1u16;
+
+pub const SEALED_BLOB_V1_ALG_HKDF_SHA256_AES256_GCM: u16 = 1u16;
+
+pub const SEALED_BLOB_V1_MAX_BINDING_AAD_BYTES: usize = 4096usize;
+
+pub const SEALED_BLOB_V1_MAX_PLAINTEXT_BYTES: usize = 67_108_864usize;
+
+pub struct UnverifiedSealedBlobHeaderV1 {
+    pub version: u16,
+    pub alg: u16,
+    pub flags: u32,
+    pub salt: [u8; 16],
+    pub nonce: [u8; 12],
+    pub tag: [u8; 16],
+    pub ciphertext_offset: usize,
+    pub ciphertext_len: usize
+}
+
+fn sealed_salt_zero(let salt: Slice[u8]) -> bool {
+    var bits = 0u8;
+    for i in 0..16 {
+        bits = bits | salt[i];
+    }
+    bits == 0u8
+}
+
+pub fn encode_sealed_blob_header_v1(
+    copy alg: u16,
+    let salt: Slice[u8],
+    let nonce: Slice[u8],
+    let tag: Slice[u8],
+    inout out: MutSlice[u8]
+) -> bool {
+    if alg != SEALED_BLOB_V1_ALG_HKDF_SHA256_AES256_GCM || salt.len != 16usize || nonce.len != 12usize || tag.len != 16usize || out.len < SEALED_BLOB_V1_HEADER_BYTES || sealed_salt_zero(salt) {
+        secure_zero(inout out);
+        return false;
+    }
+    let magic = b"SXSB";
+    let version = to_le_bytes_u16(SEALED_BLOB_V1_VERSION);
+    let algorithm = to_le_bytes_u16(alg);
+    for i in 0..4 {
+        out[i] = magic[i];
+        out[8 + i] = 0u8;
+    }
+    for i in 0..2 {
+        out[4 + i] = version[i];
+        out[6 + i] = algorithm[i];
+    }
+    for i in 0..16 {
+        out[12 + i] = salt[i];
+        out[40 + i] = tag[i];
+    }
+    for i in 0..12 {
+        out[28 + i] = nonce[i];
+    }
+    true
+}
+
+pub fn parse_sealed_blob_header_v1(let blob: Slice[u8]) -> Option[UnverifiedSealedBlobHeaderV1] {
+    if blob.len < SEALED_BLOB_V1_HEADER_BYTES || blob.len - SEALED_BLOB_V1_HEADER_BYTES > SEALED_BLOB_V1_MAX_PLAINTEXT_BYTES {
+        return Option::None;
+    }
+    let magic = b"SXSB";
+    for i in 0..4 {
+        if blob[i] != magic[i] {
+            return Option::None;
+        }
+    }
+    let version = from_le_bytes_u16(block[2](blob, 4));
+    let alg = from_le_bytes_u16(block[2](blob, 6));
+    let flags = from_le_bytes_u32(block[4](blob, 8));
+    if version != SEALED_BLOB_V1_VERSION || alg != SEALED_BLOB_V1_ALG_HKDF_SHA256_AES256_GCM || flags != 0u32 || sealed_salt_zero(blob[12..28]) {
+        return Option::None;
+    }
+    Option::Some(UnverifiedSealedBlobHeaderV1 {
+        version: version,
+        alg: alg,
+        flags: flags,
+        salt: block[16](blob, 12),
+        nonce: block[12](blob, 28),
+        tag: block[16](blob, 40),
+        ciphertext_offset: SEALED_BLOB_V1_HEADER_BYTES,
+        ciphertext_len: blob.len - SEALED_BLOB_V1_HEADER_BYTES
+    })
+}

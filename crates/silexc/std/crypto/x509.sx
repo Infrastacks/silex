@@ -1211,6 +1211,35 @@ fn trust_domain(let domain: Slice[u8]) -> bool {
     true
 }
 
+pub fn x509_valid_trust_domain(let domain: Slice[u8]) -> bool {
+    trust_domain(domain)
+}
+
+fn valid_workload(let domain: Slice[u8], let path: Slice[u8]) -> bool {
+    if !trust_domain(domain) {
+        return false;
+    }
+    if path.len == 0usize {
+        return true;
+    }
+    if path.len > 2048usize - 9usize - domain.len {
+        return false;
+    }
+    let prefix = b"spiffe://";
+    var uri = [0u8; 2048];
+    for i in 0..9 {
+        uri[i] = prefix[i];
+    }
+    for i in 0..domain.len {
+        uri[9 + i] = domain[i];
+    }
+    let start = 9usize + domain.len;
+    for i in 0..path.len {
+        uri[start + i] = path[i];
+    }
+    spiffe_path(uri[..start + path.len]) == start
+}
+
 // Return the first path slash, or zero for an invalid workload ID.
 fn spiffe_path(let uri: Slice[u8]) -> usize {
     let prefix = b"spiffe://";
@@ -1292,6 +1321,10 @@ fn leaf_key(let current: Cert, copy require_eku: bool) -> Result[X509LeafKey, X5
     if (require_eku && !current.policy.explicit_eku) || !current.policy.permitted || (current.policy.usage && !current.policy.sign) || current.policy.ca || current.policy.cert_sign {
         return Result::Err(X509Error::Usage);
     }
+    Result::Ok(key_ranges(current))
+}
+
+fn key_ranges(let current: Cert) -> X509LeafKey {
     let kind = parsed_kind(current);
     let leaf = X509LeafKey {
         kind: kind,
@@ -1304,7 +1337,7 @@ fn leaf_key(let current: Cert, copy require_eku: bool) -> Result[X509LeafKey, X5
             len: current.key.end - current.key.off
         }
     };
-    Result::Ok(leaf)
+    leaf
 }
 
 pub enum X509Step {
@@ -1324,7 +1357,8 @@ pub struct X509ChainVerifier {
     client: bool,
     require_eku: bool,
     verified_anchor: u8,
-    done: bool
+    done: bool,
+    spiffe_server: bool
 }
 
 // One-based SPIFFE mask position. Zero means no verified pin in positions 1 through 4.
@@ -1344,25 +1378,65 @@ pub fn x509_verify_init() -> X509ChainVerifier {
         client: false,
         require_eku: false,
         verified_anchor: 0u8,
-        done: false
+        done: false,
+        spiffe_server: false
     }
 }
 
+fn strict_ca(let ca: Cert) -> bool {
+    ca.v3 && ca.policy.ca && ca.policy.cert_sign
+}
+
+// Keep leaf decoding temporaries off the issuer signature verification stack.
+fn start_leaf(
+    inout state: X509ChainVerifier,
+    let b: Slice[u8],
+    let host: Slice[u8],
+    let workload: Slice[u8],
+    copy ip: bool,
+    copy now: u64
+) -> Result[bool, X509Error] {
+    if state.spiffe_server {
+        var uris = uri_scan();
+        let cert = parse_with_uris(b, b[..0], true, now, false, true, false, inout uris, false)?;
+        let policy = cert.policy;
+        if !policy.explicit_eku || !policy.permitted || policy.ca || policy.cert_sign || policy.crl_sign || !policy.sign {
+            return Result::Err(X509Error::Usage);
+        }
+        if uris.count != 1usize {
+            return Result::Err(X509Error::Identity);
+        }
+        let uri = b[uris.start..uris.end];
+        let path = spiffe_path(uri);
+        if path == 0usize || !ct_eq(uri[9..path], host) || (workload.len > 0usize && !ct_eq(uri[path..], workload)) {
+            return Result::Err(X509Error::Identity);
+        }
+        state.leaf = Option::Some(key_ranges(cert));
+        state.current = Option::Some(cert);
+    } else {
+        let cert = parse(b, host, ip, now, false, true, state.client)?;
+        state.leaf = Option::Some(leaf_key(cert, state.require_eku)?);
+        state.current = Option::Some(cert);
+    }
+    Result::Ok(true)
+}
+
+// True means an anchor verified the chain. False requests another poll.
 fn advance(
     inout state: X509ChainVerifier,
     let chain: Slice[u8],
     let lengths: Slice[usize],
     let anchors: Slice[u8],
     let anchor_lengths: Slice[usize],
-    copy client: bool,
+    let workload: Slice[u8],
     let host: Slice[u8],
     copy ip: bool,
     copy now_utc_secs: u64
-) -> Result[X509Step, X509Error] {
+) -> Result[bool, X509Error] {
     if lengths.len == 0usize || lengths.len > X509_MAX_CHAIN_CERTS || chain.len > X509_MAX_CHAIN_BYTES || !bounded(chain, lengths) || !bounded(anchors, anchor_lengths) {
         return Result::Err(X509Error::Bounds);
     }
-    if !client && ((ip && host.len != 4usize && host.len != 16usize) || (!ip && !dns(host, false))) {
+    if !state.spiffe_server && !state.client && ((ip && host.len != 4usize && host.len != 16usize) || (!ip && !dns(host, false))) {
         return Result::Err(X509Error::Identity);
     }
     if now_utc_secs > 253402300799u64 {
@@ -1372,16 +1446,13 @@ fn advance(
     let start = state.start;
     let end = start + lengths[state.index];
     let b = chain[start..end];
+    if state.index == 0usize && state.pin == 0usize {
+        let _ = start_leaf(inout state, b, host, workload, ip, now)?;
+    }
     let current = match state.current {
         Option::Some(c) => c,
-        Option::None => parse(b, host, ip, now, false, true, client)?
+        Option::None => return Result::Err(X509Error::Path)
     };
-    let leaf = match state.leaf {
-        Option::Some(k) => k,
-        Option::None => leaf_key(current, state.require_eku)?
-    };
-    state.current = Option::Some(current);
-    state.leaf = Option::Some(leaf);
     let issuer = b[current.issuer.start..current.issuer.end];
     var count = state.below;
     if state.index > 0usize && !ct_eq(issuer, b[current.subject.start..current.subject.end]) {
@@ -1392,21 +1463,21 @@ fn advance(
         state.offset = p + anchor_lengths[i];
         state.pin = i + 1;
         let pin = anchors[p..state.offset];
-        if ct_eq(b, pin) && (state.index == 0usize || anchor_ok(current, state.below)) {
-            return Result::Ok(X509Step::Verified(leaf));
+        if (!state.spiffe_server || (state.index > 0usize && strict_ca(current))) && ct_eq(b, pin) && (state.index == 0usize || anchor_ok(current, state.below)) {
+            return Result::Ok(true);
         }
         let candidate = match issuer_matches(pin, issuer) {
             Ok(same) => same,
             Err(_) => false
         };
         if candidate {
-            match parse(pin, host, ip, now, true, true, client) {
+            match parse(pin, host, ip, now, true, true, state.client) {
                 Ok(ca) => {
-                    if anchor_ok(ca, count) {
+                    if (!state.spiffe_server || strict_ca(ca)) && anchor_ok(ca, count) {
                         if link(b, current, pin, ca) {
-                            return Result::Ok(X509Step::Verified(leaf));
+                            return Result::Ok(true);
                         }
-                        return Result::Ok(X509Step::Continue);
+                        return Result::Ok(false);
                     }
                 },
                 Err(_) => {}
@@ -1418,7 +1489,7 @@ fn advance(
         return Result::Err(X509Error::Untrusted);
     }
     let parent = chain[end..end + lengths[next]];
-    let ca = parse(parent, host, ip, now, false, true, client)?;
+    let ca = parse(parent, host, ip, now, false, true, state.client)?;
     if !ca.policy.ca || !ca.policy.cert_sign || ca.policy.path < count || !ca.policy.permitted {
         return Result::Err(X509Error::Path);
     }
@@ -1431,7 +1502,7 @@ fn advance(
     state.below = count;
     state.pin = 0usize;
     state.offset = 0usize;
-    Result::Ok(X509Step::Continue)
+    Result::Ok(false)
 }
 
 // Supply the same immutable inputs until a terminal result. Each step tries at most one signature.
@@ -1503,16 +1574,84 @@ pub fn x509_verify_step_policy(
         X509Purpose::Client => true,
         X509Purpose::Server => false
     };
+    verify_step(
+        inout state,
+        chain,
+        lengths,
+        anchors,
+        anchor_lengths,
+        client,
+        require_eku,
+        false,
+        host,
+        host[..0],
+        ip,
+        now_utc_secs
+    )
+}
+
+// Keep all inputs fixed across polls. An empty path allows every workload in the domain.
+pub fn x509_verify_step_server_spiffe(
+    inout state: X509ChainVerifier,
+    let chain: Slice[u8],
+    let lengths: Slice[usize],
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    let expected_trust_domain: Slice[u8],
+    let expected_workload_path: Slice[u8],
+    copy now_utc_secs: u64
+) -> X509Step {
+    verify_step(
+        inout state,
+        chain,
+        lengths,
+        anchors,
+        anchor_lengths,
+        false,
+        true,
+        true,
+        expected_trust_domain,
+        expected_workload_path,
+        true,
+        now_utc_secs
+    )
+}
+
+fn verify_step(
+    inout state: X509ChainVerifier,
+    let chain: Slice[u8],
+    let lengths: Slice[usize],
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    copy client: bool,
+    copy require_eku: bool,
+    copy spiffe_server: bool,
+    let host: Slice[u8],
+    let workload: Slice[u8],
+    copy ip: bool,
+    copy now_utc_secs: u64
+) -> X509Step {
+    state.verified_anchor = 0u8;
     if state.index != 0usize || state.pin != 0usize {
-        if state.client != client || state.require_eku != require_eku {
+        if state.spiffe_server != spiffe_server || state.client != client || state.require_eku != require_eku {
             state.done = true;
         }
     }
     state.require_eku = require_eku;
     state.client = client;
     if state.done {
-        state.verified_anchor = 0u8;
         return X509Step::Err(X509Error::Path);
+    }
+    state.spiffe_server = spiffe_server;
+    if spiffe_server {
+        if anchor_lengths.len == 0usize || anchor_lengths.len > 4usize {
+            state.done = true;
+            return X509Step::Err(X509Error::Bounds);
+        }
+        if !valid_workload(host, workload) {
+            state.done = true;
+            return X509Step::Err(X509Error::Identity);
+        }
     }
     match advance(
         inout state,
@@ -1520,29 +1659,57 @@ pub fn x509_verify_step_policy(
         lengths,
         anchors,
         anchor_lengths,
-        client,
+        workload,
         host,
         ip,
         now_utc_secs
     ) {
-        Ok(step) => match step {
-            X509Step::Continue => X509Step::Continue,
-            X509Step::Verified(key) => {
-                state.done = true;
-                state.verified_anchor = 0u8;
-                if state.pin >= 1usize && state.pin <= 4usize {
-                    state.verified_anchor = state.pin as u8;
-                }
-                X509Step::Verified(key)
-            },
-            X509Step::Err(e) => {
-                state.done = true;
-                X509Step::Err(e)
+        Ok(verified) => {
+            if !verified {
+                return X509Step::Continue;
             }
+            state.done = true;
+            let key = match state.leaf {
+                Option::Some(k) => k,
+                Option::None => return X509Step::Err(X509Error::Path)
+            };
+            if state.pin >= 1usize && state.pin <= 4usize {
+                state.verified_anchor = state.pin as u8;
+            }
+            X509Step::Verified(key)
         },
         Err(e) => {
             state.done = true;
             X509Step::Err(e)
+        }
+    }
+}
+
+// An empty path authorizes every valid workload in the expected trust domain.
+pub fn x509_verify_chain_server_spiffe(
+    let chain: Slice[u8],
+    let lengths: Slice[usize],
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    let expected_trust_domain: Slice[u8],
+    let expected_workload_path: Slice[u8],
+    copy now_utc_secs: u64
+) -> Result[X509LeafKey, X509Error] {
+    var state = x509_verify_init();
+    loop {
+        match x509_verify_step_server_spiffe(
+            inout state,
+            chain,
+            lengths,
+            anchors,
+            anchor_lengths,
+            expected_trust_domain,
+            expected_workload_path,
+            now_utc_secs
+        ) {
+            X509Step::Continue => {},
+            X509Step::Verified(key) => return Result::Ok(key),
+            X509Step::Err(e) => return Result::Err(e)
         }
     }
 }

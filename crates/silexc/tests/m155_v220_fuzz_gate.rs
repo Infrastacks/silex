@@ -4874,6 +4874,8 @@ distinguished_name=d
             };
             let mut output = vec![FILL; ROOM];
             output[..ID_AT].fill(0);
+            output[ID_AT..164].fill(0);
+            output[LEAF_AT..].fill(0);
             if peer {
                 output[..32].copy_from_slice(&digest(leaf));
                 output[32..34].copy_from_slice(&u16::try_from(leaf.len()).unwrap().to_le_bytes());

@@ -68,6 +68,9 @@ import std.crypto.x509 {
     X509EkuPolicy,
     X509Error,
     x509_extract_spiffe_id,
+    x509_valid_spiffe_id,
+    x509_valid_trust_domain,
+    x509_verify_step_server_spiffe,
     x509_verify_step_policy
 };
 
@@ -148,6 +151,7 @@ pub struct TlsWireBuf {
     cert_schemes: [usize; 7],
     client_verified: bool,
     server: bool,
+    spiffe_server: bool,
     phase: usize,
     suite: usize,
     random: [u8; 32],
@@ -198,6 +202,7 @@ pub fn tls_wire() -> TlsWireBuf {
         cert_schemes: [0usize; 7],
         client_verified: false,
         server: false,
+        spiffe_server: false,
         phase: 0usize,
         suite: 0usize,
         random: [0u8; 32],
@@ -289,6 +294,7 @@ fn clear_handshake(inout w: TlsWireBuf) {
     w.count = 0usize;
     w.total = 0usize;
     w.server = false;
+    w.spiffe_server = false;
     w.phase = 0usize;
     w.suite = 0usize;
     w.sid_len = 0usize;
@@ -636,6 +642,175 @@ fn pinned_init(
         _ => ()
     };
     step
+}
+
+fn spiffe_verification_digest(
+    let w: TlsWireBuf,
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    let domain: Slice[u8],
+    let path: Slice[u8],
+    copy mask: u8,
+    copy now_utc_secs: u64
+) -> [u8; 32] {
+    var h = sha256_init();
+    var mode = [0u8, 6u8];
+    if w.require_client_auth {
+        mode[1] = 7u8;
+    }
+    sha256_update(inout h, mode[..]);
+    commit_number(inout h, scheme(w.sign_kind) as u64);
+    commit_number(inout h, anchors.len as u64);
+    sha256_update(inout h, anchors);
+    commit_number(inout h, anchor_lengths.len as u64);
+    for i in 0..anchor_lengths.len {
+        commit_number(inout h, anchor_lengths[i] as u64);
+    }
+    commit_number(inout h, domain.len as u64);
+    sha256_update(inout h, domain);
+    commit_number(inout h, path.len as u64);
+    sha256_update(inout h, path);
+    commit_number(inout h, mask as u64);
+    commit_number(inout h, now_utc_secs);
+    let digest = sha256_finalize(h);
+    sha256_wipe(inout h);
+    digest
+}
+
+fn valid_spiffe_inputs(
+    let anchors: Slice[u8],
+    let lengths: Slice[usize],
+    let domain: Slice[u8],
+    let path: Slice[u8],
+    copy mask: u8
+) -> bool {
+    if lengths.len == 0usize || lengths.len > 4usize || anchors.len > 24576usize {
+        return false;
+    }
+    if mask == 0u8 || mask > 15u8 || (mask as usize) >= (1usize << lengths.len) {
+        return false;
+    }
+    var remaining = anchors.len;
+    for i in 0..lengths.len {
+        if lengths[i] == 0usize || lengths[i] > 8192usize || lengths[i] > remaining {
+            return false;
+        }
+        remaining = remaining - lengths[i];
+    }
+    if remaining != 0usize || !x509_valid_trust_domain(domain) {
+        return false;
+    }
+    if path.len == 0usize {
+        return true;
+    }
+    if path.len > 2048usize - 9usize - domain.len || path[0] != 47u8 {
+        return false;
+    }
+    let prefix = b"spiffe://";
+    var uri = [0u8; 2048];
+    move_bytes(inout uri[..9], prefix[..]);
+    move_bytes(inout uri[9..], domain);
+    let start = 9usize + domain.len;
+    move_bytes(inout uri[start..], path);
+    x509_valid_spiffe_id(uri[..start + path.len])
+}
+
+fn spiffe_init(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    inout entropy: [u8; 64]@enclave,
+    copy mutual: bool,
+    copy kind: TlsSignKeyKind,
+    let anchors: Slice[u8],
+    let lengths: Slice[usize],
+    let domain: Slice[u8],
+    let path: Slice[u8],
+    copy mask: u8,
+    copy now: u64,
+    let d: cap Declassify
+) -> TlsStep {
+    if !valid_spiffe_inputs(anchors, lengths, domain, path, mask) {
+        secure_zero(inout entropy[..]);
+        return fail(inout w, inout s, TlsError::State, 0u8, d);
+    }
+    match init(inout w, inout s, inout entropy, false, d) {
+        TlsStep::Continue => {
+            w.spiffe_server = true;
+            w.require_client_eku = true;
+            w.require_client_auth = mutual;
+            w.sign_kind = kind;
+            w.pinned = true;
+            w.pin = spiffe_verification_digest(w, anchors, lengths, domain, path, mask, now);
+            TlsStep::Continue
+        },
+        TlsStep::Failed(e) => {
+            secure_zero(inout entropy[..]);
+            fail(inout w, inout s, e, 0u8, d)
+        },
+        _ => {
+            secure_zero(inout entropy[..]);
+            fail(inout w, inout s, TlsError::State, 0u8, d)
+        }
+    }
+}
+
+// An empty expected_workload_path authorizes every valid workload in the trust domain.
+pub fn tls_client_init_spiffe_strict(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    inout entropy: [u8; 64]@enclave,
+    let server_anchors: Slice[u8],
+    let server_anchor_lengths: Slice[usize],
+    let expected_trust_domain: Slice[u8],
+    let expected_workload_path: Slice[u8],
+    copy allowed_anchor_mask: u8,
+    copy now_utc_secs: u64,
+    let d: cap Declassify
+) -> TlsStep {
+    spiffe_init(
+        inout w,
+        inout s,
+        inout entropy,
+        false,
+        TlsSignKeyKind::Ed25519,
+        server_anchors,
+        server_anchor_lengths,
+        expected_trust_domain,
+        expected_workload_path,
+        allowed_anchor_mask,
+        now_utc_secs,
+        d
+    )
+}
+
+// An empty expected_workload_path authorizes every valid workload in the trust domain.
+pub fn tls_client_init_mtls_spiffe_strict(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    inout entropy: [u8; 64]@enclave,
+    copy client_sign_kind: TlsSignKeyKind,
+    let server_anchors: Slice[u8],
+    let server_anchor_lengths: Slice[usize],
+    let expected_trust_domain: Slice[u8],
+    let expected_workload_path: Slice[u8],
+    copy allowed_anchor_mask: u8,
+    copy now_utc_secs: u64,
+    let d: cap Declassify
+) -> TlsStep {
+    spiffe_init(
+        inout w,
+        inout s,
+        inout entropy,
+        true,
+        client_sign_kind,
+        server_anchors,
+        server_anchor_lengths,
+        expected_trust_domain,
+        expected_workload_path,
+        allowed_anchor_mask,
+        now_utc_secs,
+        d
+    )
 }
 
 pub fn tls_server_init(
@@ -2058,6 +2233,9 @@ pub fn tls_client_step(
         anchor_lengths[..0],
         empty[..0],
         false,
+        false,
+        host[..0],
+        0u8,
         d
     )
 }
@@ -2087,6 +2265,75 @@ pub fn tls_client_step_mtls(
         client_lengths,
         client_key,
         true,
+        false,
+        host[..0],
+        0u8,
+        d
+    )
+}
+
+// An empty expected_workload_path authorizes every valid workload in the trust domain.
+pub fn tls_client_step_spiffe(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    let server_anchors: Slice[u8],
+    let server_anchor_lengths: Slice[usize],
+    let expected_trust_domain: Slice[u8],
+    let expected_workload_path: Slice[u8],
+    copy allowed_anchor_mask: u8,
+    copy now_utc_secs: u64,
+    let d: cap Declassify
+) -> TlsStep {
+    let empty: [u8; 1]@enclave = [0u8; 1];
+    client_poll(
+        inout w,
+        inout s,
+        server_anchors,
+        server_anchor_lengths,
+        expected_trust_domain,
+        true,
+        now_utc_secs,
+        server_anchors[..0],
+        server_anchor_lengths[..0],
+        empty[..0],
+        false,
+        true,
+        expected_workload_path,
+        allowed_anchor_mask,
+        d
+    )
+}
+
+// An empty expected_workload_path authorizes every valid workload in the trust domain.
+pub fn tls_client_step_mtls_spiffe(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    let server_anchors: Slice[u8],
+    let server_anchor_lengths: Slice[usize],
+    let expected_trust_domain: Slice[u8],
+    let expected_workload_path: Slice[u8],
+    copy allowed_anchor_mask: u8,
+    copy now_utc_secs: u64,
+    let client_chain: Slice[u8],
+    let client_lengths: Slice[usize],
+    let client_key: Slice[u8]@enclave,
+    let d: cap Declassify
+) -> TlsStep {
+    client_poll(
+        inout w,
+        inout s,
+        server_anchors,
+        server_anchor_lengths,
+        expected_trust_domain,
+        true,
+        now_utc_secs,
+        client_chain,
+        client_lengths,
+        client_key,
+        true,
+        true,
+        expected_workload_path,
+        allowed_anchor_mask,
         d
     )
 }
@@ -2103,15 +2350,25 @@ fn client_poll(
     let client_lengths: Slice[usize],
     let client_key: Slice[u8]@enclave,
     copy mutual: bool,
+    copy spiffe: bool,
+    let workload: Slice[u8],
+    copy mask: u8,
     let d: cap Declassify
 ) -> TlsStep {
+    if w.spiffe_server != spiffe || (spiffe && (!w.pinned || !w.require_client_eku)) {
+        return fail(inout w, inout s, TlsError::State, 80u8, d);
+    }
     if w.phase == OPEN && (w.closing || w.sent_close) {
         return TlsStep::Failed(TlsError::State);
     }
     if w.server || w.require_client_auth != mutual || w.phase == 0usize || w.phase >= CLOSED || (mutual && !w.pinned) {
         return fail(inout w, inout s, TlsError::State, 80u8, d);
     }
-    let actual = verification_digest(w, anchors, anchor_lengths, host, ip, now_utc_secs);
+    let actual = if spiffe {
+        spiffe_verification_digest(w, anchors, anchor_lengths, host, workload, mask, now_utc_secs)
+    } else {
+        verification_digest(w, anchors, anchor_lengths, host, ip, now_utc_secs)
+    };
     if w.pinned && !ct_eq(w.pin[..], actual[..]) {
         return fail(inout w, inout s, TlsError::State, 0u8, d);
     }
@@ -2136,7 +2393,18 @@ fn client_poll(
         }
         w.phase = EXTENSIONS;
     } else if w.phase == VERIFY_CHAIN {
-        return verify_peer(inout w, inout s, anchors, anchor_lengths, host, ip, now_utc_secs, d);
+        return verify_peer(
+            inout w,
+            inout s,
+            anchors,
+            anchor_lengths,
+            host,
+            ip,
+            now_utc_secs,
+            workload,
+            mask,
+            d
+        );
     } else if w.phase == CLIENT_CERT || w.phase == CLIENT_SIGNATURE || w.phase == CLIENT_FINISH {
         if !flight(inout w, inout s, client_chain, client_lengths, client_key, d) {
             return fail(inout w, inout s, TlsError::Authentication, 80u8, d);
@@ -2241,6 +2509,8 @@ fn server_poll(
             client_anchors[..0],
             false,
             now_utc_secs,
+            client_anchors[..0],
+            0u8,
             d
         );
     }
@@ -2271,6 +2541,8 @@ fn verify_peer(
     let host: Slice[u8],
     copy ip: bool,
     copy now_utc_secs: u64,
+    let workload: Slice[u8],
+    copy mask: u8,
     let d: cap Declassify
 ) -> TlsStep {
     var purpose = X509Purpose::Server;
@@ -2281,23 +2553,41 @@ fn verify_peer(
     if w.require_client_eku {
         eku_policy = X509EkuPolicy::RequireExplicit;
     }
-    match x509_verify_step_policy(
-        inout w.verifier,
-        w.chain[..w.total],
-        w.lengths[..w.count],
-        anchors,
-        anchor_lengths,
-        purpose,
-        eku_policy,
-        host,
-        ip,
-        now_utc_secs
-    ) {
+    let step = if w.spiffe_server {
+        x509_verify_step_server_spiffe(
+            inout w.verifier,
+            w.chain[..w.total],
+            w.lengths[..w.count],
+            anchors,
+            anchor_lengths,
+            host,
+            workload,
+            now_utc_secs
+        )
+    } else {
+        x509_verify_step_policy(
+            inout w.verifier,
+            w.chain[..w.total],
+            w.lengths[..w.count],
+            anchors,
+            anchor_lengths,
+            purpose,
+            eku_policy,
+            host,
+            ip,
+            now_utc_secs
+        )
+    };
+    match step {
         X509Step::Continue => {},
         X509Step::Verified(key) => {
+            let anchor = x509_verified_anchor(w.verifier);
+            if w.spiffe_server && (anchor < 1u8 || anchor > 4u8 || (mask & (1u8 << (anchor - 1u8))) == 0u8) {
+                return fail(inout w, inout s, TlsError::Authentication, 48u8, d);
+            }
             w.leaf = Option::Some(key);
             w.phase = SIGNATURE;
-            w.verified_anchor = x509_verified_anchor(w.verifier);
+            w.verified_anchor = anchor;
             if w.server {
                 w.phase = CLIENT_SIGNATURE;
             }
@@ -2408,6 +2698,7 @@ pub fn tls_server_peer_spiffe_id(
     inout out: MutSlice[u8],
     inout out_len: usize
 ) -> Result[bool, X509Error] {
+    secure_zero(inout out);
     out_len = 0usize;
     if !authenticated_server(w) || !w.require_client_eku {
         return Result::Err(X509Error::Path);
@@ -2416,6 +2707,7 @@ pub fn tls_server_peer_spiffe_id(
 }
 
 pub fn tls_server_peer_leaf_der(let w: TlsWireBuf, inout out: MutSlice[u8], inout out_len: usize) -> bool {
+    secure_zero(inout out);
     out_len = 0usize;
     if !authenticated_server(w) || w.lengths[0] > out.len {
         return false;
