@@ -226,10 +226,19 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 - **M150** shipped stricter checks of SEV-SNP report flags and chip IDs, Blackwell `DiceTcbInfo` masks and the SPDM opaque version.
 - **M151** shipped the three-lane seeded release gate with 138 named mutants in 8 groups, stack calibration and ceilings on three targets, CI and release parity, version update and documentation.
 
-## Release 22 — `v2.20.0+` planned
+## Release 22 — `v2.20.0` shipped (M152–M155)
 
-These items are deferred from `v2.19.0`:
+- **M152** shipped wiped SHA-256, SHA-384 and SHA-512 for `@enclave` data, HMAC and HKDF with `@enclave` messages, and AES-128-GCM with `@enclave` plaintext. HMAC limits each input to 64 MiB (`HKDF_MAX_INPUT_BYTES`) and has no limit on the total. Only HKDF-Expand also limits the total work of a call to 64 MiB of compression blocks (1,048,576 for SHA-256 or 524,288 for SHA-384).
+- **M153** shipped two sealed SEV-SNP verifiers that take the host's certificate table, with a caller-pinned ARK and a mandatory CRL.
+- **M154** shipped strict TLS clients that require an explicit `serverAuth` usage, and accessors for the SPIFFE ID and the leaf certificate of the server.
+- **M155** shipped the three-lane seeded release gate with 78 named mutants in 8 groups, 17 new stack ceilings, CI and release parity, version update and documentation.
 
+## Release 23 — `v2.21.0+` planned
+
+These items are deferred from `v2.20.0`:
+
+- **Report verification inside one guest:** The full SEV-SNP certificate chain check in a single freestanding IGVM image. Tests now split it, because of the instruction limit of the interpreter and the stack of the guest.
+- **SPIFFE servers without a DNS name or IP address:** Certificates with only a URI SAN. They need a trust domain check during the TLS handshake.
 - **SEV-SNP key messages after version 1:** Later `MSG_KEY_REQ` and `MSG_KEY_RSP` versions, after a test with physical firmware.
 
 - **Physical silicon CI:** KVM AMD SEV-SNP and Intel TDX boot tests, NVIDIA H100/B200 CUDA, NVML and Vulkan tests, and execution on AVX-VNNI-INT8 and AVX-512 VNNI CPUs.

@@ -2325,7 +2325,9 @@ fn authenticated_peer(let w: TlsWireBuf) -> bool {
 
 // Positions 1 to 4 correspond to the SPIFFE mask bits. Zero means no
 // authenticated open peer or an anchor in position 5 or later. Keep the
-// same immutable bundle from handshake through authorization.
+// same immutable bundle from handshake through authorization. A server exports
+// the client leaf DER with tls_peer_leaf_der, and a client exports the server
+// leaf DER with tls_server_peer_leaf_der.
 pub fn tls_peer_anchor_index(let w: TlsWireBuf) -> u8 {
     if authenticated_peer(w) && w.verified_anchor >= 1u8 && w.verified_anchor <= 4u8 {
         return w.verified_anchor;

@@ -2,7 +2,7 @@
 
 > Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
 
-**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.19.0`)
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.20.0`)
 
 The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
 
@@ -17,10 +17,20 @@ Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use th
 - [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
 - [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
 - [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
-- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.19.0`.
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.20.0`.
 - [Flagship Standalone Proof (`examples/silex-shell/`)](examples/silex-shell/README.md) — End-to-end capability-isolated proxy, kernel-confined worker, and pure-Silex RFC 8032 Ed25519 receipt signer.
 
 ## Highlights
+
+Silex `v2.20.0` completes the `@enclave` cryptography, verifies SEV-SNP reports directly from the host's certificate table, and lets a TLS client check the SPIFFE identity of a server (M152–M155).
+
+- `std.crypto.hash` hashes `@enclave` data with SHA-256, SHA-384 and SHA-512 without any capability. HMAC and HKDF accept `@enclave` messages, and AES-128-GCM can encrypt from and decrypt into `@enclave` memory.
+- `verify_sev_snp_report_with_cert_table` and `verify_sev_snp_report_with_vlek_cert_table` take the table from an extended guest request. You must supply the ARK and a current CRL. The entries of the host for these two are never trusted.
+- `tls_client_init_pinned_strict` and `tls_client_init_mtls_strict` require an explicit `serverAuth` usage. After the handshake, `tls_server_peer_spiffe_id` returns the SPIFFE ID of the server for the trust domain and the anchors that you allow. The server certificate still needs a matching DNS name or IP address.
+- Tests compare the functions with OpenSSL 3, and 78 named mutants must fail specific checks. The SEV-SNP exchange is tested in two parts, not in one guest. No physical SEV-SNP, TDX or GPU hardware was used. See the [security architecture](docs/SECURITY_ARCHITECTURE.md) for the limits of each feature.
+- The [release measurements](docs/BENCHMARKS.md) show no change in the pinned boot images, `par_q4_matmul` (70,392 B on macOS Arm64), `TlsWireBuf` (108,416 B) or the GPU verifier stack (57,728 B). All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
+
+### Earlier releases
 
 Silex `v2.19.0` lets a confidential guest protect its data at rest with a key that only its own measured image can derive (M148–M151).
 
@@ -28,9 +38,7 @@ Silex `v2.19.0` lets a confidential guest protect its data at rest with a key th
 - `snp_channel_seal_key_request` and `snp_channel_open_key_response` get a derived key from the AMD secure processor over the encrypted guest channel. The request always binds the guest policy and the launch measurement.
 - The attestation verifiers reject reserved report flags, masked or zero chip IDs, and Blackwell certificates with an incomplete `flagsMask` or an unsupported TCB extension.
 - Tests run the guest code on a deterministic interpreter and check synthetic messages and evidence that OpenSSL 3 made. 138 named mutants must fail specific checks. No physical SEV-SNP, TDX or GPU hardware was used. See the [security architecture](docs/SECURITY_ARCHITECTURE.md) for the limits of each feature, for example that derived keys have no rollback protection.
-- The [release measurements](docs/BENCHMARKS.md) show no change in the pinned boot images, `par_q4_matmul` (70,392 B on macOS Arm64), `TlsWireBuf` (108,416 B) or the GPU verifier stack (57,728 B). All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
-
-### Earlier releases
+- The `v2.19.0` measurements show no change in the pinned boot images, `par_q4_matmul` (70,392 B on macOS Arm64), `TlsWireBuf` (108,416 B) or the GPU verifier stack (57,728 B). All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
 
 Silex `v2.18.0` completes the attestation path inside a freestanding confidential guest (M144–M147). The guest can take its own SEV-SNP message key, fetch certificates with a report, and request a TDX quote.
 

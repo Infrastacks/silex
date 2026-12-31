@@ -1243,7 +1243,8 @@ pub fn x509_valid_spiffe_id(let uri: Slice[u8]) -> bool {
 }
 
 // Standalone leaf parser. This does not establish chain trust. Use only
-// on an already verified leaf, or call tls_peer_spiffe_id for a live peer.
+// on an already verified leaf. For a live peer, call tls_peer_spiffe_id on a
+// server or tls_server_peer_spiffe_id on a strict client.
 pub fn x509_extract_spiffe_id(
     let der: Slice[u8],
     let expected_trust_domain: Slice[u8],

@@ -1,5 +1,54 @@
 # Silex benchmarks
 
+## Silex v2.20.0 Zero-Regression Verification (`silexc 2.20.0`)
+
+Verified on Apple Silicon with `silexc 2.20.0`, `SILEX_CACHE_DIR=""` and `--no-cache`.
+
+| Image or binary | Size | Change from `v2.19.0` | SHA-256 |
+|---|---:|---|---|
+| Default PVH (`--boot-format=pvh`) | **12,288 B** | Byte-identical | `304194708754f6ae23dba166382c177b8c0cfb1eee309933be50468ac46c3b6c` |
+| Private SEV-SNP IGVM (`--boot-tee=sev-snp`) | **65,536 B** | Byte-identical | `b5c7a46efa72458e1d978671403c1f61f679f87c956127f46824140613d7f6b4` |
+| Private Intel TDX IGVM (`--boot-tee=tdx`) | **65,536 B** | Byte-identical | `65d25bd318d74f17e3241e346dd97c52fde919eb40c5c57f43c4efa40cfb8aea` |
+| Private SEV-SNP IGVM, 2 vCPUs | **69,632 B** | Byte-identical | `a799c0aa7d486d3fab0c43831f3dc0b21a7c08c28c38019e4aedc73d491747ae` |
+| Private SEV-SNP IGVM, 64 vCPUs | **331,776 B** | Byte-identical | `7397ee498ec6caa944b707632bb240e0e6856e6259dc6cff52fc9eddf797d4f8` |
+| Private Intel TDX IGVM, 2 vCPUs | **65,536 B** | Byte-identical | `1ca5e3d2f2bd5421a9369ff8db62c30c53a8246f7381f521165d0d4271dbcf59` |
+| Private Intel TDX IGVM, 64 vCPUs | **73,728 B** | Byte-identical | `93371facded01579791cf948e01709b2cb89c4545c8429f12dbdf493ecc7d8ca` |
+| `par_q4_matmul` (`--release`, macOS Arm64) | **70,392 B** | Same size | Not pinned |
+
+The byte-identity result covers the pinned images in this table and the pinned shared-window images. Images that use `tee_smp_run`, `tee_snp_mmio_*` or one of the attestation intrinsics have no pinned digest, so this release makes no byte-identity claim for them.
+
+| Stack of one call from `main` | `--dev` and `--release` | Freestanding, estimate | Freestanding, exact limit | Maximum |
+|---|---:|---:|---:|---:|
+| `sha256_enclave` | **3,984 B** | **3,968 B** | **4,360 B** | 8,192 B |
+| `sha384_enclave` | **4,368 B** | **4,352 B** | **4,808 B** | 8,192 B |
+| `sha512_enclave` | **4,464 B** | **4,448 B** | **4,920 B** | 8,192 B |
+| `hmac_sha256_enclave` | **5,552 B** | **5,536 B** | **5,904 B** | 8,192 B |
+| `hmac_sha384_enclave` | **5,840 B** | **5,824 B** | **6,240 B** | 8,192 B |
+| `hkdf_expand_sha256_enclave` | **6,544 B** | **6,528 B** | **7,168 B** | 8,192 B |
+| `hkdf_expand_sha384_enclave` | **6,896 B** | **6,880 B** | **7,632 B** | 8,192 B |
+| `aes128_gcm_open_enclave` | **5,616 B** | **5,600 B** | **5,816 B** | 8,192 B |
+| `aes128_gcm_seal_enclave` | **5,584 B** | **5,568 B** | **5,784 B** | 8,192 B |
+| `verify_sev_snp_report_with_cert_table` | **47,440 B** | **47,424 B** | **56,376 B** | 48,128 B, exact limit 65,536 B |
+| `verify_sev_snp_report_with_vlek_cert_table` | **46,720 B** | **46,688 B** | **55,768 B** | 48,128 B, exact limit 65,536 B |
+
+| Stack of a TLS function (`--dev` and `--release`) | Measured | Maximum |
+|---|---:|---:|
+| `tls_client_init_pinned_strict` | **42,384 B** | 65,536 B |
+| `tls_client_init_mtls_strict` | **42,384 B** | 65,536 B |
+| `tls_server_peer_spiffe_id` | **32,944 B** | 65,536 B |
+| `tls_server_peer_leaf_der` | **480 B** | 65,536 B |
+| `tls_server_peer_leaf_sha256` | **3,584 B** | 65,536 B |
+| `tls_client_step_mtls` | **169,664 B** | 1,572,864 B |
+
+- **Two measures:** The estimate is the call chain from `main` that the compiler computes. For `x86_64-unknown-none-elf`, the build also adds up the ELF `.stack_sizes` records that Clang wrote, and rejects a program if either value is above the limit. The exact limit is the smallest `--max-stack-bytes` that the build accepts. The two certificate-table verifiers have a separate maximum of 65,536 B for it.
+- The exact limits of these two verifiers come from an object that gets its arguments at run time. In a PVH image with constant arguments, Clang can remove code, and the limits are lower.
+- **TLS functions** are for hosted targets only. The first five rows give the call chain of the function in an object without `main`. The last row gives the call chain from `main`.
+- **Exact limits:** The gate checks that each build passes at its exact limit and fails with `E0606` at one byte less. On a host, the exact limit equals the estimate. The 12 ceilings of `v2.19.0` still hold.
+- **Stack calibration:** In one build, the callee has a frame of 2,240 B and the caller has 2,320 B, so the call chain needs 2,240 + 2,320 = 4,560 B. The compiler accepts it at 4,560 B and rejects it at 4,559 B with `E0606` on all three targets.
+- **`TlsWireBuf`** (108,416 B) and the `silex_cc_verify_gpu_evidence` stack (57,728 B) do not change.
+- No throughput or physical TEE measurements were taken for this release.
+- Replay the checks with `SILEX_CACHE_DIR="" SILEX_SIM_SEED=0x511e_7220 cargo test --offline --locked -p silexc --test m155_v220_fuzz_gate`. OpenSSL 3 must be first in `PATH`. The lockfile has 44 external packages and 54 packages in total.
+
 ## Silex v2.19.0 Zero-Regression Verification (`silexc 2.19.0`)
 
 Verified on Apple Silicon with `silexc 2.19.0`, `SILEX_CACHE_DIR=""` and `--no-cache`.

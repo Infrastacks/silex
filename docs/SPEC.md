@@ -1,8 +1,8 @@
-# Silex language specification v2.19.0
+# Silex language specification v2.20.0
 
-## v2.19 Implementation Parity Matrix
+## v2.20 Implementation Parity Matrix
 
-The compiler and all ten Cargo workspace packages share version `2.19.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
+The compiler and all ten Cargo workspace packages share version `2.20.0`. The CLI and JSON diagnostics report this version. The JSON schemas remain at version 1. This matrix defines the implemented scope. Later design sketches can contain future syntax. See [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_GUIDE.md](LANGUAGE_GUIDE.md), [CLI_AND_DIAGNOSTICS.md](CLI_AND_DIAGNOSTICS.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), and [measured benchmarks](BENCHMARKS.md).
 
 | Area | Implemented in silexc | Deferred or limited |
 |---|---|---|
@@ -51,7 +51,9 @@ The compiler and all ten Cargo workspace packages share version `2.19.0`. The CL
 | Freestanding micro-VM & TEE boot harness (M76, M102, M111, M116, M125, M129, M130, M132, M134, M136, M137) | Pure-Rust ELF64 PVH/Multiboot2 image builder (`--boot-format=pvh\|multiboot2`, `E0609`) with 4 KiB hardware `W^X` paging, stack guard page, and optional uncached MMIO/DMA windows, plus pure-Rust IGVM v1 guest emitters for SEV-SNP (`--boot-format=igvm --boot-tee=sev-snp`, C-bit 51 W^X paging, GHCB MSR zero-`hlt` termination stub, 4 KiB SEV-SNP VMSA at `0xFFFFFFFFF000`) and Intel TDX (`--boot-tee=tdx`), both with one BSP, up to 63 APs (`--boot-vcpus=<1..64>`), `tee_smp_run` work dispatch to all vCPUs, optional shared MMIO/DMA windows, guest `PSC`/`MapGPA` conversion of the DMA window and fatal `#VC`/`#VE` handlers. Eight `tee_tdx_mmio_*` and eight `tee_snp_mmio_*` intrinsics request trapping MMIO from a TDX or SEV-SNP guest. Each SEV-SNP vCPU uses its own guarded GHCB page | `x86_64-unknown-none-elf` `--freestanding --release --emit=exe` only; IGVM rejects `pio_*` with `E0604`. IGVM DMA memory has untrusted, host-controlled initial contents. APs run only `tee_smp_run` workers, and the host can stop any vCPU. Interrupt and exception handlers must not use the GHCB. No live KVM SEV-SNP or TDX boot |
 | Guest attestation requests (M140, M141, M144–M146) | `tee_tdx_get_report` requests a local `TDREPORT_STRUCT` in a TDX guest. `tee_snp_guest_request` sends one SEV-SNP guest message. The linear `std.tee::SnpGuestChannel` seals report requests and opens responses with AES-256-GCM. `tee_snp_take_vmpck` moves a VMPCK out of the secrets page. `tee_snp_extended_guest_request` also returns certificates, which `core.tee::parse_snp_cert_table` locates. `tee_tdx_get_quote` submits a TDX `GetQuote` request | `x86_64-unknown-none-elf` `--freestanding --release` only for the five intrinsics. Only the boot vCPU can call the three new intrinsics and `tee_snp_guest_request`. No interrupt-driven `GetQuote` completion. No test on physical hardware |
 | SEV-SNP VLEK reports (M145) | `snp_channel_seal_report_request_ex` with `SNP_KEY_SEL_VLEK`, and the sealed `std.tee::verify_sev_snp_report_with_vlek_chain` with a mandatory ASVK CRL and an exact `csp_id` | Milan and Genoa only. Turin is rejected until AMD publishes its VLEK profile. The caller supplies the ARK, the CRL and the time |
-| Enclave AEAD (M148) | AES-256-GCM and ChaCha20-Poly1305 with `@enclave` plaintext in `std.crypto.aead`, with length predicates and a clear on failure | AES-128-GCM has no `@enclave` plaintext variant |
+| Enclave cryptography (M148, M152) | AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 with `@enclave` plaintext, streaming and one-shot SHA-256, SHA-384 and SHA-512 of `@enclave` data, and HMAC and HKDF-Expand with `@enclave` messages, with length limits, and output clearing on failure for AEAD, HMAC and HKDF | Running time depends on the data length. HMAC and HKDF take at most 64 MiB in each input. Only HKDF-Expand also limits the total of one call, to 64 MiB of compression blocks |
+| SEV-SNP certificate tables (M153) | `std.tee::verify_sev_snp_report_with_cert_table` and `verify_sev_snp_report_with_vlek_cert_table` with a caller-pinned ARK and a mandatory CRL | The selected leaf (VCEK or VLEK) and its issuer (ASK or ASVK) must be DER of 1 to 8,192 bytes. The contents of all other entries are ignored. No VLEK for Turin. Not run as one guest image, and not tested on physical hardware |
+| Strict TLS clients (M154) | `tls_client_init_pinned_strict`, `tls_client_init_mtls_strict`, `tls_server_peer_spiffe_id`, `tls_server_peer_leaf_der` and `tls_server_peer_leaf_sha256` | The server certificate also needs a matching DNS name or IP address. The caller checks the CRL of the leaf |
 | SEV-SNP derived keys (M149) | `snp_channel_seal_key_request` and `snp_channel_open_key_response` for message version 1, with a required policy and measurement | Not tested with AMD firmware. No rollback protection. |
 | Intel TDX Quote v5 (M133, M138, M142) | `core.tee::parse_tdx_quote_v5` and the sealed `std.tee::verify_tdx_quote_v5_with_pcs` for TD 1.0 (584-byte) and TD 1.5 (648-byte) bodies, with signed Intel PCS collateral, checks on both TCB SVNs, updates to a newer TDX module version, a service TD policy, an anti-downgrade option and an opt-in `TD_RELAUNCH_ADVISED` result (`verify_tdx_quote_v5_with_pcs_ex`) | Rejects `body_type = 4`, migratable TDs, module downgrades and, by default, an `OutOfDate` launch module (`TD_RELAUNCH_ADVISED`). The caller supplies current collateral, the root and the time |
 
@@ -79,13 +81,50 @@ The compiler reserves `core` and `std` without regard to case. Both use the core
 The eight `std.crypto.*` modules use caller buffers and fixed local storage. They have no OS handles or ambient authority. Lengths are public protocol parameters. Keep key bytes in `@enclave` storage. The caller must wipe borrowed keys and returned secrets with `secure_zero` when it retires them.
 
 - `hash` supplies SHA-256, SHA-384 and SHA-512. Use `sha256_init()`, `sha256_update(inout state, bytes)`, `sha256_clone(state)` and `sha256_finalize(state)` for a transcript. Finalization preserves the state. The other hashes use the same naming rule. The one-shot functions return fixed byte arrays.
-- `hkdf` supports HMAC, extract, expand and TLS 1.3 expand-label with SHA-256 or SHA-384. The last argument is `let d: cap Declassify`. Silex treats enclave slice lengths as confidential, so the functions release only the length-check result. Outputs stay in the enclave. HMAC, HKDF and X25519 clear the output buffer on length errors. Expand accepts at most 255 digest blocks. Pass a label of 1–249 bytes without the `tls13 ` prefix and at most 255 context bytes.
-- `aead` supplies AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305. Use a unique 12-byte nonce per key, a 16-byte tag and equal input and output lengths. Open authenticates before writing any plaintext. Failure leaves the destination unchanged. The four `_enclave` functions below clear it instead.
+- `hkdf` supports HMAC, extract, expand and TLS 1.3 expand-label with SHA-256 or SHA-384. The last argument is `let d: cap Declassify`. Silex treats enclave slice lengths as confidential, so the functions release only the length-check result. Outputs stay in the enclave. HMAC, HKDF and X25519 clear the output buffer on length errors. Expand accepts at most 255 digest blocks. Since `v2.20.0`, all HMAC and HKDF functions also have the limits below. Pass a label of 1–249 bytes without the `tls13 ` prefix and at most 255 context bytes.
+- `aead` supplies AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305. Use a unique 12-byte nonce per key, a 16-byte tag and equal input and output lengths. Open authenticates before writing any plaintext. Failure leaves the destination unchanged. The six `_enclave` functions below clear it instead.
 - `x25519` rejects and clears an all-zero shared result. `ed25519` signs with a 32-byte seed. Public verification requires canonical encodings and a nonidentity prime-order public key. `ecdsa` verifies uncompressed P-256/SHA-256 and P-384/SHA-384 keys with DER signatures. `rsa` accepts 2048, 3072 and 4096 bits and odd 32-bit exponents of at least 65537. PSS uses the same hash for MGF1 and a digest-length salt. Use PKCS#1 v1.5 only for certificate signatures.
 - `x509_verify_chain(chain, lengths, anchors, anchor_lengths, host, ip, now_utc_secs)` in `x509` checks a leaf-first DER chain against caller-pinned DER anchors. Each length array must cover its buffer exactly. The chain limit is four certificates and 24,576 bytes. Each certificate or anchor is at most 8,192 bytes. The caller controls the anchor count. Pass ASCII DNS bytes with `ip = false`, or 4 or 16 network-order bytes with `ip = true`. Only SAN identities match. The verifier rejects unsupported SAN forms, name constraints, duplicate extensions and unknown critical extensions. It checks the supplied time, issuer names, signatures and CA constraints, including the selected anchor. The verifier stops at the first valid pin and ignores later certificates. A pinned leaf must match exactly. A v3 issuer pin needs CA evidence from BasicConstraints or KeyUsage. A pin can have a legacy serial or self-signature algorithm. DNS targets cannot end in an all-digit label. The root can be sent or omitted. On success, `X509LeafKey` identifies the key type and the SPKI and key ranges in `chain`. The RSA key range contains DER RSAPublicKey. Other ranges contain raw Ed25519 or SEC1 public keys.
 - For incremental verification, create a fresh `X509ChainVerifier` with `x509_verify_init()`. Call `x509_verify_step(inout state, chain, lengths, anchors, anchor_lengths, host, ip, now_utc_secs)` with the same immutable inputs on every call. Each call checks at most one signature. Repeat on `X509Step::Continue`. Stop on `X509Step::Verified(key)` or `X509Step::Err(error)`.
 
-#### Authenticated encryption of enclave data (M148)
+#### Hashes of enclave data (M152)
+
+`std.crypto.hash` has these functions for SHA-256. The functions for SHA-384 and SHA-512 have the same form, with a digest of 48 and 64 bytes.
+
+```text
+sha256_enclave_init() -> Sha256State@enclave
+sha256_enclave_update(inout st: Sha256State@enclave, let input: Slice[u8]@enclave) -> bool@enclave
+sha256_enclave_finalize(let original: Sha256State@enclave) -> [u8; 32]@enclave
+sha256_enclave_clone(let st: Sha256State@enclave) -> Sha256State@enclave
+sha256_enclave_wipe(inout st: Sha256State@enclave)
+sha256_enclave(let input: Slice[u8]@enclave) -> [u8; 32]@enclave
+```
+
+- No function needs a capability. The state, the digest and the result of `update` stay in `@enclave` memory. To release one, use `declassify`.
+- `update` returns `false` and keeps the state if the total exceeds `SHA256_ENCLAVE_MAX_BYTES` (2^61 − 1) or, for SHA-384 and SHA-512, `SHA512_ENCLAVE_MAX_BYTES` (2^64 − 1). It never wraps the counter. The one-shot functions trap instead.
+- `finalize` does not change the state of the caller. It adds the padding without `update`, so a message of exactly the largest size gets the correct digest.
+- `finalize` and the one-shot functions wipe their own copies. Wipe your state with `sha256_enclave_wipe` and your digest with `secure_zero`.
+- No branch depends on the data, but the running time depends on its length. If the length is secret, always hash the same number of bytes.
+
+`core.hash::sha256_enclave` is a different function. It is a minimal version for freestanding code that does not wipe its state and has a wrapping counter. The two give the same digest for every input up to `SHA256_ENCLAVE_MAX_BYTES`.
+
+#### HMAC and HKDF of enclave data (M152)
+
+```text
+hmac_sha256_enclave(let key: Slice[u8]@enclave, let msg: Slice[u8]@enclave, inout out: MutSlice[u8]@enclave, let d: cap Declassify) -> bool
+hkdf_expand_sha256_enclave(let prk: Slice[u8]@enclave, let info: Slice[u8]@enclave, inout okm: MutSlice[u8]@enclave, let d: cap Declassify) -> bool
+hkdf_sha256_input_ok(copy key_len: usize@enclave, copy data_len: usize@enclave, copy info_len: usize@enclave) -> bool@enclave
+hkdf_expand_work_ok(copy hash_len: usize@enclave, copy prk_len: usize@enclave, copy info_len: usize@enclave, copy okm_len: usize@enclave) -> bool@enclave
+```
+
+`hmac_sha384_enclave`, `hkdf_expand_sha384_enclave` and `hkdf_sha384_input_ok` have the same parameters. They differ from the older functions only in the space of `msg` and `info`.
+
+- Each input of HMAC and HKDF has at most `HKDF_MAX_INPUT_BYTES` (67,108,864). HMAC checks each input separately and has no limit on the total.
+- Only HKDF-Expand has a limit on the total work. One call compresses at most 64 MiB: 1,048,576 blocks of 64 bytes for SHA-256, or 524,288 blocks of 128 bytes for SHA-384. `hkdf_expand_work_ok` counts every inner and outer hash, and each hash of a long key.
+- The exact limit for one SHA-256 block (`prk_len = 32`, `okm_len = 32`): `info_len = 67_108_662` passes, and `info_len = 67_108_663` fails.
+- `cap Declassify` releases only the result of the length checks and of the call. On a failure, the function clears the complete output and returns `false`. An empty `okm` with valid inputs succeeds.
+
+#### Authenticated encryption of enclave data (M148, M152)
 
 ```text
 aes256_gcm_open_enclave(let key: Slice[u8]@enclave, let nonce: Slice[u8], let aad: Slice[u8], let ciphertext: Slice[u8], let tag: Slice[u8], inout plaintext: MutSlice[u8]@enclave, let d: cap Declassify) -> bool
@@ -95,7 +134,7 @@ aead_chacha_bounds_ok(copy ct_len: u64, copy aad_len: u64) -> bool
 aead_block_len_ok(copy len: usize) -> bool
 ```
 
-`chacha20_poly1305_open_enclave` and `chacha20_poly1305_seal_enclave` have the same parameters as the AES-256-GCM functions. The key has 32 bytes, the nonce 12 and the tag 16. The plaintext and the ciphertext have equal lengths.
+`aes128_gcm_open_enclave` and `aes128_gcm_seal_enclave` (M152), and `chacha20_poly1305_open_enclave` and `chacha20_poly1305_seal_enclave`, have the same parameters as the AES-256-GCM functions. The key has 16 bytes for AES-128-GCM and 32 for the others, the nonce 12 and the tag 16. The plaintext and the ciphertext have equal lengths.
 
 - `open` checks the tag in constant time before it decrypts. On every failure it clears the complete `plaintext` slice, also if that slice has the wrong length.
 - `seal` clears the complete `ciphertext` and `tag` slices if an argument is invalid. Never use a nonce twice with one key. The functions cannot detect that.
@@ -107,7 +146,7 @@ aead_block_len_ok(copy len: usize) -> bool
 | `aead_gcm_bounds_ok` | 68,719,476,704 | 2,305,843,009,213,693,951 |
 | `aead_chacha_bounds_ok` | 274,877,906,880 | 2,305,843,009,213,693,951 |
 
-`aead_block_len_ok` is true if `len` is at most `usize::MAX - 63`, so that the block count cannot overflow. The four functions call these predicates before they read the text or the associated data. Each call chain uses at most 8,192 bytes of stack.
+`aead_block_len_ok` is true if `len` is at most `usize::MAX - 63`, so that the block count cannot overflow. The six functions call these predicates before they read the text or the associated data. Each call chain uses at most 8,192 bytes of stack.
 
 #### P-256 signing and certificate inspection (M79)
 
@@ -154,6 +193,22 @@ The server sends CertificateRequest after EncryptedExtensions with an empty cont
 
 Call `tls_peer_leaf_der(w, inout out, inout out_len)` or `tls_peer_leaf_sha256(w, inout out)` on an open, unclosed mTLS server to inspect the authenticated client leaf (`false` after failure, the first `tls_close`, or `tls_wire_wipe`; server-side mTLS only). Call `tls_peer_anchor_index(w)` on either an authenticated mTLS server or TLS client to obtain the 1-based verifying anchor index (`1..=4`) within the immutable trust bundle configured for that handshake (`0` when unauthenticated, closing, closed, failed, or verified by anchor 5+). Use `tls_server_init_mtls_strict(...)` to enforce `X509EkuPolicy::RequireExplicit` (domain-separated in the SHA-256 pin) and `tls_peer_spiffe_id(w, expected_trust_domain, allowed_anchor_mask, inout out, inout out_len)` to extract a trust-domain-bound SPIFFE X.509-SVID (`Err(X509Error::Path)` when unauthenticated/closing/closed/wiped, `Err(X509Error::Untrusted)` if the verifying anchor index `1..=4` is not permitted by `allowed_anchor_mask`, `Ok(false)` for authenticated non-SPIFFE peers with zero URI SANs). The application must authorize this identity.
 
+A TLS client can require an explicit `serverAuth` usage and read the identity of the server (M154):
+
+```text
+tls_client_init_pinned_strict(inout w, inout s, inout entropy, anchors, anchor_lengths, host, ip, now_utc_secs, d) -> TlsStep
+tls_client_init_mtls_strict(inout w, inout s, inout entropy, client_sign_kind, server_anchors, server_anchor_lengths, host, ip, now_utc_secs, d) -> TlsStep
+tls_server_peer_spiffe_id(let w: TlsWireBuf, let expected_trust_domain: Slice[u8], copy allowed_anchor_mask: u8, inout out: MutSlice[u8], inout out_len: usize) -> Result[bool, X509Error]
+tls_server_peer_leaf_der(let w: TlsWireBuf, inout out: MutSlice[u8], inout out_len: usize) -> bool
+tls_server_peer_leaf_sha256(let w: TlsWireBuf, inout out: [u8; 32]) -> bool
+```
+
+- The strict initializers have the parameters of `tls_client_init_pinned` and `tls_client_init_mtls`. They reject a server leaf without an extended key usage, or with `anyExtendedKeyUsage`. The mode is part of the SHA-256 commitment to the verification inputs, so the four combinations of mutual TLS and strict usage have different commitments.
+- The three accessors work only on a client with an open connection. They fail on a server, before `Connected`, after an error or `tls_wire_wipe`, immediately after the first local `tls_close`, and once the client processes an authenticated `close_notify` alert from the peer. On a failure, `out_len` is 0 and the 32 digest bytes are zero.
+- `tls_server_peer_spiffe_id` also needs a strict client. Its results are those of `tls_peer_spiffe_id`: `Ok(true)` with an ID, `Ok(false)` without a URI SAN, `Err(X509Error::Path)` without an authenticated strict connection, and `Err(X509Error::Untrusted)` if `allowed_anchor_mask` does not permit the anchor.
+- The handshake still requires a DNS name or an IP address that matches `host`. A certificate with only a SPIFFE URI fails.
+- The handshake does not check revocation. If a pinned anchor signed the leaf directly, get the anchor with `tls_peer_anchor_index`, export the leaf with `tls_server_peer_leaf_der`, and call `x509_verify_crl_with_meta` with the CRL of that anchor. Exchange data only if the status is `Good`. If an intermediate CA signed the leaf, use the certificate and the CRL of that intermediate. The accessor exports only the leaf.
+
 [The client can finish before the server accepts its certificate](https://www.rfc-editor.org/rfc/rfc8446#section-4.4.4). Client `Connected` confirms the server Finished only. Continue to call `tls_read`. A subsequent fatal alert, including certificate_required, ends the connection with `Failed`. The client does not echo the alert. Do not infer server acceptance from a local write.
 
 After failure, drain the sealed alert with `tls_sent`. The wire buffer stays failed. `tls_wire_wipe(inout w)` discards any pending alert, clears the transcripts, identity, pins and record buffers, and returns the wire to its uninitialized state. Initialize it again before use. Wipe and drop the separate secrets as described above.
@@ -172,7 +227,7 @@ Use `tls_read(inout w, inout s, inout out, d)` with a 16,384-byte destination. A
 
 Call `tls_key_update(inout w, inout s, request, d)` with an empty output queue. Set `request` to ask the peer to rotate too. During application I/O call `tls_flush(inout w, inout s, d)` after draining output to service pending replies. Each direction has an independent counter and key. At 2²⁴ minus 64 records, a write queues a key update before more data. The hard limit is 2²⁴ records per key. The M71 AEAD functions take a public nonce. The traffic secret and key stay in enclave storage.
 
-Call `tls_close(inout w, inout s, d)` to begin closing. On the first call — even when application output is still queued (`tx_end != 0`) — `std.tls` marks the wire as closing, cancels any pending KeyUpdate reply, and immediately fails closed all peer-identity accessors (`tls_peer_leaf_sha256`, `tls_peer_leaf_der`, `tls_peer_spiffe_id`, `tls_peer_anchor_index`). While closing, `tls_write`, `tls_key_update`, `tls_client_step*`, and `tls_server_step*` return a non-destructive `TlsStep::Failed(TlsError::State)` without corrupting queued output or wiping traffic keys (traffic keys stay live until close completes or `tls_secrets_wipe`/`tls_secrets_drop` runs). If output was queued when `tls_close` returned `NeedOutput`, drain the queued bytes with `tls_sent` and call `tls_close(inout w, inout s, d)` **again** to seal and queue `close_notify`, then drain it and continue calling `tls_read` until the peer closes. On transport EOF, pass all received records through the state machine first, then call `tls_eof(inout w, inout s, d)`. A missing authenticated `close_notify` gives `TlsError::UnexpectedEof`, including EOF inside a record.
+Call `tls_close(inout w, inout s, d)` to begin closing. On the first call — even when application output is still queued (`tx_end != 0`) — `std.tls` marks the wire as closing, cancels any pending KeyUpdate reply, and immediately fails closed all peer-identity accessors (`tls_peer_leaf_sha256`, `tls_peer_leaf_der`, `tls_peer_spiffe_id`, `tls_peer_anchor_index` and the three `tls_server_peer_*` functions). While closing, `tls_write`, `tls_key_update`, `tls_client_step*`, and `tls_server_step*` return a non-destructive `TlsStep::Failed(TlsError::State)` without corrupting queued output or wiping traffic keys (traffic keys stay live until close completes or `tls_secrets_wipe`/`tls_secrets_drop` runs). If output was queued when `tls_close` returned `NeedOutput`, drain the queued bytes with `tls_sent` and call `tls_close(inout w, inout s, d)` **again** to seal and queue `close_notify`, then drain it and continue calling `tls_read` until the peer closes. On transport EOF, pass all received records through the state machine first, then call `tls_eof(inout w, inout s, d)`. A missing authenticated `close_notify` gives `TlsError::UnexpectedEof`, including EOF inside a record.
 
 #### HTTP framing and parsing
 
@@ -854,6 +909,32 @@ verify_sev_snp_report_with_vlek_chain(let raw_report: Slice[u8], let vlek_der: S
 `VerifiedSevSnpVlekIdentity` is sealed and is a different type from `VerifiedSevSnpIdentity`. It has no chip ID, because a VLEK identifies a cloud provider and not a chip. Read it with the `verified_snp_vlek_*` accessors: `version`, `guest_svn`, `policy`, `reported_tcb`, `launch_mit_vector`, `current_mit_vector`, `measurement` and `report_data`.
 
 The VCEK chain functions reject a VLEK report and a certificate with a `csp_id`. `verify_sev_snp_report_with_vcek` takes a pinned key and does not check `SIGNING_KEY`.
+
+#### SEV-SNP reports with a certificate table (M153)
+
+```text
+verify_sev_snp_report_with_cert_table(let raw_report: Slice[u8], let cert_table: Slice[u8], let trusted_ark_der: Slice[u8], let ask_crl_der: Slice[u8], copy now_utc_secs: u64, copy expected_generation: u8, let expected_report_data: Slice[u8], let expected_measurement: Slice[u8], copy min_tcb: u64) -> Option[VerifiedSevSnpIdentity]
+verify_sev_snp_report_with_vlek_cert_table(let raw_report: Slice[u8], let cert_table: Slice[u8], let trusted_ark_der: Slice[u8], let asvk_crl_der: Slice[u8], copy now_utc_secs: u64, copy expected_generation: u8, let expected_csp_id: Slice[u8], let expected_report_data: Slice[u8], let expected_measurement: Slice[u8], copy min_tcb: u64) -> Option[VerifiedSevSnpVlekIdentity]
+```
+
+These functions of `std.tee` parse the table with `parse_snp_cert_table`, and then call `verify_sev_snp_report_with_chain_ex` or `verify_sev_snp_report_with_vlek_chain`. All rules of those functions apply.
+
+- `cert_table` is a private copy of the certificate pages. `@dma_shared` memory gives `E0414`.
+- The table must have an `ask` entry and the leaf for the function: `vcek` for the first and `vlek` for the second. The `ask` entry holds the ASVK for a VLEK. A table with the other leaf too is rejected.
+- The selected leaf (VCEK or VLEK) and its issuer (ASK or ASVK) must each be one DER value of 1 to 8,192 bytes without trailing bytes. PEM is rejected for these two entries.
+- For the `ark` and `crl` entries of the host, the functions check only that the spans are not empty, are in bounds and do not overlap. They ignore the contents, which need not be DER. Trust comes only from `trusted_ark_der` and the CRL of the caller.
+- An entry with an unknown vendor GUID gets the same span checks and can contain opaque data.
+- The CRL is mandatory in both functions. To accept an ASK without a revocation check, you must call `verify_sev_snp_report_with_chain_ex` directly.
+- Get the ARK, the CRL, the time, the generation, the measurement, the TCB floor and the `csp_id` from the policy of the verifier, never from the host. Put a fresh challenge in `expected_report_data`.
+
+| Target | Measure | Maximum |
+|---|---|---:|
+| `--dev` and `--release` on a host, and a freestanding PVH image | Call chain that the compiler estimates | 48,128 B |
+| Freestanding `x86_64-unknown-none-elf --release` | Sum of the ELF `.stack_sizes` records that Clang wrote | 65,536 B |
+
+The two measures differ because Clang adds spills and alignment. Give a freestanding guest a stack for the larger one.
+
+**Test limits:** The unmodified SEV-SNP guest compiles with the production `aes256_gcm_seal`. The deterministic interpreter has an instruction limit, so it runs a second build in which an AES-GCM stub checks its inputs and returns the answer that OpenSSL 3 computed. A host process then replays the exchange on both backends with the production cryptography and passes the captured pages to the certificate-table verifiers. The test does this once for a VCEK and once for a VLEK. No single guest image runs the request and the verification, and no physical SEV-SNP hardware was used.
 
 #### Stricter evidence checks (M150)
 

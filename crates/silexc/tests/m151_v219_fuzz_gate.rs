@@ -5064,7 +5064,7 @@ mod release {
             if field("source").is_some() {
                 external.push(["name", "version", "source", "checksum"].map(|k| field(k).unwrap()));
             } else {
-                assert_eq!(field("version").as_deref(), Some("2.19.0"));
+                assert_eq!(field("version").as_deref(), Some("2.20.0"));
                 internal += 1;
             }
         }
@@ -5096,6 +5096,6 @@ mod release {
             .output()
             .unwrap();
         assert!(out.status.success());
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), "silexc 2.19.0\n");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "silexc 2.20.0\n");
     }
 }

@@ -1,6 +1,6 @@
 # Silex Language Guide
 
-This guide tours Silex (`v2.19.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
+This guide tours Silex (`v2.20.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
 
 ---
 
@@ -443,7 +443,7 @@ kernel fn scale_tile(
 }
 ```
 
-### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.19`)
+### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.20`)
 
 - **Freestanding PVH / Multiboot2 images:** Compile bare-metal x86-64 kernels with `silexc build examples/freestanding_vm/main.sx --freestanding --release --emit=exe --target=x86_64-unknown-none-elf --boot-format=pvh --no-cache` (pure-Rust ELF64 builder, 4 KiB hardware `W^X` paging, unmapped 4 KiB stack guard page, `12,288 B` bootable image).
 - **Virtual `[workspace]` manifests (`E0513`):** Declare `[workspace] members = [...]` with sibling `[dependencies.<name>] workspace = true` in flat closures, select a member with `-p <name>`, and format explicit `.sx` files or clean explicit nested virtual manifests (`silexc fmt --check <stage>/silex.toml`) with full confinement.
@@ -456,6 +456,7 @@ kernel fn scale_tile(
 - **Attestation requests (`v2.17`):** Call `tee_tdx_get_report` in a TDX guest, or `tee_snp_guest_request` with a `std.tee::SnpGuestChannel` in an SEV-SNP guest. See the examples below.
 - **Keys, certificates and quotes (`v2.18`):** Take the SEV-SNP message key with `tee_snp_take_vmpck`, get certificates with `tee_snp_extended_guest_request`, and request a TDX quote with `tee_tdx_get_quote`. See the examples below.
 - **Derived sealing keys (`v2.19`):** In an SEV-SNP guest, get a key that is bound to the launch measurement with `snp_channel_seal_key_request` and `snp_channel_open_key_response`. Derive a data key with `std.crypto.hkdf`, and encrypt with `aes256_gcm_seal_enclave`. See the [specification](SPEC.md) for the fields and the [security architecture](SECURITY_ARCHITECTURE.md) for the limits.
+- **Reports with the host's certificates (`v2.20`):** Pass the opened report and a private copy of the certificate table to `verify_sev_snp_report_with_cert_table`, or to `verify_sev_snp_report_with_vlek_cert_table` for a VLEK. See section 11.7.
 
 #### Read a private file on a hosted target
 
@@ -851,15 +852,88 @@ fn all_edges_current(
 
 If an issuer in your device chain cannot sign CRLs, clear that edge's bit and compare `covered_edge_mask()` with your policy. Edges outside the mask are not checked for revocation.
 
+### 11.7 Enclave Hashes, Certificate Tables and Strict TLS Clients (`v2.20`)
+
+The `@enclave` functions of `std.crypto.hash` need no capability, because the digest and the result stay in enclave memory. `update` returns `false` if the message is too long. Wipe the state after use.
+
+```sx
+module enclave_digest
+import std.crypto.hash {sha384_enclave_init, sha384_enclave_update, sha384_enclave_finalize, sha384_enclave_wipe};
+
+fn digest(
+    let header: Slice[u8]@enclave,
+    let body: Slice[u8]@enclave,
+    inout out: [u8; 48]@enclave
+) -> bool@enclave {
+    var st = sha384_enclave_init();
+    var ok = sha384_enclave_update(inout st, header);
+    if ok {
+        ok = sha384_enclave_update(inout st, body);
+    }
+    out = sha384_enclave_finalize(st);
+    sha384_enclave_wipe(inout st);
+    ok
+}
+```
+
+`hmac_sha256_enclave`, `hkdf_expand_sha256_enclave` and their SHA-384 versions take an `@enclave` message or `info`. `aes128_gcm_seal_enclave` and `aes128_gcm_open_enclave` work like the AES-256-GCM functions, with a 16-byte key. All of these need `cap Declassify`.
+
+Verify a SEV-SNP report with the certificate table that the host sent. The ARK, the CRL and the expected values must come from your own policy. `challenge` is the fresh 64-byte value that you asked the guest to put in the report, and `measurement` has 48 bytes. The value `0u8` selects Milan and Genoa.
+
+```sx
+module snp_table
+import std.tee {verify_sev_snp_report_with_cert_table};
+
+fn admitted(
+    let raw_report: Slice[u8],
+    let cert_table: Slice[u8],
+    let trusted_ark_der: Slice[u8],
+    let ask_crl_der: Slice[u8],
+    copy now_utc_secs: u64,
+    let challenge: Slice[u8],
+    let measurement: Slice[u8],
+    copy min_tcb: u64
+) -> bool {
+    match verify_sev_snp_report_with_cert_table(
+        raw_report, cert_table, trusted_ark_der, ask_crl_der, now_utc_secs,
+        0u8, challenge, measurement, min_tcb
+    ) {
+        Option::None => false,
+        Option::Some(_) => true
+    }
+}
+```
+
+A strict TLS client can check the SPIFFE ID of its server. Start the connection with `tls_client_init_pinned_strict` or `tls_client_init_mtls_strict`. After `TlsStep::Connected`, and before you send data, call `tls_server_peer_spiffe_id`. The mask `1u8` allows only the first anchor.
+
+```sx
+module workload_client
+import std.tls {TlsWireBuf, tls_server_peer_spiffe_id};
+import std.crypto.x509 {X509Error};
+
+fn server_is(let w: TlsWireBuf, let expected_id: Slice[u8]) -> bool {
+    let domain = b"example.org";
+    var id = [0u8; 256];
+    var id_len = 0usize;
+    match tls_server_peer_spiffe_id(w, domain[..], 1u8, inout id[..], inout id_len) {
+        Ok(true) => ct_eq_bytes(id[..id_len], expected_id) == 1u8,
+        Ok(false) => false,
+        Err(_) => false
+    }
+}
+```
+
+The server certificate must also match the host name or IP address of the connection. The handshake does not check a CRL. See the [specification](SPEC.md) for that step.
+
 ---
 
-## 12. Known Limitations (`v2.19.0`)
+## 12. Known Limitations (`v2.20.0`)
 
-The following features are intentionally out of scope for `v2.19.0`:
+The following features are intentionally out of scope for `v2.20.0`:
 
-- **TLS 1.2, 0-RTT, PSK resumption & client-side SPIFFE server-SVID verification:** `std.tls` implements RFC 8446 TLS 1.3 with X25519, AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, ChaCha20-Poly1305/SHA-256, Ed25519 and constant-time RFC 6979 P-256 signing, mutual TLS (`tls_server_init_mtls`, `tls_server_init_mtls_strict`, `tls_client_init_mtls`), strict EKU enforcement (`X509EkuPolicy::RequireExplicit`), immediate fail-closed `tls_close`, `tls_peer_anchor_index`, server-side multi-CA-safe SPIFFE X.509-SVID extraction (`tls_peer_spiffe_id`, `tls_peer_leaf_sha256`), and offline RFC 5280 DER CRL verification with authenticated metadata (`x509_verify_crl`, `x509_verify_crl_with_meta`, `x509_verify_crl_issuer`); HelloRetryRequest, 0-RTT, PSK resumption, post-handshake auth, and TLS-client server-SVID verification remain out of scope.
+- **TLS 1.2, 0-RTT, PSK resumption & SPIFFE server certificates without a DNS name or IP address:** `std.tls` implements RFC 8446 TLS 1.3 with X25519, AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, ChaCha20-Poly1305/SHA-256, Ed25519 and constant-time RFC 6979 P-256 signing, mutual TLS (`tls_server_init_mtls`, `tls_server_init_mtls_strict`, `tls_client_init_mtls`, `tls_client_init_mtls_strict`), strict EKU enforcement (`X509EkuPolicy::RequireExplicit`), immediate fail-closed `tls_close`, `tls_peer_anchor_index`, server-side multi-CA-safe SPIFFE X.509-SVID extraction (`tls_peer_spiffe_id`, `tls_peer_leaf_sha256`), client-side SPIFFE extraction from the server certificate on strict connections (`tls_server_peer_spiffe_id`, `v2.20`), and offline RFC 5280 DER CRL verification with authenticated metadata (`x509_verify_crl`, `x509_verify_crl_with_meta`, `x509_verify_crl_issuer`); HelloRetryRequest, 0-RTT, PSK resumption, post-handshake auth, and server certificates that have only a SPIFFE URI SAN remain out of scope.
 - **Vulkan and VNNI hardware tests:** `runtime/silex_gpu_rt_vk.c` loads `--emit=spv-bin` modules on 64-bit Linux and is tested only with a mock driver. The host must authenticate each module against a trusted `spirv_sha256`, because the runtime does not sandbox shaders. The `x86-64-vnni-int8` and `x86-64-avx512-vnni` profiles are checked by disassembly and simulated CPUID values, not on a physical CPU with those instructions.
-- **Physical GPU/TEE hardware CI & IGVM device access:** `runtime/silex_gpu_rt_cuda.c` is mock-`libcuda`/mock-NVML CI-verified on macOS and Linux (not physical-GPU hardware-tested) and keeps `REAL + CONFIDENTIAL` sessions attest-only until `silex_gpu_session_activate_confidential` succeeds in an opt-in build that links `runtime/silex_gpu_cc_verifier.sx` (`SXGA` v1 SPDM 1.1 evidence verified offline for **NVIDIA Hopper** via `std.tee::verify_gpu_evidence_v1 -> Option[VerifiedGpuIdentity]` and **NVIDIA Blackwell** 5-cert `DiceTcbInfo` `.5.4.1.1` via `std.tee::verify_blackwell_gpu_evidence_v1 -> Option[VerifiedBlackwellGpuIdentity]`; Blackwell `MultiTcbInfo` `.5.4.5`, SPDM 1.2, `NVDAOD` opaque v2 and physical-GPU compute launches remain deferred to `v2.19.0+`). `std.tee` provides offline AMD Milan/Genoa (v2/v3/v5) and AMD Turin (v3/v5) ARK→ASK→VCEK + complete direct ASK CRL verification (`verify_sev_snp_report_with_chain_ex`) and Intel TDX DCAP Quote v4 mandatory dual-CRL (`verify_tdx_quote_v4_with_crls`) plus offline signed Intel PCS `TcbInfo` v3 / `QEIdentity` v2 verification (`verify_tdx_quote_v4_with_pcs -> Option[VerifiedTdxPcsIdentity]`, and `verify_tdx_quote_v5_with_pcs -> Option[VerifiedTdxPcsIdentityV5]` for Quote v5) against caller-pinned roots (AMD Venice and physical TEE silicon execution remain deferred). Freestanding `x86_64-unknown-none-elf` provides pure-Rust IGVM v1 guest packaging for both SEV-SNP (`--boot-tee=sev-snp`) and Intel TDX (`--boot-tee=tdx`) plus `tee_vmgexit`, `tee_pvalidate`, allowlisted `tee_tdcall` `{1, 3, 4, 6}`, and `tee_tdcall_rtmr_extend` (verified via independent parsers and `llvm-objdump`). Shared-window fault handlers terminate the guest. General instruction emulation, extended TD 1.5 Quote v5 evidence with `body_type = 4`, `KEY_SEL` values other than 1 and 2, VLEK verification for AMD Turin, interrupt-driven completion of TDX `GetQuote` (the guest must poll), and tests on physical SEV-SNP, TDX or NVIDIA hardware remain deferred.
+- **Physical GPU/TEE hardware CI & IGVM device access:** `runtime/silex_gpu_rt_cuda.c` is mock-`libcuda`/mock-NVML CI-verified on macOS and Linux (not physical-GPU hardware-tested) and keeps `REAL + CONFIDENTIAL` sessions attest-only until `silex_gpu_session_activate_confidential` succeeds in an opt-in build that links `runtime/silex_gpu_cc_verifier.sx` (`SXGA` v1 SPDM 1.1 evidence verified offline for **NVIDIA Hopper** via `std.tee::verify_gpu_evidence_v1 -> Option[VerifiedGpuIdentity]` and **NVIDIA Blackwell** 5-cert `DiceTcbInfo` `.5.4.1.1` via `std.tee::verify_blackwell_gpu_evidence_v1 -> Option[VerifiedBlackwellGpuIdentity]`; Blackwell `MultiTcbInfo` `.5.4.5`, SPDM 1.2, `NVDAOD` opaque v2 and physical-GPU compute launches remain deferred to `v2.21.0+`). `std.tee` provides offline AMD Milan/Genoa (v2/v3/v5) and AMD Turin (v3/v5) ARK→ASK→VCEK + complete direct ASK CRL verification (`verify_sev_snp_report_with_chain_ex`) and Intel TDX DCAP Quote v4 mandatory dual-CRL (`verify_tdx_quote_v4_with_crls`) plus offline signed Intel PCS `TcbInfo` v3 / `QEIdentity` v2 verification (`verify_tdx_quote_v4_with_pcs -> Option[VerifiedTdxPcsIdentity]`, and `verify_tdx_quote_v5_with_pcs -> Option[VerifiedTdxPcsIdentityV5]` for Quote v5) against caller-pinned roots (AMD Venice and physical TEE silicon execution remain deferred). Freestanding `x86_64-unknown-none-elf` provides pure-Rust IGVM v1 guest packaging for both SEV-SNP (`--boot-tee=sev-snp`) and Intel TDX (`--boot-tee=tdx`) plus `tee_vmgexit`, `tee_pvalidate`, allowlisted `tee_tdcall` `{1, 3, 4, 6}`, and `tee_tdcall_rtmr_extend` (verified via independent parsers and `llvm-objdump`). Shared-window fault handlers terminate the guest. General instruction emulation, extended TD 1.5 Quote v5 evidence with `body_type = 4`, `KEY_SEL` values other than 1 and 2, VLEK verification for AMD Turin, a full SEV-SNP certificate chain check inside one IGVM guest image, interrupt-driven completion of TDX `GetQuote` (the guest must poll), and tests on physical SEV-SNP, TDX or NVIDIA hardware remain deferred.
 - **Packed SIMD on SPIR-V:** Portable SIMD supports `v4f32`, `v8f32`, `v8f16`, `v8bf16`, `v16i8`, and `v4i32` on CPU backends with strictly non-wrapping scaled-loop bounds/overflow elision; unsupported packed `v8bf16` and `v4i32` operations on SPIR-V reject upfront with `E0604_UNSUPPORTED_TARGET`.
 - **Open-world dynamic dispatch (vtables):** Silex provides bounded closed-world `dyn Trait[T1, T2, ...]` (`1..=64` concrete types, zero heap) rather than open-world heap vtables.
 - **Existential quantifiers (`exists`):** Only single-view `@host` universal range contracts `(forall i in lo..hi: P)` are supported (no nested `forall`, no multi-array relational quantifiers, no non-`@host` quantifiers).
