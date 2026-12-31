@@ -10,6 +10,7 @@ import std.crypto.hash {
     sha384_init,
     sha384_wipe,
     sha256,
+    sha384,
     sha256_update,
     sha384_update,
     sha256_finalize,
@@ -47,6 +48,7 @@ import std.crypto.ed25519 {
 import std.crypto.ecdsa {
     ecdsa_p256_verify_der,
     ecdsa_p256_sign_rfc6979,
+    ecdsa_p384_sign_rfc6979,
     ecdsa_p384_verify_der
 };
 
@@ -76,7 +78,8 @@ import std.crypto.x509 {
 
 pub enum TlsSignKeyKind {
     Ed25519,
-    EcdsaP256
+    EcdsaP256,
+    EcdsaP384
 }
 
 pub enum TlsError {
@@ -840,10 +843,24 @@ pub fn tls_server_init_with_kind(
     step
 }
 
+fn valid_key_width(
+    copy kind: TlsSignKeyKind,
+    let key: Slice[u8]@enclave,
+    let d: cap Declassify
+) -> bool {
+    let expected = match kind {
+        TlsSignKeyKind::Ed25519 => 32usize,
+        TlsSignKeyKind::EcdsaP256 => 32usize,
+        TlsSignKeyKind::EcdsaP384 => 48usize
+    };
+    declassify(key.len == expected, d)
+}
+
 fn scheme(copy kind: TlsSignKeyKind) -> usize {
     match kind {
         TlsSignKeyKind::Ed25519 => 2055usize,
-        TlsSignKeyKind::EcdsaP256 => 1027usize
+        TlsSignKeyKind::EcdsaP256 => 1027usize,
+        TlsSignKeyKind::EcdsaP384 => 1283usize
     }
 }
 
@@ -1967,15 +1984,24 @@ fn flight(
             let n = context(w, inout ctx);
             let alg = scheme(w.sign_kind);
             var size = 64usize;
-            if alg == 2055usize {
-                if !ed25519_sign(seed, ctx[..n], inout w.msg[8..72], d) {
-                    return false;
+            // context uses the suite transcript hash. The signing hash follows the scheme.
+            let signed = match w.sign_kind {
+                TlsSignKeyKind::Ed25519 => ed25519_sign(seed, ctx[..n], inout w.msg[8..72], d),
+                TlsSignKeyKind::EcdsaP256 => {
+                    var h = sha256(ctx[..n]);
+                    let ok = ecdsa_p256_sign_rfc6979(seed, h[..], inout w.msg[8..80], inout size, d);
+                    secure_zero(inout h[..]);
+                    ok
+                },
+                TlsSignKeyKind::EcdsaP384 => {
+                    var h = sha384(ctx[..n]);
+                    let ok = ecdsa_p384_sign_rfc6979(seed, h[..], inout w.msg[8..112], inout size, d);
+                    secure_zero(inout h[..]);
+                    ok
                 }
-            } else {
-                let h = sha256(ctx[..n]);
-                if !ecdsa_p256_sign_rfc6979(seed, h[..], inout w.msg[8..80], inout size, d) {
-                    return false;
-                }
+            };
+            if !signed || size > 104usize {
+                return false;
             }
             header(inout w, 15u8, 8 + size);
             put(inout w.msg[..], 4usize, alg);
@@ -2355,13 +2381,13 @@ fn client_poll(
     copy mask: u8,
     let d: cap Declassify
 ) -> TlsStep {
-    if w.spiffe_server != spiffe || (spiffe && (!w.pinned || !w.require_client_eku)) {
-        return fail(inout w, inout s, TlsError::State, 80u8, d);
-    }
     if w.phase == OPEN && (w.closing || w.sent_close) {
         return TlsStep::Failed(TlsError::State);
     }
-    if w.server || w.require_client_auth != mutual || w.phase == 0usize || w.phase >= CLOSED || (mutual && !w.pinned) {
+    if w.spiffe_server != spiffe || (spiffe && (!w.pinned || !w.require_client_eku)) {
+        return fail(inout w, inout s, TlsError::State, 80u8, d);
+    }
+    if w.server || w.require_client_auth != mutual || w.phase == 0usize || w.phase >= CLOSED || (mutual && (!w.pinned || !valid_key_width(w.sign_kind, client_key, d))) {
         return fail(inout w, inout s, TlsError::State, 80u8, d);
     }
     let actual = if spiffe {
@@ -2423,14 +2449,25 @@ pub fn tls_server_step(
     let seed: [u8; 32]@enclave,
     let d: cap Declassify
 ) -> TlsStep {
+    tls_server_step_with_key(inout w, inout s, chain, lengths, seed[..], d)
+}
+
+pub fn tls_server_step_with_key(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    let cert_chain: Slice[u8],
+    let cert_lengths: Slice[usize],
+    let server_privkey: Slice[u8]@enclave,
+    let d: cap Declassify
+) -> TlsStep {
     server_poll(
         inout w,
         inout s,
-        chain,
-        lengths,
-        seed[..],
-        chain[..0],
-        lengths[..0],
+        cert_chain,
+        cert_lengths,
+        server_privkey,
+        cert_chain[..0],
+        cert_lengths[..0],
         0u64,
         false,
         d
@@ -2477,6 +2514,9 @@ fn server_poll(
     if w.phase == OPEN && (w.closing || w.sent_close) {
         return TlsStep::Failed(TlsError::State);
     }
+    if !w.server || w.require_client_auth != mutual || w.phase == 0usize || w.phase >= CLOSED || !valid_key_width(w.sign_kind, seed, d) {
+        return fail(inout w, inout s, TlsError::State, 80u8, d);
+    }
     let actual = verification_digest(
         w,
         client_anchors,
@@ -2487,9 +2527,6 @@ fn server_poll(
     );
     if w.pinned != mutual || !ct_eq(w.pin[..], actual[..]) {
         return fail(inout w, inout s, TlsError::State, 0u8, d);
-    }
-    if !w.server || w.require_client_auth != mutual || w.phase == 0usize || w.phase >= CLOSED {
-        return fail(inout w, inout s, TlsError::State, 80u8, d);
     }
     if w.tx_end != 0usize {
         return TlsStep::NeedOutput;
