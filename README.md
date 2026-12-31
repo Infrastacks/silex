@@ -2,7 +2,7 @@
 
 > Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
 
-**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.20.0`)
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.21.0`)
 
 The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
 
@@ -17,10 +17,16 @@ Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use th
 - [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
 - [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
 - [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
-- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.20.0`.
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.21.0` (M1–M159).
 - [Flagship Standalone Proof (`examples/silex-shell/`)](examples/silex-shell/README.md) — End-to-end capability-isolated proxy, kernel-confined worker, and pure-Silex RFC 8032 Ed25519 receipt signer.
 
 ## Highlights
+
+Silex `v2.21.0` adds enclave HKDF-Expand-Label, authenticated `SXSB` v1 storage, SPIFFE server verification without DNS or IP names, and P-384 signing for TLS 1.3 (M156–M159).
+
+The release gate checks 53 source mutants on both backends. See the [stack budgets and image digests](docs/BENCHMARKS.md) before you size a thread or guest stack. Tests use synthetic fixtures and local OpenSSL 3 peers. They do not run on physical AMD SEV-SNP, Intel TDX or NVIDIA GPU hardware.
+
+### Earlier releases
 
 Silex `v2.20.0` completes the `@enclave` cryptography, verifies SEV-SNP reports directly from the host's certificate table, and lets a TLS client check the SPIFFE identity of a server (M152–M155).
 
@@ -29,8 +35,6 @@ Silex `v2.20.0` completes the `@enclave` cryptography, verifies SEV-SNP reports 
 - `tls_client_init_pinned_strict` and `tls_client_init_mtls_strict` require an explicit `serverAuth` usage. After the handshake, `tls_server_peer_spiffe_id` returns the SPIFFE ID of the server for the trust domain and the anchors that you allow. The server certificate still needs a matching DNS name or IP address.
 - Tests compare the functions with OpenSSL 3, and 78 named mutants must fail specific checks. The SEV-SNP exchange is tested in two parts, not in one guest. No physical SEV-SNP, TDX or GPU hardware was used. See the [security architecture](docs/SECURITY_ARCHITECTURE.md) for the limits of each feature.
 - The [release measurements](docs/BENCHMARKS.md) show no change in the pinned boot images, `par_q4_matmul` (70,392 B on macOS Arm64), `TlsWireBuf` (108,416 B) or the GPU verifier stack (57,728 B). All ten compiler crates forbid unsafe Rust. Cargo still locks 44 external packages out of 54 total.
-
-### Earlier releases
 
 Silex `v2.19.0` lets a confidential guest protect its data at rest with a key that only its own measured image can derive (M148–M151).
 

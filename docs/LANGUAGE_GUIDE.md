@@ -1,6 +1,6 @@
 # Silex Language Guide
 
-This guide tours Silex (`v2.20.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
+This guide tours Silex (`v2.21.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
 
 ---
 
@@ -443,7 +443,7 @@ kernel fn scale_tile(
 }
 ```
 
-### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.20`)
+### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.21`)
 
 - **Freestanding PVH / Multiboot2 images:** Compile bare-metal x86-64 kernels with `silexc build examples/freestanding_vm/main.sx --freestanding --release --emit=exe --target=x86_64-unknown-none-elf --boot-format=pvh --no-cache` (pure-Rust ELF64 builder, 4 KiB hardware `W^X` paging, unmapped 4 KiB stack guard page, `12,288 B` bootable image).
 - **Virtual `[workspace]` manifests (`E0513`):** Declare `[workspace] members = [...]` with sibling `[dependencies.<name>] workspace = true` in flat closures, select a member with `-p <name>`, and format explicit `.sx` files or clean explicit nested virtual manifests (`silexc fmt --check <stage>/silex.toml`) with full confinement.
@@ -923,15 +923,34 @@ fn server_is(let w: TlsWireBuf, let expected_id: Slice[u8]) -> bool {
 }
 ```
 
-The server certificate must also match the host name or IP address of the connection. The handshake does not check a CRL. See the [specification](SPEC.md) for that step.
+For these M154 initializers, the server certificate must also match the host name or IP address of the connection. The handshake does not check a CRL. See the [specification](SPEC.md) for that step.
 
 ---
 
-## 12. Known Limitations (`v2.20.0`)
+### 11.8 Sealed storage, SPIFFE servers and P-384 (`v2.21`)
 
-The following features are intentionally out of scope for `v2.20.0`:
+Use `hkdf_expand_label_sha256_enclave` or `hkdf_expand_label_sha384_enclave` for an enclave label and context. Omit the `tls13 ` prefix. To store data, call `tee_seal_enclave_blob_v1` with fresh salt and nonce from `cap Rng`. Stop if the RNG fails. For `tee_open_enclave_blob_v1`, use one stable private copy and the same binding. Read plaintext only on success. See the [guest and rollback rules](SPEC.md#enclave-labels-and-sealed-storage-m156).
 
-- **TLS 1.2, 0-RTT, PSK resumption & SPIFFE server certificates without a DNS name or IP address:** `std.tls` implements RFC 8446 TLS 1.3 with X25519, AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, ChaCha20-Poly1305/SHA-256, Ed25519 and constant-time RFC 6979 P-256 signing, mutual TLS (`tls_server_init_mtls`, `tls_server_init_mtls_strict`, `tls_client_init_mtls`, `tls_client_init_mtls_strict`), strict EKU enforcement (`X509EkuPolicy::RequireExplicit`), immediate fail-closed `tls_close`, `tls_peer_anchor_index`, server-side multi-CA-safe SPIFFE X.509-SVID extraction (`tls_peer_spiffe_id`, `tls_peer_leaf_sha256`), client-side SPIFFE extraction from the server certificate on strict connections (`tls_server_peer_spiffe_id`, `v2.20`), and offline RFC 5280 DER CRL verification with authenticated metadata (`x509_verify_crl`, `x509_verify_crl_with_meta`, `x509_verify_crl_issuer`); HelloRetryRequest, 0-RTT, PSK resumption, post-handshake auth, and server certificates that have only a SPIFFE URI SAN remain out of scope.
+For a URI-only server, first check the domain syntax. This function checks only the domain.
+
+```sx
+module service_identity
+import std.crypto.x509 {x509_valid_trust_domain};
+
+pub fn valid_domain(let name: Slice[u8]) -> bool {
+    x509_valid_trust_domain(name)
+}
+```
+
+Use `tls_client_init_spiffe_strict` with `tls_client_step_spiffe`, or `tls_client_init_mtls_spiffe_strict` with `tls_client_step_mtls_spiffe`. For `spiffe://example.org/ns/a/sa/svc1`, pass `example.org` and `/ns/a/sa/svc1` separately. An empty path permits the entire domain. Set only the mask bits for trusted issuers.
+
+Use `ecdsa_p384_public_key` with a 97-byte output and `ecdsa_p384_sign_rfc6979` with a 48-byte digest and at least 104 bytes of DER space. For a TLS server with `TlsSignKeyKind::EcdsaP384`, pass a 48-byte enclave key to `tls_server_step_with_key`. Add the new variant to exhaustive matches.
+
+## 12. Known Limitations (`v2.21.0`)
+
+The following features are intentionally out of scope for `v2.21.0`:
+
+- **TLS limitations.** TLS 1.2, HelloRetryRequest, 0-RTT, PSK resumption, ALPN, OCSP stapling and post-handshake authentication remain out of scope. The caller must check revocation. Use the M157 initializers for servers with only a SPIFFE URI SAN.
 - **Vulkan and VNNI hardware tests:** `runtime/silex_gpu_rt_vk.c` loads `--emit=spv-bin` modules on 64-bit Linux and is tested only with a mock driver. The host must authenticate each module against a trusted `spirv_sha256`, because the runtime does not sandbox shaders. The `x86-64-vnni-int8` and `x86-64-avx512-vnni` profiles are checked by disassembly and simulated CPUID values, not on a physical CPU with those instructions.
 - **Physical GPU/TEE hardware CI & IGVM device access:** `runtime/silex_gpu_rt_cuda.c` is mock-`libcuda`/mock-NVML CI-verified on macOS and Linux (not physical-GPU hardware-tested) and keeps `REAL + CONFIDENTIAL` sessions attest-only until `silex_gpu_session_activate_confidential` succeeds in an opt-in build that links `runtime/silex_gpu_cc_verifier.sx` (`SXGA` v1 SPDM 1.1 evidence verified offline for **NVIDIA Hopper** via `std.tee::verify_gpu_evidence_v1 -> Option[VerifiedGpuIdentity]` and **NVIDIA Blackwell** 5-cert `DiceTcbInfo` `.5.4.1.1` via `std.tee::verify_blackwell_gpu_evidence_v1 -> Option[VerifiedBlackwellGpuIdentity]`; Blackwell `MultiTcbInfo` `.5.4.5`, SPDM 1.2, `NVDAOD` opaque v2 and physical-GPU compute launches remain deferred to `v2.21.0+`). `std.tee` provides offline AMD Milan/Genoa (v2/v3/v5) and AMD Turin (v3/v5) ARK→ASK→VCEK + complete direct ASK CRL verification (`verify_sev_snp_report_with_chain_ex`) and Intel TDX DCAP Quote v4 mandatory dual-CRL (`verify_tdx_quote_v4_with_crls`) plus offline signed Intel PCS `TcbInfo` v3 / `QEIdentity` v2 verification (`verify_tdx_quote_v4_with_pcs -> Option[VerifiedTdxPcsIdentity]`, and `verify_tdx_quote_v5_with_pcs -> Option[VerifiedTdxPcsIdentityV5]` for Quote v5) against caller-pinned roots (AMD Venice and physical TEE silicon execution remain deferred). Freestanding `x86_64-unknown-none-elf` provides pure-Rust IGVM v1 guest packaging for both SEV-SNP (`--boot-tee=sev-snp`) and Intel TDX (`--boot-tee=tdx`) plus `tee_vmgexit`, `tee_pvalidate`, allowlisted `tee_tdcall` `{1, 3, 4, 6}`, and `tee_tdcall_rtmr_extend` (verified via independent parsers and `llvm-objdump`). Shared-window fault handlers terminate the guest. General instruction emulation, extended TD 1.5 Quote v5 evidence with `body_type = 4`, `KEY_SEL` values other than 1 and 2, VLEK verification for AMD Turin, a full SEV-SNP certificate chain check inside one IGVM guest image, interrupt-driven completion of TDX `GetQuote` (the guest must poll), and tests on physical SEV-SNP, TDX or NVIDIA hardware remain deferred.
 - **Packed SIMD on SPIR-V:** Portable SIMD supports `v4f32`, `v8f32`, `v8f16`, `v8bf16`, `v16i8`, and `v4i32` on CPU backends with strictly non-wrapping scaled-loop bounds/overflow elision; unsupported packed `v8bf16` and `v4i32` operations on SPIR-V reject upfront with `E0604_UNSUPPORTED_TARGET`.

@@ -1,5 +1,68 @@
 # Silex benchmarks
 
+## Silex v2.21.0 Zero-Regression Verification (`silexc 2.21.0`)
+
+M159 checks 53 named mutants on each backend (28 in lane 1, 16 in lane 2 and 9 in lane 3). It runs the 29 earlier stack checks and the following 18 roots. All numbers are bytes. Hosted `--dev` and `--release` use the same IR accounting. The host limit includes the small test caller. Bare builds use `x86_64-unknown-none-elf --release`. They check both the IR estimate and the call chain with ELF `.stack_sizes` records. For each applicable build the exact limit passes and one byte less gives `E0606`.
+
+| Root | Dev IR | Release IR | Host limit | Bare IR | ELF verified chain | Bare limit |
+|---|---:|---:|---:|---:|---:|---:|
+| `hkdf_expand_label_sha256_enclave` | 7,040 | 7,040 | 7,728 | 7,040 | 7,488 | 8,176 |
+| `hkdf_expand_label_sha384_enclave` | 7,328 | 7,328 | 8,016 | 7,328 | 7,888 | 8,576 |
+| `encode_sealed_blob_header_v1` | 960 | 960 | 1,376 | 960 | 960 | 1,376 |
+| `parse_sealed_blob_header_v1` | 1,696 | 1,696 | 2,320 | 1,696 | 1,696 | 2,320 |
+| `tee_seal_enclave_blob_v1` | 9,312 | 9,312 | 10,160 | 9,312 | 9,448 | 10,296 |
+| `tee_open_enclave_blob_v1` | 8,992 | 8,992 | 9,744 | 8,992 | 9,424 | 10,176 |
+| `x509_valid_trust_domain` | 448 | 448 | 592 | 448 | 656 | 656 |
+| `x509_verify_chain_server_spiffe` | 41,392 | 41,392 | 41,760 | 41,392 | 47,112 | 47,112 |
+| `x509_verify_step_server_spiffe` | 39,888 | 39,888 | 40,272 | 39,888 | 44,072 | 44,072 |
+| `tls_client_init_spiffe_strict` | 42,496 | 42,496 | 42,864 | — | — | — |
+| `tls_client_init_mtls_spiffe_strict` | 42,496 | 42,496 | 43,152 | — | — | — |
+| `tls_client_step_spiffe` | 60,000 | 60,000 | 60,352 | — | — | — |
+| `tls_client_step_mtls_spiffe` | 60,032 | 60,032 | 60,784 | — | — | — |
+| `ecdsa_p384_public_key` | 9,296 | 9,296 | 9,792 | 9,296 | 13,208 | 13,208 |
+| `ecdsa_p384_sign_rfc6979` | 11,040 | 11,040 | 11,648 | 11,040 | 16,152 | 16,152 |
+| `tls_client_step_mtls` | 60,032 | 60,032 | 60,752 | — | — | — |
+| `tls_server_step_with_key` | 59,664 | 59,664 | 60,256 | — | — | — |
+| `tls_server_step_mtls` | 59,728 | 59,728 | 60,400 | — | — | — |
+
+For M156 the verified chain excludes the export wrapper. The bare limit includes that wrapper and any wipe reserve. For X.509 and P-384 the verified chain includes the exported probe because the optimizer can inline the root. A dash means hosted TLS only. **The P-384 signer uses 16,152 B with the probe. That leaves only 232 B below 16 KiB for additional bare-metal callers.** Check the complete application chain and allow for interrupts.
+
+The IR calibration uses a 2,240 B callee and a 2,320 B caller on all three profiles. The 4,560 B limit passes and 4,559 B fails. A separate native probe on the test toolchain has frames of 2,344 B and 2,424 B. The ELF sum is 4,768 B even though the IR estimate is 400 B. The GPU entry `silex_cc_verify_gpu_evidence` passes at 57,728 B and fails at 57,727 B.
+
+| Hosted type | Size (B) | Alignment (B) |
+|---|---:|---:|
+| `TlsWireBuf` | 108,416 | 8 |
+| `X509ChainVerifier` | 360 | 8 |
+| `TlsSignKeyKind` | 1 | 1 |
+
+In v2.21.0, the hosted compiler IR estimate for `tls_server_peer_leaf_der` increased from 480 B to **736 B** because the function now clears the output on every entry. The estimate from `main` for `tls_client_step_mtls` increased from 169,664 B to **169,936 B**. This includes caller storage.
+
+### Minimum Supported Hosted Thread Stack
+
+The compiler estimates that a caller with one local wire buffer needs 108,416 + 60,032 = 168,448 B before other storage. The poll borrows the buffer. Count the buffer once. The following sizes are provisioning guidance. The gate does not independently measure hosted native frames or test OS thread exhaustion. For freestanding P-384 on bare metal, it measures native frames from ELF `.stack_sizes` records.
+
+| Use | Caller-owned wire | Largest poll (compiler IR call-chain estimate) | Space left for other frames and storage | Thread stack |
+|---|---:|---:|---:|---:|
+| One connection, minimum | 108,416 B | 60,032 B | 93,696 B | ≥ 256 KiB |
+| One connection, recommended | 108,416 B | 60,032 B | 355,840 B | ≥ 512 KiB |
+| Multiple connections or `silex-infer` | 108,416 B per local wire | 60,032 B per active chain | Check secrets, buffers and application frames separately | ≥ 6 MiB recommended |
+
+### Pinned boot images
+
+| Image or binary | Size | Change from `v2.20.0` | SHA-256 |
+|---|---:|---|---|
+| Default PVH (`--boot-format=pvh`) | **12,288 B** | Byte-identical | `304194708754f6ae23dba166382c177b8c0cfb1eee309933be50468ac46c3b6c` |
+| Private SEV-SNP IGVM (`--boot-tee=sev-snp`) | **65,536 B** | Byte-identical | `b5c7a46efa72458e1d978671403c1f61f679f87c956127f46824140613d7f6b4` |
+| Private Intel TDX IGVM (`--boot-tee=tdx`) | **65,536 B** | Byte-identical | `65d25bd318d74f17e3241e346dd97c52fde919eb40c5c57f43c4efa40cfb8aea` |
+| Private SEV-SNP IGVM, 2 vCPUs | **69,632 B** | Byte-identical | `a799c0aa7d486d3fab0c43831f3dc0b21a7c08c28c38019e4aedc73d491747ae` |
+| Private SEV-SNP IGVM, 64 vCPUs | **331,776 B** | Byte-identical | `7397ee498ec6caa944b707632bb240e0e6856e6259dc6cff52fc9eddf797d4f8` |
+| Private Intel TDX IGVM, 2 vCPUs | **65,536 B** | Byte-identical | `1ca5e3d2f2bd5421a9369ff8db62c30c53a8246f7381f521165d0d4271dbcf59` |
+| Private Intel TDX IGVM, 64 vCPUs | **73,728 B** | Byte-identical | `93371facded01579791cf948e01709b2cb89c4545c8429f12dbdf493ecc7d8ca` |
+| SEV-SNP shared MMIO window | — | Byte-identical | `b0568b1b6e1cfd859f2b0079505ffef94e126500d4a3cab0c11f7f8993d44068` |
+| SEV-SNP shared MMIO and 8 KiB DMA windows | — | Byte-identical | `bfc3d326acd316253e954015d2d58bfe2d0c2e74c7e661afb670cad6c6e86f14` |
+
+The comparison covers only these fixtures. It does not measure throughput or show execution on physical AMD SEV-SNP, Intel TDX or NVIDIA GPU hardware.
+
 ## Silex v2.20.0 Zero-Regression Verification (`silexc 2.20.0`)
 
 Verified on Apple Silicon with `silexc 2.20.0`, `SILEX_CACHE_DIR=""` and `--no-cache`.

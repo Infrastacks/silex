@@ -2,6 +2,15 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.21.0] - 2026-12-31
+
+- **M156** adds enclave HKDF-Expand-Label for SHA-256 and SHA-384. The new `SXSB` v1 format binds sealed data to an application context. Callers must prevent reuse of salt and nonce pairs and provide rollback protection.
+- **M157** lets a TLS client authenticate a server by its SPIFFE URI SAN alone. It checks the issuing anchor before the client sends its mTLS certificate. Local close immediately ends access to the peer identity.
+- **M158a** adds P-384 public key derivation and deterministic RFC 6979 signing with SHA-384. **M158b** adds TLS 1.3 scheme `0x0503` and `tls_server_step_with_key`.
+- **Minor compatibility change.** External exhaustive `match` statements on `TlsSignKeyKind` without a wildcard arm must add `TlsSignKeyKind::EcdsaP384`.
+- **M159** checks 53 named mutants in three lanes on both backends. It retains 29 stack ceilings and checks exact boundaries for 18 new or updated roots. CI and release jobs check the same five new test targets. The external dependency set, diagnostics, intrinsics and pinned boot images are unchanged.
+- Tests use synthetic inputs, OpenSSL 3 and local TLS peers. They do not establish machine-code timing or execution on physical AMD SEV-SNP, Intel TDX or NVIDIA GPU hardware.
+
 ## [2.20.0] - 2026-12-30
 
 - **M152** completes the `@enclave` functions in `std.crypto`. `std.crypto.hash` adds streaming and one-shot SHA-256, SHA-384 and SHA-512 (`sha256_enclave*`, `sha384_enclave*`, `sha512_enclave*`), which need no capability, check the length limit and wipe their temporary copies. The caller wipes streaming states, clones and digests. `std.crypto.hkdf` adds `hmac_sha256_enclave`, `hmac_sha384_enclave`, `hkdf_expand_sha256_enclave` and `hkdf_expand_sha384_enclave` for `@enclave` messages and `info`. `std.crypto.aead` adds `aes128_gcm_open_enclave` and `aes128_gcm_seal_enclave`. The predicates `hkdf_sha256_input_ok`, `hkdf_sha384_input_ok` and `hkdf_expand_work_ok` give the limits.

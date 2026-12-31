@@ -233,12 +233,18 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 - **M154** shipped strict TLS clients that require an explicit `serverAuth` usage, and accessors for the SPIFFE ID and the leaf certificate of the server.
 - **M155** shipped the three-lane seeded release gate with 78 named mutants in 8 groups, 17 new stack ceilings, CI and release parity, version update and documentation.
 
-## Release 23 — `v2.21.0+` planned
+## Release 23 — `v2.21.0` shipped (M156–M159)
 
-These items are deferred from `v2.20.0`:
+- **M156** added enclave HKDF-Expand-Label and `SXSB` v1 sealed storage.
+- **M157** added URI-SAN-only SPIFFE server verification for X.509 and TLS clients.
+- **M158a and M158b** added deterministic P-384 signing and TLS 1.3 scheme `0x0503`.
+- **M159** added the seeded three-lane release gate with 53 named mutants on both backends, exact stack budgets, image checks and release lists.
+
+## Release 24 — `v2.22.0+` planned
+
+- **TLS 1.3** work includes PSK/resumption, ALPN and OCSP stapling. The current handshake leaves revocation checks to the caller.
 
 - **Report verification inside one guest:** The full SEV-SNP certificate chain check in a single freestanding IGVM image. Tests now split it, because of the instruction limit of the interpreter and the stack of the guest.
-- **SPIFFE servers without a DNS name or IP address:** Certificates with only a URI SAN. They need a trust domain check during the TLS handshake.
 - **SEV-SNP key messages after version 1:** Later `MSG_KEY_REQ` and `MSG_KEY_RSP` versions, after a test with physical firmware.
 
 - **Physical silicon CI:** KVM AMD SEV-SNP and Intel TDX boot tests, NVIDIA H100/B200 CUDA, NVML and Vulkan tests, and execution on AVX-VNNI-INT8 and AVX-512 VNNI CPUs.
