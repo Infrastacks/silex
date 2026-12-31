@@ -593,7 +593,7 @@ fn simulation() {
     let start = Instant::now();
     let d = wasi::temp();
     d.grant("\"Sandbox\",\"Stdio\",\"Declassify\"");
-    let tls=include_str!("../std/tls.sx").strip_prefix("module std.tls").unwrap().replacen("X509ChainVerifier,","X509ChainVerifier,X509RevocationStatus,x509_verify_crl_issuer,x509_verify_crl_with_meta,x509_crl_number_cmp,",1);
+    let tls=include_str!("../std/tls.sx").strip_prefix("module std.tls").unwrap().replacen("X509ChainVerifier,","X509ChainVerifier,x509_verify_crl_issuer,x509_verify_crl_with_meta,x509_crl_number_cmp,",1);
     let harness = SIM
         .replace("CA_DER", &fixture(CA))
         .replace("SERVER_DER", &fixture(SERVER))

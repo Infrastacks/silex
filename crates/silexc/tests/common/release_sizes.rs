@@ -27,7 +27,7 @@ fn check_release_sizes() {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         assert_eq!(size, 70_392);
     }
-    d.source("import std.tls {TlsWireBuf} fn main(sink root:RootCap)->i32{if size_of[TlsWireBuf]()!=108648usize{return 1i32;}0i32}");
+    d.source("import std.tls {TlsWireBuf} fn main(sink root:RootCap)->i32{if size_of[TlsWireBuf]()!=108680usize{return 1i32;}0i32}");
     for mode in ["--dev", "--release"] {
         d.run(
             &[

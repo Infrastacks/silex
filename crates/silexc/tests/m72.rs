@@ -799,7 +799,7 @@ fn check_messages(inout s:TlsSecrets@enclave,let d:cap Declassify)->i32{
  if !shares(inout w,keys[..]){return 14i32;}
  keys[44]=23u8;if shares(inout w,keys[..]){return 15i32;}
  let ee=[0u8,0u8,0u8,0u8,0u8,10u8,0u8,4u8,0u8,2u8,0u8,23u8];
- if check_ee(inout w,ee[..],false)!=0u8||check_ee(inout w,ee[..],true)!=47u8{return 16i32;}
+ if check_ee(inout w,ee[..],false)!=0u8||check_ee(inout w,ee[..],true)!=110u8{return 16i32;}
  var invalid=ee;invalid[5]=16u8;if check_ee(inout w,invalid[..],false)!=110u8{return 17i32;}
  invalid=ee;invalid[9]=1u8;if check_ee(inout w,invalid[..],false)!=47u8{return 18i32;}
  invalid=ee;invalid[5]=0u8;invalid[7]=0u8;if check_ee(inout w,invalid[..8],false)!=47u8{return 19i32;}

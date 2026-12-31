@@ -59,6 +59,11 @@ import std.crypto.rsa {
 };
 
 import std.crypto.x509 {
+    x509_parse_cert,
+    x509_verified_chain_depth,
+    x509_verified_pin_index,
+    x509_verify_ocsp,
+    X509RevocationStatus,
     X509ChainVerifier,
     X509LeafKey,
     X509KeyType,
@@ -132,15 +137,16 @@ const EXTENSIONS: usize = 5usize;
 const REQUEST: usize = 6usize;
 const CERT: usize = 7usize;
 const VERIFY_CHAIN: usize = 8usize;
-const SIGNATURE: usize = 9usize;
-const FINISH: usize = 10usize;
-const CLIENT_CERT: usize = 11usize;
-const CLIENT_CHAIN: usize = 12usize;
-const CLIENT_SIGNATURE: usize = 13usize;
-const CLIENT_FINISH: usize = 14usize;
-const OPEN: usize = 15usize;
-const CLOSED: usize = 16usize;
-const FAILED: usize = 17usize;
+const VERIFY_OCSP: usize = 9usize;
+const SIGNATURE: usize = 10usize;
+const FINISH: usize = 11usize;
+const CLIENT_CERT: usize = 12usize;
+const CLIENT_CHAIN: usize = 13usize;
+const CLIENT_SIGNATURE: usize = 14usize;
+const CLIENT_FINISH: usize = 15usize;
+const OPEN: usize = 16usize;
+const CLOSED: usize = 17usize;
+const FAILED: usize = 18usize;
 
 pub const TLS_ALPN_MAX_PROTOCOL_LEN: usize = 64usize;
 
@@ -168,6 +174,13 @@ pub struct TlsWireBuf {
     client_verified: bool,
     server: bool,
     spiffe_server: bool,
+    auth_deadline: u64,
+    ocsp_off: usize,
+    ocsp_len: usize,
+    ocsp_requested: bool,
+    ocsp_required: bool,
+    ocsp_verified: bool,
+    peer_ocsp_requested: bool,
     phase: usize,
     suite: usize,
     random: [u8; 32],
@@ -226,6 +239,13 @@ pub fn tls_wire() -> TlsWireBuf {
         client_verified: false,
         server: false,
         spiffe_server: false,
+        auth_deadline: 0u64,
+        ocsp_off: 0usize,
+        ocsp_len: 0usize,
+        ocsp_requested: false,
+        ocsp_required: false,
+        ocsp_verified: false,
+        peer_ocsp_requested: false,
         phase: 0usize,
         suite: 0usize,
         random: [0u8; 32],
@@ -292,6 +312,13 @@ pub fn tls_secrets_drop(sink s: TlsSecrets@enclave) {
 }
 
 fn clear_session_identity(inout w: TlsWireBuf) {
+    w.auth_deadline = 0u64;
+    w.ocsp_off = 0usize;
+    w.ocsp_len = 0usize;
+    w.ocsp_requested = false;
+    w.ocsp_required = false;
+    w.ocsp_verified = false;
+    w.peer_ocsp_requested = false;
     secure_zero(inout w.id_pin[..]);
     clear_offer(inout w);
     secure_zero(inout w.alpn_sel[..]);
@@ -1505,6 +1532,24 @@ pub fn tls_set_alpn(
     TlsStep::Continue
 }
 
+pub fn tls_client_request_ocsp_staple(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    copy required: bool,
+    let d: cap Declassify
+) -> TlsStep {
+    if w.server || w.phase != START || w.used != 0usize || w.tx_end != 0usize || w.ocsp_requested {
+        return TlsStep::Failed(TlsError::State);
+    }
+    w.ocsp_requested = true;
+    w.ocsp_required = required;
+    TlsStep::Continue
+}
+
+pub fn tls_server_ocsp_verified(let w: TlsWireBuf) -> bool {
+    session_open(w) && !w.server && w.ocsp_verified
+}
+
 fn session_open(let w: TlsWireBuf) -> bool {
     w.phase == OPEN && !w.closing && !w.sent_close && !w.got_close
 }
@@ -1584,6 +1629,11 @@ fn hello(
             put(inout w.msg[..], p + 4, n);
             move_bytes(inout w.msg[p + 6..], w.alpn_offer[..n]);
             p = p + 6 + n;
+        }
+        if w.ocsp_requested {
+            let status = [0u8, 5u8, 0u8, 5u8, 1u8, 0u8, 0u8, 0u8, 0u8];
+            move_bytes(inout w.msg[p..], status[..]);
+            p = p + status.len;
         }
         // Offer only PSK-DHE mode so peers can issue tickets. Never offer
         // a PSK identity or early data. Discard all received tickets.
@@ -1774,6 +1824,30 @@ fn client_alpn(inout w: TlsWireBuf, let b: Slice[u8]) -> bool {
     true
 }
 
+fn valid_status_request(let b: Slice[u8]) -> bool {
+    if b.len < 5usize || b[0] != 1u8 {
+        return false;
+    }
+    let ids = word(b, 1usize);
+    if ids > b.len - 5 {
+        return false;
+    }
+    let end = 3usize + ids;
+    var p = 3usize;
+    while p < end {
+        if end - p < 2usize {
+            return false;
+        }
+        let n = word(b, p);
+        p = p + 2;
+        if n == 0usize || n > end - p {
+            return false;
+        }
+        p = p + n;
+    }
+    word(b, end) == b.len - end - 2
+}
+
 fn parse_hello(inout w: TlsWireBuf, let b: Slice[u8]) -> u8 {
     if b.len < 44usize || word(b, 4usize) != 771usize || b[38] > 32u8 {
         return 10u8;
@@ -1835,14 +1909,14 @@ fn parse_hello(inout w: TlsWireBuf, let b: Slice[u8]) -> u8 {
         let n = word(b, p + 2);
         p = p + 4;
         if n > b.len - p {
-            if t == 16usize {
+            if t == 16usize || t == 5usize {
                 return 50u8;
             }
             return 10u8;
         }
         for i in 0..count {
             if seen[i] == t {
-                if t == 16usize {
+                if t == 16usize || t == 5usize {
                     return 47u8;
                 }
                 return 10u8;
@@ -1850,7 +1924,18 @@ fn parse_hello(inout w: TlsWireBuf, let b: Slice[u8]) -> u8 {
         }
         seen[count] = t;
         count = count + 1;
-        if t == 43usize {
+        if t == 5usize {
+            if !w.server {
+                if w.ocsp_requested {
+                    return 47u8;
+                }
+                return 110u8;
+            }
+            if !valid_status_request(b[p..p + n]) {
+                return 50u8;
+            }
+            w.peer_ocsp_requested = n == 5usize;
+        } else if t == 43usize {
             if w.server {
                 version = versions(b[p..p + n]);
             } else {
@@ -1957,7 +2042,7 @@ fn encrypted_extensions(inout w: TlsWireBuf, copy ip: bool) -> u8 {
             name = true;
         } else if t == 10usize && !groups && n >= 4usize && n % 2 == 0usize && word(w.msg[..], p) == n - 2 {
             groups = true;
-        } else if t == 0usize || t == 10usize {
+        } else if (t == 0usize && !ip) || t == 10usize || t == 13usize || t == 43usize || t == 45usize || t == 50usize || t == 51usize || (t == 5usize && w.ocsp_requested) {
             return 47u8;
         } else {
             return 110u8;
@@ -1968,6 +2053,39 @@ fn encrypted_extensions(inout w: TlsWireBuf, copy ip: bool) -> u8 {
         return 120u8;
     }
     clear_offer(inout w);
+    0u8
+}
+
+// The Certificate message stays in msg until both verification polls finish.
+fn certificate_extensions(inout w: TlsWireBuf, copy start: usize, copy end: usize) -> u8 {
+    if w.server || w.count != 0usize || !w.ocsp_requested {
+        return 110u8;
+    }
+    var p = start;
+    while p < end {
+        if end - p < 4usize {
+            return 50u8;
+        }
+        if word(w.msg[..], p) != 5usize {
+            return 110u8;
+        }
+        if p != start {
+            return 47u8;
+        }
+        let n = word(w.msg[..], p + 2);
+        p = p + 4;
+        if n < 5usize || n > end - p || w.msg[p] != 1u8 {
+            return 50u8;
+        }
+        let size = triple(w.msg[..], p + 1);
+        let off = p + 4;
+        if size == 0usize || size > 4096usize || size != n - 4 || off > w.have || size > w.have - off || off > w.msg.len || size > w.msg.len - off {
+            return 50u8;
+        }
+        w.ocsp_off = off;
+        w.ocsp_len = size;
+        p = p + n;
+    }
     0u8
 }
 
@@ -1992,13 +2110,17 @@ fn certificates(inout w: TlsWireBuf) -> u8 {
             return 50u8;
         }
         if extensions != 0usize {
-            return 110u8;
+            let start = p + n + 2;
+            let alert = certificate_extensions(inout w, start, start + extensions);
+            if alert != 0u8 {
+                return alert;
+            }
         }
         move_bytes(inout w.chain[w.total..], w.msg[p..p + n]);
         w.lengths[w.count] = n;
         w.count = w.count + 1;
         w.total = w.total + n;
-        p = p + n + 2;
+        p = p + n + 2 + extensions;
     }
     if w.count == 0usize {
         50u8
@@ -2008,6 +2130,15 @@ fn certificates(inout w: TlsWireBuf) -> u8 {
 }
 
 fn make_chain(inout w: TlsWireBuf, let chain: Slice[u8], let lengths: Slice[usize]) -> bool {
+    make_chain_with_ocsp(inout w, chain, lengths, chain[..0])
+}
+
+fn make_chain_with_ocsp(
+    inout w: TlsWireBuf,
+    let chain: Slice[u8],
+    let lengths: Slice[usize],
+    let staple: Slice[u8]
+) -> bool {
     if lengths.len == 0usize || lengths.len > 4usize || chain.len > 24576usize {
         return false;
     }
@@ -2018,12 +2149,30 @@ fn make_chain(inout w: TlsWireBuf, let chain: Slice[u8], let lengths: Slice[usiz
         if n == 0usize || n > 8192usize || start + n > chain.len {
             return false;
         }
+        let attach = w.server && w.peer_ocsp_requested && i == 0usize && staple.len != 0usize;
+        let extra = if attach {
+            8usize + staple.len
+        } else {
+            0usize
+        };
+        if p + n + 5 + extra > w.msg.len {
+            return false;
+        }
         w.msg[p] = 0u8;
         put(inout w.msg[..], p + 1, n);
         move_bytes(inout w.msg[p + 3..], chain[start..start + n]);
-        put(inout w.msg[..], p + 3 + n, 0usize);
+        put(inout w.msg[..], p + 3 + n, extra);
         start = start + n;
         p = p + n + 5;
+        if attach {
+            put(inout w.msg[..], p, 5usize);
+            put(inout w.msg[..], p + 2, staple.len + 4);
+            w.msg[p + 4] = 1u8;
+            w.msg[p + 5] = 0u8;
+            put(inout w.msg[..], p + 6, staple.len);
+            move_bytes(inout w.msg[p + 8..], staple);
+            p = p + extra;
+        }
     }
     w.msg[4] = 0u8;
     w.msg[5] = 0u8;
@@ -2250,6 +2399,7 @@ fn flight(
     let chain: Slice[u8],
     let lengths: Slice[usize],
     let seed: Slice[u8]@enclave,
+    let ocsp_staple: Slice[u8],
     let d: cap Declassify
 ) -> bool {
     if w.fragment == 0usize {
@@ -2279,7 +2429,12 @@ fn flight(
             put(inout w.msg[..], 4usize, 0usize);
             put(inout w.msg[..], 6usize, 0usize);
         } else if w.phase == CERT || w.phase == CLIENT_CERT {
-            if !make_chain(inout w, chain, lengths) {
+            let built = if w.server {
+                make_chain_with_ocsp(inout w, chain, lengths, ocsp_staple)
+            } else {
+                make_chain(inout w, chain, lengths)
+            };
+            if !built {
                 return false;
             }
         } else if w.phase == SIGNATURE || w.phase == CLIENT_SIGNATURE {
@@ -2737,8 +2892,18 @@ fn client_poll(
             mask,
             d
         );
+    } else if w.phase == VERIFY_OCSP {
+        return verify_stapled_ocsp(inout w, inout s, anchors, anchor_lengths, now_utc_secs, d);
     } else if w.phase == CLIENT_CERT || w.phase == CLIENT_SIGNATURE || w.phase == CLIENT_FINISH {
-        if !flight(inout w, inout s, client_chain, client_lengths, client_key, d) {
+        if !flight(
+            inout w,
+            inout s,
+            client_chain,
+            client_lengths,
+            client_key,
+            client_chain[..0],
+            d
+        ) {
             return fail(inout w, inout s, TlsError::Authentication, 80u8, d);
         }
     } else {
@@ -2755,7 +2920,19 @@ pub fn tls_server_step(
     let seed: [u8; 32]@enclave,
     let d: cap Declassify
 ) -> TlsStep {
-    tls_server_step_with_key(inout w, inout s, chain, lengths, seed[..], d)
+    server_poll(
+        inout w,
+        inout s,
+        chain,
+        lengths,
+        seed[..],
+        chain[..0],
+        chain[..0],
+        lengths[..0],
+        0u64,
+        false,
+        d
+    )
 }
 
 pub fn tls_server_step_with_key(
@@ -2772,6 +2949,31 @@ pub fn tls_server_step_with_key(
         cert_chain,
         cert_lengths,
         server_privkey,
+        cert_chain[..0],
+        cert_chain[..0],
+        cert_lengths[..0],
+        0u64,
+        false,
+        d
+    )
+}
+
+pub fn tls_server_step_with_ocsp(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    let cert_chain: Slice[u8],
+    let cert_lengths: Slice[usize],
+    let server_privkey: Slice[u8]@enclave,
+    let ocsp_staple: Slice[u8],
+    let d: cap Declassify
+) -> TlsStep {
+    server_poll(
+        inout w,
+        inout s,
+        cert_chain,
+        cert_lengths,
+        server_privkey,
+        ocsp_staple,
         cert_chain[..0],
         cert_lengths[..0],
         0u64,
@@ -2797,6 +2999,34 @@ pub fn tls_server_step_mtls(
         server_chain,
         server_lengths,
         server_key,
+        server_chain[..0],
+        client_anchors,
+        client_anchor_lengths,
+        now_utc_secs,
+        true,
+        d
+    )
+}
+
+pub fn tls_server_step_mtls_with_ocsp(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    let server_chain: Slice[u8],
+    let server_lengths: Slice[usize],
+    let server_key: Slice[u8]@enclave,
+    let ocsp_staple: Slice[u8],
+    let client_anchors: Slice[u8],
+    let client_anchor_lengths: Slice[usize],
+    copy now_utc_secs: u64,
+    let d: cap Declassify
+) -> TlsStep {
+    server_poll(
+        inout w,
+        inout s,
+        server_chain,
+        server_lengths,
+        server_key,
+        ocsp_staple,
         client_anchors,
         client_anchor_lengths,
         now_utc_secs,
@@ -2811,12 +3041,16 @@ fn server_poll(
     let chain: Slice[u8],
     let lengths: Slice[usize],
     let seed: Slice[u8]@enclave,
+    let ocsp_staple: Slice[u8],
     let client_anchors: Slice[u8],
     let client_anchor_lengths: Slice[usize],
     copy now_utc_secs: u64,
     copy mutual: bool,
     let d: cap Declassify
 ) -> TlsStep {
+    if ocsp_staple.len > 4096usize {
+        return TlsStep::Failed(TlsError::State);
+    }
     if w.phase == OPEN && (w.closing || w.sent_close) {
         return TlsStep::Failed(TlsError::State);
     }
@@ -2870,7 +3104,7 @@ fn server_poll(
             return fail(inout w, inout s, TlsError::Authentication, 80u8, d);
         }
         w.phase = EXTENSIONS;
-    } else if !flight(inout w, inout s, chain, lengths, seed, d) {
+    } else if !flight(inout w, inout s, chain, lengths, seed, ocsp_staple, d) {
         return fail(inout w, inout s, TlsError::Authentication, 80u8, d);
     }
     TlsStep::Continue
@@ -2928,15 +3162,97 @@ fn verify_peer(
             if w.spiffe_server && (anchor < 1u8 || anchor > 4u8 || (mask & (1u8 << (anchor - 1u8))) == 0u8) {
                 return fail(inout w, inout s, TlsError::Authentication, 48u8, d);
             }
+            let expiry = match x509_parse_cert(w.chain[..w.lengths[0]]) {
+                Result::Ok(cert) => cert.not_after_utc,
+                Result::Err(_) => return fail(inout w, inout s, TlsError::Authentication, 42u8, d)
+            };
+            if expiry < 0i64 {
+                return fail(inout w, inout s, TlsError::Authentication, 42u8, d);
+            }
+            // Compare the remaining lifetime before adding the seven-day cap.
+            w.auth_deadline = expiry as u64;
+            if w.auth_deadline > now_utc_secs && w.auth_deadline - now_utc_secs > 604800u64 {
+                w.auth_deadline = now_utc_secs + 604800u64;
+            }
             w.leaf = Option::Some(key);
-            w.phase = SIGNATURE;
             w.verified_anchor = anchor;
+            if !w.server && (w.ocsp_len != 0usize || w.ocsp_required) {
+                w.phase = VERIFY_OCSP;
+                return TlsStep::Continue;
+            }
+            w.ocsp_off = 0usize;
+            w.ocsp_len = 0usize;
+            w.phase = SIGNATURE;
             if w.server {
                 w.phase = CLIENT_SIGNATURE;
             }
         },
         X509Step::Err(_) => return fail(inout w, inout s, TlsError::Authentication, 42u8, d)
     }
+    TlsStep::Continue
+}
+
+// Use only the direct issuer selected by the completed chain verification.
+fn staple_alert(
+    let w: TlsWireBuf,
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    copy now_utc_secs: u64
+) -> u8 {
+    if w.ocsp_len == 0usize || w.ocsp_off > w.msg.len || w.ocsp_len > w.msg.len - w.ocsp_off {
+        return 113u8;
+    }
+    let leaf = w.chain[..w.lengths[0]];
+    let response = w.msg[w.ocsp_off..w.ocsp_off + w.ocsp_len];
+    let depth = x509_verified_chain_depth(w.verifier);
+    let pin = x509_verified_pin_index(w.verifier);
+    let issuer = if depth > 0usize {
+        if w.count < 2usize || w.lengths[1] > w.chain.len - leaf.len {
+            return 113u8;
+        }
+        w.chain[leaf.len..leaf.len + w.lengths[1]]
+    } else {
+        if pin == 0usize || pin > anchor_lengths.len {
+            return 113u8;
+        }
+        var start = 0usize;
+        var end = 0usize;
+        for i in 0..pin {
+            start = end;
+            if anchor_lengths[i] > anchors.len - start {
+                return 113u8;
+            }
+            end = start + anchor_lengths[i];
+        }
+        let anchor = anchors[start..end];
+        if ct_eq(leaf, anchor) {
+            return 113u8;
+        }
+        anchor
+    };
+    match x509_verify_ocsp(leaf, issuer, response, now_utc_secs) {
+        Result::Ok(X509RevocationStatus::Good) => 0u8,
+        Result::Ok(X509RevocationStatus::Revoked) => 44u8,
+        Result::Err(_) => 113u8
+    }
+}
+
+fn verify_stapled_ocsp(
+    inout w: TlsWireBuf,
+    inout s: TlsSecrets@enclave,
+    let anchors: Slice[u8],
+    let anchor_lengths: Slice[usize],
+    copy now_utc_secs: u64,
+    let d: cap Declassify
+) -> TlsStep {
+    let alert = staple_alert(w, anchors, anchor_lengths, now_utc_secs);
+    if alert != 0u8 {
+        return fail(inout w, inout s, TlsError::Authentication, alert, d);
+    }
+    w.ocsp_verified = true;
+    w.ocsp_off = 0usize;
+    w.ocsp_len = 0usize;
+    w.phase = SIGNATURE;
     TlsStep::Continue
 }
 

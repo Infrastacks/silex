@@ -29,7 +29,7 @@ fn rejected(let step:TlsStep)->bool{
  match step{TlsStep::Failed(e)=>match e{TlsError::State=>true,_=>false},_=>false}
 }
 fn check(inout s:TlsSecrets@enclave,let d:cap Declassify)->i32{
- if size_of[TlsWireBuf]()!=108648usize||size_of[TlsSignKeyKind]()!=1usize{return 1i32;}
+ if size_of[TlsWireBuf]()!=108680usize||size_of[TlsSignKeyKind]()!=1usize{return 1i32;}
  if TLS_ALPN_MAX_PROTOCOL_LEN!=64usize||TLS_ALPN_MAX_PROTOCOLS!=8usize||TLS_ALPN_MAX_OFFER_BYTES!=128usize{return 2i32;}
  var w=tls_wire();var e:[u8;64]@enclave=[1u8;64];
  let _=tls_client_init(inout w,inout s,inout e,d);
