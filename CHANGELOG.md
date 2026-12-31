@@ -2,6 +2,15 @@
 
 All notable changes to Silex (`silexc`) are documented in this file.
 
+## [2.22.0] - 2026-12-31
+
+- **M160** adds TLS 1.3 ALPN. The server selects its first shared protocol. The first close revokes access to the result.
+- **M161a** verifies offline DER OCSP responses from a direct issuer or an authorized responder. **M161b** adds optional and required leaf stapling. Clients verify the staple before CertificateVerify.
+- **M162** adds single-use linear client tickets and server tickets for `psk_dhe_ke`. Each connection uses fresh X25519 keys. No 0-RTT data is accepted. The caller must keep each ticket encryption nonce unique under its key.
+- For an indirect linear `@enclave` argument passed by `sink`, the compiler emits `VolatileZeroize` on the moved-out argument storage immediately after the call returns. Earlier copied bindings are wiped at scope or function exit.
+- **M163** checks 66 named source mutants in three lanes on both backends and pins 70 stack boundaries. The 44 external packages, 109 errors, two warnings, intrinsics and nine boot image digests are unchanged.
+- Tests use local OpenSSL 3.5 peers and fixtures. They provide no machine-code timing proof or evidence of execution on physical AMD SEV-SNP, Intel TDX or NVIDIA GPU hardware.
+
 ## [2.21.0] - 2026-12-31
 
 - **M156** adds enclave HKDF-Expand-Label for SHA-256 and SHA-384. The new `SXSB` v1 format binds sealed data to an application context. Callers must prevent reuse of salt and nonce pairs and provide rollback protection.

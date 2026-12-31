@@ -1,5 +1,132 @@
 # Silex benchmarks
 
+## Silex v2.22.0 release verification (M163)
+
+The gate checks **66 named source mutants** on each backend. The ALPN lane has 15, OCSP and stapling have 24, and resumption has 27. Separate checks cover linear use, the immediate IR wipe and local OpenSSL 3.5 resumption in both directions for all three cipher suites. Set `SILEX_CACHE_DIR=""`. The default seed is `0x511e_7222`. Set `SILEX_SIM_SEED=1` for the alternate run.
+
+### Hosted layouts
+
+| Type | Size (B) | Alignment (B) |
+|---|---:|---:|
+| `TlsWireBuf` | 108,808 | 8 |
+| `TlsResumptionTicket` | 1,216 | 8 |
+| `TlsSecrets` | 280 | 8 |
+| `TlsSignKeyKind` | 1 | 1 |
+| `X509ChainVerifier` | 360 | 8 |
+
+The wire buffer grew by 392 B and stays 248 B below its 109,056 B limit. With one local wire buffer and the largest measured TLS root, allow 108,808 + 60,416 = 169,224 B before other storage. Use a hosted thread stack of at least 256 KiB (≥ 512 KiB recommended), and count secrets, tickets, other locals and application frames separately.
+
+### Stack boundaries in bytes
+
+Hosted `--dev` and `--release` use the same IR accounting. The total includes the test caller. Each total passes and one byte less gives `E0606`. Bare totals include the ELF stack check for `x86_64-unknown-none-elf --release`. A dash marks a hosted-only probe. These limits describe the compiled test programs. They do not measure native hosted thread exhaustion.
+
+#### 23 new exports
+
+| Root | Host IR | Host total | Bare IR | Bare total |
+|---|---:|---:|---:|---:|
+| `x509_verify_ocsp_with_meta` | 38,656 | 39,008 | 38,656 | 43,680 |
+| `x509_verify_ocsp` | 39,472 | 39,824 | 39,472 | 44,544 |
+| `x509_verified_chain_depth` | 208 | 304 | 208 | 1,344 |
+| `x509_verified_pin_index` | 96 | 192 | 96 | 1,344 |
+| `tls_set_alpn` | 1,776 | 2,016 | — | — |
+| `tls_alpn_protocol` | 768 | 944 | — | — |
+| `tls_client_request_ocsp_staple` | 480 | 640 | — | — |
+| `tls_server_step_with_ocsp` | 60,352 | 61,024 | — | — |
+| `tls_server_step_mtls_with_ocsp` | 60,400 | 61,264 | — | — |
+| `tls_server_ocsp_verified` | 208 | 320 | — | — |
+| `tls_ticket_empty` | 112 | 192 | — | — |
+| `tls_ticket_wipe` | 496 | 592 | — | — |
+| `tls_ticket_drop` | 3,520 | 3,872 | — | — |
+| `tls_ticket_valid` | 96 | 208 | — | — |
+| `tls_read_with_ticket` | 42,608 | 42,864 | — | — |
+| `tls_client_init_resumed_strict` | 42,768 | 43,472 | — | — |
+| `tls_client_init_resumed_spiffe_strict` | 42,832 | 43,600 | — | — |
+| `tls_server_issue_ticket` | 40,704 | 41,264 | — | — |
+| `tls_server_step_resumable` | 60,384 | 61,184 | — | — |
+| `tls_server_step_mtls_resumable` | 60,416 | 61,344 | — | — |
+| `tls_is_resumed` | 208 | 320 | — | — |
+| `tls_resumed_peer_leaf_sha256` | 624 | 752 | — | — |
+| `tls_resumed_peer_anchor_index` | 304 | 400 | — | — |
+
+The largest new TLS probe uses 61,344 B. That leaves 4,192 B below 65,536 B. This ceiling applies to probes that borrow wire storage.
+
+#### 47 carried checks
+
+The first 18 entries use the M159 probes. The next five borrow TLS state. The final TLS program owns its buffer and secrets. Its `main` uses 170,672 B, up from 169,936 B. This separate program includes caller storage and has a 1,572,864 B ceiling.
+
+| Root | Host IR | Host total | Bare IR | Bare total |
+|---|---:|---:|---:|---:|
+| `ecdsa_p384_public_key` | 9,296 | 9,792 | 9,296 | 13,208 |
+| `ecdsa_p384_sign_rfc6979` | 11,040 | 11,648 | 11,040 | 16,152 |
+| `encode_sealed_blob_header_v1` | 960 | 1,376 | 960 | 1,376 |
+| `hkdf_expand_label_sha256_enclave` | 7,040 | 7,728 | 7,040 | 8,176 |
+| `hkdf_expand_label_sha384_enclave` | 7,328 | 8,016 | 7,328 | 8,576 |
+| `parse_sealed_blob_header_v1` | 1,696 | 2,320 | 1,696 | 2,320 |
+| `tee_open_enclave_blob_v1` | 8,992 | 9,744 | 8,992 | 10,176 |
+| `tee_seal_enclave_blob_v1` | 9,312 | 10,160 | 9,312 | 10,296 |
+| `tls_client_init_mtls_spiffe_strict` | 42,720 | 43,376 | — | — |
+| `tls_client_init_spiffe_strict` | 42,720 | 43,088 | — | — |
+| `tls_client_step_mtls` | 60,368 | 61,088 | — | — |
+| `tls_client_step_mtls_spiffe` | 60,368 | 61,120 | — | — |
+| `tls_client_step_spiffe` | 60,336 | 60,688 | — | — |
+| `tls_server_step_mtls` | 60,384 | 61,056 | — | — |
+| `tls_server_step_with_key` | 60,336 | 60,928 | — | — |
+| `x509_valid_trust_domain` | 448 | 592 | 448 | 656 |
+| `x509_verify_chain_server_spiffe` | 41,152 | 41,520 | 41,152 | 46,616 |
+| `x509_verify_step_server_spiffe` | 39,648 | 40,032 | 39,648 | 44,072 |
+| `tls_client_init_pinned_strict` | 42,656 | 43,040 | — | — |
+| `tls_client_init_mtls_strict` | 42,656 | 43,328 | — | — |
+| `tls_server_peer_spiffe_id` | 32,944 | 33,232 | — | — |
+| `tls_server_peer_leaf_der` | 736 | 912 | — | — |
+| `tls_server_peer_leaf_sha256` | 3,584 | 3,712 | — | — |
+| `main → tls_client_step_mtls` | 170,672 | 170,672 | — | — |
+
+The other 23 programs measure the complete entry chain from `main`. Their host IR equals the host total. The largest is `verify_tdx_quote_v5_with_pcs` at 94,064 B hosted and 94,048 B bare.
+
+| Root | Host IR | Host total | Bare IR | Bare total |
+|---|---:|---:|---:|---:|
+| `verify_sev_snp_report_with_vlek_chain` | 44,016 | 44,016 | 44,000 | 44,000 |
+| `verify_blackwell_gpu_evidence_v1` | 55,568 | 55,568 | 55,552 | 55,552 |
+| `verify_tdx_quote_v5_with_pcs` | 94,064 | 94,064 | 94,048 | 94,048 |
+| `verify_tdx_quote_v5_with_pcs_ex` | 87,648 | 87,648 | 87,632 | 87,632 |
+| `snp_channel_seal_key_request` | 11,184 | 11,184 | 11,168 | 11,800 |
+| `snp_channel_open_key_response` | 11,520 | 11,520 | 11,504 | 12,424 |
+| `snp_channel_seal_report_request_ex` | 11,216 | 11,216 | 11,200 | 11,928 |
+| `snp_channel_open_report_response` | 13,696 | 13,696 | 13,680 | 15,496 |
+| `aes256_gcm_open_enclave` | 5,648 | 5,648 | 5,632 | 5,848 |
+| `aes256_gcm_seal_enclave` | 5,616 | 5,616 | 5,600 | 5,816 |
+| `chacha20_poly1305_open_enclave` | 5,440 | 5,440 | 5,424 | 5,736 |
+| `chacha20_poly1305_seal_enclave` | 5,408 | 5,408 | 5,392 | 5,688 |
+| `sha256_enclave` | 3,984 | 3,984 | 3,968 | 4,360 |
+| `sha384_enclave` | 4,368 | 4,368 | 4,352 | 4,808 |
+| `sha512_enclave` | 4,464 | 4,464 | 4,448 | 4,920 |
+| `hmac_sha256_enclave` | 5,552 | 5,552 | 5,536 | 5,904 |
+| `hkdf_expand_sha256_enclave` | 6,544 | 6,544 | 6,528 | 7,168 |
+| `hmac_sha384_enclave` | 5,840 | 5,840 | 5,824 | 6,240 |
+| `hkdf_expand_sha384_enclave` | 6,896 | 6,896 | 6,880 | 7,632 |
+| `aes128_gcm_open_enclave` | 5,616 | 5,616 | 5,600 | 5,816 |
+| `aes128_gcm_seal_enclave` | 5,584 | 5,584 | 5,568 | 5,784 |
+| `verify_sev_snp_report_with_cert_table` | 47,440 | 47,440 | 47,424 | 56,280 |
+| `verify_sev_snp_report_with_vlek_cert_table` | 46,720 | 46,720 | 46,688 | 46,688 |
+
+The separate exported GPU verifier remains at 57,728 B. The two extra certificate-table object probes use 56,376 B for VCEK and 55,768 B for VLEK. The bare P-384 signer still has only 232 B of margin below 16 KiB. Check the complete application chain and allow for interrupts.
+
+### Pinned boot images for v2.22.0
+
+| Image or binary | Size | Change from `v2.21.0` | SHA-256 |
+|---|---:|---|---|
+| Default PVH (`--boot-format=pvh`) | **12,288 B** | Byte-identical | `304194708754f6ae23dba166382c177b8c0cfb1eee309933be50468ac46c3b6c` |
+| Private SEV-SNP IGVM (`--boot-tee=sev-snp`) | **65,536 B** | Byte-identical | `b5c7a46efa72458e1d978671403c1f61f679f87c956127f46824140613d7f6b4` |
+| Private Intel TDX IGVM (`--boot-tee=tdx`) | **65,536 B** | Byte-identical | `65d25bd318d74f17e3241e346dd97c52fde919eb40c5c57f43c4efa40cfb8aea` |
+| Private SEV-SNP IGVM, 2 vCPUs | **69,632 B** | Byte-identical | `a799c0aa7d486d3fab0c43831f3dc0b21a7c08c28c38019e4aedc73d491747ae` |
+| Private SEV-SNP IGVM, 64 vCPUs | **331,776 B** | Byte-identical | `7397ee498ec6caa944b707632bb240e0e6856e6259dc6cff52fc9eddf797d4f8` |
+| Private Intel TDX IGVM, 2 vCPUs | **65,536 B** | Byte-identical | `1ca5e3d2f2bd5421a9369ff8db62c30c53a8246f7381f521165d0d4271dbcf59` |
+| Private Intel TDX IGVM, 64 vCPUs | **73,728 B** | Byte-identical | `93371facded01579791cf948e01709b2cb89c4545c8429f12dbdf493ecc7d8ca` |
+| SEV-SNP shared MMIO window | — | Byte-identical | `b0568b1b6e1cfd859f2b0079505ffef94e126500d4a3cab0c11f7f8993d44068` |
+| SEV-SNP shared MMIO and 8 KiB DMA windows | — | Byte-identical | `bfc3d326acd316253e954015d2d58bfe2d0c2e74c7e661afb670cad6c6e86f14` |
+
+Only these nine fixtures were compared. These checks give no machine-code timing proof or evidence of execution on physical AMD SEV-SNP, Intel TDX or NVIDIA GPU hardware.
+
 ## Silex v2.21.0 Zero-Regression Verification (`silexc 2.21.0`)
 
 M159 checks 53 named mutants on each backend (28 in lane 1, 16 in lane 2 and 9 in lane 3). It runs the 29 earlier stack checks and the following 18 roots. All numbers are bytes. Hosted `--dev` and `--release` use the same IR accounting. The host limit includes the small test caller. Bare builds use `x86_64-unknown-none-elf --release`. They check both the IR estimate and the call chain with ELF `.stack_sizes` records. For each applicable build the exact limit passes and one byte less gives `E0606`.

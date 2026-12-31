@@ -240,9 +240,18 @@ Guided by four frontier agent-harness verification principles — **zero-depende
 - **M158a and M158b** added deterministic P-384 signing and TLS 1.3 scheme `0x0503`.
 - **M159** added the seeded three-lane release gate with 53 named mutants on both backends, exact stack budgets, image checks and release lists.
 
-## Release 24 — `v2.22.0+` planned
+## Release 24 — `v2.22.0` shipped (M160–M163)
 
-- **TLS 1.3** work includes PSK/resumption, ALPN and OCSP stapling. The current handshake leaves revocation checks to the caller.
+- **M160** added ALPN with server preference and required negotiation.
+- **M161a and M161b** added offline DER OCSP verification and TLS server leaf stapling.
+- **M162** added `psk_dhe_ke` resumption without early data and immediate post-call wipes of moved linear enclave arguments.
+- **M163** added three mutation lanes, local OpenSSL interoperability tests, 70 stack boundaries and checks for all nine pinned boot images.
+
+This closes the remaining non-hardware TLS 1.3 roadmap items. The bounded profile still excludes 0-RTT, HelloRetryRequest and post-handshake client authentication.
+
+## Future releases
+
+Physical SEV-SNP, TDX and GPU tests require suitable hardware. Local tests and image checks cannot establish machine-code timing or hardware execution.
 
 - **Report verification inside one guest:** The full SEV-SNP certificate chain check in a single freestanding IGVM image. Tests now split it, because of the instruction limit of the interpreter and the stack of the guest.
 - **SEV-SNP key messages after version 1:** Later `MSG_KEY_REQ` and `MSG_KEY_RSP` versions, after a test with physical firmware.

@@ -215,7 +215,7 @@ fn external_lock_digest() {
         let name = field("name").unwrap();
         let version = field("version").unwrap();
         if local.remove(name) {
-            assert_eq!(version, "2.21.0");
+            assert_eq!(version, "2.22.0");
             assert!(field("source").is_none() && field("checksum").is_none());
         } else {
             let source = field("source").unwrap();
@@ -263,11 +263,11 @@ import json, subprocess, sys
 def report(*args):
     return json.loads(subprocess.check_output([sys.argv[1], *args, 'benchmarks/systems/verified_slice_parser.sx']))
 for doc in (report('check', '--no-cache', '--diag=json'), report('inspect', '--json')):
-    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.21.0'
+    assert doc['schema_version'] == 1 and doc['compiler_version'] == '2.22.0'
 sarif = report('check', '--no-cache', '--diag=sarif')
 assert sarif['version'] == '2.1.0'
 run, = sarif['runs']
-assert run['tool']['driver']['version'] == '2.21.0'
+assert run['tool']['driver']['version'] == '2.22.0'
 ", env!("CARGO_BIN_EXE_silexc")]).status().unwrap();
     assert!(status.success());
 }
@@ -417,7 +417,7 @@ const TEST_LISTS: [TestList; 8] = [
 ];
 /// Every list runs these gates, whatever its size. They are named here so that
 /// the removal of a test file cannot remove the requirement.
-const REQUIRED: [&str; 33] = [
+const REQUIRED: [&str; 38] = [
     "m128_fs_read_enclave_strict",
     "m129_igvm_guest_psc_mapgpa",
     "m130_tee_guest_ops",
@@ -451,6 +451,11 @@ const REQUIRED: [&str; 33] = [
     "m158_ecdsa_p384_sign",
     "m158_ecdsa_p384_tls",
     "m159_v221_fuzz_gate",
+    "m160_tls_alpn",
+    "m161_ocsp_verify",
+    "m161_ocsp_stapling",
+    "m162_tls_resumption",
+    "m163_v222_fuzz_gate",
 ];
 /// The general lists also run these gates.
 const REQUIRED_GENERAL: [&str; 10] = [
@@ -1329,8 +1334,8 @@ fn ci_contract() {
     assert!(install < first && export < first);
     assert_eq!(release.matches("SILEX_REQUIRE_SPIRV_TOOLS").count(), 1);
     for expected in [
-        r#"doc["compiler_version"] == "2.21.0""#,
-        r#"run["tool"]["driver"]["version"] == "2.21.0""#,
+        r#"doc["compiler_version"] == "2.22.0""#,
+        r#"run["tool"]["driver"]["version"] == "2.22.0""#,
     ] {
         assert!(ci.contains(expected), "{expected}");
     }

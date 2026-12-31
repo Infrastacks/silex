@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-We provide security fixes for the active `v2.x` release line (`v2.21.x` and `v2.20.x`).
-Use the latest patch for your release line. Earlier versions (including `v2.19.x`, `v2.18.x`, `v2.17.x`, `v2.16.x`, `v2.15.x`, `v2.14.x`, `v1.1.x` and `v1.0.x`) are unsupported. See the [security architecture](docs/SECURITY_ARCHITECTURE.md)
+We provide security fixes for the active `v2.x` release line (`v2.22.x` and `v2.21.x`).
+Use the latest patch for your release line. Earlier versions (including `v2.20.x`, `v2.19.x`, `v2.18.x`, `v2.17.x`, `v2.16.x`, `v2.15.x`, `v2.14.x`, `v1.1.x` and `v1.0.x`) are unsupported. See the [security architecture](docs/SECURITY_ARCHITECTURE.md)
 for compiler guarantees and host responsibilities.
 
 ## Report a vulnerability

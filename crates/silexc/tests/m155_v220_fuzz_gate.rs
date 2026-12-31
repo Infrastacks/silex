@@ -5164,5 +5164,5 @@ distinguished_name=d
     }
 }
 
-const VERSION: &str = "2.21.0";
+const VERSION: &str = "2.22.0";
 include!("common/release_regression.rs");

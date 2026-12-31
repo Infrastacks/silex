@@ -1,6 +1,6 @@
 # Silex Language Guide
 
-This guide tours Silex (`v2.21.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
+This guide tours Silex (`v2.22.0`) end to end. Every bare ```` ```sx ```` code block in this document is verified by `silexc check --no-cache` as part of the compiler test suite (`crates/silexc/tests/m51.rs`). Blocks tagged `sx,compile_fail` are verified to be rejected by the compiler.
 
 ---
 
@@ -443,7 +443,7 @@ kernel fn scale_tile(
 }
 ```
 
-### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.21`)
+### 11.4 Freestanding Micro-VM Images, Virtual Workspaces & `--cpu-profile` (`v2.2`–`v2.22`)
 
 - **Freestanding PVH / Multiboot2 images:** Compile bare-metal x86-64 kernels with `silexc build examples/freestanding_vm/main.sx --freestanding --release --emit=exe --target=x86_64-unknown-none-elf --boot-format=pvh --no-cache` (pure-Rust ELF64 builder, 4 KiB hardware `W^X` paging, unmapped 4 KiB stack guard page, `12,288 B` bootable image).
 - **Virtual `[workspace]` manifests (`E0513`):** Declare `[workspace] members = [...]` with sibling `[dependencies.<name>] workspace = true` in flat closures, select a member with `-p <name>`, and format explicit `.sx` files or clean explicit nested virtual manifests (`silexc fmt --check <stage>/silex.toml`) with full confinement.
@@ -946,13 +946,65 @@ Use `tls_client_init_spiffe_strict` with `tls_client_step_spiffe`, or `tls_clien
 
 Use `ecdsa_p384_public_key` with a 97-byte output and `ecdsa_p384_sign_rfc6979` with a 48-byte digest and at least 104 bytes of DER space. For a TLS server with `TlsSignKeyKind::EcdsaP384`, pass a 48-byte enclave key to `tls_server_step_with_key`. Add the new variant to exhaustive matches.
 
-## 12. Known Limitations (`v2.21.0`)
+### 11.9 TLS 1.3 negotiation and resumption (`v2.22`)
 
-The following features are intentionally out of scope for `v2.21.0`:
+Configure ALPN after initialization and before the first poll. Each protocol starts with a one-byte length. For HTTP/2, pass `[2u8, 104u8, 50u8]` as a slice to `tls_set_alpn(inout w, inout s, protocols, true, d)`. Continue only on `TlsStep::Continue`. Check the negotiated value after connection.
 
-- **TLS limitations.** TLS 1.2, HelloRetryRequest, 0-RTT, PSK resumption, ALPN, OCSP stapling and post-handshake authentication remain out of scope. The caller must check revocation. Use the M157 initializers for servers with only a SPIFFE URI SAN.
+```sx
+module negotiated_protocol
+import std.tls {TlsWireBuf, tls_alpn_protocol};
+
+fn uses_http2(let w: TlsWireBuf) -> bool {
+    var out = [0u8; 64];
+    var n = 0usize;
+    tls_alpn_protocol(w, inout out[..], inout n) && n == 2usize &&
+        out[0] == 104u8 && out[1] == 50u8
+}
+```
+
+For an offline OCSP check, pass the authenticated direct issuer and a trusted UTC time in seconds. Only `Good` permits use. To require a fresh server staple, call `tls_client_request_ocsp_staple(inout w, inout s, true, d)` before the first poll of a full handshake. The server supplies DER to `tls_server_step_with_ocsp`.
+
+```sx
+module leaf_status
+import std.crypto.x509 {X509RevocationStatus, x509_verify_ocsp};
+import std.tls {TlsWireBuf, tls_server_ocsp_verified};
+
+fn good(let leaf: Slice[u8], let issuer: Slice[u8], let der: Slice[u8], copy now: u64) -> bool {
+    match x509_verify_ocsp(leaf, issuer, der, now) {
+        Ok(X509RevocationStatus::Good) => true,
+        _ => false
+    }
+}
+
+fn verified_staple(let w: TlsWireBuf) -> bool {
+    tls_server_ocsp_verified(w)
+}
+```
+
+For `psk_dhe_ke`, start with a full strict handshake that permits resumption. Use `tls_read_with_ticket` to fill a `tls_ticket_empty()` value in enclave memory. Check `tls_ticket_valid`, then call `tls_client_init_resumed_strict(inout w, inout s, inout entropy, sink t, anchors, lengths, dns, false, now, d)` once with fresh entropy. Initialization and configuration need `d: cap Declassify`. Drop any unused ticket.
+
+```sx
+module reconnect
+import std.tls {TlsWireBuf, TlsResumptionTicket, tls_is_resumed, tls_ticket_drop};
+
+fn discard(sink t: TlsResumptionTicket@enclave) {
+    tls_ticket_drop(sink t);
+}
+
+fn resumed(let w: TlsWireBuf) -> bool {
+    tls_is_resumed(w)
+}
+```
+
+Offer the same ALPN choice again. Continue with the strict client's normal poll and allow a full handshake if the server declines the ticket. Wait for `Connected` before application data. Check `tls_is_resumed` before using resumed identity accessors. A policy that requires a staple needs a full handshake.
+
+## 12. Known Limitations (`v2.22.0`)
+
+The following features are intentionally out of scope for `v2.22.0`:
+
+- **TLS limitations.** TLS 1.2, HelloRetryRequest, 0-RTT and post-handshake authentication remain out of scope. The caller selects the revocation policy. Use the M157 initializers for servers with only a SPIFFE URI SAN.
 - **Vulkan and VNNI hardware tests:** `runtime/silex_gpu_rt_vk.c` loads `--emit=spv-bin` modules on 64-bit Linux and is tested only with a mock driver. The host must authenticate each module against a trusted `spirv_sha256`, because the runtime does not sandbox shaders. The `x86-64-vnni-int8` and `x86-64-avx512-vnni` profiles are checked by disassembly and simulated CPUID values, not on a physical CPU with those instructions.
-- **Physical GPU/TEE hardware CI & IGVM device access:** `runtime/silex_gpu_rt_cuda.c` is mock-`libcuda`/mock-NVML CI-verified on macOS and Linux (not physical-GPU hardware-tested) and keeps `REAL + CONFIDENTIAL` sessions attest-only until `silex_gpu_session_activate_confidential` succeeds in an opt-in build that links `runtime/silex_gpu_cc_verifier.sx` (`SXGA` v1 SPDM 1.1 evidence verified offline for **NVIDIA Hopper** via `std.tee::verify_gpu_evidence_v1 -> Option[VerifiedGpuIdentity]` and **NVIDIA Blackwell** 5-cert `DiceTcbInfo` `.5.4.1.1` via `std.tee::verify_blackwell_gpu_evidence_v1 -> Option[VerifiedBlackwellGpuIdentity]`; Blackwell `MultiTcbInfo` `.5.4.5`, SPDM 1.2, `NVDAOD` opaque v2 and physical-GPU compute launches remain deferred to `v2.21.0+`). `std.tee` provides offline AMD Milan/Genoa (v2/v3/v5) and AMD Turin (v3/v5) ARK→ASK→VCEK + complete direct ASK CRL verification (`verify_sev_snp_report_with_chain_ex`) and Intel TDX DCAP Quote v4 mandatory dual-CRL (`verify_tdx_quote_v4_with_crls`) plus offline signed Intel PCS `TcbInfo` v3 / `QEIdentity` v2 verification (`verify_tdx_quote_v4_with_pcs -> Option[VerifiedTdxPcsIdentity]`, and `verify_tdx_quote_v5_with_pcs -> Option[VerifiedTdxPcsIdentityV5]` for Quote v5) against caller-pinned roots (AMD Venice and physical TEE silicon execution remain deferred). Freestanding `x86_64-unknown-none-elf` provides pure-Rust IGVM v1 guest packaging for both SEV-SNP (`--boot-tee=sev-snp`) and Intel TDX (`--boot-tee=tdx`) plus `tee_vmgexit`, `tee_pvalidate`, allowlisted `tee_tdcall` `{1, 3, 4, 6}`, and `tee_tdcall_rtmr_extend` (verified via independent parsers and `llvm-objdump`). Shared-window fault handlers terminate the guest. General instruction emulation, extended TD 1.5 Quote v5 evidence with `body_type = 4`, `KEY_SEL` values other than 1 and 2, VLEK verification for AMD Turin, a full SEV-SNP certificate chain check inside one IGVM guest image, interrupt-driven completion of TDX `GetQuote` (the guest must poll), and tests on physical SEV-SNP, TDX or NVIDIA hardware remain deferred.
+- **Physical GPU/TEE hardware CI & IGVM device access:** `runtime/silex_gpu_rt_cuda.c` is mock-`libcuda`/mock-NVML CI-verified on macOS and Linux (not physical-GPU hardware-tested) and keeps `REAL + CONFIDENTIAL` sessions attest-only until `silex_gpu_session_activate_confidential` succeeds in an opt-in build that links `runtime/silex_gpu_cc_verifier.sx` (`SXGA` v1 SPDM 1.1 evidence verified offline for **NVIDIA Hopper** via `std.tee::verify_gpu_evidence_v1 -> Option[VerifiedGpuIdentity]` and **NVIDIA Blackwell** 5-cert `DiceTcbInfo` `.5.4.1.1` via `std.tee::verify_blackwell_gpu_evidence_v1 -> Option[VerifiedBlackwellGpuIdentity]`; Blackwell `MultiTcbInfo` `.5.4.5`, SPDM 1.2, `NVDAOD` opaque v2 and physical-GPU compute launches remain deferred to `v2.23.0+`). `std.tee` provides offline AMD Milan/Genoa (v2/v3/v5) and AMD Turin (v3/v5) ARK→ASK→VCEK + complete direct ASK CRL verification (`verify_sev_snp_report_with_chain_ex`) and Intel TDX DCAP Quote v4 mandatory dual-CRL (`verify_tdx_quote_v4_with_crls`) plus offline signed Intel PCS `TcbInfo` v3 / `QEIdentity` v2 verification (`verify_tdx_quote_v4_with_pcs -> Option[VerifiedTdxPcsIdentity]`, and `verify_tdx_quote_v5_with_pcs -> Option[VerifiedTdxPcsIdentityV5]` for Quote v5) against caller-pinned roots (AMD Venice and physical TEE silicon execution remain deferred). Freestanding `x86_64-unknown-none-elf` provides pure-Rust IGVM v1 guest packaging for both SEV-SNP (`--boot-tee=sev-snp`) and Intel TDX (`--boot-tee=tdx`) plus `tee_vmgexit`, `tee_pvalidate`, allowlisted `tee_tdcall` `{1, 3, 4, 6}`, and `tee_tdcall_rtmr_extend` (verified via independent parsers and `llvm-objdump`). Shared-window fault handlers terminate the guest. General instruction emulation, extended TD 1.5 Quote v5 evidence with `body_type = 4`, `KEY_SEL` values other than 1 and 2, VLEK verification for AMD Turin, a full SEV-SNP certificate chain check inside one IGVM guest image, interrupt-driven completion of TDX `GetQuote` (the guest must poll), and tests on physical SEV-SNP, TDX or NVIDIA hardware remain deferred.
 - **Packed SIMD on SPIR-V:** Portable SIMD supports `v4f32`, `v8f32`, `v8f16`, `v8bf16`, `v16i8`, and `v4i32` on CPU backends with strictly non-wrapping scaled-loop bounds/overflow elision; unsupported packed `v8bf16` and `v4i32` operations on SPIR-V reject upfront with `E0604_UNSUPPORTED_TARGET`.
 - **Open-world dynamic dispatch (vtables):** Silex provides bounded closed-world `dyn Trait[T1, T2, ...]` (`1..=64` concrete types, zero heap) rather than open-world heap vtables.
 - **Existential quantifiers (`exists`):** Only single-view `@host` universal range contracts `(forall i in lo..hi: P)` are supported (no nested `forall`, no multi-array relational quantifiers, no non-`@host` quantifiers).

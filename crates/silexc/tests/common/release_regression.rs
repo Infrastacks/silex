@@ -560,7 +560,12 @@ params = ["let u32@host"]
         number(text, "\"max_call_chain_bytes\":")
     }
     #[test]
-    fn ceilings() {
+    pub(super) fn ceilings() {
+        // M163 also invokes these probes from its combined boundaries test.
+        static CHECK: std::sync::Once = std::sync::Once::new();
+        CHECK.call_once(check_ceilings);
+    }
+    fn check_ceilings() {
         let _seed = Seed::new();
         let (previous, added) = (previous(), added());
         assert_eq!((previous.len(), added.len()), (12, 11));
@@ -589,6 +594,36 @@ params = ["let u32@host"]
                 let size = known(&limited(&d, &args, ceiling).unwrap());
                 assert!(size > 0 && size <= *limit, "{name} {label} {size}");
                 let exact = exact(&d, &args, size, ceiling);
+                let (host, bare_ir, elf) = match name.as_str() {
+                    "verify_sev_snp_report_with_vlek_chain" => (44016, 44000, 44000),
+                    "verify_blackwell_gpu_evidence_v1" => (55568, 55552, 55552),
+                    "verify_tdx_quote_v5_with_pcs" => (94064, 94048, 94048),
+                    "verify_tdx_quote_v5_with_pcs_ex" => (87648, 87632, 87632),
+                    "snp_channel_seal_key_request" => (11184, 11168, 11800),
+                    "snp_channel_open_key_response" => (11520, 11504, 12424),
+                    "snp_channel_seal_report_request_ex" => (11216, 11200, 11928),
+                    "snp_channel_open_report_response" => (13696, 13680, 15496),
+                    "aes256_gcm_open_enclave" => (5648, 5632, 5848),
+                    "aes256_gcm_seal_enclave" | "aes128_gcm_open_enclave" => (5616, 5600, 5816),
+                    "chacha20_poly1305_open_enclave" => (5440, 5424, 5736),
+                    "chacha20_poly1305_seal_enclave" => (5408, 5392, 5688),
+                    "sha256_enclave" => (3984, 3968, 4360),
+                    "sha384_enclave" => (4368, 4352, 4808),
+                    "sha512_enclave" => (4464, 4448, 4920),
+                    "hmac_sha256_enclave" => (5552, 5536, 5904),
+                    "hkdf_expand_sha256_enclave" => (6544, 6528, 7168),
+                    "hmac_sha384_enclave" => (5840, 5824, 6240),
+                    "hkdf_expand_sha384_enclave" => (6896, 6880, 7632),
+                    "aes128_gcm_seal_enclave" => (5584, 5568, 5784),
+                    "verify_sev_snp_report_with_cert_table" => (47440, 47424, 56280),
+                    "verify_sev_snp_report_with_vlek_cert_table" => (46720, 46688, 46688),
+                    _ => panic!("{name}"),
+                };
+                assert_eq!(
+                    (size, exact),
+                    if *bare { (bare_ir, elf) } else { (host, host) },
+                    "{name} {label}"
+                );
                 assert!(*bare || exact == size, "{name} {label} {size} {exact}");
                 format!(
                     "{name}, {label}: IR {size} of {limit} bytes, exact {exact} of {ceiling} bytes"
@@ -630,10 +665,15 @@ params = ["let u32@host"]
             eprintln!("ceiling: {line}");
         }
     }
-    /// A caller owns the 108,416-byte wire buffer, so measure each entry point
+    /// A caller owns the 108,808-byte wire buffer, so measure each entry point
     /// that borrows it, and not a `main` that holds the buffer.
     #[test]
-    fn tls_ceilings() {
+    pub(super) fn tls_ceilings() {
+        // M163 also invokes these probes from its combined boundaries test.
+        static CHECK: std::sync::Once = std::sync::Once::new();
+        CHECK.call_once(check_tls_ceilings);
+    }
+    fn check_tls_ceilings() {
         const LIMIT: u64 = 65_536;
         let _seed = Seed::new();
         let init = "inout w:TlsWireBuf,inout s:TlsSecrets@enclave,inout e:[u8;64]@enclave,let a:Slice[u8],let l:Slice[usize],let h:Slice[u8],let d:cap Declassify";
@@ -669,6 +709,7 @@ params = ["let u32@host"]
                 "w,inout b",
             ),
         ];
+        assert_eq!(entries.len(), 5);
         let jobs: Vec<_> = entries
             .iter()
             .flat_map(|e| super::MODES.map(|mode| (e, mode)))
@@ -689,8 +730,17 @@ params = ["let u32@host"]
                 )
             };
             let (root, probe) = (chain(name), chain("probe"));
+            let pin = match *name {
+                "tls_client_init_pinned_strict" => (42656, 43040),
+                "tls_client_init_mtls_strict" => (42656, 43328),
+                "tls_server_peer_spiffe_id" => (32944, 33232),
+                "tls_server_peer_leaf_der" => (736, 912),
+                "tls_server_peer_leaf_sha256" => (3584, 3712),
+                _ => panic!("{name}"),
+            };
+            assert_eq!((root, probe), pin, "{name}");
             assert!(
-                root > 0 && root < probe && probe <= LIMIT,
+                root > 0 && root < probe && probe < LIMIT,
                 "{name} {root} {probe}"
             );
             let size = exact(&d, &[mode, "--emit=obj"], probe, LIMIT);
@@ -716,6 +766,7 @@ fn main(sink root:RootCap)->i32{
             );
             let args = [*mode, "--emit=exe"];
             let size = known(&limited(&d, &args, LIMIT).unwrap());
+            assert_eq!(size, 170_672);
             assert_eq!(exact(&d, &args, size, LIMIT), size, "{mode}");
             eprintln!("ceiling: tls_client_step_mtls, {mode}: {size} of {LIMIT} bytes");
         });
@@ -912,7 +963,7 @@ mod release {
     }
     /// No new dependency, unsafe Rust or diagnostic code, and one version.
     #[test]
-    fn inventory() {
+    pub(super) fn inventory() {
         let _seed = Seed::new();
         let manifest = fs::read_to_string(root().join("Cargo.toml")).unwrap();
         let workspace = manifest.split("[workspace.package]\n").nth(1).unwrap();

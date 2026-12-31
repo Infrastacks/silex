@@ -68,7 +68,7 @@ fn parity() {
             assert!(
                 String::from_utf8(cold)
                     .unwrap()
-                    .contains(r#""driver":{"name":"silexc","version":"2.21.0""#)
+                    .contains(r#""driver":{"name":"silexc","version":"2.22.0""#)
             );
         }
         c.status("hit", &["--diag=json"]);

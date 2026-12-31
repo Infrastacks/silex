@@ -1,13 +1,13 @@
 ---
 name: silex
-description: Write, inspect, and repair Silex v2.21.0 systems code. Use for .sx modules, ownership, memory spaces, capability policies, MmapRo and strict snapshots, strict enclave file reads, par_for_chunks, SIMD/GPU ABI v2 + --emit=spv-bin + Hopper/Blackwell SPDM 1.1 verification, confidential CUDA activation, Vulkan 1.2 runtime, AVX-VNNI-INT8, AVX-512 VNNI, PVH/IGVM v1 SEV-SNP & Intel TDX boot with guest PSC/MapGPA conversion, MMIO/PIO/TEE intrinsics, TDX and SEV-SNP trapping MMIO, multi-vCPU IGVM images with tee_smp_run dispatch and per-vCPU GHCB pages, TDX local reports and GetQuote, SEV-SNP guest requests with SnpGuestChannel, VMPCK extraction, derived sealing keys, certificate tables and VLEK verification, @enclave AEAD, hashes, HMAC and HKDF, strict TLS clients with SPIFFE server identity, core.tee/std.tee (AMD Milan/Genoa/Turin v2/v3/v5, Intel dual-CRL & offline signed PCS TDX Quote v4/v5, Hopper/Blackwell GPU), std.tls/x509, std.json, virtual workspaces, target layouts, and compiler diagnostics.
+description: Write, inspect, and repair Silex v2.22.0 systems code. Use for .sx modules, ownership, memory spaces, capability policies, MmapRo and strict snapshots, strict enclave file reads, par_for_chunks, SIMD/GPU ABI v2 + --emit=spv-bin + Hopper/Blackwell SPDM 1.1 verification, confidential CUDA activation, Vulkan 1.2 runtime, AVX-VNNI-INT8, AVX-512 VNNI, PVH/IGVM v1 SEV-SNP & Intel TDX boot with guest PSC/MapGPA conversion, MMIO/PIO/TEE intrinsics, TDX and SEV-SNP trapping MMIO, multi-vCPU IGVM images with tee_smp_run dispatch and per-vCPU GHCB pages, TDX local reports and GetQuote, SEV-SNP guest requests with SnpGuestChannel, VMPCK extraction, derived sealing keys, certificate tables and VLEK verification, @enclave AEAD, hashes, HMAC and HKDF, strict TLS clients with SPIFFE server identity, ALPN, OCSP and PSK resumption, core.tee/std.tee (AMD Milan/Genoa/Turin v2/v3/v5, Intel dual-CRL & offline signed PCS TDX Quote v4/v5, Hopper/Blackwell GPU), std.tls/x509, std.json, virtual workspaces, target layouts, and compiler diagnostics.
 ---
 
-# Silex (`v2.21.0`)
+# Silex (`v2.22.0`)
 
 Read the project manifest and the relevant public docs: `docs/GETTING_STARTED.md`, `docs/LANGUAGE_GUIDE.md`, `docs/CLI_AND_DIAGNOSTICS.md`, `docs/SECURITY_ARCHITECTURE.md`, and `docs/SPEC.md`. Keep authority and storage explicit.
 
-Run `silexc --version --no-cache` to check that you use `silexc 2.21.0` with this guide.
+Run `silexc --version --no-cache` to check that you use `silexc 2.22.0` with this guide.
 
 ## Verification and device code
 
@@ -50,7 +50,7 @@ Run `silexc --version --no-cache` to check that you use `silexc 2.21.0` with thi
 - **Enclave storage (`v2.21`).** Use `hkdf_expand_label_sha256_enclave` or `hkdf_expand_label_sha384_enclave` without the `tls13 ` prefix. For `tee_seal_enclave_blob_v1`, get fresh salt and nonce from `cap Rng` on the host. Stop on failure. Guests must prevent reuse across restart and rollback. Call `tee_open_enclave_blob_v1` on one private snapshot. Use trusted external state in the binding to prevent replay.
 - **SPIFFE servers (`v2.21`).** Pair `tls_client_init_spiffe_strict` with `tls_client_step_spiffe`, or `tls_client_init_mtls_spiffe_strict` with `tls_client_step_mtls_spiffe`. Keep the domain, path, anchors, mask and time fixed. An empty path permits the entire domain. No SNI is sent.
 - **P-384 (`v2.21`).** Use `ecdsa_p384_public_key` and `ecdsa_p384_sign_rfc6979` with a 48-byte enclave scalar. Supply 97 bytes for the point and at least 104 bytes for DER. For `TlsSignKeyKind::EcdsaP384` use `tls_server_step_with_key` or the mTLS poll. Update exhaustive matches.
-- **Strict TLS clients (`v2.20`):** Start with `tls_client_init_pinned_strict` or `tls_client_init_mtls_strict`, which take the arguments of the versions without `_strict`. After `Connected`, call `tls_server_peer_spiffe_id(w, trust_domain, allowed_anchor_mask, inout out, inout out_len) -> Result[bool, X509Error]`. Accept only `Ok(true)`, and compare `out[..out_len]` with the ID that you expect. It fails on a client that is not strict. `tls_server_peer_leaf_der` and `tls_server_peer_leaf_sha256` work on every client. All three fail immediately after a local `tls_close` and once the client processes an authenticated `close_notify` alert from the peer. These M154 initializers also require a matching DNS name or IP address. The handshake does not check a CRL. Check the exported leaf with `x509_verify_crl_with_meta` and the certificate and CRL of its direct issuer. On a server, use `tls_peer_spiffe_id`.
+- **Strict TLS clients (`v2.20`):** Start with `tls_client_init_pinned_strict` or `tls_client_init_mtls_strict`, which take the arguments of the versions without `_strict`. After `Connected`, call `tls_server_peer_spiffe_id(w, trust_domain, allowed_anchor_mask, inout out, inout out_len) -> Result[bool, X509Error]`. Accept only `Ok(true)`, and compare `out[..out_len]` with the ID that you expect. It fails on a client that is not strict. `tls_server_peer_leaf_der` and `tls_server_peer_leaf_sha256` work on a full client handshake. All three fail immediately after a local `tls_close` and once the client processes an authenticated `close_notify` alert from the peer. These M154 initializers also require a matching DNS name or IP address. The handshake does not check a CRL. Check the exported leaf with `x509_verify_crl_with_meta` and the certificate and CRL of its direct issuer. On a server, use `tls_peer_spiffe_id`.
 - **Pure-Silex `std.tls` & `std.crypto.x509`:** Use `tls_server_init_mtls_strict`, `tls_peer_spiffe_id`, `tls_peer_anchor_index`, immediate fail-closed `tls_close`, `x509_verify_crl_issuer` (startup v3 CA + CRL validation requiring `BasicConstraints.cA` + `keyCertSign` & `cRLSign`), `x509_verify_crl_with_meta`, and `x509_crl_number_cmp` (always check `has_crl_number` first; absent is never zero; independently pin/validate `issuer_der`).
 - **Virtual `[workspace]` & `silexc fmt`:** Use `[workspace] members = [...]` with sibling `[dependencies.<name>] workspace = true`, `-p <name>` for `build`/`inspect`/`verify`/`sarif`, and `silexc fmt --check <nested>/silex.toml` for clean non-member/non-vendor staged workspaces.
 - **Freestanding micro-VMs & sandboxed anti-dump:** Use `--freestanding --release --emit=exe --target=x86_64-unknown-none-elf --boot-format=pvh|multiboot2` or `--boot-format=igvm --boot-tee=sev-snp|tdx` (`E0604`/`E0609`). Programs with `cap Sandbox` enforce `RLIMIT_CORE=0` (Linux + macOS) and `PR_SET_DUMPABLE=0` (Linux) before confinement.
@@ -69,6 +69,73 @@ Run `silexc --version --no-cache` to check that you use `silexc 2.21.0` with thi
 - Use `core.dma_ring` on coherent or uncached DMA memory. Initialize both endpoints while idle. Keep the same window. Validate each private descriptor copy. Volatile POD transfers can tear.
 - For local native builds, use `silexc build file.sx --release --out out --cache-dir cache --stats`. Only Clang object compilation can be reused (with a tool-hash sidecar requiring files >= 1 MiB, `ctime` >= 2 s old, and mode `0600`). Build ignores `SILEX_CACHE_DIR`. Use `--no-cache` and `SILEX_CACHE_DIR=""` for CI, release, signing, and oracle evidence. SHA-256 detects corruption only; same-account processes are inside the local trust boundary.
 - For local work, run `silexc check file.sx --cache-dir "$HOME/.cache/silex" --stats`. Keep the cache outside the Git checkout. The status goes to stderr. Under `--locked`, supply the path explicitly because the compiler ignores `SILEX_CACHE_DIR`. Use `--no-cache` for CI, release and audit checks. Same-user processes can forge entries. Build, test and inspect always verify from source.
+
+## TLS 1.3 and offline OCSP (`v2.22.0`)
+
+### `std.crypto.x509`
+
+```text
+pub const X509_MAX_OCSP_BYTES: usize = 4096usize;
+pub const X509_MAX_OCSP_RESPONSES: usize = 16usize;
+pub const X509_MAX_OCSP_EXTENSIONS: usize = 16usize;
+pub struct X509OcspMetadata {
+    pub produced_at_utc: i64,
+    pub this_update_utc: i64,
+    pub next_update_utc: i64,
+    pub delegated_responder: bool
+}
+
+pub struct X509OcspCheck {
+    pub status: X509RevocationStatus,
+    pub meta: X509OcspMetadata
+}
+
+pub fn x509_verify_ocsp_with_meta( let leaf_der: Slice[u8], let issuer_der: Slice[u8], let ocsp_der: Slice[u8], copy now_utc_secs: u64 ) -> Result[X509OcspCheck, X509Error]
+pub fn x509_verify_ocsp( let leaf_der: Slice[u8], let issuer_der: Slice[u8], let ocsp_der: Slice[u8], copy now_utc_secs: u64 ) -> Result[X509RevocationStatus, X509Error]
+pub fn x509_verified_chain_depth(let v: X509ChainVerifier) -> usize
+pub fn x509_verified_pin_index(let v: X509ChainVerifier) -> usize
+```
+
+Verify the chain first. Use the authenticated direct issuer and a trusted UTC clock. After success, the pin index is one-based. Positive depth selects the first intermediate as issuer. At depth zero distinguish an issuer pin from a direct leaf pin. Never use the leaf as its own issuer. Require one matching SHA-256 or SHA-384 CertID, byName, valid signature, current thisUpdate and nextUpdate, and `Good`. A direct issuer with KeyUsage needs digitalSignature. A delegated signer needs direct issuance, digitalSignature, OCSPSigning and ocsp-nocheck. The caller supplies DER. No online lookup occurs.
+
+### `std.tls`
+
+```text
+pub const TLS_ALPN_MAX_PROTOCOL_LEN: usize = 64usize;
+pub const TLS_ALPN_MAX_PROTOCOLS: usize = 8usize;
+pub const TLS_ALPN_MAX_OFFER_BYTES: usize = 128usize;
+pub const TLS_MAX_TICKET_BYTES: usize = 1024usize;
+pub const TLS_MAX_TICKET_LIFETIME: u32 = 604800u32;
+pub fn tls_set_alpn( inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let protocols: Slice[u8], copy required: bool, let d: cap Declassify ) -> TlsStep
+pub fn tls_alpn_protocol(let w: TlsWireBuf, inout out: MutSlice[u8], inout out_len: usize) -> bool
+pub fn tls_client_request_ocsp_staple( inout w: TlsWireBuf, inout s: TlsSecrets@enclave, copy required: bool, let d: cap Declassify ) -> TlsStep
+pub fn tls_server_step_with_ocsp( inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let cert_chain: Slice[u8], let cert_lengths: Slice[usize], let server_privkey: Slice[u8]@enclave, let ocsp_staple: Slice[u8], let d: cap Declassify ) -> TlsStep
+pub fn tls_server_step_mtls_with_ocsp( inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let server_chain: Slice[u8], let server_lengths: Slice[usize], let server_key: Slice[u8]@enclave, let ocsp_staple: Slice[u8], let client_anchors: Slice[u8], let client_anchor_lengths: Slice[usize], copy now_utc_secs: u64, let d: cap Declassify ) -> TlsStep
+pub fn tls_server_ocsp_verified(let w: TlsWireBuf) -> bool
+```
+
+Call configuration functions once after init and before I/O. Use a length byte for each distinct ALPN name. The server selects its first match. Require a server staple for fresh status. Omission is permitted only for an optional request. A supplied bad staple always fails. Query protocol and verified status only on open sessions. Check all `TlsStep` results.
+
+```text
+pub fn tls_ticket_empty() -> TlsResumptionTicket
+pub fn tls_ticket_wipe(inout t: TlsResumptionTicket@enclave)
+pub fn tls_ticket_drop(sink t: TlsResumptionTicket@enclave)
+pub fn tls_ticket_valid(let t: TlsResumptionTicket@enclave, let d: cap Declassify) -> bool
+pub fn tls_read_with_ticket( inout w: TlsWireBuf, inout s: TlsSecrets@enclave, inout out: MutSlice[u8], inout ticket: TlsResumptionTicket@enclave, copy now_utc_secs: u64, let d: cap Declassify ) -> TlsStep
+pub fn tls_client_init_resumed_strict( inout w: TlsWireBuf, inout s: TlsSecrets@enclave, inout entropy: [u8; 64]@enclave, sink ticket: TlsResumptionTicket@enclave, let anchors: Slice[u8], let anchor_lengths: Slice[usize], let host: Slice[u8], copy ip: bool, copy now_utc_secs: u64, let d: cap Declassify ) -> TlsStep
+pub fn tls_client_init_resumed_spiffe_strict( inout w: TlsWireBuf, inout s: TlsSecrets@enclave, inout entropy: [u8; 64]@enclave, sink ticket: TlsResumptionTicket@enclave, let server_anchors: Slice[u8], let server_anchor_lengths: Slice[usize], let expected_trust_domain: Slice[u8], let expected_workload_path: Slice[u8], copy allowed_anchor_mask: u8, copy now_utc_secs: u64, let d: cap Declassify ) -> TlsStep
+pub fn tls_server_issue_ticket( inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let tek: Slice[u8]@enclave, inout entropy: [u8; 16]@enclave, copy lifetime_secs: u32, copy now_utc_secs: u64, let d: cap Declassify ) -> TlsStep
+pub fn tls_server_step_resumable( inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let cert_chain: Slice[u8], let cert_lengths: Slice[usize], let server_privkey: Slice[u8]@enclave, let ocsp_staple: Slice[u8], let tek: Slice[u8]@enclave, copy now_utc_secs: u64, let d: cap Declassify ) -> TlsStep
+pub fn tls_server_step_mtls_resumable( inout w: TlsWireBuf, inout s: TlsSecrets@enclave, let server_chain: Slice[u8], let server_lengths: Slice[usize], let server_key: Slice[u8]@enclave, let ocsp_staple: Slice[u8], let client_anchors: Slice[u8], let client_anchor_lengths: Slice[usize], let tek: Slice[u8]@enclave, copy now_utc_secs: u64, let d: cap Declassify ) -> TlsStep
+pub fn tls_is_resumed(let w: TlsWireBuf) -> bool
+pub fn tls_resumed_peer_leaf_sha256(let w: TlsWireBuf, inout out: [u8; 32]) -> bool
+pub fn tls_resumed_peer_anchor_index(let w: TlsWireBuf) -> u8
+```
+
+- Store the linear `TlsResumptionTicket` in `@enclave`. Capture on a full strict client handshake without mTLS or a required staple. Check validity. Consume it once in resumed init with fresh entropy or call `tls_ticket_drop`. Wiping does not discharge ownership. Reuse gives `E0302`.
+- Preserve the trust bundle, SPIFFE mask and exact ALPN choice, including absence. Use a full handshake for required OCSP. The authentication deadline cannot exceed the peer leaf expiry or seven days. Never send early data. Use `psk_dhe_ke` and wait for the current Finished. Check `tls_is_resumed` before using the resumed mTLS hash and anchor.
+- Issue at most four tickets per full handshake. Use a nonzero private 32-byte TEK and 16 fresh bytes per issue. Never repeat the first 12 bytes under a TEK, even after restart or across replicas. Rotate the TEK on policy changes or before nonce reuse. Wipe retired keys. The 206-byte `SXT1` ticket binds the policy identity as authenticated data.
+- A linear indirect `@enclave` argument passed by `sink` gets a `VolatileZeroize` of its moved-out storage immediately after return. Earlier copied bindings are wiped at scope or function exit. IR checks cannot prove machine-code timing. Local peers and synthetic tests give no evidence of physical SEV-SNP, TDX or GPU execution.
 
 ## Values and storage
 

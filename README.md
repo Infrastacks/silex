@@ -2,7 +2,7 @@
 
 > Bare-metal, memory-safe, zero-ambient-authority systems programming language for the Agent/LLM era and heterogeneous CPU + GPU + TEE workloads.
 
-**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.21.0`)
+**License:** `Apache-2.0 OR MIT` · **Rust MSRV:** `1.96` · **Compiler:** `silexc` (`2.22.0`)
 
 The files in `benchmarks/dynamo-confidential/` use `Apache-2.0`.
 
@@ -17,16 +17,18 @@ Read the [contributor guide](CONTRIBUTING.md) before you submit a change. Use th
 - [Security Architecture](docs/SECURITY_ARCHITECTURE.md) — Threat model, compile-time guarantees vs. runtime trust boundaries, binary verification, cache trust boundary, and `#![forbid(unsafe_code)]` scope.
 - [Language Specification](docs/SPEC.md) — Full design specification and implementation parity matrix.
 - [Benchmarks](docs/BENCHMARKS.md) — Compile times, object sizes, and workload methodology.
-- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.21.0` (M1–M159).
+- [Changelog](CHANGELOG.md) — Release history from `v0.1.0` through `v2.22.0` (M1–M163).
 - [Flagship Standalone Proof (`examples/silex-shell/`)](examples/silex-shell/README.md) — End-to-end capability-isolated proxy, kernel-confined worker, and pure-Silex RFC 8032 Ed25519 receipt signer.
 
 ## Highlights
 
-Silex `v2.21.0` adds enclave HKDF-Expand-Label, authenticated `SXSB` v1 storage, SPIFFE server verification without DNS or IP names, and P-384 signing for TLS 1.3 (M156–M159).
+Silex `v2.22.0` adds TLS 1.3 ALPN, offline DER OCSP checks, server leaf stapling and session resumption with fresh X25519 keys (`psk_dhe_ke`). Early data is disabled. The [language guide](docs/LANGUAGE_GUIDE.md) shows how to check the protocol, verify status and handle a linear ticket.
 
-The release gate checks 53 source mutants on both backends. See the [stack budgets and image digests](docs/BENCHMARKS.md) before you size a thread or guest stack. Tests use synthetic fixtures and local OpenSSL 3 peers. They do not run on physical AMD SEV-SNP, Intel TDX or NVIDIA GPU hardware.
+The release gate checks 66 source mutants and 70 stack boundaries. A caller-owned `TlsWireBuf` now takes 108,808 bytes. See the [stack budgets and image digests](docs/BENCHMARKS.md) before sizing a thread or guest stack. OpenSSL 3.5 supplies test fixtures and local peers only. The tests give no machine-code timing proof or evidence of execution on physical AMD SEV-SNP, Intel TDX or NVIDIA GPU hardware.
 
 ### Earlier releases
+
+Silex `v2.21.0` adds enclave HKDF-Expand-Label, authenticated `SXSB` v1 storage, SPIFFE server verification without DNS or IP names, and P-384 signing for TLS 1.3 (M156–M159).
 
 Silex `v2.20.0` completes the `@enclave` cryptography, verifies SEV-SNP reports directly from the host's certificate table, and lets a TLS client check the SPIFFE identity of a server (M152–M155).
 
