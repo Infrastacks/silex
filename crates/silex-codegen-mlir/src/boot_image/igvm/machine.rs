@@ -399,6 +399,7 @@ pub mod snp {
         xmm: [Option<[u64; 2]>; 16],
         depth: usize,
         main_return: Option<u64>,
+        stack_top: u64,
     }
     impl Guest {
         pub fn new(image: &[u8]) -> Self {
@@ -500,6 +501,7 @@ pub mod snp {
                 df: false,
                 depth: 0,
                 main_return: None,
+                stack_top: 0,
             };
             let mut contexts = vec![];
             let mut headers = &image[72..24 + d(image, 12)];
@@ -531,6 +533,7 @@ pub mod snp {
             self.gs = q(v, 0x58);
             self.ip = q(v, 0x178);
             self.r[4] = q(v, 0x1d8);
+            self.stack_top = self.r[4];
             self.df = q(v, 0x170) & 1024 != 0;
             self.cr3 = q(v, 0x150);
             self.gdtr = q(v, 0x68);
@@ -924,6 +927,9 @@ pub mod snp {
             }
         }
         fn reg(&mut self, i: usize, n: usize, v: u64) {
+            if i == 4 && n == 8 && self.r[4] == u64::MAX {
+                self.stack_top = v;
+            }
             let mask = u64::MAX >> (64 - 8 * n);
             self.r[i] = (if n < 4 { self.r[i] & !mask } else { 0 }) | (v & mask);
         }
@@ -1304,9 +1310,11 @@ pub mod snp {
                             | 0x08
                             | 0x0a
                             | 0x18
+                            | 0x1a
                             | 0x20
                             | 0x22
                             | 0x28
+                            | 0x2a
                             | 0x30
                             | 0x32
                             | 0x38
@@ -1491,18 +1499,40 @@ pub mod snp {
                     self.zf = y == x;
                     continue;
                 }
-                // Byte ALU r8, r/m8 reloads a SETcc or byte result that Clang spilled.
-                if matches!(op, 0x02 | 0x0a | 0x22 | 0x32) {
+                // ALU r, r/m reloads spilled locals or SETcc values into a register.
+                if matches!(
+                    op,
+                    0x02 | 0x03
+                        | 0x0a
+                        | 0x0b
+                        | 0x1a
+                        | 0x1b
+                        | 0x22
+                        | 0x23
+                        | 0x2a
+                        | 0x2b
+                        | 0x32
+                        | 0x33
+                ) {
                     let (v, cf) = match op {
-                        0x02 => {
-                            let sum = (x + y) & 255;
+                        0x02 | 0x03 => {
+                            let sum = y.wrapping_add(x) & mask;
                             (sum, sum < y)
                         }
-                        0x0a => (x | y, false),
-                        0x22 => (x & y, false),
-                        _ => (x ^ y, false),
+                        0x0a | 0x0b => ((y | x) & mask, false),
+                        0x1a | 0x1b => (
+                            y.wrapping_sub(x).wrapping_sub(u64::from(self.cf)) & mask,
+                            y < x || (y == x && self.cf),
+                        ),
+                        0x22 | 0x23 => ((y & x) & mask, false),
+                        0x2a | 0x2b => (y.wrapping_sub(x) & mask, y < x),
+                        _ => ((y ^ x) & mask, false),
                     };
-                    self.set_reg8(src, rex, v);
+                    if width == 1 {
+                        self.set_reg8(src, rex, v);
+                    } else {
+                        self.reg(src, width, v);
+                    }
                     (self.cf, self.zf) = (cf, v == 0);
                     continue;
                 }
@@ -1552,12 +1582,17 @@ pub mod snp {
                             self.reg(dst, width, v);
                         }
                     } else {
-                        // Clang spills SETcc results and combines them on the private stack.
-                        if op == 0x08 && address.wrapping_sub(self.r[4]) < 128 {
-                            self.store(address, 1, v);
-                            continue;
+                        // Clang may perform unlocked RMW ops on spilled locals within this
+                        // vCPU's private stack frame; any write outside the stack must be locked.
+                        let on_private_stack = self.stack_top != 0
+                            && address >= self.r[4]
+                            && address
+                                .checked_add(width as u64)
+                                .is_some_and(|end| end <= self.stack_top)
+                            && self.rmp.get(&(address & MASK)) == Some(&Rmp::PrivateValidated);
+                        if !on_private_stack {
+                            assert!(locked);
                         }
-                        assert!(locked);
                         self.store(address, width, v);
                     }
                 }

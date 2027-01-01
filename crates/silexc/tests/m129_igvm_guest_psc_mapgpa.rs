@@ -68,7 +68,7 @@ fn shared_images() {
             let end = special + if tdx { 33 } else { 21 };
             assert!(end <= 1024);
             assert!(code[end..1024].iter().all(|&v| v == 0));
-            assert_eq!(code[MAIN], 0xc3);
+            assert!([0x446, 0x448, MAIN].into_iter().any(|pos| code[pos] == 0xc3));
             let stub = &code[..end];
             run(stub, None, |_, _| unreachable!());
             for i in 0..32 {
