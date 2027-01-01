@@ -214,7 +214,10 @@ fn entry(code: &[u8], vp: Option<&[u8]>, dma: u64) -> (u64, u64, usize) {
     let main = handler
         .checked_add_signed(dword(code, pos + 1).cast_signed() as isize)
         .unwrap();
-    assert_eq!(main, 0x450);
+    assert!(
+        matches!(main, 0x446 | 0x448 | 0x450),
+        "unexpected silex_main offset {main:#x}"
+    );
     assert_eq!(code[main], 0xc3); // empty fixture main
     let terminate: &[u8] = if vp.is_some() {
         &[

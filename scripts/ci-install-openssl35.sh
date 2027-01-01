@@ -16,7 +16,7 @@ if [ ! -x "$PREFIX/bin/openssl" ] || ! "$PREFIX/bin/openssl" version | grep -Fq 
   printf '%s  openssl-%s.tar.gz\n' "$SHA256" "$VERSION" | sha256sum -c -
   tar -xzf "openssl-${VERSION}.tar.gz"
   cd "openssl-${VERSION}"
-  ./Configure --prefix="$PREFIX" --libdir=lib no-docs no-tests
+  ./Configure --prefix="$PREFIX" --libdir=lib no-docs no-tests "-Wl,-rpath,$PREFIX/lib"
   make -j"$(nproc)" build_sw
   sudo make install_sw
 fi
@@ -25,7 +25,4 @@ fi
 
 if [ -n "${GITHUB_PATH:-}" ]; then
   echo "$PREFIX/bin" >> "$GITHUB_PATH"
-fi
-if [ -n "${GITHUB_ENV:-}" ]; then
-  echo "LD_LIBRARY_PATH=$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 fi
