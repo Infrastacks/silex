@@ -1099,6 +1099,9 @@ fn disassemble(dir: &wasi::Temp, path: &str) -> (Arch, String) {
         // GNU and LLVM use different whitespace, hex prefixes and operand spacing.
         let mut dump = String::new();
         for line in text.lines() {
+            if line.trim() == "..." {
+                continue;
+            }
             if let Some((addr, inst)) = line.trim().split_once(':')
                 && !addr.is_empty()
                 && addr.bytes().all(|c| c.is_ascii_hexdigit())

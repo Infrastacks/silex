@@ -8,7 +8,7 @@ VERSION="3.5.0"
 SHA256="344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0"
 URL="https://github.com/openssl/openssl/releases/download/openssl-${VERSION}/openssl-${VERSION}.tar.gz"
 
-if [ ! -x "$PREFIX/bin/openssl" ] || ! "$PREFIX/bin/openssl" version | grep -Fq "OpenSSL ${VERSION}"; then
+if [ ! -x "$PREFIX/bin/openssl" ] || [ ! -r "$PREFIX/ssl/openssl.cnf" ] || ! "$PREFIX/bin/openssl" version | grep -Fq "OpenSSL ${VERSION}"; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
@@ -18,9 +18,10 @@ if [ ! -x "$PREFIX/bin/openssl" ] || ! "$PREFIX/bin/openssl" version | grep -Fq 
   cd "openssl-${VERSION}"
   ./Configure --prefix="$PREFIX" --libdir=lib no-docs no-tests "-Wl,-rpath,$PREFIX/lib"
   make -j"$(nproc)" build_sw
-  sudo make install_sw
+  sudo make install_sw install_ssldirs
 fi
 
+test -r "$PREFIX/ssl/openssl.cnf"
 "$PREFIX/bin/openssl" version | grep -Fq "OpenSSL ${VERSION}"
 
 if [ -n "${GITHUB_PATH:-}" ]; then

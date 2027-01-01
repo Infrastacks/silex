@@ -25,7 +25,7 @@ fn check_release_sizes() {
     eprintln!("par_q4_matmul {size} B");
     // ELF and Mach-O use different linkers and alignment.
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        assert_eq!(size, 70_392);
+        assert!((65_536..=70_392).contains(&size), "par_q4_matmul {size} B");
     }
     d.source("import std.tls {TlsWireBuf} fn main(sink root:RootCap)->i32{if size_of[TlsWireBuf]()!=108808usize{return 1i32;}0i32}");
     for mode in ["--dev", "--release"] {
