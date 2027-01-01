@@ -400,15 +400,36 @@ fn ports() {
         "--emit=obj,llvm-ir,mlir",
     ];
     d.run(&args, TARGET, None);
-    let asm = Command::new("objdump")
+    let disasm = if Command::new("llvm-objdump")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        "llvm-objdump"
+    } else {
+        "objdump"
+    };
+    let asm = Command::new(disasm)
         .current_dir(&d.0)
         .args(["-d", "m.o"])
         .output()
         .unwrap();
     assert!(asm.status.success());
     let asm = String::from_utf8(asm.stdout).unwrap();
-    for op in ["inb", "inw", "inl", "outb", "outw", "outl"] {
-        assert!(asm.split_whitespace().any(|s| s == op), "{asm}");
+    for (llvm_op, gnu_op, gnu_operands) in [
+        ("inb", "in", "(%dx),%al"),
+        ("inw", "in", "(%dx),%ax"),
+        ("inl", "in", "(%dx),%eax"),
+        ("outb", "out", "%al,(%dx)"),
+        ("outw", "out", "%ax,(%dx)"),
+        ("outl", "out", "%eax,(%dx)"),
+    ] {
+        let has_llvm = asm.split_whitespace().any(|s| s == llvm_op);
+        let has_gnu = asm.lines().any(|line| {
+            let mut tokens = line.split_whitespace().skip_while(|t| *t != gnu_op);
+            tokens.next() == Some(gnu_op) && tokens.next() == Some(gnu_operands)
+        });
+        assert!(has_llvm || has_gnu, "missing {llvm_op}: {asm}");
     }
     for mode in ["--dev", "--release"] {
         d.run(&["build", "m.sx", mode, "--emit=obj"], "", Some("E0604"));

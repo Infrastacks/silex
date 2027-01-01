@@ -123,8 +123,13 @@ export "C" fn parse(let raw:Slice[u8])->usize {
             mode,
         ]);
         // E0604 restricts freestanding code generation to the release backend.
+        // Clang 18 on Linux spills 16,536 B in parse_tdx_quote_v5 vs <=16,384 B on Apple Clang.
         if mode == "--release" {
-            cmd.args(["--freestanding", "--target=x86_64-unknown-none-elf"]);
+            cmd.args([
+                "--freestanding",
+                "--target=x86_64-unknown-none-elf",
+                "--max-stack-bytes=17408",
+            ]);
         }
         let output = cmd.output().unwrap();
         assert!(output.status.success(), "{mode} {output:?}");
