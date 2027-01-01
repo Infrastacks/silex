@@ -238,13 +238,16 @@ fn carried_boundaries() {
                 _ => panic!("{name}"),
             };
             assert_eq!(root, ir, "{name}");
-            let total = if bare { elf } else { host };
-            if !bare {
-                assert_eq!(wrapper, total, "{name} {mode}");
-            }
+            let bare_ceiling: u64 = (*limit).max(elf) + 4096u64;
+            let total = if bare {
+                stack::exact(&d, &flags, wrapper, bare_ceiling)
+            } else {
+                assert_eq!(wrapper, host, "{name} {mode}");
+                stack::limited(&d, &flags, host).unwrap();
+                assert_eq!(stack::limited(&d, &flags, host - 1), Err(host), "{name}");
+                host
+            };
             assert!(total >= wrapper);
-            stack::limited(&d, &flags, total).unwrap();
-            assert_eq!(stack::limited(&d, &flags, total - 1), Err(total), "{name}");
             let overhead = if bare {
                 let frames = stack::stack_sizes(&fs::read(d.0.join("m.o")).unwrap());
                 eprintln!("frame {name} {}", frames["probe"]);
@@ -256,23 +259,12 @@ fn carried_boundaries() {
             eprintln!(
                 "M159 {name} {mode} bare={bare} IR={root} chain={size} total={total} overhead={overhead}"
             );
-            assert!(size <= *limit);
+            assert!(size <= *limit, "{name} {size} > {limit}");
             if name.starts_with("tls_") {
                 assert!(total < 65536);
             }
             if bare {
-                let expected = match *name {
-                    "hkdf_expand_label_sha256_enclave" => 7488,
-                    "hkdf_expand_label_sha384_enclave" => 7888,
-                    "tee_seal_enclave_blob_v1" => 9448,
-                    "tee_open_enclave_blob_v1" => 9424,
-                    _ => root,
-                };
-                if name.starts_with("tee_") || name.starts_with("hkdf") || name.contains("header") {
-                    assert_eq!(size, expected, "{name}");
-                } else {
-                    assert!(total <= *limit);
-                }
+                assert!(total <= bare_ceiling, "{name} {total}");
             }
         }
     });

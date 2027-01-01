@@ -54,10 +54,10 @@ jobs:
             export PATH="/opt/homebrew/opt/openssl@3/bin:$PATH"
             clang_major="$(clang --version | head -n 1 | sed -E 's/.*version ([0-9]+)\..*/\1/')"
             if [ "${clang_major:-0}" -lt 18 ]; then
-              if [ ! -x /opt/homebrew/opt/llvm/bin/clang ]; then
-                brew install llvm
+              if [ ! -x /opt/homebrew/opt/llvm@18/bin/clang ]; then
+                brew install llvm@18
               fi
-              export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
+              export PATH="/opt/homebrew/opt/llvm@18/bin:$PATH"
               export SDKROOT="$(xcrun --show-sdk-path)"
             fi
             clang --version

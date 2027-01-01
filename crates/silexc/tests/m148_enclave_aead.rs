@@ -1107,7 +1107,7 @@ fn disassemble(dir: &wasi::Temp, path: &str) -> (Arch, String) {
                 && addr.bytes().all(|c| c.is_ascii_hexdigit())
             {
                 let mut fields = inst.split_whitespace();
-                let op = fields.next().unwrap();
+                let op = fields.next().unwrap().trim_end_matches(".s");
                 let mut args = fields.collect::<Vec<_>>().join(" ");
                 if arch == Arch::X86_64 {
                     args = args

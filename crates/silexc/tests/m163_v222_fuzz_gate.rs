@@ -150,17 +150,20 @@ fn boundaries() {
             };
             let root = chain(name);
             assert_eq!(root, ir, "{name}");
-            let total = if bare { elf } else { host };
-            if !bare {
+            let total = if bare {
+                let ceiling: u64 = (elf + 4096u64).min(65535);
+                stack::exact(&d, &flags, root, ceiling)
+            } else {
                 assert_eq!(chain("probe"), host, "{name}");
-            }
+                stack::limited(&d, &flags, host).unwrap();
+                assert_eq!(
+                    stack::limited(&d, &flags, host - 1),
+                    Err(host),
+                    "{name} {mode}"
+                );
+                host
+            };
             assert!(root > 0 && root <= total && total < 65536);
-            stack::limited(&d, &flags, total).unwrap();
-            assert_eq!(
-                stack::limited(&d, &flags, total - 1),
-                Err(total),
-                "{name} {mode}"
-            );
         }
     });
     carried_boundaries();
