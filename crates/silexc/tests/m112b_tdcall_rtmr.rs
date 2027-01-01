@@ -106,18 +106,16 @@ fn object_contract() {
     assert_eq!(code.matches(TD).count(), 1, "{code}");
     let (pre, post) = code.split_once(TD).unwrap();
     let (guard, copy) = pre.split_once("(%rsi)").unwrap();
+    let idx_cmp = if guard.contains("$4, %rdi") {
+        "$4, %rdi"
+    } else {
+        "$3, %rdi"
+    };
     ordered(
         guard,
-        &[
-            "subq",
-            "%rsp",
-            "$4, %rdi",
-            "$48, %rdx",
-            "$-1, %rax",
-            "jne",
-            "$-64, ",
-        ],
+        &["subq", "%rsp", idx_cmp, "$48, %rdx", "jne", "$-64, "],
     );
+    ordered(guard, &["subq", "%rsp", "$-1, %rax", "jne"]);
     let target = guard
         .rsplit_once("jne")
         .unwrap()

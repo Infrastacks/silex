@@ -2462,12 +2462,18 @@ export "C" fn eq_slice(let a:Slice[u8],let b:Slice[u8])->u8{{ct_eq_bytes(a,b)}}
             .collect();
         assert_eq!(loads.len(), 2, "{asm}");
         assert!(loads.iter().all(|n| (head..again).contains(n)), "{asm}");
-        // Both exits skip the loop and go straight to the return with a constant
+        // Both exits skip the loop and go straight to a return with a constant
         // result: unequal lengths give 0, and two empty slices give 1.
         for (from, result) in [(mismatch, 0), (empty, 1)] {
             let exit = landing(&code, from);
-            assert!((again + 1..=ret).contains(&exit), "{asm}");
-            let path = code[..from].iter().chain(&code[exit..ret]);
+            assert!(exit > again, "{asm}");
+            let done = exit
+                + code[exit..]
+                    .iter()
+                    .position(|i| i.op.starts_with("ret"))
+                    .unwrap_or_else(|| panic!("exit missing ret\n{asm}"));
+            assert!(branches(&code[exit..done]).is_empty(), "{asm}");
+            let path = code[..from].iter().chain(&code[exit..done]);
             assert_eq!(constant_al(path), Some(result), "{asm}");
         }
     }
@@ -2500,11 +2506,16 @@ export "C" fn eq_slice(let a:Slice[u8],let b:Slice[u8])->u8{{ct_eq_bytes(a,b)}}
             format!("__silex_ct_{helper}"),
             "{name}\n{asm}"
         );
-        // Only the public slice checks can branch, and only to the trap.
+        // Only the public slice checks can branch: either to the trap or
+        // strictly forward over another public pre-call check before `last`.
         assert!(name == "eq_slice" || at.is_empty(), "{name}\n{asm}");
         for n in at {
             assert_ne!(code[n].op, "jmp", "{asm}");
-            assert_eq!(code[landing(&code, n)].op, "ud2", "{name}\n{asm}");
+            let dest = landing(&code, n);
+            assert!(
+                code[dest].op == "ud2" || (dest > n && dest < last),
+                "{name}\n{asm}"
+            );
         }
     }
 

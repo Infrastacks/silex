@@ -1314,12 +1314,20 @@ pub mod snp {
                     }
                     continue;
                 }
-                if !escape && op == 0xf7 && group == 3 {
+                if !escape && matches!(op, 0xf6 | 0xf7) && group == 3 {
                     assert_eq!(mode, 3);
-                    let x = self.r[dst] & (u64::MAX >> (64 - width * 8));
-                    self.reg(dst, width, x.wrapping_neg());
-                    self.cf = x != 0;
-                    self.zf = x == 0;
+                    if op == 0xf6 && rex == 0 && dst >= 4 {
+                        let i = dst - 4;
+                        let x = (self.r[i] >> 8) & 255;
+                        self.r[i] = (self.r[i] & !0xff00) | ((x.wrapping_neg() & 255) << 8);
+                        self.cf = x != 0;
+                        self.zf = x == 0;
+                    } else {
+                        let x = self.r[dst] & (u64::MAX >> (64 - width * 8));
+                        self.reg(dst, width, x.wrapping_neg());
+                        self.cf = x != 0;
+                        self.zf = x == 0;
+                    }
                     continue;
                 }
                 let imm = match (escape, op) {
