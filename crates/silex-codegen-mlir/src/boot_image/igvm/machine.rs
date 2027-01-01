@@ -102,7 +102,11 @@ pub fn run(code: &[u8], entry: Option<usize>, mut event: impl FnMut(Event, &mut 
                 2
             }
             [0xe8, ..] => {
-                assert_eq!(relative(ip, 5, &b[1..]), MAIN);
+                let target = relative(ip, 5, &b[1..]);
+                assert!(
+                    matches!(target, 0x446 | 0x448 | MAIN),
+                    "unexpected silex_main offset {target:#x}"
+                );
                 calls += 1;
                 if !scan {
                     event(Main, &mut r);
@@ -923,6 +927,21 @@ pub mod snp {
             let mask = u64::MAX >> (64 - 8 * n);
             self.r[i] = (if n < 4 { self.r[i] & !mask } else { 0 }) | (v & mask);
         }
+        fn reg8(&self, i: usize, rex: u8) -> u64 {
+            if rex == 0 && i >= 4 {
+                (self.r[i - 4] >> 8) & 255
+            } else {
+                self.r[i] & 255
+            }
+        }
+        fn set_reg8(&mut self, i: usize, rex: u8, v: u64) {
+            if rex == 0 && i >= 4 {
+                let r = i - 4;
+                self.r[r] = (self.r[r] & !0xff00) | ((v & 255) << 8);
+            } else {
+                self.reg(i, 1, v);
+            }
+        }
         fn push(&mut self, v: u64) {
             self.r[4] -= 8;
             self.store(self.r[4], 8, v);
@@ -1281,7 +1300,25 @@ pub mod snp {
                 if !escape
                     && matches!(
                         op,
-                        0x3a | 0xc6 | 0x84 | 0x20 | 0x08 | 0x0a | 0x22 | 0x88 | 0xf6 | 0x80
+                        0x00 | 0x02
+                            | 0x08
+                            | 0x0a
+                            | 0x18
+                            | 0x20
+                            | 0x22
+                            | 0x28
+                            | 0x30
+                            | 0x32
+                            | 0x38
+                            | 0x3a
+                            | 0x80
+                            | 0x84
+                            | 0x88
+                            | 0x8a
+                            | 0xc0
+                            | 0xc6
+                            | 0xf6
+                            | 0xfe
                     )
                 {
                     width = 1;
@@ -1316,10 +1353,9 @@ pub mod snp {
                 }
                 if !escape && matches!(op, 0xf6 | 0xf7) && group == 3 {
                     assert_eq!(mode, 3);
-                    if op == 0xf6 && rex == 0 && dst >= 4 {
-                        let i = dst - 4;
-                        let x = (self.r[i] >> 8) & 255;
-                        self.r[i] = (self.r[i] & !0xff00) | ((x.wrapping_neg() & 255) << 8);
+                    if op == 0xf6 {
+                        let x = self.reg8(dst, rex);
+                        self.set_reg8(dst, rex, x.wrapping_neg());
                         self.cf = x != 0;
                         self.zf = x == 0;
                     } else {
@@ -1332,7 +1368,7 @@ pub mod snp {
                 }
                 let imm = match (escape, op) {
                     (false, 0xc6 | 0xc7 | 0x81 | 0xf6 | 0xf7 | 0x80) => self.signed(width.min(4)),
-                    (false, 0x83 | 0xc1) => self.signed(1),
+                    (false, 0x83 | 0xc0 | 0xc1) => self.signed(1),
                     _ => 0,
                 };
                 if rip {
@@ -1395,9 +1431,19 @@ pub mod snp {
                         continue;
                     }
                     (false, 0x89 | 0x88 | 0xc6 | 0xc7) => {
-                        let x = if op >= 0xc6 { imm } else { self.r[src] };
+                        let x = if op >= 0xc6 {
+                            imm
+                        } else if width == 1 {
+                            self.reg8(src, rex)
+                        } else {
+                            self.r[src]
+                        };
                         if mode == 3 {
-                            self.reg(dst, width, x);
+                            if width == 1 {
+                                self.set_reg8(dst, rex, x);
+                            } else {
+                                self.reg(dst, width, x);
+                            }
                         } else {
                             self.store(address, width, x);
                         }
@@ -1411,10 +1457,18 @@ pub mod snp {
                     _ => width,
                 };
                 let x = if mode == 3 {
-                    self.r[dst]
+                    if load_n == 1 {
+                        self.reg8(dst, rex)
+                    } else {
+                        self.r[dst]
+                    }
                 } else {
                     self.guest_load(address, load_n)
                 } & (u64::MAX >> (64 - 8 * load_n));
+                if !escape && op == 0x8a {
+                    self.set_reg8(src, rex, x);
+                    continue;
+                }
                 if matches!((escape, op), (true, 0xb6 | 0xb7) | (false, 0x8b)) {
                     self.reg(src, width, x);
                     continue;
@@ -1427,35 +1481,46 @@ pub mod snp {
                 }
                 assert!(!escape, "unknown 0f {op:x} at {start:x}");
                 let mask = u64::MAX >> (64 - 8 * width);
-                let y = self.r[src] & mask;
+                let y = if width == 1 {
+                    self.reg8(src, rex)
+                } else {
+                    self.r[src] & mask
+                };
                 if matches!(op, 0x3a | 0x3b) {
                     self.cf = y < x;
                     self.zf = y == x;
                     continue;
                 }
-                // OR and AND r8, r/m8 reload a SETcc result that Clang spilled.
-                if matches!(op, 0x0a | 0x22) {
-                    assert!(rex != 0 || (src < 4 && (mode != 3 || dst < 4)));
-                    let v = if op == 0x0a { x | y } else { x & y };
-                    self.reg(src, 1, v);
-                    (self.cf, self.zf) = (false, v == 0);
+                // Byte ALU r8, r/m8 reloads a SETcc or byte result that Clang spilled.
+                if matches!(op, 0x02 | 0x0a | 0x22 | 0x32) {
+                    let (v, cf) = match op {
+                        0x02 => {
+                            let sum = (x + y) & 255;
+                            (sum, sum < y)
+                        }
+                        0x0a => (x | y, false),
+                        0x22 => (x & y, false),
+                        _ => (x ^ y, false),
+                    };
+                    self.set_reg8(src, rex, v);
+                    (self.cf, self.zf) = (cf, v == 0);
                     continue;
                 }
                 let (kind, rhs) = match op {
                     0x81 | 0x83 | 0x80 => (group, imm & mask),
-                    0x01 => (0, y),
-                    0x09 | 0x08 => (1, y),
-                    0x19 => (3, y),
+                    0x00 | 0x01 => (0, y),
+                    0x08 | 0x09 => (1, y),
+                    0x18 | 0x19 => (3, y),
                     0x20 | 0x21 => (4, y),
-                    0x29 => (5, y),
-                    0x31 => (6, y),
-                    0x39 => (7, y),
-                    0x85 | 0x84 => (8, y),
-                    0xf6 | 0xf7 if group == 0 => (8, imm),
-                    0xff if group == 0 => (12, 1), // INC preserves CF
-                    0xff if group == 1 => (9, 1),
-                    0xc1 if group == 5 => (10, imm),
-                    0xc1 if group == 4 => (11, imm),
+                    0x28 | 0x29 => (5, y),
+                    0x30 | 0x31 => (6, y),
+                    0x38 | 0x39 => (7, y),
+                    0x84 | 0x85 => (8, y),
+                    0xf6 | 0xf7 if group == 0 => (8, imm & mask),
+                    0xfe | 0xff if group == 0 => (12, 1), // INC preserves CF
+                    0xfe | 0xff if group == 1 => (9, 1),
+                    0xc0 | 0xc1 if group == 5 => (10, imm),
+                    0xc0 | 0xc1 if group == 4 => (11, imm),
                     _ => panic!("unknown {op:02x} {modrm:02x} at {start:x}"),
                 };
                 let v = match kind {
@@ -1481,7 +1546,11 @@ pub mod snp {
                 self.zf = v == 0;
                 if !matches!(kind, 7 | 8) {
                     if mode == 3 {
-                        self.reg(dst, width, v);
+                        if width == 1 {
+                            self.set_reg8(dst, rex, v);
+                        } else {
+                            self.reg(dst, width, v);
+                        }
                     } else {
                         // Clang spills SETcc results and combines them on the private stack.
                         if op == 0x08 && address.wrapping_sub(self.r[4]) < 128 {

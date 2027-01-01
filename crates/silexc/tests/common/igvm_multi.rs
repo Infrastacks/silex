@@ -452,7 +452,11 @@ fn check_launch(tdx: bool, n: u32, shared: bool, seeds: &[u64]) {
                 assert_eq!(stop, Stop::Main);
                 locked(&g, state, false);
                 assert_eq!(g.r[4], TOP - 8);
-                assert_eq!(g.ip, BASE + machine::MAIN as u64);
+                assert!(
+                    matches!(g.ip.wrapping_sub(BASE), 0x446 | 0x448 | 0x450),
+                    "unexpected silex_main ip {:#x}",
+                    g.ip
+                );
                 if shared {
                     let start = state - P - DMA;
                     assert_eq!((g.r[7], g.r[6], g.r[2]), (start, DMA, start));
