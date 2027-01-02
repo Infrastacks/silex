@@ -1082,7 +1082,7 @@ fn disassemble(dir: &wasi::Temp, path: &str) -> (Arch, String) {
             _ => panic!("unknown Mach-O architecture"),
         }
     };
-    for tool in ["llvm-objdump", "objdump"] {
+    for tool in ["llvm-objdump", "llvm-objdump-18", "objdump"] {
         let mut cmd = Command::new(tool);
         cmd.current_dir(&dir.0).args(["-dr", "--no-show-raw-insn"]);
         let gnu = tool == "objdump" && cfg!(target_os = "linux");

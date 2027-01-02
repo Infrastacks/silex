@@ -499,6 +499,7 @@ jobs:
           bin="$(mktemp -d)"
           ln -s "$(command -v clang-18)" "$bin/clang"
           ln -s "$(command -v wasm-ld-18)" "$bin/wasm-ld"
+          ln -s "$(command -v llvm-objdump-18)" "$bin/llvm-objdump"
           echo "$bin" >> "$GITHUB_PATH"
           export PATH="$bin:$PATH"
           clang --version | grep -F 'clang version 18.'

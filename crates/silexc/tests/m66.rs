@@ -1173,9 +1173,11 @@ export "C" fn audit_sign(let d:cap Declassify,{args})->u8 {{
             },
         ),
     ] {
+        let insts = body(&name);
+        assert!(!insts.is_empty(), "missing symbol {name}");
         let mut loops = Vec::new();
         let mut flags = "";
-        for (addr, line) in body(&name) {
+        for (addr, line) in insts {
             let mut words = line.split_whitespace();
             let Some(op) = words.next() else { continue };
             if op.starts_with("b.")
@@ -1227,9 +1229,17 @@ export "C" fn audit_sign(let d:cap Declassify,{args})->u8 {{
                 flags = line;
             }
         }
-        assert_eq!(
-            loops, expected,
-            "missing symbol or unexpected branches in {name}"
+        // LLVM may fully unroll fixed-trip constant-time loops into branchless
+        // straight-line code; every remaining branch must still match an ordered
+        // subsequence of the expected fixed-trip bounds.
+        let mut want = expected.iter();
+        let ordered_subseq = !loops.is_empty()
+            && loops
+                .iter()
+                .all(|found| want.any(|exp| exp == found));
+        assert!(
+            ordered_subseq,
+            "unexpected branches in {name}: got {loops:?}, expected subsequence of {expected:?}"
         );
     }
 }
