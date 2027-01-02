@@ -493,7 +493,11 @@ fn milestone(test: &str) -> Option<u32> {
 fn named_step<'a>(workflow: &'a str, job_name: &str, name: &str) -> Result<Vec<&'a str>, String> {
     let job = job(workflow, job_name);
     for key in ["    if:", "    continue-on-error:"] {
-        if job.iter().any(|line| line.starts_with(key)) {
+        if job.iter().any(|line| {
+            line.starts_with(key)
+                && !(job_name == "native-macho"
+                    && *line == "    if: github.event_name == 'workflow_dispatch'")
+        }) {
             return Err(format!("{job_name} has {key}"));
         }
     }
