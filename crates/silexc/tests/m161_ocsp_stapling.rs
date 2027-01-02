@@ -191,7 +191,17 @@ fn relay(d: &wasi::Temp, mut socket: TcpStream, role: u8) {
             rx.read_exact(&mut buf[1..5]).unwrap();
             let end = 5 + usize::from(u16::from_be_bytes([buf[3], buf[4]]));
             rx.read_exact(&mut buf[5..end]).unwrap();
-            socket.write_all(&buf[..end]).unwrap();
+            // `s_server -www` closes the socket right after sending the HTTP reply,
+            // so forwarding the client's trailing `close_notify` may hit EPIPE/ECONNRESET.
+            if let Err(err) = socket.write_all(&buf[..end]) {
+                assert!(
+                    matches!(
+                        err.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ),
+                    "role {role} socket write: {err}"
+                );
+            }
         }
     }
     let status = worker.0.wait().unwrap();
