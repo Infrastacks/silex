@@ -1379,9 +1379,15 @@ fn audit_release(dir: &wasi::Temp, out: &str, expected: Arch) {
     )
     .unwrap();
     std::fs::write(dir.0.join(out).join("streams.ll"), ll).unwrap();
-    // On macOS (Apple clang), also test `-Xclang -fno-split-cold-code` so the
+    // On macOS with Apple clang, also test `-Xclang -fno-split-cold-code` so the
     // inline trap-block layout emitted by upstream Linux clang 18 is verified live.
-    let variants: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+    let apple_clang = cfg!(target_os = "macos")
+        && Command::new("clang")
+            .arg("--version")
+            .output()
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("Apple clang"));
+    let variants: &[(&str, &[&str])] = if apple_clang {
         &[
             ("streams.o", &[]),
             ("streams_nocold.o", &["-Xclang", "-fno-split-cold-code"]),
